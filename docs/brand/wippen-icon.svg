@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" width="512" height="512" shape-rendering="crispEdges" role="img" aria-label="Wippen">
+  <title>Wippen</title>
+  <!-- App icon: the dark mark on an ebony square with a 2-cell margin. Leave corner rounding to the platform. -->
+  <rect x="0" y="0" width="20" height="20" fill="#121110"/>
+  <g transform="translate(2 2)">
+    <rect x="1" y="2" width="2" height="5" fill="#F3EEE2"/>
+    <rect x="4" y="2" width="2" height="12" fill="#F3EEE2"/>
+    <rect x="7" y="2" width="2" height="8" fill="#E0A93B"/>
+    <rect x="10" y="2" width="2" height="12" fill="#F3EEE2"/>
+    <rect x="13" y="2" width="2" height="5" fill="#F3EEE2"/>
+  </g>
+</svg>

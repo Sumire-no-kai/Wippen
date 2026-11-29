@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="256" height="256" shape-rendering="crispEdges" role="img" aria-label="Wippen">
+  <title>Wippen</title>
+  <!-- For dark backgrounds: ivory keys, brass key in the middle. 16x16 grid; scale by whole multiples only. -->
+  <rect x="1" y="2" width="2" height="5" fill="#F3EEE2"/>
+  <rect x="4" y="2" width="2" height="12" fill="#F3EEE2"/>
+  <rect x="7" y="2" width="2" height="8" fill="#E0A93B"/>
+  <rect x="10" y="2" width="2" height="12" fill="#F3EEE2"/>
+  <rect x="13" y="2" width="2" height="5" fill="#F3EEE2"/>
+</svg>
