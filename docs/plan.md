@@ -116,8 +116,8 @@
 |---|---|---|
 | 0 | 用 Python 写；先学 Harness，RAG 暂缓 | 无 |
 | 1 | 包名和命令都叫 `wippen`；事件日志用只追加的 JSONL；按协议适配 Anthropic Messages 和 OpenAI 兼容两种；Anthropic 学习用 `claude-haiku-5-5`；base URL 可配置；评测通过命令行运行 harness | OpenAI 自家的模型接哪套 API（Chat Completions 还是 Responses），和 Tapedeck 支持的格式一起考虑；OpenAI 学习用的具体型号，用模型列表接口核实；适配层用官方 SDK，还是直接发 HTTP 请求；事件日志每条记录有哪些字段；按耗时实验的数据，检查要不要重新考虑语言（条件见决策记录） |
-| 2 | MCP 客户端支持 stdio 和 Streamable HTTP；截图先做 macOS | 第一次差距盘点后补哪些功能；首批内置哪些平台预设，Gemini 走哪种格式 |
-| 3 | 沙箱在 macOS 上用 Seatbelt，在 Linux 上用 bubblewrap；安全靠代码，不靠 prompt；污点追踪先做最小版 | 权限规则怎么写（格式和匹配方式）；网络白名单在哪一层实现 |
+| 2 | MCP 客户端支持 stdio 和 Streamable HTTP；截图先做 macOS；多工作目录启动时和会话中途都能添加，附加目录默认只给文件访问、不加载其中的配置 | 第一次差距盘点后补哪些功能；首批内置哪些平台预设，Gemini 走哪种格式 |
+| 3 | 沙箱在 macOS 上用 Seatbelt，在 Linux 上用 bubblewrap；安全靠代码，不靠 prompt；污点追踪先做最小版；每个附加目录可以单独设成只读 | 权限规则怎么写（格式和匹配方式）；网络白名单在哪一层实现 |
 | 4 | 会话恢复和分叉重跑都建在事件日志上 | 跨会话的记忆存什么、怎么存 |
 | 5 | 20 个任务 × 5 次，报告 pass@1、pass^5、token 和花费；任务集和判分脚本与 Tapedeck 共用；故障配置和随机种子留出一份，最后才跑；报告写明我自己的 harness 也参与对比 | 20 个任务具体是哪些（Tapedeck 如果更早需要，就提前定）；和哪几个开源 harness 比，要逐个核实能不能接入同一个模型 |
 | 6 | 先做浏览器操作，再做桌面 computer use | 挑哪一两个问题做优化 |
