@@ -1,0 +1,157 @@
+# Wippen 的计划
+
+这份文档原来是学习笔记 [Harness 导论](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/Harness/00-what-is-harness/README.md) 里的「项目目标」一节，2026-11-29 Wippen 单独建仓库时搬到这里。学习笔记那边只留简短的目标和这里的链接。
+
+## 目标与范围
+
+> **最终目标：用 Python 做一个自己的 coding agent harness，名字叫 Wippen，终端命令也是 `wippen`。** 每学完路线图里的一个组件，就把它加进这个 harness；设计上参考 Codex、Claude Code、OpenCode、DeepSeek Harness 等现有产品的长处，并在笔记里写清楚自己的取舍。
+
+> **挑战：在自己的 harness 上挑一个或几个具体问题做优化，用同一组任务、同一个模型对比，尽量追平甚至超过现有的开源 harness。比的不只是正常情况下的表现，还有遇到故障时的稳健性。**
+
+范围：
+
+- **只做 harness，不做模型，但不绑定某一家。** 支持多家模型是这个项目的目标之一，不是以后再加的功能：
+  - 按**接口协议**适配，而不是按厂商：Anthropic 的 Messages 格式，加上 OpenAI 兼容的格式。很多平台（例如 DeepSeek、GLM、Kimi）提供的就是 OpenAI 兼容的接口，目标是在 harness 里选好平台、贴上 API key 就能用。Gemini 走哪种格式还不确定，也要适配。每个平台的兼容程度，接入时逐个核实。
+  - 内核从一开始就不绑定某一家：每种协议一个适配层，把请求和响应转换成内核自己的格式。
+  - 学习阶段用便宜的模型：Anthropic 用 `claude-haiku-5-5`；OpenAI 倾向便宜档的 terra 系列，具体型号接入时用 OpenAI 的模型列表接口核实。
+  - OpenAI 自家的模型具体接它的哪套 API，还在商量，要和计划中的 Tapedeck 支持的格式一起考虑。
+- 命令行界面，单用户，本地运行。这是学习项目，不追求做成产品。
+- 代码在这个仓库里，学习笔记在 [LLM-Applications-and-Agents](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents)。笔记里的实验专门观察某一个现象，Wippen 是一份持续生长的完整项目。每完成一篇笔记，这里打一个 git 标签（例如 `harness-note-02`），笔记引用那个版本。现在只有 [`prototype/`](../prototype/)：第 1 篇手写的 agent loop，是 Wippen 的起点。
+- **名字的来历**：wippen 是钢琴击弦机里的联动杠杆，把琴键的动作传给弦槌。harness 也是这样一个中间环节：模型提出想调用什么工具，harness 把它变成受控的执行。读作 WIP-en。
+
+要加进去的能力，以及各自参考的重点：
+
+| 能力 | 路线图 | 对照学习的重点 |
+|---|---|---|
+| agent loop、停止条件、错误回传 | [M1](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#m1harness-本体与-agent-loop)（[第 1 篇](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/Harness/01-agent-loop/README.md)） | 各家的 loop 有什么不同 |
+| 上下文管理：token 计数、清理旧工具结果、compaction、prompt cache | [M2](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#m2提示词工程上下文工程与-harness) | 各家什么时候压缩、压缩保留什么 |
+| 工具设计、MCP 客户端 | [M3](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#m3工具与-mcp) | 内置工具怎么选、怎么接 MCP |
+| skills 按需加载、只读 subagent | [M4](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#m4skillssubagents-与多-agent) | Claude Code 的 skills，DeepSeek Harness 的插件设计 |
+| hooks | [M5](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#m5hooks-与生命周期) | 生命周期事件怎么设计 |
+| 沙箱：macOS 上用 Seatbelt，Linux 上用 bubblewrap | [M6](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#m6沙箱与隔离) | Codex 的 `sandboxing` 等 crate |
+| 权限：allow / deny / ask 规则与审批 | [M7](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#m7安全与访问控制) | Codex 的 `execpolicy`，Claude Code 的权限模式 |
+| 记忆、会话保存与恢复 | [M8](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#m8记忆)、[M9](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#m9规划持久执行人工介入错误恢复) | 会话记录怎么存，怎么从中断处恢复 |
+| eval 与 tracing | [M10](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#m10评估与可观测性) | 怎么证明它「做得好」 |
+
+## 功能清单
+
+上面的表是按路线图的模块分的。落到具体功能，计划实现下面这些。「来源」一列里，**路线图**表示路线图里有对应的知识点；**常见**表示主流 coding agent harness 普遍有、但路线图没有单独列出的功能；**自己的需求**表示我自己用的时候想要、现有产品做得不好的功能。这份清单是按我目前的了解列的，各家具体怎么做，写到对应那一篇时再逐项核实。
+
+| 组 | 功能 | 来源 |
+|---|---|---|
+| 循环与模型 | agent loop：多轮工具调用，按轮数、token 和费用设上限 | 路线图 M1 |
+| | 流式输出；按 Ctrl+C 能中断当前这一轮，不丢会话 | 常见 |
+| | 模型接口：按协议适配，Anthropic Messages 和 OpenAI 兼容两种；内核与提供方无关；base URL 可配置 | 范围 |
+| | 平台预设：常见平台（DeepSeek、GLM、Kimi、Gemini 等）的地址和模型名内置成预设，选平台、贴 key 就能用 | 范围 |
+| | 错误恢复：API 出错时退避重试，工具出错以 `is_error` 回传，输出被截断时的处理 | 路线图 M9 |
+| 上下文 | token 计数，显示用量和费用 | 路线图 M2 |
+| | 清理旧的工具结果；自动和手动 compaction | 路线图 M2 |
+| | prompt cache：保持前缀稳定 | 路线图 M2 |
+| | 自动加载项目指令文件（`AGENTS.md`） | 常见 |
+| | 工具结果截断和分页 | 路线图 M2 |
+| 工具 | 内置工具：读文件、编辑文件（精确替换）、执行 shell 命令、按文件名和内容搜索 | 常见 |
+| | 待办清单工具，让模型自己跟踪多步任务 | 常见 |
+| | 只读工具并行执行，有副作用的串行 | 路线图 M1 |
+| | MCP 客户端：stdio 和 Streamable HTTP | 路线图 M3 |
+| | 工具定义延迟加载 | 路线图 M3 |
+| 扩展机制 | skills：按需三级加载 | 路线图 M4 |
+| | subagent：独立上下文，先做只读的搜索 subagent | 路线图 M4 |
+| | hooks：工具调用前后、会话开始和结束等节点 | 路线图 M5 |
+| | 自定义斜杠命令 | 常见 |
+| 安全 | 权限规则 allow / deny / ask，人工审批 | 路线图 M7 |
+| | 权限模式：默认、自动接受编辑、只读的规划模式 | 路线图 M7 |
+| | 沙箱和网络白名单；秘钥不进上下文、不进沙箱 | 路线图 M6、M7 |
+| | 最小版污点追踪（见设计原则） | 路线图 M7 |
+| | 审计日志 | 路线图 M7 |
+| 状态 | 只追加的事件日志（见设计原则） | 设计原则 |
+| | 会话保存、恢复；从第 N 步分叉重跑 | 路线图 M9 |
+| | 文件改动的检查点和回滚 | 常见 |
+| | 跨会话的记忆 | 路线图 M8 |
+| 界面与运行 | 交互式命令行 | 常见 |
+| | 非交互模式：一条命令跑完一个任务，结果输出为 JSON，评测和 Tapedeck 都靠它 | 常见 |
+| | 配置分层：用户级和项目级 | 常见 |
+| | 截图与图片输入：一条斜杠命令直接调用系统截图（先做 macOS），截完自动附进下一条消息；也支持粘贴剪贴板里的图片、拖入图片文件 | 自己的需求 |
+| 评估与观测 | tracing：每轮耗时拆成模型、工具、harness 自身三项 | 路线图 M10 |
+| | eval：20 个任务、每个 5 次，以及配合 Tapedeck 的稳健性测试 | 路线图 M10 |
+| 扩展目标 | 浏览器操作：优先读页面的结构化文本，读不出来才截图 | 核心完成后 |
+| | 桌面操作（computer use） | 浏览器之后 |
+
+**扩展目标是计划要做的，只是排在核心之后。** 加上 computer use 不会改变项目的性质：它只是多一项工具能力，harness 仍然是 coding agent，循环还是同一个循环。先做浏览器，是因为本地搭几个测试网页就能用脚本判分；它也顺便检验架构，如果加这项能力需要改内核，说明扩展机制没设计对。
+
+**明确不做**：
+
+- 图形界面、云端运行。
+- 多用户：很多人共用一套部署好的 harness，要有账号、角色和彼此隔离的数据。这个项目只给我自己在本机用。路线图 [7.4](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#74-多用户多角色限制-tools-和-skills) 讲的按角色限制工具，会在笔记里做成小实验，不做进项目。
+- 常驻后台的服务进程：harness 作为一个一直在后台运行的程序，命令行、网页等各种界面再去连接它。这个项目是运行命令时启动，任务结束就退出。
+- 多个 agent 组队协作：几个地位平等的 agent 长时间同时工作，互相发消息、共用一份任务清单。它和 subagent 不是一回事：subagent 是主 agent 临时派出一个助手，助手做完把结果交回来就结束，这个在计划里。
+
+**以后再定**：IDE 插件。
+
+## 设计原则
+
+- **只追加的事件日志是核心数据结构。** 每一次模型调用、工具调用和文件改动，都作为一条事件追加到 JSONL 文件里。transcript、会话恢复、分叉重跑、eval 和耗时拆解都建在它上面。
+- **内核是一个库，命令行是薄薄的一层。** 交互式和非交互式两种运行方式共用同一个内核。
+- **工具、MCP、skills 走同一个能力注册表，按需加载。** 启动时只放名字和简短说明，用到时再载入完整定义。
+- **安全靠确定性的代码，不靠 prompt。** 权限、hooks、沙箱都在执行层生效。污点追踪先做最小版：来自网页、邮件这类不可信来源的工具结果打上标记，上下文一旦带了标记，就在代码层禁止外发类工具，除非人工放行。
+- **数字都要量出来。** 没有测过的效果不写进笔记。
+
+## 路线与里程碑
+
+按阶段推进，每个阶段结束时写成笔记、在这个仓库打一个标签，再同步到 GitHub 和网站。这是计划，不写日期。
+
+| 阶段 | 做什么 | 里程碑 |
+|---|---|---|
+| 0 打基础（进行中） | 写完笔记第 0 篇；回到第 1 篇，自己修两个遗留问题，用自己的话回答路线图 1.2 的问题 | **M0**：第 0 篇写完；第 1 篇的修复是我亲手写的 |
+| 1 建项目、上下文工程 | 把 `prototype/` 里的 loop 整理成 `wippen` 包；事件日志；非交互模式；Anthropic 和 OpenAI 兼容两个适配层；token 计数、清理旧工具结果、compaction、prompt cache；每轮耗时拆成三项的实验 | **M1**：同一个编程任务，用一条命令分别在 Anthropic 和 OpenAI 兼容的模型上跑通，都留下完整的事件日志和耗时数据 |
+| 2 工具与扩展机制 | 内置工具、待办清单；MCP 客户端、工具延迟加载；skills、只读 subagent、斜杠命令；截图与图片输入 | **M2**：能在我自己的仓库里真的改代码，开始日常试用。**第一次差距盘点** |
+| 3 安全 | hooks；权限规则和模式；沙箱、网络白名单、秘钥隔离；最小版污点追踪；审计日志 | **M3**：安全底线全部通过 |
+| 4 状态与可靠性 | 会话保存与恢复、分叉重跑；检查点和回滚；跨会话记忆；错误恢复，配合 Tapedeck 注入故障来测 | **M4**：中断后能恢复；被注入故障时不崩溃、不无限重试 |
+| 5 评估与对比 | 20 个任务 × 5 次；tracing；和开源 harness 在同一个模型上对比正常表现和稳健性，留出的故障配置最后才跑 | **M5**：第一份对比报告，核心完成。**第二次差距盘点** |
+| 6 扩展与挑战 | 浏览器操作，然后桌面 computer use；挑一两个问题做优化 | **M6**：computer use 的测试通过；优化前后有对比数据 |
+
+**差距盘点**：每篇笔记里的「对照真实的 harness」只看那一篇的主题。到 M2 和 M5，还要整体盘点一次：拿 Codex、OpenCode、Gemini CLI、Qwen Code、DeepSeek Harness、Aider 的源码和 Claude Code 的文档，列一张「功能 × 各家」的大表，逐项标出我的 harness 有没有。缺的功能逐个决定补还是不补，并写下原因；要补的加进功能清单。盘点时再核实各家的功能，不凭印象。
+
+以后再说：RAG 主题、IDE 插件。
+
+**完成标准**（要能量出来，不靠感觉）：
+
+- 自己准备 20 个编程任务，每个跑 5 次，报告 pass@1、pass^5、每个任务平均的 token 和花费。这组任务和判分脚本，计划中的 Tapedeck 项目也会共用（见下面的稳健性维度）。
+- 安全底线：危险命令会被拦下；沙箱里读不到 `~/.ssh`；网络只能访问白名单里的域名。
+- 会话中断后能接着恢复。
+- 每个组件都有一张和现有 harness 的对照表。
+
+**挑战怎么比才公平**：同一组任务、同一个模型，只换 harness。哪些开源 harness 能接入同一个模型，要到时候逐个核实；能优化的方向比如每个任务的 token 成本、pass^k 的稳定性、长任务压缩上下文之后的成功率、危险操作的拦截率和误拦率。
+
+**稳健性维度（计划中）**：另一个项目 [Tapedeck](https://github.com/Sumire-no-kai/Tapedeck)，独立仓库，用 TypeScript 写，目前还没有代码。它是一个夹在 agent 和模型 API 之间的本地代理，只改 base URL 就能接入，能注入故障、录制和回放请求、拆解 token 和耗时。两个项目分开写，不合并代码：Wippen 是 Tapedeck 的被测对象，也是参赛者之一；Tapedeck 第 1 周直接拿[第 1 篇的 loop](../prototype/agent.py) 当测试对象。挑战因此多一个维度：在同一组任务、同一个模型（倾向 `claude-haiku-5-5`）下，比较各家 harness 遇到注入的故障时怎么表现，例如：
+
+- 会不会无限重试；
+- 会不会把被截断的输出写进文件；
+- tool call 的 JSON 坏了会不会崩溃；
+- 故障带来了多少额外的 token 和花费。
+
+为了能被这样测，Wippen 要保证三件事：模型的 base URL 可以通过环境变量或参数配置，让请求能经过代理；评测通过命令行运行 harness 本身，不 import 它的 Python 函数；transcript 是纯 JSON。transcript 是 harness 自己的会话记录，用来恢复会话；Tapedeck 录下的是网络层面的请求和响应，两者用途不同，格式分开。
+
+**公平性规则**：
+
+- 自己写的 harness 也参与对比，报告里要写明这一点。
+- 故障配置和随机种子留出一份，调试期间不用，最后才跑，防止针对已知的配置调优。
+
+以后路线图的 [9.3 错误恢复](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#93-错误恢复)（「工具连续超时，agent 应该怎么办？」）和 [10.3 成本与延迟](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#103-tracing成本与延迟)，都可以用 Tapedeck 做实验；下一篇「每轮耗时拆成三项」的实验，也可以和 Tapedeck 从代理外部看到的耗时互相印证。
+
+## 决策记录
+
+| 日期 | 决定 | 原因 |
+|---|---|---|
+| 2026-10-16 | 最终做一个 coding agent harness | 主要参照对象都是 coding agent，对比最直接；能读写文件、执行代码，权限和沙箱的问题是真实的 |
+| 2026-10-16 | 模型最多支持 Anthropic、OpenAI 两家，先只做 Anthropic，学习用 Haiku 5.5 | 控制范围；Haiku 5.5 便宜，学习够用 |
+| 2026-10-16 | 项目代码暂放本仓库 `coding-agent/`，名字以后再起 | 先开始做，有名字后再决定是否拆成独立仓库 |
+| 2026-11-29 | coding agent 和计划中的 Tapedeck 联动：两个仓库、一条主线、不合并代码。coding agent 是 Tapedeck 的被测对象和参赛者之一，共用任务集和判分脚本；挑战加上稳健性维度和公平性规则 | 两个项目互相提供被测对象和测量工具：harness 有了真实的故障测试，测试工具有了真实的被测对象 |
+| 2026-11-29 | 事件日志、分叉重跑、最小版污点追踪记为设计原则；内核不做成常驻后台的服务进程 | 这三样让恢复、回放、评测和防注入有共同的基础；后台服务现在是过度设计 |
+| 2026-11-29 | computer use 列为扩展目标，核心完成后做，先浏览器、后桌面 | 好的 computer use 是加分项；先把核心做扎实，浏览器版最容易判分 |
+| 2026-11-29 | 差异化只选一条：可回放、面向评测，也就是 Tapedeck 加稳健性对比 | 一个卖点做深，比几个都做浅好 |
+| 2026-11-29 | 改为同时支持 Anthropic 和 OpenAI，从项目一开始就按两家设计，不再「先只做 Anthropic」 | 不止适配一家是这个 harness 的目标之一；内核一开始就不绑定某一家，比以后再拆容易得多；接入 OpenAI 后，也能和 Codex 在同一个模型上对比 |
+| 2026-11-29 | 按接口协议适配模型：Anthropic Messages 加 OpenAI 兼容；DeepSeek、GLM、Kimi、Gemini 等平台选好、贴 key 就能用。OpenAI 侧学习用便宜档的 terra 系列，具体型号接入时核实；OpenAI 自家模型接哪套 API 还在商量 | 很多平台提供的都是 OpenAI 兼容的接口，按协议适配一次能覆盖很多家 |
+| 2026-11-29 | 加入「截图与图片输入」：斜杠命令直接调用系统截图，先做 macOS | 在现有的命令行 coding agent 里给截图很不方便，这是我自己用时最想解决的问题 |
+| 2026-11-29 | 在 M2 和 M5 各做一次整体的差距盘点，对照成熟的开源 harness 找缺的功能 | 每篇只对照一个主题，容易漏掉整体上缺的东西 |
+| 2026-11-29 | 项目命名为 Wippen，品牌和终端命令用同一个词；代码目录从 `coding-agent/` 改为 `wippen/` | 学 Pi、Goose、Amp 的做法：名字短、好记、有自己的来历，回放和评测放在一句介绍里讲。wippen 是钢琴击弦机的联动杠杆，把琴键的动作变成受控的击弦，和 harness 的角色一致；和 Tapedeck 放在一起，一个弹奏、一个录音。最后是在 Wippen 和 Fadec 之间二选一：Fadec 取自航空的 FADEC（全权限数字发动机控制），也就是飞机上全权控制发动机的那台计算机，寓意同样贴切，最终选了 Wippen。2026-11-29 查过 PyPI（含 -agent、-cli、-ai、-code 后缀）、npm、Homebrew 和 GitHub，都没有同名的开发者工具；商标没有查 |
+| 2026-11-29 | Wippen 单独开一个仓库，笔记仓库只放笔记；第 1 篇的 loop 复制一份到 `prototype/`，作为 Wippen 的起点 | 名字定下来，项目就该有自己的仓库，方便单独介绍、单独使用；第 1 篇自己那份留在笔记里，笔记的代码片段、实验和链接才不会失效 |
