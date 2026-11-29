@@ -6,5 +6,6 @@
 - Keep the core provider-neutral: one adapter per protocol (Anthropic Messages, OpenAI-compatible). Do not guess model IDs or API behaviour; check the provider's models endpoint or official documentation and say when.
 - Keep the interfaces Tapedeck (`../Tapedeck`) relies on: a configurable model base URL, a non-interactive command-line mode that evaluations run as a command (never by importing Python functions), and plain JSON for transcripts. Wippen's transcript and Tapedeck's recordings are separate formats; do not merge them.
 - Enforce safety in code (permissions, hooks, sandbox), not in prompts.
+- All visual design (the website, the CLI's colours and symbols, README images, icons) follows `docs/brand/README.md` and uses the logo files beside it. Change the guide first, then the design, and record the change in `docs/plan.md`.
 - Do not state numbers that were not measured. Say how and when a measurement was made.
 - Never commit `.env` or print its contents; scripts load it from the repository root themselves.
