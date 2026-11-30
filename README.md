@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <code>wippen</code> · said <em>WIP-en</em> · <a href="docs/plan.md">Plan (中文)</a> · <a href="docs/brand/">Brand</a>
+  <code>wippen</code> · said <em>WIP-en</em> · <a href="docs/plan.md">Plan (中文)</a> · <a href="docs/architecture.md">Architecture (中文)</a> · <a href="docs/brand/">Brand</a>
 </p>
 
 ---
