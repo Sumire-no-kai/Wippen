@@ -1,0 +1,219 @@
+"""Stateless OpenAI Responses adapter."""
+
+import json
+from collections.abc import Callable, Sequence
+from functools import partial
+
+import openai
+
+from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
+from .loop import FINAL_TURN, ModelError, ModelReply, ToolCall, ToolResult, validate_tool_arguments
+from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS
+
+READ_FILE = {
+    "type": "function",
+    "name": READ_FILE_NAME,
+    "description": READ_FILE_DESCRIPTION,
+    # A nullable offset represents omission while keeping the strict schema.
+    "parameters": {**READ_FILE_PARAMETERS, "required": ["path", "offset"]},
+    "strict": True,
+}
+REQUEST_OPTIONS = {
+    "max_output_tokens": DEFAULT_OUTPUT_TOKENS,
+    "store": False,
+    "include": ["reasoning.encrypted_content"],
+    "reasoning": {"effort": "medium", "context": "all_turns"},
+}
+TERMINAL_EVENTS = {"response.completed", "response.incomplete", "response.failed"}
+
+
+class ResponsesSession:
+    """Maintain a Responses session using a local, stateless input history."""
+
+    def __init__(
+        self, client: openai.OpenAI, model: str, system: str, task: str,
+        output_tokens: int = DEFAULT_OUTPUT_TOKENS,
+    ):
+        """Save stable instructions and seed the input array with the task."""
+        self._client = client
+        self._model = model
+        self._system = system
+        self._input = [{"role": "user", "content": task}]
+        self._output_tokens = output_tokens
+
+    def prepare(
+        self,
+        results: Sequence[ToolResult],
+        *,
+        allow_tools: bool,
+    ) -> PreparedTurn[ModelReply]:
+        """Prepare one stateless input array for both counting and generation."""
+        items = [
+            *self._input,
+            *(
+                {
+                    "type": "function_call_output",
+                    "call_id": result.call_id,
+                    "output": (
+                        json.dumps({"is_error": True, "message": result.text})
+                        if result.is_error else result.text
+                    ),
+                }
+                for result in results
+            ),
+        ]
+        if not allow_tools:
+            items.append({"role": "developer", "content": FINAL_TURN})
+
+        request = {
+            "model": self._model, "instructions": self._system, "input": items, "tools": [READ_FILE],
+            "tool_choice": "auto" if allow_tools else "none", "reasoning": REQUEST_OPTIONS["reasoning"],
+        }
+        return self._prepared(request)
+
+    def _prepared(self, request: dict) -> PreparedTurn[ModelReply]:
+        """Bind count, generation, and compaction to one Responses input array."""
+        return PreparedTurn(
+            self._output_tokens,
+            partial(self._count_input, request),
+            partial(self._send, request),
+            partial(self._compact, request),
+        )
+
+    def _count_input(self, request: dict) -> InputCount:
+        """Count the prepared Responses input with server-side truncation disabled."""
+        try:
+            count = self._client.responses.input_tokens.count(truncation="disabled", **request)
+            return InputCount(count.input_tokens)
+        except openai.APIStatusError as exc:
+            raise ModelError(f"OpenAI token count returned HTTP {exc.status_code}.") from exc
+        except openai.APIError as exc:
+            raise ModelError(f"OpenAI token count failed ({type(exc).__name__}).") from exc
+
+    def _compact(self, request: dict) -> CompactedTurn[ModelReply]:
+        """Replace the history with the complete canonical window returned by OpenAI."""
+        history = request["input"]
+        closing = history[-1:] if request["tool_choice"] == "none" else []
+        try:
+            response = self._client.responses.with_raw_response.compact(
+                model=self._model, instructions=self._system,
+                input=history[:-1] if closing else history,
+            )
+        except openai.APIStatusError as exc:
+            raise ModelError(f"OpenAI compaction returned HTTP {exc.status_code}.") from exc
+        except openai.APIError as exc:
+            raise ModelError(f"OpenAI compaction failed ({type(exc).__name__}).") from exc
+        # The canonical window can contain input_text inside retained user
+        # messages. The pinned SDK models compact output as output-only items.
+        # Read the native JSON so that no retained item is coerced on replay.
+        try:
+            body = response.http_response.json()
+            # json.loads accepts NaN, Infinity and floats that overflow.
+            # Reject them before using the native objects for replay or logging.
+            json.dumps(body, allow_nan=False)
+        except ValueError as exc:
+            raise ModelError("OpenAI returned invalid compaction JSON.") from exc
+        replacement = body.get("output") if isinstance(body, dict) else None
+        if not isinstance(replacement, list) or not all(isinstance(item, dict) for item in replacement):
+            raise ModelError("OpenAI did not return a valid compaction window.")
+        if not any(item.get("type") == "compaction" and item.get("encrypted_content") for item in replacement):
+            raise ModelError("OpenAI did not return a complete encrypted compaction item.")
+        usage = body.get("usage")
+        tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+        if type(tokens) is not int or tokens < 0:
+            raise ModelError("OpenAI compaction did not report valid total token usage.")
+        # The standalone compact endpoint returns the entire next window.
+        # Preserve its items and order, including any retained user messages.
+        next_request = {**request, "input": [*replacement, *closing]}
+        return CompactedTurn(self._prepared(next_request), replacement, usage, tokens, "compaction")
+
+    def _send(
+        self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
+    ) -> ModelReply:
+        """Stream a terminal response and keep opaque output items for continuation."""
+        try:
+            with self._client.responses.create(
+                stream=True, truncation="disabled", max_output_tokens=self._output_tokens,
+                store=REQUEST_OPTIONS["store"], include=REQUEST_OPTIONS["include"], **request,
+            ) as stream:
+                for event in stream:
+                    if event.type in TERMINAL_EVENTS:
+                        response = event.response
+                        status = event.type.removeprefix("response.")
+                        break
+                    if event.type == "error":
+                        code = event.code
+                        detail = f" ({code})" if isinstance(code, str) and len(code) <= 80 and code.isidentifier() else ""
+                        raise ModelError(f"OpenAI sent an error in the response stream{detail}.")
+                    if event.type == "response.output_text.delta":
+                        on_text(event.delta)
+                    elif event.type.endswith(".delta") or (
+                        event.type == "response.output_item.added" and event.item.type == "function_call"
+                    ):
+                        on_output()
+                else:
+                    raise ModelError("OpenAI stream ended before a terminal response event.")
+        except openai.APIStatusError as exc:
+            raise ModelError(f"OpenAI returned HTTP {exc.status_code}.") from exc
+        except openai.APIError as exc:
+            raise ModelError(f"OpenAI request failed ({type(exc).__name__}).") from exc
+        except ValueError as exc:
+            raise ModelError("OpenAI returned an invalid response stream.") from exc
+
+        output = [item.to_dict() for item in response.output]
+        function_calls = [item for item in response.output if item.type == "function_call"]
+        invalid_calls = (
+            any(
+                not isinstance(item.call_id, str) or not item.call_id.strip()
+                or item.status not in (None, "completed")
+                for item in function_calls
+            )
+            or len({item.call_id for item in function_calls}) != len(function_calls)
+        )
+
+        refusal = any(
+            part.type == "refusal"
+            for item in response.output if item.type == "message"
+            for part in item.content
+        )
+        detail = None
+        calls = () if invalid_calls else tuple(
+            ToolCall(item.call_id, item.name, item.arguments) for item in function_calls
+        )
+        if status == "incomplete":
+            detail = response.incomplete_details.reason if response.incomplete_details else None
+            stop = {"max_output_tokens": "max_tokens", "content_filter": "refusal"}.get(detail, "incomplete")
+        elif status == "failed":
+            detail = response.error.code if response.error else None
+            stop = "error"
+        elif invalid_calls:
+            detail = "invalid_function_calls"
+            stop = "error"
+            calls = ()
+        elif refusal:
+            stop = "refusal"
+        else:
+            try:
+                calls = tuple(
+                    ToolCall(item.call_id, item.name, validate_tool_arguments(json.loads(item.arguments)))
+                    for item in function_calls
+                )
+            except (TypeError, ValueError) as exc:
+                raise ModelError("OpenAI returned incomplete or invalid tool arguments.") from exc
+            stop = "tool_use" if calls else "end_turn"
+
+        # Encrypted reasoning and function calls keep their provider-native
+        # representation when carried into the next request.
+        if status == "completed" and stop != "error":
+            self._input = [*request["input"], *output]
+        usage = response.usage
+        return ModelReply(
+            text=response.output_text,
+            stop_reason=stop,
+            provider_stop_reason=status,
+            provider_detail=detail,
+            usage=usage.to_dict() if usage is not None else None,
+            tokens=usage.total_tokens if usage is not None else 0,
+            calls=calls,
+            continuation=output,
+        )

@@ -1,0 +1,223 @@
+import io
+import json
+import os
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import httpx2
+from openai import OpenAI
+
+from wippen import cli, loop
+from wippen.loop import FINAL_TURN, ModelError, ToolResult
+from wippen.openai_responses import ResponsesSession
+
+
+REASONING = {"type": "reasoning", "id": "rs_test", "summary": [], "encrypted_content": "opaque"}
+CALL = {
+    "type": "function_call", "id": "fc_test", "call_id": "call_read",
+    "name": "read_file", "arguments": '{"path":"scores.csv"}', "status": "completed",
+}
+ANSWER = {
+    "type": "message", "id": "msg_test", "role": "assistant", "status": "completed",
+    "content": [{"type": "output_text", "text": "78.75", "annotations": []}],
+}
+USAGE = {
+    "input_tokens": 31, "output_tokens": 7, "total_tokens": 38,
+    "input_tokens_details": {"cached_tokens": 4}, "output_tokens_details": {"reasoning_tokens": 2},
+}
+
+
+def sse(*events):
+    return httpx2.Response(
+        200, headers={"content-type": "text/event-stream"},
+        text="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events),
+    )
+
+
+def terminal(output, status="completed", detail=None):
+    return {
+        "type": f"response.{status}", "sequence_number": 1,
+        "response": {
+            "id": "resp_test", "object": "response", "created_at": 0, "model": "gpt-6.2-sol",
+            "status": status, "output": output, "usage": USAGE,
+            "incomplete_details": {"reason": detail} if detail else None,
+        },
+    }
+
+
+def reply(session, results, *, allow_tools, on_output, on_text):
+    prepared = session.prepare(results, allow_tools=allow_tools)
+    prepared.count_input()
+    return prepared.send(on_output, on_text)
+
+
+class OpenAIResponsesTests(unittest.TestCase):
+    def create_session(self, *responses, compacted=None):
+        requests = []
+        counts = []
+        queue = iter(responses)
+
+        def handle(request):
+            if request.url.path == "/v1/responses/input_tokens":
+                counts.append(json.loads(request.content))
+                return httpx2.Response(200, json={"object": "response.input_tokens", "input_tokens": 31})
+            if request.url.path == "/v1/responses/compact":
+                self.assertIsNotNone(compacted)
+                sent = json.loads(request.content)
+                self.assertEqual(sent["input"][-1]["type"], "function_call_output")
+                return httpx2.Response(200, content=compacted)
+            self.assertEqual(str(request.url), "http://tapedeck.test/v1/responses")
+            sent = json.loads(request.content)
+            self.assertEqual(counts[-1], {key: sent[key] for key in counts[-1]})
+            requests.append(sent)
+            return next(queue)
+
+        client = OpenAI(
+            api_key="test-key", base_url="http://tapedeck.test/v1", max_retries=0,
+            http_client=httpx2.Client(transport=httpx2.MockTransport(handle)),
+        )
+        self.addCleanup(client.close)
+        return ResponsesSession(client, "gpt-6.2-sol", "Stable instructions", "Read scores.csv."), requests, client
+
+    def test_replays_reasoning_tool_output_and_last_turn_without_server_state(self):
+        session, requests, _ = self.create_session(
+            sse({"type": "response.output_item.added", "item": CALL, "output_index": 1, "sequence_number": 0},
+                terminal([REASONING, CALL])),
+            sse({"type": "response.output_text.delta", "delta": "78.75",
+                 "item_id": "msg_test", "output_index": 0, "content_index": 0, "sequence_number": 0},
+                terminal([ANSWER])),
+        )
+        observed = []
+        first = reply(session, [], allow_tools=True, on_output=lambda: observed.append("tool"), on_text=self.fail)
+        self.assertEqual(observed, ["tool"])
+        self.assertEqual(first.calls[0].id, "call_read")
+        self.assertEqual(first.calls[0].arguments, {"path": "scores.csv"})
+        self.assertEqual(first.stop_reason, "tool_use")
+        self.assertEqual((first.tokens, first.usage), (38, USAGE))
+
+        last = reply(
+            session, [ToolResult("call_read", "name,score\na,78.75\n")],
+            allow_tools=False, on_output=lambda: None, on_text=observed.append,
+        )
+        self.assertEqual((last.stop_reason, last.text, observed[-1]), ("end_turn", "78.75", "78.75"))
+        first_request, last_request = requests
+        for request in requests:
+            self.assertFalse(request["store"])
+            self.assertNotIn("previous_response_id", request)
+        self.assertEqual(first_request["instructions"], last_request["instructions"])
+        self.assertEqual(first_request["tools"], last_request["tools"])
+        self.assertEqual(last_request["tool_choice"], "none")
+        self.assertEqual(last_request["input"], [
+            *first_request["input"], REASONING, CALL,
+            {"type": "function_call_output", "call_id": "call_read", "output": "name,score\na,78.75\n"},
+            {"role": "developer", "content": FINAL_TURN},
+        ])
+
+    def test_incomplete_response_retains_usage_and_reason_without_a_runnable_status(self):
+        session, _, _ = self.create_session(sse(terminal([CALL], "incomplete", "max_output_tokens")))
+        result = reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+        self.assertEqual(
+            (result.stop_reason, result.provider_stop_reason, result.provider_detail, result.usage),
+            ("max_tokens", "incomplete", "max_output_tokens", USAGE),
+        )
+
+    def test_stream_with_tool_item_but_no_terminal_response_is_unusable(self):
+        session, _, _ = self.create_session(sse({
+            "type": "response.output_item.added", "item": CALL, "output_index": 0, "sequence_number": 0,
+        }))
+        with self.assertRaisesRegex(ModelError, "terminal response"):
+            reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+
+    def test_completed_response_cannot_dispatch_an_incomplete_function_call(self):
+        session, _, _ = self.create_session(sse(terminal([{**CALL, "status": "incomplete"}])))
+        result = reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+        self.assertEqual(
+            (result.stop_reason, result.provider_detail, result.calls, result.usage),
+            ("error", "invalid_function_calls", (), USAGE),
+        )
+
+    def test_native_compaction_preserves_the_returned_window_and_appends_final_reminder(self):
+        retained = {
+            "type": "message", "id": "msg_retained", "role": "user",
+            "content": [{"type": "input_text", "text": "Read scores.csv."}],
+        }
+        checkpoint = {"type": "compaction", "id": "cmp_test", "encrypted_content": "opaque"}
+        session, requests, _ = self.create_session(
+            sse(terminal([REASONING, CALL])), sse(terminal([ANSWER])),
+            compacted=json.dumps({"id": "compact_test", "created_at": 0, "object": "response.compaction",
+                                  "output": [retained, checkpoint], "usage": USAGE}),
+        )
+        reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+        compacted = session.prepare([ToolResult("call_read", "file")], allow_tools=False).compact()
+        self.assertEqual(compacted.replacement, [retained, checkpoint])
+        compacted.prepared.count_input()
+        answer = compacted.prepared.send(lambda: None, self.fail)
+        self.assertEqual(answer.text, "78.75")
+        self.assertEqual(requests[-1]["input"], [retained, checkpoint, {"role": "developer", "content": FINAL_TURN}])
+
+    def test_invalid_tool_arguments_fail_and_valid_empty_object_survives(self):
+        for arguments in ('{"path":', "null", '{"unused":1e999}', ""):
+            with self.subTest(arguments=arguments):
+                session, _, _ = self.create_session(sse(terminal([{**CALL, "arguments": arguments}])))
+                with self.assertRaisesRegex(ModelError, "invalid tool arguments"):
+                    reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+        session, _, _ = self.create_session(sse(terminal([{**CALL, "arguments": "{}"}])))
+        result = reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+        self.assertEqual(result.calls[0].arguments, {})
+
+    def test_stream_error_reports_code_without_echoing_message(self):
+        session, _, _ = self.create_session(sse({
+            "type": "error", "code": "server_error", "message": "details", "sequence_number": 0,
+        }))
+        with self.assertRaisesRegex(ModelError, r"\(server_error\)\.$"):
+            reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+
+    def test_compaction_rejects_nonfinite_native_usage_and_window(self):
+        for extra_value in ("NaN", "Infinity", "1e999"):
+            with self.subTest(extra_value=extra_value):
+                compacted = (
+                    '{"output":[{"type":"compaction","encrypted_content":"opaque"}],'
+                    f'"usage":{{"total_tokens":38,"extra":{extra_value}}}}}'
+                )
+                session, _, _ = self.create_session(compacted=compacted)
+                with self.assertRaisesRegex(ModelError, "invalid compaction JSON"):
+                    session.prepare([ToolResult("call_read", "file")], allow_tools=True).compact()
+
+    def test_cli_read_only_chain_and_tool_interrupt(self):
+        second_call = {**CALL, "id": "fc_other", "call_id": "call_other"}
+        for cancelled in (False, True):
+            with self.subTest(cancelled=cancelled), TemporaryDirectory() as directory:
+                root = Path(directory)
+                root.joinpath("scores.csv").write_text("name,score\na,78.75\n")
+                calls = [CALL, second_call] if cancelled else [CALL]
+                _, requests, client = self.create_session(sse(terminal(calls)), sse(terminal([ANSWER])))
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True),
+                    patch.object(cli, "load_dotenv"),
+                    patch("openai.OpenAI", return_value=client),
+                    patch.object(loop, "_execute", wraps=loop._execute,
+                          side_effect=KeyboardInterrupt if cancelled else None) as execute,
+                    redirect_stdout(stdout), redirect_stderr(stderr),
+                ):
+                    code = cli.main([
+                        "--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
+                        "--max-turns", "2", "Read scores.csv.",
+                    ])
+                output = json.loads(stdout.getvalue())
+                events = [json.loads(line) for line in Path(output["event_log"]).read_text().splitlines()]
+                self.assertEqual(events[-1]["event"], "session.finished")
+                execute.assert_called_once()
+                if cancelled:
+                    self.assertEqual((code, output["stop_reason"], len(requests)), (130, "cancelled", 1))
+                    finished = [event["data"] for event in events if event["event"] == "tool.finished"]
+                    self.assertEqual([item["status"] for item in finished], ["interrupted", "skipped"])
+                    self.assertIn("elapsed_ns", finished[0])
+                    self.assertNotIn("elapsed_ns", finished[1])
+                else:
+                    self.assertEqual((code, output["answer"], len(requests)), (0, "78.75", 2))
+                    self.assertEqual(requests[-1]["input"][-2]["output"], "name,score\na,78.75\n")
