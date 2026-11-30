@@ -71,13 +71,13 @@ flowchart TD
 
 无状态请求返回的 reasoning 项默认带 `encrypted_content`，要和函数调用的结果一起交回。文档还提醒，改动 reasoning 项之前的历史，可能让这段 reasoning 被丢掉，这和「只追加、不修改」是同一条规则。协议依据查阅于 2026-11-30：[Anthropic preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) · [Responses reasoning](https://developers.openai.com/api/docs/guides/reasoning) · [Responses 函数调用](https://developers.openai.com/api/docs/guides/function-calling) · [迁移到 Responses](https://developers.openai.com/api/docs/guides/migrate-to-responses)
 
-阶段 1 用两个官方 Python SDK。导入与协议转换留在各自的适配入口，客户端的 `max_retries` 都设为 0。失败会留下模型调用的结果日志，重试策略按阶段 4 实现。
+阶段 1 用两个官方 Python SDK。导入与协议转换留在各自的适配入口，客户端的 `max_retries` 都设为 0。失败会留下模型调用的结果日志，重试策略按阶段 4 实现。以后如果发现 SDK 拖慢启动，或者挡住了需要的协议细节，再把对应的适配层换成直接发 HTTP，见 [#7](https://github.com/Sumire-no-kai/Wippen/issues/7)。
 
-### 阶段 1 的对话状态与恢复阶段的消息格式
+### 阶段 1 的对话状态与统一的消息格式
 
 阶段 1 的适配层各自保存原生请求历史。内核通过 `ModelReply` 和 `ToolResult` 调度，通过 `PreparedTurn` 对同一份请求计数、压缩和发送。日志保存结果及原生续接项。终止本次运行时，跳过或中断的调用留在日志里，恢复阶段再按调用 ID 处理。
 
-恢复与分叉需要统一的持久会话格式，阶段 4 实现下面第 1、2 项的归属和表示。阶段 1 已采用其中的协议无关调度和原生数据保留约束。
+统一的内核消息格式放在阶段 2 开头，在写 Chat Completions 适配层之前由作者设计，落实下面第 1、2 项的归属和表示。第三个适配层从一开始就接这个格式，Anthropic 和 Responses 两个适配层同时改过来；阶段 4 的恢复与分叉建在它上面。阶段 1 已采用其中的协议无关调度和原生数据保留约束。
 
 1. **内核存一份和提供方无关的对话。** 内核只靠消息的角色、正文、工具名、参数和调用 ID 就能决定下一步，不读任何一家协议特有的字段。
 2. **协议自己的材料原样保存。** 下一次请求还需要协议特有的内容，例如 Anthropic 带签名的 thinking 块、Responses 的加密 reasoning 项。适配层把它们作为原生数据挂在对应的 assistant 消息上，内核只保存、不解析、不修改，续接时交回原适配层。
