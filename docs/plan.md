@@ -170,7 +170,7 @@ Wippen 要接很多家模型，有的不支持图片或 PDF，所以这一条最
 | 2 | subagent 先做只读版；Chat Completions 适配层和平台预设一起做；MCP 客户端支持 stdio 和 Streamable HTTP；截图先做 macOS；附件先支持图片和 PDF，单个上限 20MB，按模型能力在添加时就检查；多工作目录启动时和会话中途都能添加，附加目录默认只给文件访问、不加载其中的配置 | 第一次差距盘点后补哪些功能；首批内置哪些平台预设，Gemini 走哪种格式 |
 | 3 | 沙箱和权限做完后补完整的 subagent，同时只放一个能写的或各写互不重叠的目录；沙箱在 macOS 上用 Seatbelt，在 Linux 上用 bubblewrap；安全靠代码，不靠 prompt；污点追踪先做最小版；每个附加目录可以单独设成只读；子 agent 的权限、沙箱范围和审批只能比主 agent 更严，不能更宽；审批统一回到主会话，没人盯着时审批直接失败，结果交回父 agent；agent 之间的消息不能代替用户批准；限制 subagent 的嵌套深度和同时运行的个数 | 权限规则怎么写（格式和匹配方式）；网络白名单在哪一层实现；嵌套深度和并发数的默认值 |
 | 4 | 会话恢复和分叉重跑都建在事件日志上；多个能写的 subagent 并行和组队协作放在本阶段；组队协作用信箱通信，消息持久保存；共用任务清单可以认领（认领时加锁）、任务可以互相依赖；有一个固定的带头 agent，成员失败时通知它；每个会话的事件日志同一时间只允许一个写入者 | 跨会话的记忆存什么、怎么存；信箱和任务清单用什么存（文件还是 SQLite）；成员失败后带头 agent 怎么处理（重试、换人还是停下来问）；几个 subagent 同时写文件时怎么隔离（例如每个用一个 git worktree） |
-| 5 | 20 个任务 × 5 次，报告 pass@1、pass^5、token 和花费；任务集和判分脚本与 Tapedeck 共用；故障配置和随机种子留出一份，最后才跑；报告写明我自己的 harness 也参与对比 | 20 个任务具体是哪些（Tapedeck 如果更早需要，就提前定）；和哪几个开源 harness 比，要逐个核实能不能接入同一个模型 |
+| 5 | 20 个任务 × 5 次，报告 pass@1、pass^5、token 和花费；任务集和判分脚本与 Tapedeck 共用；故障配置和随机种子留出一份，最后才跑；报告写明我自己的 harness 也参与对比；对比用的模型是 `claude-haiku-5-5` 或 `claude-sonnet-5-5`，二选一，一份报告里所有 harness 都用同一个 | 20 个任务具体是哪些（Tapedeck 如果更早需要，就提前定）；和哪几个开源 harness 比，要逐个核实能不能接入同一个模型 |
 | 6 | 先做浏览器操作，再做桌面 computer use | 挑哪一两个问题做优化 |
 
 **差距盘点**：每篇笔记里的「对照真实的 harness」只看那一篇的主题。到 M2 和 M5，还要整体盘点一次：拿 Codex、OpenCode、Gemini CLI、Qwen Code、DeepSeek Harness、Aider 的源码和 Claude Code 的文档，列一张「功能 × 各家」的大表，逐项标出我的 harness 有没有。缺的功能逐个决定补还是不补，并写下原因；要补的加进功能清单。盘点时再核实各家的功能，不凭印象。
@@ -186,7 +186,7 @@ Wippen 要接很多家模型，有的不支持图片或 PDF，所以这一条最
 
 **挑战怎么比才公平**：同一组任务、同一个模型，只换 harness。哪些开源 harness 能接入同一个模型，要到时候逐个核实；能优化的方向比如每个任务的 token 成本、pass^k 的稳定性、长任务压缩上下文之后的成功率、危险操作的拦截率和误拦率。
 
-**稳健性维度（计划中）**：另一个项目 [Tapedeck](https://github.com/Sumire-no-kai/Tapedeck)，独立仓库，用 TypeScript 写，目前还没有代码。它是一个夹在 agent 和模型 API 之间的本地代理，只改 base URL 就能接入，能注入故障、录制和回放请求、拆解 token 和耗时。两个项目分开写，不合并代码：Wippen 是 Tapedeck 的被测对象，也是参赛者之一；Tapedeck 第 1 周直接拿[第 1 篇的 loop](../prototype/agent.py) 当测试对象。挑战因此多一个维度：在同一组任务、同一个模型（倾向 `claude-haiku-5-5`）下，比较各家 harness 遇到注入的故障时怎么表现，例如：
+**稳健性维度（计划中）**：另一个项目 [Tapedeck](https://github.com/Sumire-no-kai/Tapedeck)，独立仓库，用 TypeScript 写，目前还没有代码。它是一个夹在 agent 和模型 API 之间的本地代理，只改 base URL 就能接入，能注入故障、录制和回放请求、拆解 token 和耗时。两个项目分开写，不合并代码：Wippen 是 Tapedeck 的被测对象，也是参赛者之一；Tapedeck 第 1 周直接拿[第 1 篇的 loop](../prototype/agent.py) 当测试对象。挑战因此多一个维度：在同一组任务、同一个模型（`claude-haiku-5-5` 或 `claude-sonnet-5-5`，二选一）下，比较各家 harness 遇到注入的故障时怎么表现，例如：
 
 - 会不会无限重试；
 - 会不会把被截断的输出写进文件；
@@ -233,3 +233,4 @@ Tapedeck 除了 Anthropic Messages 和 OpenAI Chat Completions，还要能代理
 | 2026-11-30 | 设计原则加一条：发给模型的内容只追加、不修改 | 修笔记第 1 篇的 `max_turns` 问题时学到的：Claude Haiku 5.5 这类会保留 thinking 的模型，前缀一改，之前的 thinking 块会被 API 拒绝；前缀变了 prompt cache 也会失效。它和「只追加的事件日志」是同一个思路，一条管记录，一条管发给模型的内容。开发规则另见 `AGENTS.md`（提交 1905362） |
 | 2026-11-30 | 阶段 0 完成，M0 达成 | 笔记第 0 篇写完，去掉了「写作中」（笔记仓库 0ab306d、32780bc）；第 1 篇的两个遗留问题都修了，并用真实模型验证过：transcript 记录每轮的停止原因和用量，到 `max_turns` 时最后一轮用 `tool_choice: none` 加一条追加的 system 提示，让模型给阶段性答复，另外修了同一批工具调用里「读、写、读」的顺序问题；路线图 1.2 的三个问题已用自己的话回答（136c26a）。Wippen 的 `prototype/` 没改，仍是标签 `harness-note-01`；带到 Wippen 的三条规则写进了 `AGENTS.md`（1905362） |
 | 2026-11-30 | 适配层按协议分三个：Anthropic Messages；OpenAI Chat Completions，给 DeepSeek、GLM、Kimi 这类兼容平台用；OpenAI Responses，给 OpenAI 自家的模型用。阶段 1 做 Anthropic Messages 和 OpenAI Responses 两个，Chat Completions 挪到阶段 2，和平台预设一起做。OpenAI 学习用 `gpt-6.2-sol`，Anthropic 仍用 `claude-haiku-5-5` | 我的原话：「按这个定」。2026-11-30 查 OpenAI 官方文档：迁移指南（developers.openai.com/api/docs/guides/migrate-to-responses）说 Chat Completions 仍然支持，但新项目推荐 Responses，并且从 GPT-5.4 起 Chat Completions 只在 reasoning_effort 为 none 时支持工具调用；`gpt-6.2-sol` 的模型页说 API 拒绝 reasoning effort 为 none 的请求，所以它在 Chat Completions 里用不了工具，agent 必须走 Responses（这一条是从两段文字推出来的；函数调用指南只对 GPT-6.1 Sol 明说工具调用需要 Responses）；`gpt-6.1-terra` 的模型页直接写着工具调用需要 Responses。模型总览把这一代从上到下排成 Astra、Sol、Terra、Luna，Sol 定位是日常工作的首选，选型指南说大多数场景从 Sol 加 medium effort 开始；没有 6.2 版的 Terra。定价页的标准价（每 1M token）：`gpt-6.2-sol` 输入 $2、缓存命中 $0.10、输出 $10。Responses 的无状态用法（`store: false`）是把之前的输出项原样重发，包括带 `encrypted_content` 的 reasoning 项，改动之前的历史可能让这段 reasoning 被丢掉，和「发给模型的内容只追加、不修改」是同一条原则；两套 API 的 `tool_choice` 都有 `none`，`max_turns` 的规则可以照搬。阶段 1 先做 Responses，是因为 M1 要求每个适配层都用真实模型跑通，手上正好有 Anthropic 和 OpenAI 两家，两种完全不同的协议也足以检验内核有没有绑定某一家 |
+| 2026-11-30 | 和开源 harness 对比（包括稳健性对比）时，模型用 `claude-haiku-5-5` 或 `claude-sonnet-5-5`，二选一；一份报告里所有 harness 用同一个模型 | 我的原话：「用 claude-haiku-5-5 或者 Sonnet 5.5 两者皆可」。比的是 harness，模型必须固定，否则差异分不清是谁造成的 |
