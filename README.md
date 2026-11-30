@@ -28,11 +28,67 @@ Wippen is an open-source Python harness for running a coding agent locally from 
 
 The core will use an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It will connect to model providers through separate adapters for Anthropic Messages, OpenAI Responses, and OpenAI Chat Completions. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
 
-**In development · Stage 1.** Today you can run the Python script in [`prototype/`](prototype/) to try the loop with Anthropic Messages. Stage 1 will package the loop as `wippen`, add context management, and run the same coding task through Anthropic Messages and OpenAI Responses from the command line, recording events and timing data. [Development plan (中文)](docs/plan.md#路线与里程碑)
+**In development · Stage 1.** The `wippen` package runs read-only tasks through Anthropic Messages or OpenAI Responses. It checks the input budget, supports native compaction, and logs each turn. [Development plan (中文)](docs/plan.md#路线与里程碑)
 
 ## The name
 
 A wippen is the lever assembly in a piano action that passes the motion of a key to the hammer. A harness plays the same part between a person and a model: the model proposes a tool call, and the harness turns it into execution that stays within its rules. The logo is five piano keys forming a W, with the middle key pressed.
+
+## Running the offline CLI
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/wippen --fake "Read scores.csv"
+.venv/bin/python -m unittest discover -s tests
+```
+
+The smoke test returns a fixed JSON answer. An editable checkout loads its root
+`.env` if present and gives existing environment variables precedence.
+
+## Running a read-only task
+
+Set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in the environment or in the checkout's `.env`, then run the corresponding command:
+
+```bash
+.venv/bin/wippen --provider anthropic --workdir prototype/workspace \
+  "Read scores.csv with read_file and report the average score."
+.venv/bin/wippen --provider openai --workdir prototype/workspace \
+  "Read scores.csv with read_file and report the average score."
+```
+
+The CLI streams text to stderr and writes one final JSON object to stdout.
+The result includes the stop reason and log path. Use `--log-dir` to select
+where the provisional JSONL records are saved. They include the prompt and text
+read from files. Use `--base-url`, `ANTHROPIC_BASE_URL`, or `OPENAI_BASE_URL` to select an endpoint
+and `--max-turns` or `--token-budget` to bound the run. The token budget is
+checked after each response, so the last call can exceed it.
+
+Before generation, Wippen asks the provider to count the prepared input.
+`--max-output-tokens` reserves space for the response. `--context-window`
+can lower a known model's window or specify it for a custom model. The
+`context.checked` event records the decision and timing. Proxies need to
+forward the corresponding token-count endpoint. A large `read_file` result
+includes an offset for the next page, measured in decoded characters.
+
+Use `--compact-after-turn 1 --max-turns 3` to request compaction after the
+first completed tool batch, or `--compact-at 50000` to trigger it automatically
+at a chosen input count. The next request is counted again. Anthropic also
+supports `--clear-old-at 50000` for server-side tool-result clearing and
+`--anthropic-prompt-cache` for automatic prefix caching. OpenAI uses its
+automatic cache and its native compaction window to retire older history.
+
+The log breaks down each turn into model, tool, and harness time. Model time is
+elapsed time at the client excluding terminal writes. Time to first output
+measures the first text, reasoning, or tool output observed in the stream.
+
+The model IDs and streaming behavior were checked against the official docs on 2026-11-30.
+[Anthropic model list](https://platform.claude.com/docs/en/models/overview) ·
+[Anthropic streaming](https://platform.claude.com/docs/en/build-with-claude/streaming) ·
+[OpenAI model](https://developers.openai.com/api/docs/models/gpt-6.2-sol) ·
+[OpenAI Responses reasoning](https://developers.openai.com/api/docs/guides/reasoning)
+
+[Core code walkthrough and context measurements (中文)](docs/core-walkthrough.md)
 
 ## Running the prototype
 

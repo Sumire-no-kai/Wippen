@@ -1,0 +1,108 @@
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from wippen.context import CompactedTurn, ContextLimits, ContextPolicy, InputCount, PreparedTurn
+from wippen.events import EventLog
+from wippen.loop import ModelError, ModelReply, ToolCall, run
+
+
+class ScriptedSession:
+    """Recipe for one read followed by a generation that can use compacted history."""
+
+    def __init__(self, *, recount_fails=False, compact_fails=False, cleared_count=None):
+        self.recount_fails = recount_fails
+        self.compact_fails = compact_fails
+        self.cleared_count = cleared_count
+        self.compacted = 0
+        self.sent = []
+
+    def prepare(self, results, *, allow_tools):
+        if not results:
+            return PreparedTurn(100, lambda: InputCount(80), self.first)
+        assert [(r.call_id, r.text) for r in results] == [("read-1", "fixture")]
+        count = InputCount(
+            self.cleared_count if self.cleared_count is not None else 950,
+            950 if self.cleared_count is not None else None,
+        )
+        return PreparedTurn(100, lambda: count, self.complete, self.compact)
+
+    def first(self, on_output, on_text):
+        self.sent.append("first")
+        return ModelReply("", "tool_use", "tool_use", {"input": 80}, 80,
+                          (ToolCall("read-1", "read_file", {"path": "file.txt"}),), [])
+
+    def complete(self, on_output, on_text):
+        self.sent.append("second")
+        on_text("result")
+        return ModelReply("result", "end_turn", "end_turn", {"input": 300}, 300, (), [])
+
+    def compact(self):
+        self.compacted += 1
+        if self.compact_fails:
+            raise ModelError("Compaction request failed.")
+        return CompactedTurn(
+            PreparedTurn(100, self.recount, self.complete), [{"type": "summary"}],
+            {"input": 950, "output": 250}, 1200, "compaction",
+        )
+
+    def recount(self):
+        if self.recount_fails:
+            raise ModelError("Recount failed.")
+        return InputCount(300)
+
+
+class CompactionTests(unittest.TestCase):
+    def exercise(self, policy, session, *, budget=10_000):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "file.txt").write_text("fixture")
+            with EventLog(root / "logs") as log:
+                result = run(
+                    session, log, root, context_limits=ContextLimits(1000), max_turns=2,
+                    token_budget=budget, on_text=lambda _: None, context_policy=policy,
+                )
+            events = [json.loads(line) for line in log.path.read_text().splitlines()]
+        return result, events
+
+    def test_manual_compaction_recounts_and_charges_usage(self):
+        session = ScriptedSession()
+        result, events = self.exercise(ContextPolicy(compact_after_turn=1), session)
+        self.assertEqual((result.answer, result.tokens, session.sent), ("result", 1580, ["first", "second"]))
+        compacted, = [event["data"] for event in events if event["event"] == "context.compacted"]
+        self.assertEqual((compacted["trigger"], compacted["input_tokens_before"], compacted["input_tokens_after"]),
+                         ("manual", 950, 300))
+        self.assertEqual(compacted["covers_through_turn"], 1)
+
+    def test_automatic_threshold_uses_count_after_provider_clearing(self):
+        session = ScriptedSession(cleared_count=400)
+        result, events = self.exercise(ContextPolicy(compact_at=700), session)
+        self.assertEqual((result.answer, session.compacted), ("result", 0))
+        checked = [event["data"] for event in events if event["event"] == "context.checked"]
+        self.assertEqual((checked[-1]["input_tokens_before_edits"], checked[-1]["input_tokens"]), (950, 400))
+
+    def test_automatic_compaction_counts_again_before_generation(self):
+        session = ScriptedSession()
+        result, events = self.exercise(ContextPolicy(compact_at=700), session)
+        self.assertEqual((result.answer, session.compacted), ("result", 1))
+        compacted, = [event["data"] for event in events if event["event"] == "context.compacted"]
+        self.assertEqual((compacted["trigger"], compacted["input_tokens_after"]), ("automatic", 300))
+
+    def test_compaction_usage_is_retained_when_recount_fails(self):
+        session = ScriptedSession(recount_fails=True)
+        result, events = self.exercise(ContextPolicy(compact_after_turn=1), session)
+        self.assertEqual((result.stop_reason, result.tokens, session.sent), ("context_count_error", 1280, ["first"]))
+        compacted, = [event["data"] for event in events if event["event"] == "context.compacted"]
+        self.assertEqual((compacted["status"], compacted["usage"]["output"]), ("recount_unavailable", 250))
+
+    def test_compaction_budget_prevents_a_subsequent_generation(self):
+        session = ScriptedSession()
+        result, _ = self.exercise(ContextPolicy(compact_after_turn=1), session, budget=1000)
+        self.assertEqual((result.stop_reason, result.tokens, session.sent), ("token_budget", 1280, ["first"]))
+
+    def test_compaction_failure_stops_with_a_log(self):
+        session = ScriptedSession(compact_fails=True)
+        result, events = self.exercise(ContextPolicy(compact_after_turn=1), session)
+        self.assertEqual((result.stop_reason, result.tokens, session.sent), ("compaction_error", 80, ["first"]))
+        self.assertTrue(any(event["event"] == "context.compacted" and event["data"]["usage"] is None for event in events))
