@@ -15,11 +15,17 @@ class ContextLimits:
     window_tokens: int
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
+    native_window_tokens: int | None = None
 
     def allowed_input(self, output_tokens: int) -> int:
         """Reserve the full generation allowance before admitting any input."""
         remaining = self.window_tokens - output_tokens
         return remaining if self.max_input_tokens is None else min(remaining, self.max_input_tokens)
+
+    def hard_input_limit(self) -> int:
+        """Return the native ceiling before reserving generation output or applying a test window."""
+        window = self.native_window_tokens or self.window_tokens
+        return window if self.max_input_tokens is None else min(window, self.max_input_tokens)
 
 
 @dataclass(frozen=True)
@@ -49,6 +55,7 @@ class CompactedTurn(Generic[Reply]):
     usage: dict[str, object] | None
     tokens: int
     stop_reason: str
+    retained_tool_batch: bool = False
 
 
 @dataclass(frozen=True)
@@ -58,10 +65,14 @@ class ContextPolicy:
     compact_after_turn: int | None = None
     compact_at: int | None = None
 
-    def reason(self, turn: int, input_tokens: int, allowed_input: int) -> str | None:
-        """Prefer a scheduled manual trigger and compact at most once per boundary."""
+    def reason(
+        self, turn: int, input_tokens: int, allowed_input: int, *, allow_tools: bool,
+    ) -> str | None:
+        """Honor an explicit request, but skip speculative compaction before a fitting final turn."""
         if self.compact_after_turn == turn - 1:
             return "manual"
+        if not allow_tools and input_tokens <= allowed_input:
+            return None
         if self.compact_at is not None and input_tokens >= min(self.compact_at, allowed_input):
             return "automatic"
         return None

@@ -12,6 +12,23 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(ContextLimits(100, 90).allowed_input(20), 80)
         self.assertEqual(ContextLimits(100).allowed_input(20), 80)
 
+    def test_smaller_local_window_keeps_native_compaction_ceiling(self):
+        limits = ContextLimits(100, 990, native_window_tokens=1000)
+        self.assertEqual(limits.allowed_input(20), 80)
+        self.assertEqual(limits.hard_input_limit(), 990)
+
+    def test_workspace_resolves_directory_and_blocks_environment_names_case_insensitively(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (root / "alias").symlink_to(workspace, target_is_directory=True)
+            (workspace / "file.txt").write_text("fixture")
+            (workspace / ".ENV").write_text("fixture")
+            self.assertEqual(read_text(root / "alias", "file.txt"), "fixture")
+            with self.assertRaisesRegex(ReadError, "Environment files are private"):
+                read_text(root / "alias", ".ENV")
+
     def test_pages_use_character_offsets_for_utf8_and_long_lines(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()

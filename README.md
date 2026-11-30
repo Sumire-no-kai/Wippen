@@ -13,7 +13,6 @@
   <img src="https://img.shields.io/badge/status-in%20development-E0A93B?style=flat-square" alt="Status: in development">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-121110?style=flat-square" alt="License: Apache 2.0"></a>
   <img src="https://img.shields.io/badge/language-Python-121110?style=flat-square&amp;logo=python&amp;logoColor=F3EEE2" alt="Written in Python">
-  <img src="https://img.shields.io/badge/prototype-Anthropic%20Messages-121110?style=flat-square" alt="Prototype API: Anthropic Messages">
 </p>
 
 <p align="center">
@@ -38,7 +37,7 @@ A wippen is the lever assembly in a piano action that passes the motion of a key
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -e .
+.venv/bin/python -m pip install -e '.[test]'
 .venv/bin/wippen --fake "Read scores.csv"
 .venv/bin/python -m unittest discover -s tests
 ```
@@ -70,6 +69,7 @@ can lower a known model's window or specify it for a custom model. The
 `context.checked` event records the decision and timing. Proxies need to
 forward the corresponding token-count endpoint. A large `read_file` result
 includes an offset for the next page, measured in decoded characters.
+The workspace's `AGENTS.md` must fit within 10,000 characters to load in full.
 
 Use `--compact-after-turn 1 --max-turns 3` to request compaction after the
 first completed tool batch, or `--compact-at 50000` to trigger it automatically
@@ -78,8 +78,9 @@ supports `--clear-old-at 50000` for server-side tool-result clearing and
 `--anthropic-prompt-cache` for automatic prefix caching. OpenAI uses its
 automatic cache and its native compaction window to retire older history.
 
-The log breaks down each turn into model, tool, and harness time. Model time is
-elapsed time at the client excluding terminal writes. Time to first output
+The log breaks down each turn into model, tool, context API, and local harness time.
+Context API time includes counting, recounting, and standalone compaction.
+Model time is elapsed time at the client excluding terminal writes. Time to first output
 measures the first text, reasoning, or tool output observed in the stream.
 
 The model IDs and streaming behavior were checked against the official docs on 2026-11-30.

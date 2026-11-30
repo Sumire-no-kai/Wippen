@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from wippen import cli
+from wippen.workspace import TEXT_LIMIT
 
 
 class CliTests(unittest.TestCase):
@@ -67,3 +68,37 @@ class CliTests(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("Use --fake", stderr.getvalue())
         complete.assert_not_called()
+
+    def test_context_flag_validation(self):
+        cases = [
+            ("anthropic", ["--compact-after-turn", "0"], "must be positive"),
+            ("anthropic", ["--compact-at", "0"], "must be positive"),
+            ("anthropic", ["--clear-old-at", "0"], "must be positive"),
+            ("anthropic", ["--compact-after-turn", "2", "--max-turns", "2"], "subsequent generation"),
+            ("openai", ["--clear-old-at", "10"], "require --provider anthropic"),
+            ("openai", ["--anthropic-prompt-cache"], "require --provider anthropic"),
+        ]
+        for provider, flags, message in cases:
+            with self.subTest(flags=flags):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                    cli.main(["--provider", provider, *flags, "test"])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(message, stderr.getvalue())
+
+    def test_oversized_workspace_instructions_fail_before_provider_requests(self):
+        with TemporaryDirectory() as directory:
+            Path(directory, "AGENTS.md").write_text("x" * (TEXT_LIMIT + 1))
+            stderr = io.StringIO()
+            with (
+                patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=True),
+                patch.object(cli, "load_dotenv"),
+                patch("anthropic.Anthropic") as client,
+                redirect_stderr(stderr),
+                self.assertRaises(SystemExit) as error,
+            ):
+                cli.main(["--provider", "anthropic", "--workdir", directory, "test"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("AGENTS.md exceeds", stderr.getvalue())
+        self.assertNotIn("next_offset", stderr.getvalue())
+        client.assert_not_called()

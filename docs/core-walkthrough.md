@@ -1,6 +1,6 @@
 # Wippen 核心代码导读
 
-拿「算出 `scores.csv` 的平均分」走一遍。第一轮，模型请求 `read_file`。Wippen 校验参数、读取文件，把结果和调用 ID 对上。第二轮，模型看到文件内容，给出 **78.75**。在两轮发送前，Wippen 都先对准备好的请求做 token 计数，确认输入与预留的输出能放进模型窗口。以下按当前 `wippen` 包的实际行为讲解，并在文末列出计划中的上下文功能。[样例文件](../prototype/workspace/scores.csv) · [当前架构](architecture.md)
+拿「算出 `scores.csv` 的平均分」走一遍。第一轮，模型请求 `read_file`。Wippen 校验参数、读取文件，把结果和调用 ID 对上。第二轮，模型看到文件内容，给出 **78.75**。在两轮发送前，Wippen 都先对准备好的请求做 token 计数，确认输入与预留的输出能放进模型窗口。以下按当前 `wippen` 包的实际行为讲解，并记录上下文转换与缓存实验。[样例文件](../prototype/workspace/scores.csv) · [当前架构](architecture.md)
 
 ## Agent loop
 
@@ -42,7 +42,7 @@ flowchart LR
 | `loop.run.show` | 处理非空文本片段，记录第一次正文到达，并累计实际写终端的时间。 |
 | `loop._prepare_turn` | 先计数，再根据策略判断是否压缩。压缩只在完整工具批次后发生，返回的新窗口会再计一次。记录 `context.checked` 与 `context.compacted`，并把压缩用量交给循环累计。 |
 | `loop._checked_count` | 验证提供方返回的输入计数是非负整数，再允许它参与窗口判定。 |
-| `loop._record_timing` | 记录整轮时间、模型时间、工具时间和剩余的 harness 时间。另记 `context_ns` 和 `display_ns`，两者都包含在 harness 时间里。 |
+| `loop._record_timing` | 记录整轮时间、模型时间、工具时间和剩余的 harness 时间。把 `count_ns`（含重计数）和 `compact_ns` 加总为 `context_ns`。本地 `harness_ns` 扣除生成、工具与上下文 API，终端写入仍计在本地。 |
 | `loop._execute` | 校验工具名和路径参数，读取一个文件页，把成功或可预期的失败都包装为带 ID 的 `ToolResult`。省略或传 `null` 的 `offset` 从文件开头读。 |
 | `loop._record_skipped` | 给已经收到但未执行的工具请求逐个写结果，保留调用 ID 和原因。下次排查日志时能区分一次失败的读取与一次根本没派发的读取。 |
 
@@ -59,7 +59,7 @@ flowchart LR
 | `anthropic_messages.AnthropicSession._prepared` | 将计数、发送和压缩绑定到同一份有序 Messages 请求。 |
 | `anthropic_messages.AnthropicSession._messages_api` | 按本轮是否携带 beta header，选择标准或 beta Messages 资源。 |
 | `anthropic_messages.AnthropicSession._count_input` | 向 API 请求输入计数。启用旧结果清理时，也保留服务返回的原始计数，用有效计数做准入。 |
-| `anthropic_messages.AnthropicSession._compact` | 在无悬空工具调用的历史上请求签名摘要。后续以摘要开头，用明确续接消息保留原任务，并继续携带 compaction beta。把 `usage.iterations` 里的压缩用量也算入总账。 |
+| `anthropic_messages.AnthropicSession._compact` | 在完成批次后只摘要较早的前缀，将签名摘要和未经修改的最后一对调用及结果依次放回。续接后仍能开启服务端清理。摘要使用本轮的输出上限，用量按 `usage.iterations` 累计，失败也保留已报告的用量。 |
 | `anthropic_messages.AnthropicSession._send` | 读取事件直至 `message_stop`，按内容块索引收集参数片段。工具轮只接受完整且可解析的参数，校验调用 ID。保留原始 assistant 块，包括签过名的 thinking，累计输入、输出和缓存读写 token。 |
 | `anthropic_messages._has_summary` | 识别历史头部的原生摘要，确保下一轮继续携带签名摘要的 beta。 |
 | `anthropic_messages._usage_tokens` | 对一次 Anthropic 用量记录加总普通输入、缓存读写和输出。 |
@@ -69,7 +69,7 @@ flowchart LR
 | `openai_responses.ResponsesSession._count_input` | 把同一份输入、instructions、工具、推理设置和工具选择送到 Responses 计数接口。请求显式使用 `truncation="disabled"`。 |
 | `openai_responses.ResponsesSession._compact` | 调用独立压缩接口，从原生 JSON 完整采用返回的窗口。这样保留的用户输入项不会被 SDK 的输出类型转换。核对窗口含加密压缩项，再追加本轮控制消息。 |
 | `openai_responses.ResponsesSession._send` | 通过 `store: false` 流式调用，等待终止事件。把协议状态规范化为循环能用的结果。`response.completed` 内还会检查函数项状态与 ID，完整有效的返回项才进入续接历史。累计量取 API 的 `total_tokens`。 |
-| `openai_responses._decode_arguments` | 把函数参数字符串解成 Python 值，拒绝非法 JSON 和非有限数字。失败返回 `None`，由执行层形成配对的参数错误。 |
+| `loop.validate_tool_arguments` | 两个适配层先解码，再检查值是可序列化的 JSON 对象。非有限数值或坏 JSON 会结束请求，避免将非法参数当成空对象执行。 |
 
 最后一轮关闭工具时两边的声明仍在。区分模型流和工具派发也很重要。比如已显示了「我先读文件」，且已经收到了部分调用参数，此时断流，适配层会报模型调用失败，执行层收不到可运行的调用。完整的 OpenAI 回复里如果某个工具项仍被标为未完成，内核也会收到错误结果及原生诊断数据。[Anthropic 适配层](../wippen/anthropic_messages.py) · [OpenAI 适配层](../wippen/openai_responses.py)
 
@@ -99,16 +99,18 @@ flowchart LR
 | 函数或对象 | 在上下文路径里的责任 |
 |---|---|
 | `context.ContextLimits.allowed_input` | 只做预算算术。给它输出预留量，就能计算本轮允许的输入 token 数。它无需知道工具、历史、命令行或 SDK。 |
-| `context.ContextPolicy.reason` | 先判断是否到手动指定的轮次，再判断有效输入是否达到自动阈值。每个已完成工具批次至多发一次压缩请求。 |
+| `context.ContextPolicy.reason` | 先判断手动触发。末轮放得下时，无需自动压缩就能收尾。其他轮按有效输入和阈值决定。每个已完成工具批次至多发一次压缩请求。 |
 | `context.PreparedTurn` | 保存输出预留量，并绑定当前请求的操作。调用 `count_input()` 得到提供方的输入计数，`send(on_output, on_text)` 发起生成，`compact()` 返回新的待发请求。 |
 | `context.InputCount`、`context.CompactedTurn` | 前者区分服务实际计数和可选的清理前计数。后者把新请求、原生续接数据、停止原因与压缩本身的用量一起交回内核。 |
-| `workspace.read_text` | 接收已解析的工作目录、相对路径和字符偏移。解析路径后检查读取范围、环境文件和文件类型，以固定大小读取并向前多读一个字符判断是否还要分页。 |
+| `workspace._read_page` | 解析工作目录和目标路径，检查范围、环境文件名和文件类型。读取一页并额外读一个字符来识别是否还有内容。 |
+| `workspace.read_text` | 用有界读取返回一个页，必要时追加字符偏移供工具回读。 |
+| `workspace.read_instructions` | 读取完整的 `AGENTS.md`。超过字符上限时明确报错，避免将截断的规则和工具分页提示写进系统指令。 |
 
-两家 SDK 的计数响应与生成用量分别记录。Anthropic 官方把前置计数描述为估计值，后续还是以生成响应报告的原始 `usage` 为准。计数请求有自己的网络往返，因此 `context_ns` 单独暴露给日志读者，生成计时从真正发起生成时开始。[预算实现](../wippen/context.py) · [文件读取](../wippen/workspace.py) · [Anthropic 计数](https://platform.claude.com/docs/en/build-with-claude/token-counting) · [OpenAI 计数](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count)
+两家 SDK 的计数响应与生成用量分别记录。Anthropic 官方把前置计数描述为估计值，后续还是以生成响应报告的原始 `usage` 为准。计数请求有自己的网络往返，因此 `context_ns` 单列于本地耗时之外，生成计时从真正发起生成时开始。[预算实现](../wippen/context.py) · [文件读取](../wippen/workspace.py) · [Anthropic 计数](https://platform.claude.com/docs/en/build-with-claude/token-counting) · [OpenAI 计数](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count)
 
 ### 压缩、清理和缓存实测
 
-2026-11-30 在本机通过非交互 CLI 连接 Haiku 5.5 和 GPT-6.2 Sol。合成任务先读入口文件，再按文件给出的路径读尾部标记。要求同时保留第一轮给出的输出约束。每组是一次运行，暖缓存组重复了前一组的输入。两边都答出标记 `314159` 并保留 `ORCHID`。耗时为三轮总和，包含计数与可能的压缩。
+2026-11-30 在本机通过非交互 CLI 连接 Haiku 5.5 和 GPT-6.2 Sol。下表来自复查修正前的版本，压缩当时尚未保留 Anthropic 最新工具批次。合成任务先读入口文件，再按文件给出的路径读尾部标记。要求同时保留第一轮给出的输出约束。每组是一次运行，暖缓存组重复了前一组的输入。两边都答出标记 `314159` 并保留 `ORCHID`。耗时为三轮总和，包含计数与可能的压缩。
 
 | 协议和运行方式 | 第三轮输入 token | 第三轮缓存读 / 写 | 任务累计 token | 总耗时 |
 |---|---:|---:|---:|---:|
@@ -120,11 +122,13 @@ flowchart LR
 | OpenAI 重复运行 | 4,081 | 2,842 / 0 | 8,135 | 4.672 s |
 | OpenAI 手动压缩 | 1,419 | 0 / 0 | 9,574 | 9.614 s |
 
-Anthropic 清理组的计数在同轮从 13,570 降至 11,610。生成端也确实报告清理了一项旧工具结果。OpenAI 使用按协议返回的原生窗口清理历史。手动和自动压缩还各在两套协议上用单次文件读取验证过，自动组以 850 个输入 token 为阈值，确认实际出现 `trigger=automatic` 的日志并完成续接。数据反映这些样例中的行为。两家压缩均让下一次输入变小，但这次只剩一轮，压缩结束后的任务累计用量更大。
+Anthropic 清理组的计数在同轮从 13,570 降至 11,610。生成端也确实报告清理了一项旧工具结果。OpenAI 使用按协议返回的原生窗口清理历史。手动和自动压缩还各在两套协议上用单次文件读取验证过，自动组以 850 个输入 token 为阈值，确认实际出现 `trigger=automatic` 的日志并完成续接。数据反映这些样例中的行为。两家压缩均让下一次输入变小。这次仅剩一轮，压缩结束后的任务累计用量更大。现在末轮输入放得下时会跳过自动压缩。
 
-要复跑表中的三轮场景，可以让 `first.txt` 指向 `tail.txt`，在尾文件顶部放标记。每个文件附加数千字符的普通文本，工作区的固定 `AGENTS.md` 保持足够长。两组都运行 `--max-turns 3`。Anthropic 添加 `--anthropic-prompt-cache`，清理组再添加 `--clear-old-at 1000`，压缩组添加 `--compact-after-turn 2`。从 `context.checked`、`context.compacted` 和 `model.finished` 读取用量与服务实际应用的编辑。
+要复现表中的任务结构，可以让 `first.txt` 指向 `tail.txt`，在尾文件顶部放标记。每个文件附加数千字符的普通文本，工作区的固定 `AGENTS.md` 保持足够长。两组都运行 `--max-turns 3`。Anthropic 添加 `--anthropic-prompt-cache`，清理组再添加 `--clear-old-at 1000`，压缩组添加 `--compact-after-turn 2`。从 `context.checked`、`context.compacted` 和 `model.finished` 读取用量与服务实际应用的编辑。
 
 协议依据查阅于 2026-11-30。[Anthropic 按需压缩](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) · [Anthropic 结果清理](https://platform.claude.com/docs/en/build-with-claude/context-editing) · [Anthropic 缓存](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) · [OpenAI 压缩](https://developers.openai.com/api/docs/guides/compaction) · [OpenAI 缓存](https://developers.openai.com/api/docs/guides/prompt-caching)
+
+同日在修正版本复跑，两家都在官方 API 上完成压缩续接，回报了任务要求的标记，四项耗时也与整轮相加一致。Anthropic 先压缩较早的历史，再读取下一份文件。续接后的生成日志显示清理了一个旧工具结果，确认签名摘要与清理规则可以同轮使用。另一次让模型在末轮复述三个文件的细节，它报告有一项已随更旧的结果被清理。这批结果仍留在 JSONL，模型要取回原文需要在还有工具轮时回读。原生压缩额外保留最新一批的方式见官方文档。[Anthropic 保留近期轮次](https://platform.claude.com/docs/en/build-with-claude/compaction-keep-recent-turns)
 
 ### 双协议编程验收
 
@@ -132,12 +136,12 @@ Anthropic 清理组的计数在同轮从 13,570 降至 11,610。生成端也确�
 
 两家都生成了只修改 `fetch_score` 的同一份代码。将各自的输出放进隔离的临时目录核对，函数签名与五个行为用例均通过。两边的事件日志各 15 条。另使用本地模拟服务，在工具响应只收到一部分时给 CLI 发送真实 SIGINT，得到退出码 130、可解析的 JSON 和 JSONL，以及零次工具派发。
 
-| 协议 | 模型 | 工具 | Harness | 其中上下文准备 |
+| 协议 | 生成 | 工具 | 旧版 Harness（含上下文） | 旧版上下文准备 |
 |---|---:|---:|---:|---:|
 | Anthropic Messages | 2,051.445 ms | 0.542 ms | 3,489.937 ms | 3,488.986 ms |
 | OpenAI Responses | 3,666.759 ms | 0.688 ms | 4,954.462 ms | 4,953.157 ms |
 
-表中的上下文准备是 harness 时间的子项，包含计数和原生压缩的网络往返。启动另测。2026-11-30 在本机分别启动五个进程取中位数，CLI 帮助 39.3 ms，Anthropic SDK 导入并创建客户端 377.5 ms，OpenAI SDK 导入并创建客户端 217.7 ms。这些样例中，计数与压缩请求占去绝大部分 harness 时间，启动样例也低于路线图的一秒阈值，当前继续用 Python。[语言选择条件](plan.md#决策记录)
+旧版把上下文准备计入 harness。扣掉表中这项，剩余约 0.951 ms 和 1.305 ms。旧版准备时间也包含少量本地工作，因此这个差值只用于理解旧口径。新日志以 `count_ns + compact_ns` 单列上下文 API 耗时，本地 harness 包括准备、记录和展示。启动另测。2026-11-30 在本机分别启动五个进程取中位数，CLI 帮助 39.3 ms，Anthropic SDK 导入并创建客户端 377.5 ms，OpenAI SDK 导入并创建客户端 217.7 ms。这两次样例的主要耗时来自生成与上下文 API，启动样例也低于路线图的一秒阈值，当前继续用 Python。[语言选择条件](plan.md#决策记录)
 
 ### 大文件怎样读到第二页
 

@@ -13,7 +13,7 @@ from . import _fake_adapter
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
 from .loop import FINAL_TURN, run
-from .workspace import ReadError, read_text
+from .workspace import ReadError, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol"}
@@ -102,7 +102,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     system = SYSTEM
     try:
         if (workdir / "AGENTS.md").exists():
-            system += "\n\nWorkspace instructions (AGENTS.md):\n" + read_text(workdir, "AGENTS.md")
+            system += "\n\nWorkspace instructions (AGENTS.md):\n" + read_instructions(workdir)
     except ReadError as exc:
         parser.error(f"Cannot load AGENTS.md: {exc}")
 
@@ -164,4 +164,7 @@ def _resolve_limits(model: str, requested_window: int | None) -> ContextLimits |
         return known
     if known is None:
         return ContextLimits(requested_window)
-    return ContextLimits(min(requested_window, known.window_tokens), known.max_input_tokens, known.max_output_tokens)
+    return ContextLimits(
+        min(requested_window, known.window_tokens), known.max_input_tokens, known.max_output_tokens,
+        native_window_tokens=known.window_tokens,
+    )

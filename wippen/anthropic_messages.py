@@ -7,7 +7,10 @@ from functools import partial
 import anthropic
 
 from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
-from .loop import FINAL_TURN, ModelError, ModelReply, ToolCall, ToolResult
+from .loop import (
+    FINAL_TURN, CompactionError, ModelError, ModelReply, ToolCall, ToolResult,
+    validate_tool_arguments,
+)
 from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS
 
 READ_FILE = {
@@ -68,27 +71,28 @@ class AnthropicSession:
         }
         # A signed summary must retain its beta header during both count and
         # generation. Service-side clearing preserves the original call inputs.
-        if _has_summary(messages):
-            request["betas"] = [COMPACTION_BETA]
-        elif self._clear_old_at is not None and results:
-            request["betas"] = [CLEAR_BETA]
+        betas = [COMPACTION_BETA] if _has_summary(messages) else []
+        if self._clear_old_at is not None and results:
+            betas.append(CLEAR_BETA)
             request["context_management"] = {"edits": [{
                 "type": "clear_tool_uses_20250919",
                 "trigger": {"type": "input_tokens", "value": self._clear_old_at},
                 "keep": {"type": "tool_uses", "value": max(1, len(results))},
                 "clear_tool_inputs": False,
             }]}
+        if betas:
+            request["betas"] = betas
         if self._prompt_cache:
             request["cache_control"] = {"type": "ephemeral"}
-        return self._prepared(request)
+        return self._prepared(request, can_compact=bool(results))
 
-    def _prepared(self, request: dict) -> PreparedTurn[ModelReply]:
+    def _prepared(self, request: dict, *, can_compact: bool) -> PreparedTurn[ModelReply]:
         """Bind all context operations to the same ordered Messages payload."""
         return PreparedTurn(
             self._output_tokens,
             partial(self._count_input, request),
             partial(self._send, request),
-            partial(self._compact, request),
+            partial(self._compact, request) if can_compact else None,
         )
 
     def _messages_api(self, request: dict):
@@ -100,7 +104,7 @@ class AnthropicSession:
         try:
             count = self._messages_api(request).count_tokens(**request)
             edits = getattr(count, "context_management", None)
-            return InputCount(count.input_tokens, edits.original_input_tokens if edits else None)
+            return InputCount(count.input_tokens, getattr(edits, "original_input_tokens", None))
         except anthropic.APIStatusError as exc:
             raise ModelError(f"Anthropic token count returned HTTP {exc.status_code}.") from exc
         except anthropic.APIError as exc:
@@ -110,12 +114,15 @@ class AnthropicSession:
         """Request a signed summary at a complete tool boundary and prepare its continuation."""
         history = request["messages"]
         closing = history[-1:] if request["tool_choice"]["type"] == "none" else []
-        source = history[:-1] if closing else history
+        boundary = len(history) - len(closing)
+        source = history[:boundary - 2]
+        recent = history[boundary - 2:boundary]
         # On-demand compaction is a separate native request. The model's
-        # final-turn reminder belongs only to the generation that follows.
+        # latest tool call and its result stay together after the summary.
+        # Preserve the exact adjacent suffix so signed thinking stays valid.
         try:
             reply = self._client.beta.messages.create(
-                model=self._model, max_tokens=DEFAULT_OUTPUT_TOKENS,
+                model=self._model, max_tokens=self._output_tokens,
                 system=self._system, tools=request["tools"], messages=source,
                 betas=[COMPACTION_BETA], compaction={"type": "summarize"},
             )
@@ -123,13 +130,18 @@ class AnthropicSession:
             raise ModelError(f"Anthropic compaction returned HTTP {exc.status_code}.") from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic compaction failed ({type(exc).__name__}).") from exc
+        usage = reply.usage.to_dict()
+        # The native endpoint bills the summary in iterations and reports no
+        # generation in the top-level usage fields.
+        tokens = sum(_usage_tokens(item) for item in usage.get("iterations") or [])
         if reply.stop_reason != "compaction" or len(reply.content) != 1:
-            raise ModelError("Anthropic did not return a complete signed compaction block.")
+            raise CompactionError(reply.stop_reason or "unknown", usage, tokens)
         block = reply.content[0].to_dict()
         if block.get("type") != "compaction" or not block.get("signature"):
-            raise ModelError("Anthropic compaction block is missing its signature.")
+            raise CompactionError("invalid_signature", usage, tokens)
         replacement = [
             {"role": "assistant", "content": [block]},
+            *recent,
             {"role": "user", "content": (
                 "Resume the original task below from the signed conversation summary. "
                 "Completed tool calls described there already happened. "
@@ -137,14 +149,12 @@ class AnthropicSession:
                 f"\n\nOriginal task:\n{self._task}"
             )},
         ]
-        next_request = {key: value for key, value in request.items() if key != "context_management"}
-        next_request.update(messages=[*replacement, *closing], betas=[COMPACTION_BETA])
-        usage = reply.usage.to_dict()
-        tokens = _usage_tokens(usage)
-        for iteration in usage.get("iterations") or []:
-            if iteration.get("type") == "compaction":
-                tokens += _usage_tokens(iteration)
-        return CompactedTurn(self._prepared(next_request), replacement, usage, tokens, reply.stop_reason)
+        betas = [COMPACTION_BETA, *(beta for beta in request.get("betas", []) if beta != COMPACTION_BETA)]
+        next_request = {**request, "messages": [*replacement, *closing], "betas": betas}
+        return CompactedTurn(
+            self._prepared(next_request, can_compact=False), replacement, usage, tokens,
+            reply.stop_reason, retained_tool_batch=True,
+        )
 
     def _send(
         self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
@@ -185,16 +195,20 @@ class AnthropicSession:
             if block.type != "tool_use":
                 continue
             arguments = block.input
-            if reason == "tool_use" and index in tool_input_fragments:
+            if reason == "tool_use":
                 # The SDK snapshot can expose partially parsed JSON while
                 # streaming. Validate the complete buffer before dispatch.
                 try:
-                    arguments = json.loads("".join(tool_input_fragments[index]))
-                    json.dumps(arguments, allow_nan=False)
-                except ValueError as exc:
+                    fragments = "".join(tool_input_fragments.get(index, []))
+                    arguments = validate_tool_arguments(json.loads(fragments) if fragments else block.input)
+                except (TypeError, ValueError) as exc:
                     raise ModelError("Anthropic returned incomplete or invalid tool arguments.") from exc
             calls.append(ToolCall(block.id, block.name, arguments))
-        if reason == "tool_use" and (not calls or len({call.id for call in calls}) != len(calls)):
+        if reason == "tool_use" and (
+            not calls
+            or any(not isinstance(call.id, str) or not call.id.strip() for call in calls)
+            or len({call.id for call in calls}) != len(calls)
+        ):
             raise ModelError("Anthropic returned an invalid set of tool call IDs.")
 
         # Retain signed thinking and tool blocks together with visible text.
@@ -216,8 +230,13 @@ class AnthropicSession:
 
 def _has_summary(messages: list[dict]) -> bool:
     """Recognize the signed summary at the start of a compacted conversation."""
-    first = messages[0]
-    return first["role"] == "assistant" and first["content"][0]["type"] == "compaction"
+    if not messages or messages[0].get("role") != "assistant":
+        return False
+    content = messages[0].get("content")
+    return (
+        isinstance(content, list) and bool(content)
+        and isinstance(content[0], dict) and content[0].get("type") == "compaction"
+    )
 
 
 def _usage_tokens(usage: dict) -> int:

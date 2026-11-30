@@ -7,7 +7,7 @@ from functools import partial
 import openai
 
 from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
-from .loop import FINAL_TURN, ModelError, ModelReply, ToolCall, ToolResult
+from .loop import FINAL_TURN, ModelError, ModelReply, ToolCall, ToolResult, validate_tool_arguments
 from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS
 
 READ_FILE = {
@@ -108,6 +108,9 @@ class ResponsesSession:
         # Read the native JSON so that no retained item is coerced on replay.
         try:
             body = response.http_response.json()
+            # json.loads accepts NaN, Infinity and floats that overflow.
+            # Reject them before using the native objects for replay or logging.
+            json.dumps(body, allow_nan=False)
         except ValueError as exc:
             raise ModelError("OpenAI returned invalid compaction JSON.") from exc
         replacement = body.get("output") if isinstance(body, dict) else None
@@ -139,7 +142,9 @@ class ResponsesSession:
                         status = event.type.removeprefix("response.")
                         break
                     if event.type == "error":
-                        raise ModelError("OpenAI sent an error in the response stream.")
+                        code = event.code
+                        detail = f" ({code})" if isinstance(code, str) and len(code) <= 80 and code.isidentifier() else ""
+                        raise ModelError(f"OpenAI sent an error in the response stream{detail}.")
                     if event.type == "response.output_text.delta":
                         on_text(event.delta)
                     elif event.type.endswith(".delta") or (
@@ -157,13 +162,13 @@ class ResponsesSession:
 
         output = [item.to_dict() for item in response.output]
         function_calls = [item for item in response.output if item.type == "function_call"]
-        calls = tuple(
-            ToolCall(item.call_id, item.name, _decode_arguments(item.arguments))
-            for item in function_calls
-        )
         invalid_calls = (
-            any(not item.call_id or item.status not in (None, "completed") for item in function_calls)
-            or len({call.id for call in calls}) != len(calls)
+            any(
+                not isinstance(item.call_id, str) or not item.call_id.strip()
+                or item.status not in (None, "completed")
+                for item in function_calls
+            )
+            or len({item.call_id for item in function_calls}) != len(function_calls)
         )
 
         refusal = any(
@@ -172,6 +177,9 @@ class ResponsesSession:
             for part in item.content
         )
         detail = None
+        calls = () if invalid_calls else tuple(
+            ToolCall(item.call_id, item.name, item.arguments) for item in function_calls
+        )
         if status == "incomplete":
             detail = response.incomplete_details.reason if response.incomplete_details else None
             stop = {"max_output_tokens": "max_tokens", "content_filter": "refusal"}.get(detail, "incomplete")
@@ -185,6 +193,13 @@ class ResponsesSession:
         elif refusal:
             stop = "refusal"
         else:
+            try:
+                calls = tuple(
+                    ToolCall(item.call_id, item.name, validate_tool_arguments(json.loads(item.arguments)))
+                    for item in function_calls
+                )
+            except (TypeError, ValueError) as exc:
+                raise ModelError("OpenAI returned incomplete or invalid tool arguments.") from exc
             stop = "tool_use" if calls else "end_turn"
 
         # Encrypted reasoning and function calls keep their provider-native
@@ -202,13 +217,3 @@ class ResponsesSession:
             calls=calls,
             continuation=output,
         )
-
-
-def _decode_arguments(value: str) -> object:
-    """Decode strict JSON or let the tool dispatcher return a paired error."""
-    try:
-        arguments = json.loads(value)
-        json.dumps(arguments, allow_nan=False)
-    except (TypeError, ValueError):
-        return None
-    return arguments

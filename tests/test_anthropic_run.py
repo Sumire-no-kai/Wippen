@@ -11,9 +11,11 @@ import anthropic
 import httpx2
 
 from wippen import cli
+from wippen.anthropic_messages import CLEAR_BETA, COMPACTION_BETA, AnthropicSession
+from wippen.loop import ToolResult
 
 
-def stream(block, stop_reason, *, finished=True, path="scores.csv"):
+def stream(block, stop_reason, *, finished=True, path="scores.csv", partial_json=None):
     events = [
         {
             "type": "message_start",
@@ -27,7 +29,9 @@ def stream(block, stop_reason, *, finished=True, path="scores.csv"):
         {
             "type": "content_block_delta", "index": 0,
             "delta": (
-                {"type": "input_json_delta", "partial_json": json.dumps({"path": path})}
+                {"type": "input_json_delta", "partial_json": (
+                    json.dumps({"path": path}) if partial_json is None else partial_json
+                )}
                 if block["type"] == "tool_use" else {"type": "text_delta", "text": "78.75"}
             ),
         },
@@ -135,7 +139,11 @@ class AnthropicRunTests(unittest.TestCase):
         self.assertEqual(model_calls[0]["usage"]["cache_read_input_tokens"], 4)
         for event in (event for event in events if event["event"] == "turn.finished"):
             timing = event["data"]
-            self.assertEqual(timing["total_ns"], sum(timing[key] for key in ("model_ns", "tool_ns", "harness_ns")))
+            self.assertEqual(timing["total_ns"], sum(
+                timing[key] for key in ("model_ns", "tool_ns", "context_ns", "harness_ns")
+            ))
+            self.assertEqual(timing["context_ns"], timing["count_ns"])
+            self.assertGreater(timing["count_ns"], 0)
 
     def test_missing_file_returns_paired_tool_error(self):
         result = self.run_cli([
@@ -150,6 +158,76 @@ class AnthropicRunTests(unittest.TestCase):
         code, output, requests, events, _ = self.run_cli([self.tool_request(finished=False)])
         self.assertEqual((code, output["stop_reason"], len(requests)), (1, "error", 1))
         self.assertFalse(any(event["event"].startswith("tool.") for event in events))
+
+    def test_empty_tool_argument_delta_preserves_empty_object(self):
+        block = {"type": "tool_use", "id": "call_read", "name": "read_file", "input": {}}
+        code, output, requests, events, _ = self.run_cli([
+            stream(block, "tool_use", partial_json=""), stream({"type": "text", "text": ""}, "end_turn"),
+        ])
+        self.assertEqual((code, output["stop_reason"]), (0, "max_turns"))
+        result = requests[1]["messages"][2]["content"][0]
+        self.assertEqual(result["tool_use_id"], "call_read")
+        self.assertIn("requires a string path", result["content"])
+
+    def test_invalid_tool_arguments_or_empty_id_never_dispatches(self):
+        for call_id, arguments in (("call_read", '{"path":'), ("call_read", "null"), ("", "{}")):
+            with self.subTest(call_id=call_id, arguments=arguments):
+                block = {"type": "tool_use", "id": call_id, "name": "read_file", "input": {}}
+                code, output, _, events, _ = self.run_cli([stream(block, "tool_use", partial_json=arguments)])
+                self.assertEqual((code, output["stop_reason"]), (1, "error"))
+                self.assertFalse(any(event["event"] == "tool.started" for event in events))
+
+    def test_signed_compaction_replays_recent_batch_and_keeps_clearing_enabled(self):
+        requests = []
+        signed = {"type": "compaction", "content": "Previous round summary.", "signature": "opaque"}
+        usage = {
+            "input_tokens": 0, "output_tokens": 0,
+            "iterations": [{"type": "compaction", "input_tokens": 80, "output_tokens": 20}],
+        }
+
+        def handle(request):
+            data = json.loads(request.content)
+            betas = set(request.headers.get("anthropic-beta", "").split(","))
+            requests.append((data, betas))
+            if request.url.path.endswith("/count_tokens"):
+                return httpx2.Response(200, json={
+                    "input_tokens": 160, "context_management": {"original_input_tokens": 340},
+                })
+            if data.get("compaction"):
+                return httpx2.Response(200, json={
+                    "id": "msg_compacted", "model": cli.DEFAULT_MODEL, "role": "assistant",
+                    "type": "message", "content": [signed], "stop_reason": "compaction", "usage": usage,
+                })
+            return self.tool_request()
+
+        with anthropic.Anthropic(
+            api_key="test-key", max_retries=0,
+            http_client=httpx2.Client(transport=httpx2.MockTransport(handle)),
+        ) as client:
+            session = AnthropicSession(client, cli.DEFAULT_MODEL, "Stable", "The task",
+                                       output_tokens=800, clear_old_at=100, prompt_cache=True)
+            session.prepare([], allow_tools=True).send(lambda: None, self.fail)
+            prepared = session.prepare([ToolResult("call_read", "latest result")], allow_tools=True)
+            self.assertEqual(prepared.count_input().before_edits, 340)
+            compacted = prepared.compact()
+            self.assertEqual((compacted.tokens, compacted.retained_tool_batch), (100, True))
+            self.assertEqual(compacted.prepared.count_input().tokens, 160)
+            compacted.prepared.send(lambda: None, self.fail)
+            session.prepare([ToolResult("call_read", "a later result")], allow_tools=False).count_input()
+
+        initial, before, summary, recount, continued, later = requests
+        summary_request, summary_betas = summary
+        self.assertEqual(summary_betas, {COMPACTION_BETA})
+        self.assertEqual(summary_request["max_tokens"], 800)
+        self.assertEqual(summary_request["messages"], initial[0]["messages"])
+        self.assertNotIn("context_management", summary_request)
+        self.assertEqual(recount[0]["messages"][:3], [
+            {"role": "assistant", "content": [signed]}, *before[0]["messages"][-2:],
+        ])
+        for data, betas in (recount, continued, later):
+            self.assertEqual(betas - {"token-counting-2024-11-01"}, {COMPACTION_BETA, CLEAR_BETA})
+            self.assertEqual(data["cache_control"], {"type": "ephemeral"})
+            self.assertEqual(data["context_management"], before[0]["context_management"])
 
     def test_exhausted_budget_records_tool_as_skipped(self):
         code, output, requests, events, _ = self.run_cli([self.tool_request()], token_budget=35)

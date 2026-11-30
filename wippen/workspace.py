@@ -28,6 +28,23 @@ class ReadError(Exception):
 
 def read_text(workdir: Path, path: str, offset: int = 0) -> str:
     """Read one bounded page and return its continuation offset when needed."""
+    text = _read_page(workdir, path, offset)
+    if len(text) > TEXT_LIMIT:
+        next_offset = offset + TEXT_LIMIT
+        return text[:TEXT_LIMIT] + f"\n[More text available. Continue with offset={next_offset} (next_offset).]"
+    return text
+
+
+def read_instructions(workdir: Path) -> str:
+    """Load project instructions in full or report the size limit explicitly."""
+    text = _read_page(workdir, "AGENTS.md", 0)
+    if len(text) > TEXT_LIMIT:
+        raise ReadError(f"AGENTS.md exceeds the {TEXT_LIMIT}-character instruction limit.")
+    return text
+
+
+def _read_page(workdir: Path, path: str, offset: int) -> str:
+    """Read at most one page plus a character to detect additional content."""
     if type(offset) is not int or offset < 0:
         raise ReadError("Offset must be a nonnegative integer.")
     relative = Path(path)
@@ -35,10 +52,11 @@ def read_text(workdir: Path, path: str, offset: int = 0) -> str:
         raise ReadError("Give a relative path inside the working directory.")
 
     try:
-        target = (workdir / relative).resolve(strict=True)
-        if not target.is_relative_to(workdir):
+        root = workdir.resolve(strict=True)
+        target = (root / relative).resolve(strict=True)
+        if not target.is_relative_to(root):
             raise ReadError("Path is outside the working directory.")
-        names = (relative.name, target.name)
+        names = (relative.name.casefold(), target.name.casefold())
         if any(name == ".env" or name.startswith(".env.") for name in names):
             raise ReadError("Environment files are private.")
         if not target.is_file():
@@ -52,15 +70,10 @@ def read_text(workdir: Path, path: str, offset: int = 0) -> str:
                 if not skipped:
                     return ""
                 remaining -= len(skipped)
-            text = file.read(TEXT_LIMIT + 1)
+            return file.read(TEXT_LIMIT + 1)
     except FileNotFoundError as exc:
         raise ReadError("File does not exist. Check the relative path.") from exc
     except UnicodeError as exc:
         raise ReadError("File is not valid UTF-8 text.") from exc
     except (OSError, ValueError, RuntimeError) as exc:
         raise ReadError("Unable to read this path.") from exc
-
-    if len(text) > TEXT_LIMIT:
-        next_offset = offset + TEXT_LIMIT
-        return text[:TEXT_LIMIT] + f"\n[More text available. Continue with offset={next_offset} (next_offset).]"
-    return text

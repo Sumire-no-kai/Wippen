@@ -1,5 +1,6 @@
 """Run one task using an adapter that owns its protocol's conversation."""
 
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -50,6 +51,25 @@ class ModelError(Exception):
     """A model call could not produce a complete usable response."""
 
 
+class CompactionError(ModelError):
+    """A completed compaction call supplied billing data but no usable summary."""
+
+    def __init__(self, stop_reason: str, usage: dict, tokens: int):
+        """Keep provider status and billed tokens available to the run loop."""
+        super().__init__(f"Compaction did not return a usable summary ({stop_reason}).")
+        self.stop_reason = stop_reason
+        self.usage = usage
+        self.tokens = tokens
+
+
+@dataclass
+class _ContextTiming:
+    """Wall time inside remote context operations, including unsuccessful calls."""
+
+    count_ns: int = 0
+    compact_ns: int = 0
+
+
 class ModelSession(Protocol):
     """A protocol adapter owns construction and continuation of its requests."""
 
@@ -93,14 +113,15 @@ def run(
         turn_started = monotonic_ns()
         last_turn = turn == max_turns
         log.append("turn.started", turn=turn, allow_tools=not last_turn)
-        prepared, context_ns, context_stop, compaction_tokens = _prepare_turn(
-            session, log, turn, results, not last_turn, context_limits, context_policy,
+        context_timing = _ContextTiming()
+        prepared, context_stop, compaction_tokens = _prepare_turn(
+            session, log, turn, results, not last_turn, context_limits, context_policy, context_timing,
         )
         tokens += compaction_tokens
         if prepared is None or tokens >= token_budget:
             stop = context_stop if prepared is None else "token_budget"
             result = RunResult(result.answer, stop, tokens)
-            _record_timing(log, turn, turn_started, context_ns)
+            _record_timing(log, turn, turn_started, context_timing)
             break
 
         first_output_ns = None
@@ -170,8 +191,13 @@ def run(
                     try:
                         tool_result = _execute(call, workdir)
                     except KeyboardInterrupt:
-                        tool_ns += monotonic_ns() - started
-                        _record_skipped(log, turn, reply.calls[index:], "Run cancelled.")
+                        elapsed_ns = monotonic_ns() - started
+                        tool_ns += elapsed_ns
+                        log.append(
+                            "tool.finished", turn=turn, call_id=call.id, status="interrupted",
+                            elapsed_ns=elapsed_ns, text="Run cancelled during tool execution.", is_error=True,
+                        )
+                        _record_skipped(log, turn, reply.calls[index + 1:], "Run cancelled before execution.")
                         stop = "cancelled"
                         break
                     elapsed_ns = monotonic_ns() - started
@@ -187,7 +213,7 @@ def run(
             result = RunResult(answer, stop, tokens)
 
         _record_timing(
-            log, turn, turn_started, context_ns, model_ns=model_ns, tool_ns=tool_ns,
+            log, turn, turn_started, context_timing, model_ns=model_ns, tool_ns=tool_ns,
             first_output_ns=first_output_ns, first_text_ns=first_text_ns, display_ns=display_ns,
         )
         if result.stop_reason != "tool_use":
@@ -205,43 +231,56 @@ def _prepare_turn(
     allow_tools: bool,
     limits: ContextLimits,
     policy: ContextPolicy,
-) -> tuple[PreparedTurn[ModelReply] | None, int, str, int]:
+    timing: _ContextTiming,
+) -> tuple[PreparedTurn[ModelReply] | None, str, int]:
     """Count, optionally compact complete history, then admit the exact next request."""
     started = monotonic_ns()
     spent = 0
     try:
         prepared = session.prepare(results, allow_tools=allow_tools)
         allowed = limits.allowed_input(prepared.output_tokens)
-        count = _checked_count(prepared)
-        reason = policy.reason(turn, count.tokens, allowed)
+        count = _checked_count(prepared, timing)
+        reason = policy.reason(turn, count.tokens, allowed, allow_tools=allow_tools)
+        # A provider's generation edits may shrink its effective input. The
+        # standalone compaction endpoint still receives the unedited history.
+        raw_count = max(count.tokens, count.before_edits or 0)
+        can_compact = raw_count <= limits.hard_input_limit()
         # The loop reaches a later turn only after every result from the
         # previous model call is paired. Never compact a partial tool batch.
-        if reason is not None and results and prepared.compact is not None:
+        if reason is not None and can_compact and results and prepared.compact is not None:
             compact_started = monotonic_ns()
             try:
-                compacted = prepared.compact()
+                try:
+                    compacted = prepared.compact()
+                finally:
+                    timing.compact_ns = monotonic_ns() - compact_started
             except (KeyboardInterrupt, ModelError) as exc:
-                elapsed = monotonic_ns() - started
                 stop = "cancelled" if isinstance(exc, KeyboardInterrupt) else "compaction_error"
+                billed = isinstance(exc, CompactionError)
+                if billed and exc.stop_reason == "model_context_window_exceeded":
+                    stop = "context_limit"
                 log.append(
                     "context.compacted", turn=turn, covers_through_turn=turn - 1,
                     trigger=reason, status=stop, input_tokens_before=count.tokens,
-                    elapsed_ns=monotonic_ns() - compact_started, usage=None, error=str(exc),
+                    elapsed_ns=timing.compact_ns, usage=exc.usage if billed else None,
+                    tokens=exc.tokens if billed else None,
+                    stop_reason=exc.stop_reason if billed else None, error=str(exc),
                 )
-                return None, elapsed, stop, 0
-            compact_ns = monotonic_ns() - compact_started
+                return None, stop, exc.tokens if billed else 0
             spent = compacted.tokens
             prepared = compacted.prepared
             after = None
             try:
-                after = _checked_count(prepared)
+                after = _checked_count(prepared, timing)
             finally:
                 log.append(
-                    "context.compacted", turn=turn, covers_through_turn=turn - 1, trigger=reason,
+                    "context.compacted", turn=turn,
+                    covers_through_turn=turn - (2 if compacted.retained_tool_batch else 1),
+                    retained_tool_batch=compacted.retained_tool_batch, trigger=reason,
                     status="ok" if after is not None else "recount_unavailable",
                     input_tokens_before=count.tokens,
                     input_tokens_after=after.tokens if after is not None else None,
-                    elapsed_ns=compact_ns, usage=compacted.usage, tokens=spent,
+                    elapsed_ns=timing.compact_ns, usage=compacted.usage, tokens=spent,
                     stop_reason=compacted.stop_reason, replacement=compacted.replacement,
                 )
             count = after
@@ -249,7 +288,7 @@ def _prepare_turn(
         elapsed = monotonic_ns() - started
         stop = "cancelled" if isinstance(exc, KeyboardInterrupt) else "context_count_error"
         log.append("context.checked", turn=turn, status=stop, elapsed_ns=elapsed, error=str(exc))
-        return None, elapsed, stop, spent
+        return None, stop, spent
 
     elapsed = monotonic_ns() - started
     stop = "ok" if count.tokens <= allowed else "context_limit"
@@ -259,14 +298,22 @@ def _prepare_turn(
         allowed_input_tokens=allowed, reserved_output_tokens=prepared.output_tokens,
         context_window_tokens=limits.window_tokens, elapsed_ns=elapsed,
     )
-    return (prepared if stop == "ok" else None), elapsed, stop, spent
+    return (prepared if stop == "ok" else None), stop, spent
 
 
-def _checked_count(prepared: PreparedTurn[ModelReply]) -> InputCount:
+def _checked_count(prepared: PreparedTurn[ModelReply], timing: _ContextTiming) -> InputCount:
     """Reject incomplete token counts rather than admitting an unmeasured request."""
-    count = prepared.count_input()
+    started = monotonic_ns()
+    try:
+        count = prepared.count_input()
+    finally:
+        timing.count_ns += monotonic_ns() - started
     if type(count.tokens) is not int or count.tokens < 0:
         raise ModelError("The token counter did not return a nonnegative integer.")
+    if count.before_edits is not None and (
+        type(count.before_edits) is not int or count.before_edits < 0
+    ):
+        raise ModelError("The token counter did not return a valid pre-edit count.")
     return count
 
 
@@ -274,7 +321,7 @@ def _record_timing(
     log: EventLog,
     turn: int,
     started: int,
-    context_ns: int,
+    context_timing: _ContextTiming,
     *,
     model_ns: int = 0,
     tool_ns: int = 0,
@@ -282,11 +329,13 @@ def _record_timing(
     first_text_ns: int | None = None,
     display_ns: int = 0,
 ) -> None:
-    """Preserve the three-way rollup and expose context preparation within harness time."""
+    """Separate remote context operations from the remainder spent in the harness."""
     total_ns = monotonic_ns() - started
+    context_ns = context_timing.count_ns + context_timing.compact_ns
     log.append(
         "turn.finished", turn=turn, total_ns=total_ns, model_ns=model_ns, tool_ns=tool_ns,
-        harness_ns=total_ns - model_ns - tool_ns, context_ns=context_ns,
+        harness_ns=total_ns - model_ns - tool_ns - context_ns, context_ns=context_ns,
+        count_ns=context_timing.count_ns, compact_ns=context_timing.compact_ns,
         first_output_ns=first_output_ns,
         after_first_output_ns=model_ns - first_output_ns if first_output_ns is not None else None,
         first_text_ns=first_text_ns, display_ns=display_ns,
@@ -297,7 +346,9 @@ def _execute(call: ToolCall, workdir: Path) -> ToolResult:
     """Dispatch an allowed read and turn expected failures into paired results."""
     if call.name != READ_FILE_NAME:
         return ToolResult(call.id, "Tool unavailable. Only read_file is enabled.", True)
-    arguments = call.arguments if isinstance(call.arguments, dict) else {}
+    if not isinstance(call.arguments, dict):
+        return ToolResult(call.id, "Tool arguments must be a JSON object.", True)
+    arguments = call.arguments
     path = arguments.get("path")
     if not isinstance(path, str):
         return ToolResult(call.id, "read_file requires a string path.", True)
@@ -311,4 +362,12 @@ def _execute(call: ToolCall, workdir: Path) -> ToolResult:
 def _record_skipped(log: EventLog, turn: int, calls: Sequence[ToolCall], reason: str) -> None:
     """Record one paired result for each completed call that was not executed."""
     for call in calls:
-        log.append("tool.finished", turn=turn, call_id=call.id, text=reason, is_error=True)
+        log.append("tool.finished", turn=turn, call_id=call.id, status="skipped", text=reason, is_error=True)
+
+
+def validate_tool_arguments(arguments: object) -> dict:
+    """Require a JSON object that can round-trip without non-finite values."""
+    if not isinstance(arguments, dict):
+        raise ValueError("Tool arguments must be a JSON object.")
+    json.dumps(arguments, allow_nan=False)
+    return arguments

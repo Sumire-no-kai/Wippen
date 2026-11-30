@@ -5,16 +5,17 @@ from tempfile import TemporaryDirectory
 
 from wippen.context import CompactedTurn, ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from wippen.events import EventLog
-from wippen.loop import ModelError, ModelReply, ToolCall, run
+from wippen.loop import CompactionError, ModelError, ModelReply, ToolCall, run
 
 
 class ScriptedSession:
     """Recipe for one read followed by a generation that can use compacted history."""
 
-    def __init__(self, *, recount_fails=False, compact_fails=False, cleared_count=None):
+    def __init__(self, *, recount_fails=False, compact_fails=False, cleared_count=None, raw_count=950):
         self.recount_fails = recount_fails
         self.compact_fails = compact_fails
         self.cleared_count = cleared_count
+        self.raw_count = raw_count
         self.compacted = 0
         self.sent = []
 
@@ -23,8 +24,8 @@ class ScriptedSession:
             return PreparedTurn(100, lambda: InputCount(80), self.first)
         assert [(r.call_id, r.text) for r in results] == [("read-1", "fixture")]
         count = InputCount(
-            self.cleared_count if self.cleared_count is not None else 950,
-            950 if self.cleared_count is not None else None,
+            self.cleared_count if self.cleared_count is not None else self.raw_count,
+            self.raw_count if self.cleared_count is not None else None,
         )
         return PreparedTurn(100, lambda: count, self.complete, self.compact)
 
@@ -40,6 +41,8 @@ class ScriptedSession:
 
     def compact(self):
         self.compacted += 1
+        if isinstance(self.compact_fails, ModelError):
+            raise self.compact_fails
         if self.compact_fails:
             raise ModelError("Compaction request failed.")
         return CompactedTurn(
@@ -54,13 +57,13 @@ class ScriptedSession:
 
 
 class CompactionTests(unittest.TestCase):
-    def exercise(self, policy, session, *, budget=10_000):
+    def exercise(self, policy, session, *, budget=10_000, max_turns=2):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "file.txt").write_text("fixture")
             with EventLog(root / "logs") as log:
                 result = run(
-                    session, log, root, context_limits=ContextLimits(1000), max_turns=2,
+                    session, log, root, context_limits=ContextLimits(1000), max_turns=max_turns,
                     token_budget=budget, on_text=lambda _: None, context_policy=policy,
                 )
             events = [json.loads(line) for line in log.path.read_text().splitlines()]
@@ -74,6 +77,10 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual((compacted["trigger"], compacted["input_tokens_before"], compacted["input_tokens_after"]),
                          ("manual", 950, 300))
         self.assertEqual(compacted["covers_through_turn"], 1)
+        timing = [event["data"] for event in events if event["event"] == "turn.finished"][-1]
+        self.assertGreater(timing["count_ns"], 0)
+        self.assertGreater(timing["compact_ns"], 0)
+        self.assertEqual(timing["context_ns"], timing["count_ns"] + timing["compact_ns"])
 
     def test_automatic_threshold_uses_count_after_provider_clearing(self):
         session = ScriptedSession(cleared_count=400)
@@ -88,6 +95,23 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual((result.answer, session.compacted), ("result", 1))
         compacted, = [event["data"] for event in events if event["event"] == "context.compacted"]
         self.assertEqual((compacted["trigger"], compacted["input_tokens_after"]), ("automatic", 300))
+
+    def test_fitting_final_turn_skips_automatic_compaction(self):
+        session = ScriptedSession(raw_count=900)
+        result, _ = self.exercise(ContextPolicy(compact_at=700), session)
+        self.assertEqual((result.answer, session.compacted), ("result", 0))
+
+    def test_fitting_nonfinal_turn_can_compact_at_threshold(self):
+        session = ScriptedSession(raw_count=900)
+        result, _ = self.exercise(ContextPolicy(compact_at=700), session, max_turns=3)
+        self.assertEqual((result.answer, session.compacted), ("result", 1))
+
+    def test_raw_input_beyond_hard_limit_is_not_sent_to_compaction(self):
+        for cleared_count in (None, 950):
+            with self.subTest(cleared_count=cleared_count):
+                session = ScriptedSession(raw_count=1010, cleared_count=cleared_count)
+                result, _ = self.exercise(ContextPolicy(compact_at=700), session)
+                self.assertEqual((result.stop_reason, session.compacted, session.sent), ("context_limit", 0, ["first"]))
 
     def test_compaction_usage_is_retained_when_recount_fails(self):
         session = ScriptedSession(recount_fails=True)
@@ -106,3 +130,11 @@ class CompactionTests(unittest.TestCase):
         result, events = self.exercise(ContextPolicy(compact_after_turn=1), session)
         self.assertEqual((result.stop_reason, result.tokens, session.sent), ("compaction_error", 80, ["first"]))
         self.assertTrue(any(event["event"] == "context.compacted" and event["data"]["usage"] is None for event in events))
+
+    def test_billed_compaction_without_room_reports_context_limit_and_spend(self):
+        usage = {"iterations": [{"type": "compaction", "input_tokens": 60}]}
+        failure = CompactionError("model_context_window_exceeded", usage, 60)
+        result, events = self.exercise(ContextPolicy(compact_after_turn=1), ScriptedSession(compact_fails=failure))
+        self.assertEqual((result.stop_reason, result.tokens), ("context_limit", 140))
+        compacted, = [event["data"] for event in events if event["event"] == "context.compacted"]
+        self.assertEqual(compacted["usage"], usage)

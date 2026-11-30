@@ -12,6 +12,9 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = ["anthropic==1.15.0", "openai==3.60.0", "python-dotenv==1.2.4"]
 
+[project.optional-dependencies]
+test = ["httpx2>=2.12,<3"]
+
 [project.scripts]
 wippen = "wippen.cli:main"
 
