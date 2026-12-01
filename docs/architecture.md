@@ -157,6 +157,20 @@ flowchart TD
 | 4 · 状态与协作 | 恢复、分叉、错误恢复和文件检查点接入会话与日志。跨会话记忆通过上下文管理载入。团队由带头 agent 派活和汇总，各成员拥有可恢复的会话和持久信箱，共享任务清单支持加锁认领和依赖 | 成员各写各的日志，成员故障通知带头者。等工作区具备隔离、检查点与回滚能力后，再放开并行写入。模型请求重试与有副作用的工具重做分别处理 |
 | 5–6 · 评测与扩展 | 评测器在进程外启动 `wippen`、读取 JSON 并独立判分。Tapedeck 经 base URL 录制、回放和注入故障，计划覆盖三种协议。浏览器工具、随后是桌面工具，按相同的注册和执行边界接入 | 20 个任务各跑 5 次，一份比较报告统一用 Haiku 5.5 或 Sonnet 5.5。记录 pass@1、pass^5、token、成本与故障表现，保留独立的故障配置和随机种子 |
 
+### 运行配置与信任来源
+
+CLI 在非交互运行开始时解析一次配置。命令行、主工作目录的 `.wippen/config.json`、用户的 `$XDG_CONFIG_HOME/wippen/config.json`（默认 `~/.config/wippen/config.json`）依次覆盖，最低层为内置默认。各层的协议选择由 `provider` 或 `preset` 之一表达。MCP 按名称合并，同名项的定义和来源一起替换。项目定义需在本次命令用 `--allow-project-mcp NAME` 明确授权，供 MCP 运行时筛选。
+
+项目提供生效的 API base URL 时，CLI 在发送模型请求前提示其 origin。若不同于用户配置、预设或提供方默认的可信 origin，需显式使用 `--allow-project-base-url`，也可以用 `--base-url` 选择地址。这避免刚打开的项目改走另一台服务器并带上现有凭据。凭据继续由环境和开发仓库的 `.env` 提供。`session.started` 会记录生效配置及来源，端点只记 origin，MCP 只记启动资格和传输信息。[事件字段](session-format.md#v1-事件)
+
+配置位置参考 OpenCode 的用户目录和项目 JSON，覆盖顺序参考 Claude Code 的用户、项目及命令行分层。用标准库 JSON，使 Python 3.10 无需引入 TOML 解析依赖。资料查阅于 2026-12-01。[OpenCode 配置](https://opencode.ai/docs/config/) · [Claude Code 设置](https://code.claude.com/docs/en/settings) · [XDG Base Directory](https://specifications.freedesktop.org/basedir/latest/) · [Python tomllib](https://docs.python.org/3/library/tomllib.html)
+
+### MCP 会话与工具
+
+Python SDK 固定在 `mcp==2.3.0`。SDK 处理 stdio、Streamable HTTP、消息分帧和版本协商，客户端按公开规范 2026-07-28 及协商出的兼容版本工作。Wippen 在内核会话的首个模型请求前完成一次发现，把工具定义冻结为本会话的能力列表。服务器名进入工具名称；不适合模型接口字符或长度约束的名称带稳定后缀。每个 MCP 调用都走任务 1 的有副作用审批。一个服务器异常时，其余服务器和内置工具继续可用。资料核对于 2026-12-01。[MCP 规范](https://modelcontextprotocol.io/specification/2026-07-28) · [SDK 2.3.0](https://pypi.org/project/mcp/2.3.0/)
+
+CLI 保持事件单写入者。SDK 在专用异步运行空间处理传输，事件追加和工具调用审批仍由主会话完成。stdio 使用 SDK 的环境变量白名单。服务端工具的文本结果在进入模型请求前截断，图片等内容块待消息格式方案确认。[事件字段](session-format.md#v1-事件)
+
 ## 从已有 harness 借鉴了什么
 
 下面是 2026-11-30 对照官方资料后，针对 Wippen 提出的设计取舍。效果在对应阶段验证。
