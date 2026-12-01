@@ -67,10 +67,14 @@ class NativeContent:
 
 @dataclass(frozen=True)
 class UserMessage:
-    """New user input or a task reminder appended during compaction."""
+    """User input, a task reminder appended during compaction, or the last-turn note.
+
+    A `final_turn` note is committed after the response it preceded, so a
+    conversation that continues keeps the prefix that was actually sent.
+    """
 
     text: str
-    kind: Literal["input", "compaction_resume"] = "input"
+    kind: Literal["input", "compaction_resume", "final_turn"] = "input"
 
 
 @dataclass(frozen=True)

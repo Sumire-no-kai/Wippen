@@ -128,7 +128,31 @@ flowchart TD
 
 模型时间采用客户端计时，包含网络与适配层处理，扣掉终端写入。阶段 1 的操作依次发生，harness 自身耗时等于总耗时减去生成、工具和上下文 API 耗时，终端写入计入 harness。冷启动单独测。按模型调用和原生压缩事件累计用量，使用对应模型和日期的价格计算费用。遇到缺失的用量或价格，要让报告显示缺口。M1 的两次真实运行各自保留日志和四项耗时，再按计划评估 Python 的开销。[M1 验收条件与语言选择](plan.md#路线与里程碑)
 
+## 交互界面
+
+阶段 2 的交互界面是逐行 REPL（2026-12-01 的决定，见[项目计划](plan.md)）：输出直接印进终端自己的滚动记录，只有输入行和它下面一行状态会重画。不带任务启动 `wippen` 就进入交互会话，启动时先显示标志、模型、工作目录和加载的指令。
+
+- **显示层只读事件。** `TerminalDisplay` 只靠事件日志写出的事件（`EventLog` 的 `listeners`）和流式文本来显示，不读循环内部的状态。以后要加别的显示方式，再写一个读同样事件的显示层即可。
+- **一个会话一个日志。** 每条消息在同一份对话上开始一次运行；`/new` 关闭当前日志，开始新的会话。续接时对话必须满足的条件见[消息与事件日志](session-format.md#交互会话怎样续接)。
+- **Ctrl+C。** 运行中按 Ctrl+C，循环把它记成 `cancelled`，会话继续等下一条消息；输入时按 Ctrl+C 清空输入，Ctrl+D 退出。
+- **颜色。** 只用标准 ANSI 色，按[品牌规范](brand/README.md)映射：黄色只用在开机标志中间那根琴键和等待确认的 `?`，绿和红只表示成败，次要文字用亮黑。
+
+其他功能通过 `wippen/interaction.py` 里的类型接进来，不直接使用 prompt_toolkit：
+
+| 接口 | 用法 |
+|---|---|
+| `repl.add_command(Command(name, summary, run))` | 注册斜杠命令。`run(repl, args)` 拿到会话和命令名后面的文字，名字重复会报错。内置 `/help`、`/new`、`/usage`、`/todo` |
+| `repl.completion_sources.append(source)` | 补全来源，实现 `suggest(before_cursor) -> Iterable[Suggestion]`。`Suggestion(text, replace, display, meta)` 用 `text` 替换光标前的 `replace` 个字符。`@` 文件补全接在这里 |
+| `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | 有副作用的工具执行前询问。返回 `ALLOW_ONCE`、`ALLOW_SESSION`（同一工具、同一 `subject` 在本会话里不再询问）或 `DENY`（可带用户给的理由）。用户按 esc 或 Ctrl+C 时抛出 `KeyboardInterrupt`，按中断处理这一轮。交互会话把它接到工具注册表的审批回调上，`--yes` 时不询问；注册表的审批结果还没有理由字段，所以拒绝的理由现在只显示，不交给模型 |
+| `repl.todos = source` | 待办清单来源，返回 `TodoItem(text, status)` 的列表。状态行显示完成数，`/todo` 列出全部 |
+
+还没有做的：`/compact` 需要在两条消息之间做原生压缩，现在的压缩只发生在一批工具结果之后；粘贴图片要等任务 2 定下附件的消息格式；状态行不显示费用，要先有按模型和日期核对过的价格表。
+
 ## 工具、安全和多 agent 在哪里接进来
+
+会话启动时，`ToolRegistry` 对能力按名字排序并保存参数 schema。适配层分别编码这份声明供模型使用。工具层先校验参数，再检查副作用审批，最后执行处理函数。非交互模式的显式授权通过 `--yes` 传入，交互入口接同一个审批回调。审批在处理函数前落日志，预期失败返回带调用 ID 的结果。JSON Schema 用固定版本的 `jsonschema` 校验，空的引用注册表允许本地片段引用，避免工具 schema 引发外部读取。查阅于 2026-12-01。[JSON Schema 引用配置](https://python-jsonschema.readthedocs.io/en/stable/referencing/)
+
+`tool_batches.plan_tool_groups` 是作者要补的调度决策。输入为原请求批次和允许进线程的只读标记，输出为连续有序的下标分组。暂时按单调用分组串行执行。执行器会先验证每个调用只出现一次，副作用或需要单线程的调用单独成组。单组的工具区间取并集，各组依次运行。并行工作线程只返回结果和执行区间，会话线程合并记录和处理取消。
 
 | 阶段 | 接进哪个模块 | 需要保持的约束 |
 |---|---|---|
@@ -137,6 +161,14 @@ flowchart TD
 | 3 · 执行安全 | 执行层统一处理前后 hooks、allow / deny / ask、审批和审计。文件工具检查实际目标路径，执行子进程时使用 macOS Seatbelt 或 Linux bubblewrap，落实目录读写范围、网络白名单和凭据隔离 | 执行前以最终参数判定权限。网页或邮件等外部内容进入上下文后保留来源标记，压缩、转交子会话及接收子会话结果时一并保留。此后执行外发工具需人工放行，批准只能来自主会话的人类用户 |
 | 4 · 状态与协作 | 恢复、分叉、错误恢复和文件检查点接入会话与日志。跨会话记忆通过上下文管理载入。团队由带头 agent 派活和汇总，各成员拥有可恢复的会话和持久信箱，共享任务清单支持加锁认领和依赖 | 成员各写各的日志，成员故障通知带头者。等工作区具备隔离、检查点与回滚能力后，再放开并行写入。模型请求重试与有副作用的工具重做分别处理 |
 | 5–6 · 评测与扩展 | 评测器在进程外启动 `wippen`、读取 JSON 并独立判分。Tapedeck 经 base URL 录制、回放和注入故障，计划覆盖三种协议。浏览器工具、随后是桌面工具，按相同的注册和执行边界接入 | 20 个任务各跑 5 次，一份比较报告统一用 Haiku 5.5 或 Sonnet 5.5。记录 pass@1、pass^5、token、成本与故障表现，保留独立的故障配置和随机种子 |
+
+### 运行配置与信任来源
+
+CLI 启动时解析一次配置，交互和非交互入口共用结果。命令行、主工作目录的 `.wippen/config.json`、用户的 `$XDG_CONFIG_HOME/wippen/config.json`（默认 `~/.config/wippen/config.json`）依次覆盖，最低层为内置默认。各层的协议选择由 `provider` 或 `preset` 之一表达。MCP 按名称合并，同名项的定义和来源一起替换。项目定义由显式的 `--allow-project-mcp NAME` 授权，启动时的交互批准由 MCP 客户端接线。
+
+项目配置文件及其声明的扩展目录解析后必须位于选定的工作目录内。项目提供生效的 API base URL 时，CLI 在发送模型请求前提示其 origin。若不同于可信 origin，需显式使用 `--allow-project-base-url`，也可以用 `--base-url` 选择地址。用户级 URL 的信任范围跟随配置里的协议或平台预设，用户也可以在命令行明确选择协议，使用未指定协议的用户级 URL。凭据由环境和开发仓库的 `.env` 提供。`session.started` 会记录生效配置及来源，端点只记 origin，MCP 只记启动资格和传输信息。[事件字段](session-format.md#v1-事件)
+
+配置位置参考 OpenCode 的用户目录和项目 JSON，覆盖顺序参考 Claude Code 的用户、项目及命令行分层。用标准库 JSON，使 Python 3.10 无需引入 TOML 解析依赖。资料查阅于 2026-12-01。[OpenCode 配置](https://opencode.ai/docs/config/) · [Claude Code 设置](https://code.claude.com/docs/en/settings) · [XDG Base Directory](https://specifications.freedesktop.org/basedir/latest/) · [Python tomllib](https://docs.python.org/3/library/tomllib.html)
 
 ## 从已有 harness 借鉴了什么
 

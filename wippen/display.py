@@ -1,0 +1,302 @@
+"""Terminal output of the interactive session.
+
+The display is built only from the events the loop logs and the streamed
+text, so another renderer could replace it without touching the core.
+"""
+
+import json
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+from prompt_toolkit import print_formatted_text
+from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.output import Output
+from prompt_toolkit.styles import Style
+
+from .interaction import ApprovalRequest
+
+# Brand colours map to the standard ANSI names (docs/brand/README.md), so the
+# user's terminal theme decides the exact shades.
+STYLE = Style.from_dict({
+    "dim": "ansibrightblack",
+    "ok": "ansigreen",
+    "bad": "ansired",
+    "accent": "ansiyellow",
+    "bold": "bold",
+    "prompt": "ansibrightblack",
+    "placeholder": "ansibrightblack",
+    "bottom-toolbar": "noreverse ansibrightblack",
+    "completion-menu": "bg:default noinherit",
+    "completion-menu.completion": "",
+    "completion-menu.completion.current": "reverse",
+    "completion-menu.meta.completion": "ansibrightblack",
+    "completion-menu.meta.completion.current": "reverse",
+    "scrollbar.background": "",
+    "scrollbar.button": "",
+})
+
+# The piano-keys W. Only the pressed middle key uses the accent colour.
+LOGO = (
+    "██ ██ ██ ██ ██",
+    "██ ██ ██ ██ ██",
+    "   ██ ██ ██   ",
+    "   ██    ██   ",
+    "   ██    ██   ",
+)
+INDENT = "    "
+Fragments = list[tuple[str, str]]
+
+_STOP_NOTES = {
+    "max_turns": "stopped at the turn limit",
+    "token_budget": "stopped at the token budget",
+    "cancelled": "stopped with ctrl+c",
+    "refusal": "the model declined",
+    "max_tokens": "the reply reached the output limit",
+    "incomplete": "the reply is incomplete",
+    "context_limit": "the context window is full",
+    "context_count_error": "the input could not be counted",
+    "compaction_error": "compaction failed",
+    "usage_unavailable": "the provider did not report usage, so tools were not run",
+    "error": "the model call failed",
+}
+_FAILURES = {"context_limit", "context_count_error", "compaction_error", "usage_unavailable", "error"}
+
+
+@dataclass(frozen=True)
+class BannerInfo:
+    """The facts shown beside the logo when a session starts."""
+
+    version: str | None
+    model: str
+    protocol: str
+    workdir: str
+    instructions: str
+    session: str
+
+
+@dataclass
+class ReplyTiming:
+    """The four timings of every turn in one reply, added up."""
+
+    total_ns: int = 0
+    model_ns: int = 0
+    tool_ns: int = 0
+    context_ns: int = 0
+    harness_ns: int = 0
+
+    def add(self, turn: dict) -> None:
+        """Add one `turn.finished` record."""
+        self.total_ns += turn["total_ns"]
+        self.model_ns += turn["model_ns"]
+        self.tool_ns += turn["tool_ns"]
+        self.context_ns += turn["context_ns"]
+        self.harness_ns += turn["harness_ns"]
+
+    def describe(self) -> str:
+        """Seconds in the order the log defines: model, tools, context API, local harness."""
+        return (
+            f"{self.total_ns / 1e9:.1f} s · model {self.model_ns / 1e9:.1f} · tools {self.tool_ns / 1e9:.1f}"
+            f" · context {self.context_ns / 1e9:.1f} · harness {self.harness_ns / 1e9:.1f}"
+        )
+
+
+class TerminalDisplay:
+    """Prints a session into the terminal's own scrollback."""
+
+    def __init__(self, output: Output):
+        """Write to `output`; a test passes a plain-text output."""
+        self.output = output
+        self._at_line_start = True
+        self._open_step = False
+        self._step = 0
+        self._names: dict[str, str] = {}
+
+    def line(self, fragments: Iterable[tuple[str, str]] = ()) -> None:
+        """Print one complete line after ending any partial one."""
+        self._close()
+        self._write(list(fragments), end="\n")
+
+    def notice(self, text: str) -> None:
+        """Print an indented secondary line."""
+        self.line([("class:dim", INDENT + text)])
+
+    def error(self, text: str) -> None:
+        """Print an indented failure."""
+        self.line([("", INDENT), ("class:bad", "✗ "), ("", text)])
+
+    def banner(self, info: BannerInfo, columns: int) -> None:
+        """Print the logo with the session's basic facts beside it, or below it on a narrow terminal."""
+        name = [("class:bold", "wippen")] + ([("class:dim", f" {info.version}")] if info.version else [])
+        beside = columns >= 72
+        room = columns - 22 if beside else columns - 2
+        details = [
+            name,
+            [("class:dim", _fit_end(f"{info.model} · {info.protocol}", room))],
+            [("class:dim", _fit_start(info.workdir, room))],
+            [("class:dim", _fit_end(info.instructions, room))],
+            [("class:dim", f"session {info.session} · /usage shows the log")],
+        ]
+        self.line()
+        for row, detail in zip(LOGO, details):
+            self.line([("", "  "), *_logo_row(row), *([("", "    "), *detail] if beside else [])])
+        if not beside:
+            self.line()
+            for detail in details:
+                self.line([("", "  "), *detail])
+        self.line()
+        self.line([("class:dim", "  /help lists commands · ctrl+c stops a turn · ctrl+d quits")])
+        self.line()
+
+    def begin_reply(self) -> None:
+        """Separate a reply from the input above it."""
+        self.line()
+
+    def text(self, chunk: str) -> None:
+        """Stream model text, indenting each new line."""
+        if self._open_step:
+            self._close()
+        fragments: Fragments = []
+        for index, piece in enumerate(chunk.split("\n")):
+            if index:
+                fragments.append(("", "\n"))
+                self._at_line_start = True
+            if piece:
+                if self._at_line_start:
+                    fragments.append(("", INDENT))
+                    self._at_line_start = False
+                fragments.append(("", piece))
+        self._write(fragments)
+
+    def event(self, name: str, data: dict) -> None:
+        """Show what a logged event means for the user."""
+        if name == "model.finished":
+            message = data.get("message")
+            for call in (message or {}).get("calls", ()):
+                self._names[call["id"]] = call["name"]
+            if message is None and data.get("normalized_stop_reason") != "cancelled":
+                self.error(f"model call failed: {data.get('error')}")
+        elif name == "tool.started":
+            self._close()
+            self._step += 1
+            self._names[data["call_id"]] = data["name"]
+            self._write([
+                ("class:dim", f"↺ {self._step} "), ("", f"● {data['name']}  "),
+                ("class:dim", _describe_arguments(data.get("arguments"))),
+            ])
+            self._open_step = True
+            self._at_line_start = False
+        elif name == "tool.finished":
+            self._tool_finished(data)
+        elif name == "context.compacted":
+            if data.get("status") == "ok":
+                self.notice(
+                    f"─ context compacted: {data['input_tokens_before']:,} → {data['input_tokens_after']:,} tokens"
+                )
+            else:
+                self.error(f"compaction failed ({data.get('status')})")
+        elif name == "context.checked" and data.get("status") not in ("ok", "unavailable"):
+            detail = data.get("error") or f"{data.get('input_tokens')} of {data.get('allowed_input_tokens')} tokens"
+            self.error(f"context check: {data.get('status')}, {detail}")
+
+    def reply_end(self, stop_reason: str, tokens: int, timing: ReplyTiming) -> None:
+        """Close a reply with its timings, token use and why it stopped."""
+        if stop_reason == "cancelled":
+            self.after_interrupt()
+        summary = f"{INDENT}─ {timing.describe()} · {_tokens(tokens)}"
+        note = _STOP_NOTES.get(stop_reason)
+        if note is None:
+            self.line([("class:dim", summary)])
+        elif stop_reason in _FAILURES:
+            self.line([("class:dim", summary + " · "), ("class:bad", "✗ "), ("class:dim", note)])
+        else:
+            self.line([("class:dim", f"{summary} · {note}")])
+        self.line()
+
+    def after_interrupt(self) -> None:
+        """Start a new line, since the terminal may have echoed ^C after the output."""
+        self._at_line_start = False
+
+    def approval(self, request: ApprovalRequest) -> None:
+        """Show what a tool is about to do. The accent marks the only thing waiting for the user."""
+        self.line([("", INDENT), ("class:accent", "? "), ("class:bold", request.title)])
+        self.line([("", f"{INDENT}  {request.subject}")])
+        self.line([("class:dim", f"{INDENT}  {request.effect}")])
+
+    def _tool_finished(self, data: dict) -> None:
+        """Finish the step line, or say that a call was not run."""
+        text = data.get("text") or ""
+        if data.get("status") == "skipped":
+            name = self._names.get(data.get("call_id"), "tool")
+            self.notice(f"· {name} not run: {text}")
+            return
+        if data.get("is_error"):
+            result = [("class:bad", "✗ "), ("class:dim", _first_line(text))]
+        else:
+            result = [("class:ok", "✓ "), ("class:dim", f"{_size(text)} · {_duration(data.get('elapsed_ns'))}")]
+        if not self._open_step:
+            self._close()
+            self._write([("", INDENT)])
+        self._write([("", "  "), *result], end="\n")
+        self._open_step = False
+        self._at_line_start = True
+
+    def _close(self) -> None:
+        """End a partial line before printing something else."""
+        if self._open_step or not self._at_line_start:
+            self._write([], end="\n")
+        self._open_step = False
+        self._at_line_start = True
+
+    def _write(self, fragments: Fragments, *, end: str = "") -> None:
+        print_formatted_text(
+            FormattedText(fragments), end=end, style=STYLE, output=self.output,
+            include_default_pygments_style=False,
+        )
+        self.output.flush()
+
+
+def _logo_row(row: str) -> Fragments:
+    """Colour the third key, the one being pressed, with the accent."""
+    middle = row[6:8]
+    return [("", row[:6]), ("class:accent" if middle.strip() else "", middle), ("", row[8:])]
+
+
+def _fit_end(text: str, width: int) -> str:
+    """Cut the end of a line that does not fit."""
+    return text if len(text) <= width else text[:max(0, width - 1)] + "…"
+
+
+def _fit_start(text: str, width: int) -> str:
+    """Cut the start of a path that does not fit, keeping the directory name."""
+    return text if len(text) <= width else "…" + text[-max(0, width - 1):]
+
+
+def _describe_arguments(arguments: object) -> str:
+    """Show a path as is and anything else as compact JSON, cut to one line."""
+    if isinstance(arguments, dict) and isinstance(arguments.get("path"), str):
+        offset = arguments.get("offset")
+        return arguments["path"] + (f" from character {offset}" if offset else "")
+    text = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+    return text if len(text) <= 60 else text[:59] + "…"
+
+
+def _first_line(text: str) -> str:
+    """The first line of an error message."""
+    return text.strip().splitlines()[0] if text.strip() else "error"
+
+
+def _size(text: str) -> str:
+    """Count result lines the way an editor would."""
+    lines = len(text.splitlines())
+    return f"{lines} line" if lines == 1 else f"{lines} lines"
+
+
+def _duration(elapsed_ns: object) -> str:
+    """Milliseconds below a second, seconds above."""
+    if not isinstance(elapsed_ns, int):
+        return "?"
+    return f"{elapsed_ns / 1e6:.1f} ms" if elapsed_ns < 1_000_000_000 else f"{elapsed_ns / 1e9:.1f} s"
+
+
+def _tokens(count: int) -> str:
+    return f"{count} tok" if count < 1000 else f"{count / 1000:.1f}k tok"
