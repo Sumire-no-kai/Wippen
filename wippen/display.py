@@ -296,7 +296,10 @@ def _fit_start(text: str, width: int) -> str:
 
 
 def _describe_arguments(arguments: object) -> str:
-    """Show a path as is and anything else as compact JSON, cut to one line."""
+    """Show a command or a path as is and anything else as compact JSON, cut to one line."""
+    if isinstance(arguments, dict) and isinstance(arguments.get("command"), str):
+        command = arguments["command"].strip().splitlines()[0] if arguments["command"].strip() else ""
+        return command if len(command) <= 60 else command[:59] + "…"
     if isinstance(arguments, dict) and isinstance(arguments.get("path"), str):
         offset = arguments.get("offset")
         return arguments["path"] + (f" from character {offset}" if offset else "")

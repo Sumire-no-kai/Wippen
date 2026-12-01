@@ -21,7 +21,7 @@ from .messages import FINAL_TURN, Conversation
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .references import expand_references
 from .subagents import SubagentTool
-from .tools import ToolApproval, ToolRegistry, read_file_tool
+from .tools import ToolApproval
 from .workspace import ReadError, Workspace, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
@@ -225,36 +225,94 @@ def _run_provider(
     }
     client_options = {"api_key": os.environ[key_name]} if chat else {}
     approve_yes = (lambda _: ToolApproval(True, "--yes")) if args.yes else None
-    if args.task is None:
-        from .repl import Repl, ReplSettings
+    try:
+        commands = CommandCatalog(config.command_dirs)
+    except ExtensionError as exc:
+        parser.error(str(exc))
+    skills = SkillCatalog(config.skill_dirs)
+    for diagnostic in skills.diagnostics:
+        print(f"wippen: {diagnostic}", file=sys.stderr)
 
-        registry = ToolRegistry((read_file_tool(workspace),))
+    @contextmanager
+    def child_session(definitions):
+        """Give each child an independent client with the parent's provider settings."""
+        with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as child_client:
+            yield Session(child_client, model, system, args.max_output_tokens, tools=definitions, **session_options)
+
+    def child_tool() -> SubagentTool:
+        return SubagentTool(
+            child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
+            model=model, provider=args.provider, system=system, context_limits=limits,
+            log_configuration={
+                key: started[key] for key in (
+                    "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
+                    "preset",
+                )
+            } | session_options | {
+                "workspace_roots": [{**root.record(), "read_only": True} for root in workspace.roots],
+            },
+        )
+
+    servers = config.allowed_mcp_servers(args.allow_project_mcp)
+
+    def open_extensions(record):
+        """Start the allowed MCP servers for the length of the run or session."""
+        if not servers:
+            return nullcontext(())
+        from .mcp_tools import open_mcp_tools
+
+        return open_mcp_tools(servers, workdir, record)
+
+    def report_mcp(event: dict) -> None:
+        if event["status"] in {"failed", "exit_failed"}:
+            print(f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).", file=sys.stderr)
+
+    if args.task is None:
+        from .repl import CurrentLog, Repl, ReplSettings
+        from .repl_features import connect_features
+
+        current_log = CurrentLog()
+
+        def record_session_mcp(event: dict) -> None:
+            current_log.append("mcp.server", **event)
+            report_mcp(event)
 
         try:
-            with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client:
+            with (
+                Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client,
+                open_extensions(record_session_mcp) as tools,
+            ):
+                # The registry lives for the whole process; its tools write to
+                # whichever session is open through `current_log`.
+                registry, todos = builtin_registry(
+                    workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
+                )
+
                 def new_session():
                     return Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
 
-                return Repl(ReplSettings(
+                probe = new_session()
+                tool_options = {"tool_loading": "inline"} if probe.tool_loading.active else {}
+                repl = Repl(ReplSettings(
                     new_session=new_session, log_dir=directory, workdir=workdir,
-                    started={**started, "tools": list(new_session().tools)}, limits=limits,
+                    started={**started, "tools": list(probe.tools), **tool_options}, limits=limits,
                     max_turns=args.max_turns, token_budget=args.token_budget,
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
-                    registry=registry, approve_all=approve_yes,
-                )).run(resume="latest" if args.continue_session else args.resume)
+                    registry=registry, approve_all=approve_yes, current_log=current_log,
+                    prepare_input=lambda text: expand_references(workspace, text),
+                ))
+                connect_features(repl, workspace=workspace, todos=todos, commands=commands)
+                return repl.run(resume="latest" if args.continue_session else args.resume)
         except OSError as exc:
             print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
             return 1
 
     try:
-        expanded = CommandCatalog(config.command_dirs).expand(args.task)
+        expanded = commands.expand(args.task)
     except ExtensionError as exc:
         parser.error(str(exc))
     task = expand_references(workspace, args.task if expanded is None else expanded)
-    skills = SkillCatalog(config.skill_dirs)
-    for diagnostic in skills.diagnostics:
-        print(f"wippen: {diagnostic}", file=sys.stderr)
 
     displayed = False
 
@@ -264,26 +322,8 @@ def _run_provider(
         print(text, end="", file=sys.stderr, flush=True)
         displayed = True
 
-    @contextmanager
-    def child_session(definitions):
-        """Give each child an independent client with the parent's provider settings."""
-        with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as child_client:
-            yield Session(child_client, model, system, args.max_output_tokens, tools=definitions, **session_options)
-
     try:
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
-            child_tool = SubagentTool(
-                child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
-                model=model, provider=args.provider, system=system, context_limits=limits,
-                log_configuration={
-                    key: started[key] for key in (
-                        "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
-                        "preset",
-                    )
-                } | session_options | {
-                    "workspace_roots": [{**root.record(), "read_only": True} for root in workspace.roots],
-                },
-            )
             starting = True
             startup_events: list[dict] = []
 
@@ -292,21 +332,11 @@ def _run_provider(
                     startup_events.append(event)
                 else:
                     log.append("mcp.server", **event)
-                if event["status"] in {"failed", "exit_failed"}:
-                    print(
-                        f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).",
-                        file=sys.stderr,
-                    )
+                report_mcp(event)
 
-            servers = config.allowed_mcp_servers(args.allow_project_mcp)
-            extensions = nullcontext(())
-            if servers:
-                from .mcp_tools import open_mcp_tools
-
-                extensions = open_mcp_tools(servers, workdir, record_mcp)
-            with extensions as tools:
+            with open_extensions(record_mcp) as tools:
                 registry, todos = builtin_registry(
-                    workspace, log, extra_tools=(child_tool, *tools), wrap_read_tool=skills.wrap_tools,
+                    workspace, log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
                 )
                 session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
                 tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}

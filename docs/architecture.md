@@ -155,6 +155,8 @@ flowchart TD
 - **Ctrl+C。** 运行中按 Ctrl+C，循环把它记成 `cancelled`，会话继续等下一条消息；输入时按 Ctrl+C 清空输入，Ctrl+D 退出。
 - **颜色。** 只用标准 ANSI 色，按[品牌规范](brand/README.md)映射：黄色只用在开机标志中间那根琴键和等待确认的 `?`，绿和红只表示成败，次要文字用亮黑。
 
+交互会话和一次性运行用同一套工具：读、搜索、编辑、写文件、运行命令、待办清单、只读子会话、skills 和允许的 MCP 服务器，在进程启动时建一次。这些工具通过 `CurrentLog` 把事件写进当前打开的会话。有副作用的调用在执行前询问。输入里的 `@` 引用在发送前展开，`/add-dir` 加入的目录在 `/new` 和 `/resume` 后会告诉新的对话，自定义命令注册成同名的斜杠命令。接线在 `wippen/repl_features.py`。
+
 其他功能通过 `wippen/interaction.py` 里的类型接进来，不直接使用 prompt_toolkit：
 
 | 接口 | 用法 |
@@ -163,8 +165,11 @@ flowchart TD
 | `repl.completion_sources.append(source)` | 补全来源，实现 `suggest(before_cursor) -> Iterable[Suggestion]`。`Suggestion(text, replace, display, meta)` 用 `text` 替换光标前的 `replace` 个字符。`@` 文件补全接在这里 |
 | `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | 有副作用的工具执行前询问。返回 `ALLOW_ONCE`、`ALLOW_SESSION`（同一工具、同一 `subject` 在本会话里不再询问）或 `DENY`（可带用户给的理由）。用户按 esc 或 Ctrl+C 时抛出 `KeyboardInterrupt`，按中断处理这一轮。交互会话把它接到工具注册表的审批回调上，`--yes` 时不询问；注册表的审批结果还没有理由字段，所以拒绝的理由现在只显示，不交给模型 |
 | `repl.todos = source` | 待办清单来源，返回 `TodoItem(text, status)` 的列表。状态行显示完成数，`/todo` 列出全部 |
+| `repl.add_message(message)` | 命令往对话里加一条消息；还没有输入时，先排到第一条输入前面 |
+| `repl.session_hooks.append(hook)` | 会话打开后调用 `hook(repl, restored)`，`restored` 是恢复的会话或 `None`。用来让进程里的状态（待办、加入的目录）跟上当前会话 |
+| `ReplSettings.prepare_input` | 把输入变成实际发送的内容，例如展开 `@` 引用 |
 
-还没有做的：`/compact` 需要在两条消息之间做原生压缩，现在的压缩只发生在一批工具结果之后；粘贴图片要等任务 2 定下附件的消息格式；状态行不显示费用，要先有按模型和日期核对过的价格表。
+还没有做的：`/compact` 需要在两条消息之间做原生压缩，现在的压缩只发生在一批工具结果之后；粘贴图片要等任务 2 定下附件的消息格式；状态行不显示费用，要先有按模型和日期核对过的价格表；等待用户批准的时间现在算在工具耗时里。
 
 ## 工具、安全和多 agent 在哪里接进来
 

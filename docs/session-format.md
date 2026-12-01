@@ -38,7 +38,7 @@ Anthropic 的 checkpoint 包含签名摘要，当前窗口仍保留最新的完�
 | 事件 | 数据与含义 |
 |---|---|
 | `session.started` | `task`、工作目录、协议、平台预设、模型、稳定指令、工具和预算。初始 `UserMessage` 由 `task` 恢复。交互会话的 `task` 为 `null`，另记 `interactive: true`。`configuration` 记录设置来源、API origin、扩展目录和各 MCP 服务器的名称、来源、传输与启动资格。`workspace_roots` 按主目录和附加目录的顺序记录 `path`、`load_config` 与 `read_only` |
-| `user.message` | 只在交互会话里出现：`turn`（这条消息开始的轮次）和 `text`。每条消息开始一次运行 |
+| `user.message` | 只在交互会话里出现：`turn`（这条消息开始的轮次）和 `text`。`text` 是实际发给模型的内容，展开 `@` 引用和自定义命令之后；和输入不同时另记 `typed`。每条消息开始一次运行 |
 | `workspace.directory_added` | 会话中途成功添加目录后记录 `root` 和追加到对话的 `message`。日志回放可以恢复新增路径和当时告诉模型的消息 |
 | `turn.started` | `turn`、`allow_tools`。只表示进入一轮 |
 | `context.checked` | 计数条件、来源、有效输入量、输出预留和准入结果。Chat Completions 在兼容接口上无通用前置计数，记录 `status: "unavailable"`、`input_tokens: null`。提供方本身执行窗口限制 |
@@ -84,7 +84,9 @@ v0 日志保留原文件和版本号。v0 的 `model.finished.data.text`、`call
 - `user.message` 追加一条输入；`model.finished` 的 `message` 追加回复，若这一轮 `allow_tools` 为假，先补上 `final_turn` 收尾提示；
 - 这一轮的 `tool.finished` 按原调用的顺序组成一批结果，连同 `tool.loaded` 的定义在 `turn.finished` 时加入；
 - `context.compacted` 成功时，用 `window` 里的 checkpoint、消息和恢复的工具定义替换当前窗口；
-- `reply.finished` 的 `answer` 和 `tokens` 都为 `null` 时，退回这条消息之前的对话；日志停在一条消息中途时同样处理。
+- `reply.finished` 的 `answer` 和 `tokens` 都为 `null` 时，退回这条消息之前的对话；日志停在一条消息中途时同样处理；
+- `workspace.directory_added` 把告诉模型的那条消息加进对话，第一条输入之前的先排着，和第一条输入一起开始对话；它的目录在恢复时重新加入工作区；
+- 最后一条 `todo.updated` 是恢复后的待办清单。
 
 只有和原会话的工作目录、协议、平台预设、模型、稳定指令、工具定义和收尾提示都相同，才允许恢复，否则下一次请求的开头会变。日志最后一行不完整、记录序号不连续、有工具调用缺结果时，拒绝恢复并说明原因。
 
