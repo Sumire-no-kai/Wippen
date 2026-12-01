@@ -441,6 +441,7 @@ class Repl:
                 listeners=[self._on_event],
             )
         self._log = log.__enter__()
+        self._allowed.clear()
         self.conversation: Conversation | None = restored.conversation if restored else None
         self.turn = restored.last_turn if restored else 0
         self.tokens = restored.tokens if restored else 0
