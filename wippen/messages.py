@@ -9,7 +9,7 @@ from .attachments import AttachmentStore, ContentBlock, TextBlock, encode_blocks
 if TYPE_CHECKING:
     from .tools import ToolDefinition
 
-ProtocolName = Literal["anthropic", "openai", "chat-completions"]
+ProtocolName = Literal["anthropic", "openai", "chat-completions", "gemini"]
 FINAL_TURN = "This is the last turn. Use the information you have, and say what is still missing."
 
 
@@ -66,12 +66,13 @@ class ContextWindowError(ModelError):
 class CompactionError(ModelError):
     """A completed compaction call supplied usage but no usable summary."""
 
-    def __init__(self, stop_reason: str, usage: dict, tokens: int):
+    def __init__(self, stop_reason: str, usage: dict, tokens: int, *, service_tier: str | None = None):
         """Keep the provider status and billed tokens available to the loop."""
         super().__init__(f"Compaction did not return a usable summary ({stop_reason}).")
         self.stop_reason = stop_reason
         self.usage = usage
         self.tokens = tokens
+        self.service_tier = service_tier
 
 
 @dataclass(frozen=True)
@@ -183,6 +184,7 @@ class ModelReply:
     tokens: int | None
     provider_detail: str | None = None
     context_edits: dict[str, object] | None = None
+    service_tier: str | None = None
 
 
 def content_fields(message: UserMessage | ToolResult, store: AttachmentStore | None, *, key: str = "content_blocks") -> dict:
