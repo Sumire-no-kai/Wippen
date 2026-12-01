@@ -17,6 +17,7 @@ from wippen import cli
 from wippen.anthropic_messages import AnthropicSession
 from wippen.builtins import builtin_registry
 from wippen.context import ContextLimits, ContextPolicy
+from wippen.events import EventLog
 from wippen.extensions import CommandCatalog
 from wippen.messages import FINAL_TURN
 from wippen.references import expand_references
@@ -104,6 +105,32 @@ class FeatureRepl(unittest.TestCase):
 
     def logs(self):
         return sorted((self.root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
+
+    def test_slash_resume_validates_hook_state_before_switching_sessions(self):
+        seed, _, _, _ = self.run_repl("/exit\r")
+        message = {"role": "user", "kind": "input", "text": "directory added"}
+        for event, data in (
+            ("tool.loaded", {"definitions": [{}]}),
+            ("todo.updated", {"items": [{"text": "private data"}]}),
+            ("todo.updated", {"items": [{"text": "private data", "status": "invalid"}]}),
+            ("workspace.directory_added", {"root": {"path": [], "load_config": False, "read_only": False},
+                                           "message": message}),
+            ("workspace.directory_added", {"root": {"path": "/private", "read_only": False}, "message": message}),
+        ):
+            with self.subTest(event=event, data=data):
+                with EventLog(self.root / "logs") as bad:
+                    bad.append("session.started", **(seed.settings.started | {"task": "Broken."}))
+                    bad.append(event, **data)
+                before = bad.path.read_bytes()
+                repl, _, requests, shown = self.run_repl(
+                    f"First.\r/resume {bad.session_id}\rContinue.\r/exit\r",
+                    sse("end_turn", text="First."), sse("end_turn", text="Still here."),
+                )
+                self.assertIn("record 2", shown)
+                self.assertNotIn("private data", shown)
+                self.assertEqual(repl.answer, "Still here.")
+                self.assertEqual(requests[-1]["messages"][0]["content"], "First.")
+                self.assertEqual(bad.path.read_bytes(), before)
 
     def test_tools_ask_before_writing_and_keep_the_todo_list(self):
         todo = {"items": [{"text": "write the notes", "status": "completed"}]}

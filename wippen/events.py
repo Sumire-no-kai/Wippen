@@ -3,7 +3,6 @@
 import fcntl
 import json
 import os
-import shutil
 from datetime import datetime, timezone
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
@@ -51,24 +50,6 @@ def block_locations(event: str, data: dict) -> Iterator[tuple[dict, str, str]]:
                 for result in message["results"]:
                     if "content_blocks" in result:
                         yield result, "content_blocks", "text"
-
-
-def delete_session(path: Path) -> None:
-    """Remove a closed log under its writer lock, then discard its independent archive."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise LogUnavailable("The session is open in another Wippen process.") from exc
-        path.unlink()
-        directory = path.with_suffix(".attachments")
-        if directory.is_symlink():
-            directory.unlink()
-        elif directory.exists():
-            shutil.rmtree(directory)
-    finally:
-        os.close(fd)
 
 
 class EventLog:

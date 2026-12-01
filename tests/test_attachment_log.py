@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wippen.attachments import ImageBlock, TextBlock
-from wippen.events import EventLog, LogUnavailable, delete_session
+from wippen.events import EventLog
 from wippen.messages import (
     AssistantMessage, Conversation, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
     content_fields, message_record, result_record,
@@ -66,7 +66,7 @@ class AttachmentLogTests(unittest.TestCase):
                     blob.unlink()
                 else:
                     blob.write_bytes(bad)
-                with self.assertRaisesRegex(ResumeError, "sequence 2"):
+                with self.assertRaisesRegex(ResumeError, "record 2"):
                     restore(log.path, {})
 
     def test_media_first_appears_in_tool_and_checkpoint(self):
@@ -98,7 +98,7 @@ class AttachmentLogTests(unittest.TestCase):
             owner = changed[seq - 1] if field == "version" else changed[seq - 1]["data"]
             owner[field] = value
             log.path.write_text("".join(json.dumps(r) + "\n" for r in changed))
-            with self.subTest(field=field, value=value), self.assertRaisesRegex(ResumeError, f"sequence {seq}"):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ResumeError, f"record {seq}\\b"):
                 restore(log.path, {})
 
     def test_reopening_a_media_log_carries_forward_its_recorded_cost(self):
@@ -143,14 +143,3 @@ class AttachmentLogTests(unittest.TestCase):
         self.assertEqual(finished[0]["text"], failed.text)
         self.assertNotIn("content_blocks", finished[0])
         self.assertEqual(restore(log.path, {}).conversation.messages[-1], ToolMessage(batch.results))
-
-    def test_delete_requires_lock_and_removes_only_this_session(self):
-        with EventLog(self.root) as parent, EventLog(self.root) as child:
-            for log in (parent, child):
-                log.append("session.started", task=self.user.text, **content_fields(self.user, log.attachments, key="task_blocks"))
-            with self.assertRaises(LogUnavailable):
-                delete_session(child.path)
-        delete_session(child.path)
-        self.assertFalse(child.path.exists())
-        self.assertFalse(child.path.with_suffix(".attachments").exists())
-        self.assertEqual(restore(parent.path, {}).conversation, Conversation.start(self.user))

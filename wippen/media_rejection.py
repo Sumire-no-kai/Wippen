@@ -20,15 +20,6 @@ _FILE_CODES = {"invalid_file", "invalid_file_format", "unsupported_file_type", "
 _VALIDATION = {None, "invalid_request", "invalid_request_error", "invalid_value", "invalid_type", "unsupported_value"}
 _PATH = re.compile(r"(?:messages|input)(?:\.(?:[a-z_][a-z_0-9]*|[0-9]+)|\[[0-9]+\])+")
 _IMAGE_TYPES = {"image", "input_image", "image_url"}
-_NOUN = r"images?|input_image|image_url|pdf|document|input_file|file|base64|media type"
-_MEDIA_FAILURE = re.compile(
-    r"(?:\b(?:invalid|unsupported|malformed|empty) |\binvalid value:\s*['`\"]?|"
-    r"\b(?:could not|cannot|unable to) (?:process|decode|read) (?:the |this )?|"
-    r"\bdoes not support (?:the |this )?)"
-    rf"(?P<object>{_NOUN})\b|"
-    rf"\b(?P<subject>{_NOUN})\b(?: (?:file|format|input|data|media type))? (?:is |are |was |were )?"
-    r"(?:invalid|unsupported|not supported|not allowed|too large|too small|exceeds?|does not match|must be)\b",
-)
 
 
 def _at_path(request: dict, path: object, locations: dict) -> tuple[dict, tuple] | None:
@@ -52,7 +43,7 @@ def _at_path(request: dict, path: object, locations: dict) -> tuple[dict, tuple]
 def classify_media_rejection(
     exc: Exception, request: dict, locations: dict[int, tuple[int, int, str | None]],
 ) -> MediaRejected | None:
-    """Return a sanitized error only when both the diagnostic and its locator identify media."""
+    """Return a sanitized error only when a documented media code and its locator identify the attachment."""
     if not locations or not isinstance(exc, openai.APIStatusError):
         return None
     if exc.response.status_code not in (400, 422) or not isinstance(exc.body, dict):
@@ -63,7 +54,7 @@ def classify_media_rejection(
         return None
     path, code = detail.get("param"), detail.get("code")
     category = detail.get("type")
-    if category is not None and not isinstance(category, str):
+    if (category is not None and not isinstance(category, str)) or (code is not None and not isinstance(code, str)):
         return None
     if category in _IMAGE_CODES or category in _FILE_CODES:
         if code is not None and code != category:
@@ -71,27 +62,18 @@ def classify_media_rejection(
         code = category
     elif category not in _VALIDATION:
         return None
-
+    # Only the documented image and file codes identify media. A generic
+    # validation error, even one whose text mentions an image, stays an
+    # ordinary error; the user decides what to remove (task 11).
+    if code not in _IMAGE_CODES and code not in _FILE_CODES:
+        return None
     target = _at_path(request, path, locations)
-    if target is None or (code is not None and not isinstance(code, str)):
+    if target is None:
         return None
     part, (message_index, block_index, call_id) = target
     image = part["type"] in _IMAGE_TYPES
-    if code in _IMAGE_CODES or code in _FILE_CODES:
-        if image != (code in _IMAGE_CODES):
-            return None
-    else:
-        # A generic error type or status is insufficient. A path can also occur in
-        # context-limit diagnostics; those must keep their existing recovery path.
-        description = message[:300].lower()
-        if code not in _VALIDATION or "context" in description or "token" in description:
-            return None
-        failure = _MEDIA_FAILURE.search(description)
-        if failure is None:
-            return None
-        kind = failure.group("object") or failure.group("subject")
-        if kind not in {"base64", "media type"} and image != (kind in {"image", "images", "input_image", "image_url"}):
-            return None
+    if image != (code in _IMAGE_CODES):
+        return None
     noun = "image" if image else "PDF"
     return MediaRejected(f"The provider rejected this {noun} attachment.",
                          message_index=message_index, block_index=block_index, call_id=call_id)
