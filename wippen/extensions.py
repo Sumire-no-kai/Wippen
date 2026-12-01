@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .tools import Tool, ToolDefinition, ToolError
-from .workspace import TEXT_LIMIT, ReadError, read_text
+from .workspace import TEXT_LIMIT, ReadError, is_environment_path, read_text
 
 _SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _COMMAND_NAME = re.compile(r"[A-Za-z0-9_-]+")
@@ -25,7 +25,7 @@ def _within(path: Path, root: Path) -> Path:
         raise ExtensionError("Extension file cannot be opened.") from exc
     if not target.is_relative_to(root):
         raise ExtensionError("Extension path is outside its configured directory.")
-    if target.name.casefold() == ".env" or target.name.casefold().startswith(".env."):
+    if is_environment_path(path) or is_environment_path(target):
         raise ExtensionError("Environment files are private.")
     return target
 

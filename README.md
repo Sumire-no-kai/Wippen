@@ -27,7 +27,7 @@ Wippen is an open-source Python harness for running a coding agent locally from 
 
 The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, and compatible Chat Completions endpoints. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
 
-**In development · Stage 2.** The `wippen` package runs read-only tasks through the three protocols and stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan (中文)](docs/plan.md#路线与里程碑)
+**In development · Stage 2.** The `wippen` package runs tasks through three protocols, with optional approval for edits and shell commands. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan (中文)](docs/plan.md#路线与里程碑)
 
 ## The name
 
@@ -70,8 +70,28 @@ can lower a known model's window or specify it for a custom model. The
 forward the corresponding token-count endpoint. A large `read_file` result
 includes an offset for the next page, measured in decoded characters.
 The workspace's `AGENTS.md` must fit within 10,000 characters to load in full.
+Repeat `--add-dir /path/to/directory` to grant file access to additional
+directories. Relative paths still start at `--workdir`. Use absolute paths to
+select files in an additional directory. Their `AGENTS.md` instructions are
+loaded only with `--load-dir-config`.
 Use `--yes` to explicitly authorize registered tools with side effects in a
 non-interactive run. Tool approvals are recorded in the event log.
+
+### Running a task with edits
+
+```bash
+.venv/bin/wippen --provider anthropic --workdir /path/to/project --yes \
+  "Find the tests for the selected module, make the requested edit, and run its tests."
+```
+
+The built-ins can search by glob or regular expression, read a file by line
+range, replace a unique match in a recently read file, and write a whole file
+atomically. Search follows nested `.gitignore` files and excludes Git metadata
+and private environment files. The final JSON includes the session's `todos`.
+
+An approved shell command runs with the current user's OS permissions. Stage 2
+has no process sandbox. Commands have a timeout and their output is bounded, and
+provider API key environment variables are removed from the child environment.
 
 Use `--compact-after-turn 1 --max-turns 3` to request compaction after the
 first completed tool batch, or `--compact-at 50000` to trigger it automatically
@@ -114,7 +134,22 @@ The model IDs and streaming behavior were checked against the official docs on 2
 [Core code walkthrough and context measurements (中文)](docs/core-walkthrough.md) ·
 [Unified messages and JSONL v1 (中文)](docs/session-format.md)
 
-### Layered configuration
+## Running an interactive session
+
+Start `wippen` without a task to open a line-based session in the terminal:
+
+```bash
+.venv/bin/wippen --provider anthropic --workdir prototype/workspace
+```
+
+Each message continues the same conversation and event log. Replies, tool
+calls and per-reply timings print into the terminal's scrollback; only the
+input line and the status line below it are redrawn. Press Enter to send,
+Esc then Enter or Ctrl+J for a new line, Ctrl+C to stop the current turn,
+and Ctrl+D to quit. `/help` lists the commands. `--max-turns` and
+`--token-budget` apply to each message.
+
+## Layered configuration
 
 Wippen applies explicit flags, project settings, user settings, and built-in defaults in that order. Put user settings in `$XDG_CONFIG_HOME/wippen/config.json` (default `~/.config/wippen/config.json`) and project settings in `.wippen/config.json` under the selected `--workdir`. For example:
 
@@ -131,9 +166,11 @@ Wippen applies explicit flags, project settings, user settings, and built-in def
 }
 ```
 
-The scalar keys are `provider` or `preset`, `model`, `base_url`, `max_turns`, `token_budget`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, and `anthropic_prompt_cache`. An MCP entry uses either `transport: "stdio"` with `command` and optional `args`, or `transport: "streamable-http"` with `url`. Repeating `--mcp-server NAME=JSON` overrides named entries. The highest layer that supplies a directory list replaces that list. File-relative directory paths start at the directory containing `config.json`. CLI overrides `--skill-dir` and `--command-dir` are relative to `--workdir`. Omitted lists use `skills` and `commands` under both the user and project configuration directories.
+The scalar keys are `provider` or `preset`, `model`, `base_url`, `max_turns`, `token_budget`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, and `anthropic_prompt_cache`. An MCP entry uses either `transport: "stdio"` with `command` and optional `args`, or `transport: "streamable-http"` with `url`. Repeating `--mcp-server NAME=JSON` overrides named entries. The highest layer that supplies a directory list replaces that list. File-relative directory paths start at the directory containing `config.json`. CLI overrides `--skill-dir` and `--command-dir` are relative to `--workdir`. Omitted lists use `skills` and `commands` under both the user and project configuration directories. The project settings file and project-defined extension directories must resolve inside the selected workspace.
 
-Give each project MCP server startup consent for the current run with `--allow-project-mcp NAME`. Project-provided API endpoints are announced on stderr. If the project endpoint changes the API origin, pass `--allow-project-base-url` after reviewing it or supply an explicit `--base-url`. Put API keys in the environment or the development checkout's `.env`. The v1 transcript records the effective run options and redacts endpoint paths, queries, and MCP command arguments.
+Give each project MCP server startup consent for the current run with `--allow-project-mcp NAME`. Project-provided API endpoints are announced on stderr. If the project endpoint changes the API origin, pass `--allow-project-base-url` after reviewing it or supply an explicit `--base-url`. A user-level base URL applies to its configured provider or preset. If the user settings omit that choice, select it explicitly on the command line to use the user-level URL. Put API keys in the environment or the development checkout's `.env`. The v1 transcript records the effective run options and redacts endpoint paths, queries, and MCP command arguments.
+
+Wippen discovers the tools of eligible MCP servers before the first model request. Tool names use the server namespace, such as `mcp__local-docs__lookup`. Every MCP tool call requires `--yes` in non-interactive mode, independently of startup consent. A failed server does not prevent built-in tools and other servers from running. Use stdio servers you trust because they run as local processes. Server results currently support text.
 
 ## Skills and custom commands
 

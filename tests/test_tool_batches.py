@@ -1,0 +1,120 @@
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier, Event, get_ident
+from unittest.mock import patch
+
+from wippen.events import EventLog
+from wippen.messages import ToolCall
+from wippen.tool_batches import _interval_union_ns, execute_tool_batch, plan_tool_groups
+from wippen.tools import Tool, ToolApproval, ToolDefinition, ToolRegistry
+
+
+def tool(name, handler, *, read_only=True, parallel_safe=True):
+    return Tool(ToolDefinition(name, "A fixture", {"type": "object"}, read_only=read_only), handler, parallel_safe)
+
+
+class ToolSchedulingContractTests(unittest.TestCase):
+    def test_author_plan_groups_contiguous_reads_and_keeps_write_barriers(self):
+        cases = (
+            ((), ()), ((True,), ((0,),)), ((True, True), ((0, 1),)),
+            ((False, False), ((0,), (1,))), ((True, False, True, True), ((0,), (1,), (2, 3))),
+        )
+        for flags, expected in cases:
+            with self.subTest(flags=flags):
+                calls = tuple(ToolCall(str(i), "fixture", {}) for i in range(len(flags)))
+                try:
+                    actual = plan_tool_groups(calls, flags)
+                except NotImplementedError:
+                    self.skipTest("Author-owned grouping hook is pending.")
+                self.assertEqual(actual, expected)
+
+
+class ToolBatchTests(unittest.TestCase):
+    def run_batch(self, calls, definitions, **options):
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            result = execute_tool_batch(calls, ToolRegistry(definitions), log, 1, **options)
+            events = [json.loads(line) for line in log.path.read_text().splitlines()]
+        return result, events
+
+    def test_default_serial_fallback_uses_original_order(self):
+        def read(arguments):
+            self.assertEqual(get_ident(), owner)
+            return arguments["value"]
+
+        owner = get_ident()
+        calls = [ToolCall(str(i), "fixture", {"value": str(i)}) for i in range(3)]
+        result, events = self.run_batch(calls, (tool("fixture", read),))
+        self.assertEqual([item.text for item in result.results], ["0", "1", "2"])
+        self.assertEqual([row["event"] for row in events], ["tool.started", "tool.finished"] * 3)
+        self.assertFalse(result.cancelled)
+
+    def test_parallel_reads_complete_before_write_and_after_write_reads(self):
+        read_threads = set()
+        before_write = Barrier(2)
+        written = Event()
+        owner = get_ident()
+
+        def first_read(arguments):
+            read_threads.add(get_ident())
+            before_write.wait(timeout=2)
+            return arguments["value"]
+
+        def write(_):
+            self.assertEqual(get_ident(), owner)
+            self.assertEqual(len(read_threads), 2)
+            written.set()
+            return "written"
+
+        def after(_):
+            self.assertTrue(written.is_set())
+            return "view"
+
+        calls = [
+            ToolCall("a", "read", {"value": "1"}), ToolCall("b", "read", {"value": "2"}),
+            ToolCall("c", "write", {}), ToolCall("d", "after", {}),
+        ]
+        definitions = (tool("read", first_read), tool("write", write, read_only=False), tool("after", after))
+        result, events = self.run_batch(
+            calls, definitions, planner=lambda *_: ((0, 1), (2,), (3,)), approve=lambda _: ToolApproval(True, "user"),
+        )
+        self.assertEqual([item.text for item in result.results], ["1", "2", "written", "view"])
+        self.assertTrue(all(not item.is_error for item in result.results))
+        self.assertIsNotNone(next(row for row in events if row["event"] == "tool.approval"))
+        self.assertEqual(len(read_threads), 2)
+        self.assertNotIn(owner, read_threads)
+
+    def test_parallel_interrupt_preserves_started_and_skipped_calls(self):
+        both_started = Barrier(2)
+        let_return = Event()
+
+        def read(arguments):
+            both_started.wait(timeout=2)
+            if arguments["cancel"]:
+                raise KeyboardInterrupt
+            let_return.wait(timeout=5)
+            return "value"
+
+        calls = [ToolCall(str(i), "read", {"cancel": i == 0}) for i in range(3)]
+        try:
+            with patch("wippen.tool_batches.MAX_READ_WORKERS", 2):
+                result, events = self.run_batch(calls, (tool("read", read),), planner=lambda *_: ((0, 1, 2),))
+        finally:
+            let_return.set()
+        self.assertTrue(result.cancelled)
+        outcomes = [row["data"] for row in events if row["event"] == "tool.finished"]
+        self.assertEqual([row["status"] for row in outcomes], ["interrupted", "interrupted", "skipped"])
+        self.assertEqual([item.call_id for item in result.results], ["0", "1", "2"])
+
+    def test_scheduler_cannot_reorder_or_parallelize_a_serial_only_tool(self):
+        calls = [ToolCall("a", "tool", {}), ToolCall("b", "tool", {})]
+        definitions = (tool("tool", lambda _: self.fail(), parallel_safe=False),)
+        for groups in (((1,), (0,)), ((0, 1),)):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                self.run_batch(calls, definitions, planner=lambda *_: groups)
+
+    def test_empty_batch_and_interval_union(self):
+        result, events = self.run_batch((), ())
+        self.assertEqual((result.results, result.elapsed_ns, result.cancelled, events), ((), 0, False, []))
+        self.assertEqual(_interval_union_ns(((20, 30), (0, 10), (5, 15), (22, 28))), 25)

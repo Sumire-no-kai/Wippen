@@ -69,7 +69,7 @@ class CompactionTests(unittest.TestCase):
             (root / "file.txt").write_text("fixture")
             with EventLog(root / "logs") as log:
                 result = run(
-                    session, log, root, task="Read file.txt.", context_limits=ContextLimits(1000), max_turns=max_turns,
+                    session, log, root, conversation=Conversation.start("Read file.txt."), context_limits=ContextLimits(1000), max_turns=max_turns,
                     token_budget=budget, on_text=lambda _: None, context_policy=policy,
                 )
             events = [json.loads(line) for line in log.path.read_text().splitlines()]

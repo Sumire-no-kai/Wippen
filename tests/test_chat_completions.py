@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import shlex
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -11,6 +13,7 @@ import httpx2
 from openai import OpenAI
 
 from wippen import cli
+from wippen.builtins import SessionTodos
 from wippen.messages import FINAL_TURN
 from wippen.presets import CHAT_PRESETS
 from wippen.tools import Tool, ToolDefinition, ToolRegistry
@@ -199,7 +202,10 @@ class ChatCompletionsTests(unittest.TestCase):
                     lambda arguments: side_effects.append(arguments["path"]) or "saved",
                 )
                 answer = stream(chunk({"content": "done"}), chunk(finish="stop"), chunk(usage=USAGE))
-                with patch.object(cli, "read_file_tool", return_value=tool):
+                with patch.object(
+                    cli, "builtin_registry",
+                    side_effect=lambda _, log, *, extra_tools=(), wrap_read_tool=None: (ToolRegistry((tool, *extra_tools)), SessionTodos(log)),
+                ):
                     code, _, events, requests, _ = self.run_cli(
                         tool_stream(tool_name="write_fixture"), answer,
                         extra_args=("--yes",) if granted else (),
@@ -226,7 +232,7 @@ class ChatCompletionsTests(unittest.TestCase):
         ))
         called = stream(chunk({"tool_calls": calls}), chunk(finish="tool_calls"), chunk(usage=USAGE))
         answer = stream(chunk({"content": "done"}), chunk(finish="stop"), chunk(usage=USAGE))
-        with patch.object(cli, "ToolRegistry", return_value=registry):
+        with patch.object(cli, "builtin_registry", side_effect=lambda _, log, *, extra_tools=(), wrap_read_tool=None: (registry, SessionTodos(log))):
             code, _, _, requests, _ = self.run_cli(called, answer)
         self.assertEqual(code, 0)
         self.assertEqual([tool["function"]["name"] for tool in requests[0]["tools"]], ["a", "z"])
@@ -235,3 +241,36 @@ class ChatCompletionsTests(unittest.TestCase):
         self.assertEqual([(result["tool_call_id"], result["content"]) for result in results], [
             ("first", "z"), ("second", "a"),
         ])
+
+    def test_builtin_search_read_edit_and_test_chain(self):
+        def invoke(name, arguments):
+            call = {"index": 0, "id": name, "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)}}
+            return stream(chunk({"tool_calls": [call]}), chunk(finish="tool_calls"), chunk(usage=USAGE))
+
+        command = (
+            f"{shlex.quote(sys.executable)} -c "
+            + shlex.quote("from pathlib import Path; assert '80.00' in Path('scores.csv').read_text(); print('test passed')")
+        )
+        todo = [{"text": "Verify the score", "status": "completed"}]
+        code, output, events, requests, _ = self.run_cli(
+            invoke("search_files", {"mode": "glob", "pattern": "*.csv"}),
+            invoke("read_file", {"path": "scores.csv", "start_line": 2, "end_line": 2}),
+            invoke("edit_file", {"path": "scores.csv", "old_text": "78.75", "new_text": "80.00"}),
+            invoke("run_command", {"command": command}),
+            invoke("update_todos", {"items": todo}),
+            stream(chunk({"content": "done"}), chunk(finish="stop"), chunk(usage=USAGE)),
+            extra_args=("--yes", "--max-turns", "6"),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(output["todos"], todo)
+        finished = [event["data"] for event in events if event["event"] == "tool.finished"]
+        self.assertEqual([item["call_id"] for item in finished], [
+            "search_files", "read_file", "edit_file", "run_command", "update_todos",
+        ])
+        self.assertTrue(all(not row["is_error"] for row in finished))
+        self.assertIn("scores.csv", finished[0]["text"])
+        self.assertEqual(finished[1]["text"], "a,78.75\n")
+        self.assertIn("test passed", finished[3]["text"])
+        self.assertEqual(next(event["data"] for event in events if event["event"] == "todo.updated"), {"items": todo})
+        self.assertTrue(all(request["tools"] == requests[0]["tools"] for request in requests))

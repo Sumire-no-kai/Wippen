@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from .context import DEFAULT_OUTPUT_TOKENS
 from .presets import CHAT_PRESETS
+from .workspace import is_environment_path
 
 PROVIDERS = ("anthropic", "openai", "chat-completions")
 Source = Literal["default", "user", "project", "cli"]
@@ -120,6 +121,15 @@ def _directory(path: str, relative_to: Path) -> Path:
         raise ConfigError("Cannot resolve a configured extension directory.") from exc
 
 
+def _project_path(path: Path, workdir: Path, label: str = "configuration") -> Path:
+    """Keep project-controlled configuration and discovery in the selected workspace."""
+    if not path.is_relative_to(workdir):
+        raise ConfigError(f"Project {label} must stay inside the working directory.")
+    if is_environment_path(path):
+        raise ConfigError(f"Project {label} cannot use an environment file.")
+    return path
+
+
 def _string_list(value: object, label: str, *, allow_empty_entries: bool = False) -> list[str]:
     if not isinstance(value, list) or not all(
         isinstance(item, str) and (allow_empty_entries or item.strip()) and "\0" not in item for item in value
@@ -204,7 +214,7 @@ def load_config(
     overrides: Mapping[str, object],
 ) -> RuntimeConfig:
     """Resolve run settings and track MCP trust at the whole-definition boundary."""
-    workdir = _directory(".", workdir)
+    workdir = workdir.resolve()
     user = _user_directory()
     project = workdir / ".wippen"
     options = _RUN_DEFAULTS.copy()
@@ -214,10 +224,12 @@ def load_config(
         "skill_dirs": (user / "skills", project / "skills"),
         "command_dirs": (user / "commands", project / "commands"),
     }
+    user_layer = _read_layer(user / "config.json")
     user_base_url = None
+    project_config = _project_path((project / "config.json").resolve(), workdir)
     layers: tuple[tuple[Source, Path, Mapping[str, object]], ...] = (
-        ("user", user, _read_layer(user / "config.json")),
-        ("project", project, _read_layer(project / "config.json")),
+        ("user", user, user_layer),
+        ("project", project, _read_layer(project_config)),
         ("cli", workdir, overrides),
     )
     for source, directory, layer in layers:
@@ -248,13 +260,21 @@ def load_config(
     for key, dirs in extension_dirs.items():
         if sources[key] not in ("default", "project"):
             continue
-        # Default lists start with the user directory. Project settings must
-        # never widen their own read scope, including via default path symlinks.
+        # The default list starts with a user directory outside this scope.
         first_project = 1 if sources[key] == "default" else 0
-        project_dirs = tuple(_directory(str(path), workdir) for path in dirs[first_project:])
-        if any(not path.is_relative_to(workdir) for path in project_dirs):
-            raise ConfigError(f"Project {key} must stay inside the primary working directory.")
+        project_dirs = tuple(_project_path(path.resolve(), workdir, key) for path in dirs[first_project:])
         extension_dirs[key] = dirs[:first_project] + project_dirs
+
+    # An endpoint trusted for one credential scope cannot silently authorize
+    # another. Only an explicit CLI selection may pair an unscoped user URL.
+    user_protocol = (user_layer.get("provider"), user_layer.get("preset"))
+    effective_protocol = (options["provider"], options["preset"])
+    cli_selected = "cli" in (sources["provider"], sources["preset"])
+    if user_protocol != effective_protocol and not (user_protocol == (None, None) and cli_selected):
+        user_base_url = None
+        if sources["base_url"] == "user":
+            options["base_url"] = None
+            sources["base_url"] = "default"
 
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],

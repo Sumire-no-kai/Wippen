@@ -11,7 +11,7 @@ from wippen import cli
 from wippen.config import ConfigError, load_config
 from wippen.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from wippen.loop import RunResult
-from wippen.messages import ToolCall
+from wippen.messages import Conversation, ToolCall
 from wippen.tools import ToolRegistry, read_file_tool
 from wippen.workspace import TEXT_LIMIT
 
@@ -94,6 +94,18 @@ class ExtensionTests(unittest.TestCase):
         registry = self.registry(catalog)
         self.assertEqual(registry.definitions[1].parameters["properties"]["name"]["enum"], ["usable"])
 
+    def test_discovery_does_not_follow_a_skill_link_into_an_environment_directory(self):
+        skills = self.project / "skills"
+        page = self.write(
+            skills / ".env.local" / "inspect", "SKILL.md",
+            "---\nname: inspect\ndescription: private fixture metadata\n---\nPrivate fixture body.",
+        )
+        (skills / "inspect").symlink_to(page.parent, target_is_directory=True)
+        catalog = SkillCatalog(load_config(self.workdir, {}).skill_dirs)
+        registry = self.registry(catalog)
+        self.assertEqual([tool.name for tool in registry.definitions], ["read_file"])
+        self.assertIn("Environment files are private.", catalog.diagnostics)
+
     def test_commands_expand_arguments_literally_and_restrict_symlinks(self):
         self.write(self.user / "commands", "check.md", "Read $ARGUMENTS")
         self.write(self.project / "commands", "check.md", "Review $ARGUMENTS\nReport on $ARGUMENTS.")
@@ -129,7 +141,7 @@ class ExtensionTests(unittest.TestCase):
             patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),
             patch.object(cli, "load_dotenv"),
             patch("anthropic.Anthropic"),
-            patch.object(cli, "run", return_value=RunResult("ok", "end_turn", 0)) as run,
+            patch.object(cli, "run", return_value=RunResult("ok", "end_turn", 0, Conversation.start("Inspect notes.md"), 1)) as run,
             redirect_stdout(output),
             redirect_stderr(io.StringIO()),
         ):
@@ -139,7 +151,7 @@ class ExtensionTests(unittest.TestCase):
             ])
         self.assertEqual(code, 0)
         self.assertEqual(len(output.getvalue().splitlines()), 1)
-        self.assertEqual(run.call_args.kwargs["task"], "Inspect notes.md")
+        self.assertEqual(run.call_args.kwargs["conversation"].task, "Inspect notes.md")
         event_log = Path(json.loads(output.getvalue())["event_log"]).read_text()
         start = json.loads(event_log.splitlines()[0])["data"]
         self.assertEqual(start["task"], "Inspect notes.md")
