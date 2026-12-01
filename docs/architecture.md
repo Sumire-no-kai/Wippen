@@ -233,6 +233,37 @@ At session start, `SkillCatalog` reads the YAML `name` and `description` of ever
 
 `CommandCatalog` discovers Markdown commands from `commands` directories in the same layers. The non-interactive entry point first expands a recognized `/name`, replaces `$ARGUMENTS` verbatim with the text after it, and then records and sends the expanded result as the first user task. The interactive entry point can use the same command table. Checked on 2026-12-01. [Agent Skills specification](https://agentskills.io/specification) · [Claude Code argument substitution](https://code.claude.com/docs/en/skills)
 
+## Decisions from the 2026-12-01 architecture review
+
+The author reviewed the architecture on 2026-12-01 in four areas: the event log and resume, the adapter boundary, state ownership, and limits and stop conditions. Facts came from a read-only pass over `master` at 69a12c7, and each question was compared with Codex (`openai/codex` 51957a2) and OpenCode (`anomalyco/opencode` 43a85e8). The decisions below are the target design; they are **not implemented yet**. Each is a task in the [stage 2 task list](stage-2-tasks.md), and when a task lands, the sections above are updated and its item here is marked done. The decision record in the [plan](plan.md#decision-record) quotes the author.
+
+**Principles** (written into `AGENTS.md`): the event log is a session's only source of truth; the core is protocol-neutral; state belongs to a session unless it is costly to build and independent of any conversation; a run stops for exactly five reasons, with no hidden stop conditions.
+
+**Event log and resume**
+- *Read-before-edit is dropped* (task 23). The read state lived only in process memory: a resumed session in a new process could never edit, and the state leaked across `/new`. Neither Codex nor OpenCode keeps such state; both rely on matching the text being replaced, as `old_string` already must match exactly once.
+- *A call with a start but no result* (a crash mid-tool) gets an error result "interrupted; it may have run, check before repeating", written as an event on resume; the input is kept and the run does not continue by itself (task 22). Codex inserts "aborted" outputs; OpenCode marks the call failed.
+- *Resume uses the recorded prefix* (task 22): the system prompt, tool list and request-shaping settings (prompt cache, server-side clearing, request options) come from the log, so the prefix stays byte-identical. A changed `AGENTS.md` is appended as a message, as Codex does; new skills or MCP tools are available after `/new`; a removed tool returns "unknown tool". Provider and model must still match. Per-run limits and compaction thresholds come from the current start.
+- *Event rules* (task 22): every event states its replay effect in `session-format.md`; readers ignore unknown fields and unknown events with no replay effect; the version changes only when an older reader would rebuild a wrong conversation.
+- *Billed usage of an interrupted message counts* toward token totals, so tokens and cost cover the same calls (task 22).
+
+**Adapter boundary and context**
+- *Capabilities are declared, not probed* (task 24): token counting, native and manual compaction, deferred tool loading and compaction cut rules move into the session interface; the model limits table leaves the core for the provider catalog; `before_edits` and the Anthropic stop reason `model_context_window_exceeded` leave the loop. Adapters map stop reasons onto a closed set, and an unknown value is an error showing the raw value. Codex's provider trait and OpenCode's protocol modules work this way.
+- *Context fullness is estimated the same way for every protocol* (task 25): the last reported usage plus an estimate of what was added since, with the count endpoint used only near the limit. Codex and OpenCode both estimate rather than count.
+- *Automatic compaction is on by default* at 90% of the usable input, checked before a new message and between tool steps (task 25). Codex uses 90%, OpenCode about 85%.
+- *A summary fallback for protocols without native compaction* (task 25): the same model writes a handoff summary; messages are kept by the author's `/compact` rule; the prompt is drafted for the author to approve.
+- *Overflow*: compact and retry once; if the input still does not fit, withdraw it with the mechanism from the attachment design (task 25).
+- *One compaction implementation* serves automatic, manual and overflow compaction; the REPL only triggers it (task 25). `--compact-after-turn` counts turns within the current message.
+- *Retries* (task 26): 429, 5xx, connection failures and timeouts are retried up to 4 times with exponential backoff, honouring `Retry-After`, only before any output arrived; each retry is an event, adapters classify the errors, and the wait counts as model time.
+
+**State ownership and structure**
+- *Approvals remembered for a session* are logged and asked again after resume: the one exception to the source-of-truth rule, as in Codex. Lasting rules belong to stage 3.
+- *One path opens every session* (task 27): one-shot runs, the REPL and child sessions share client, adapter, log and `session.started` construction, as in Codex and OpenCode.
+- *Projects and folders* (task 28): a project is the start directory, with no project entity. Configuration can list fixed folders; folders from project configuration need consent the first time, as project MCP servers do. `/add-dir` folders belong to the current session, and `/resume` restores each session's own folders. `--resume <id>` works from any directory and runs in the session's own directory. Worktrees of one repository stay separate until stage 4.
+- *Package layout* (task 21): `core/`, `providers/`, `tools/`, `repl/`.
+
+**Limits**
+- *Child sessions* have no default turn, token or time limit; at most two run at once and a child cannot start another (task 29).
+
 ## What we borrowed from existing harnesses
 
 Below are the design trade-offs proposed for Wippen after a comparison with official sources on 2026-11-30. Their effects are verified in the corresponding stages.
