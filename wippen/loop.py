@@ -235,9 +235,16 @@ def run(
                 def resolve(call: ToolCall) -> ToolResult | None:
                     return intercepted.get(call.id, (None, None))[0]
 
+                def normalize(result: ToolResult, earlier: Sequence[ToolResult]) -> ToolResult:
+                    in_window = getattr(session, "normalize_tool_result_in_window", None)
+                    if in_window is not None:
+                        return in_window(result, conversation, earlier)
+                    normalize_result = getattr(session, "normalize_tool_result", omit_unhandled_tool_media)
+                    return normalize_result(result)
+
                 batch = execute_tool_batch(
                     message.calls, registry, log, turn, approve=approve_tool, resolve=resolve,
-                    normalize_result=getattr(session, "normalize_tool_result", omit_unhandled_tool_media),
+                    normalize_result=normalize,
                     available_tokens=None if token_budget is None else token_budget - tokens,
                 )
                 new_results = batch.media_sequences

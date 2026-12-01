@@ -109,7 +109,7 @@ def execute_tool_batch(
     planner: Planner = plan_tool_groups,
     resolve: Callable[[ToolCall], ToolResult | None] | None = None,
     available_tokens: int | None = None,
-    normalize_result: Callable[[ToolResult], ToolResult] | None = None,
+    normalize_result: Callable[[ToolResult, Sequence[ToolResult]], ToolResult] | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
     eligible = tuple(registry.can_run_concurrently(call.name) for call in calls)
@@ -176,7 +176,7 @@ def execute_tool_batch(
                     _started(log, turn, invocation.call)
 
         for invocation in invocations:
-            result, interval = _finished(log, turn, invocation, normalize_result)
+            result, interval = _finished(log, turn, invocation, outcomes, normalize_result)
             if result.content_blocks:
                 media_sequences[result.call_id] = log.sequence
             outcomes.append(result)
@@ -252,7 +252,8 @@ def _started(log: EventLog, turn: int, call: ToolCall) -> None:
 
 
 def _finished(
-    log: EventLog, turn: int, invocation: _Invocation, normalize_result: Callable[[ToolResult], ToolResult] | None,
+    log: EventLog, turn: int, invocation: _Invocation, earlier: Sequence[ToolResult],
+    normalize_result: Callable[[ToolResult, Sequence[ToolResult]], ToolResult] | None,
 ) -> tuple[ToolResult, tuple[int, int] | None]:
     """Emit one result and report the interval that actually ran."""
     if invocation.started_ns is None:
@@ -271,7 +272,8 @@ def _finished(
         result = ToolResult(invocation.call.id, "Run cancelled during tool execution.", True)
         status = "interrupted"
     if result.content_blocks and normalize_result is not None:
-        result = normalize_result(result)
+        # Earlier siblings are already durable, including any archive-error fallback.
+        result = normalize_result(result, tuple(earlier))
     waited = {"approval_ns": invocation.approval_ns} if invocation.approval_ns else {}
     log.append(
         "tool.finished", turn=turn, status=status,

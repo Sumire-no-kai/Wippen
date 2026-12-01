@@ -290,6 +290,33 @@ class MediaSubmissionTests(unittest.TestCase):
         self.assertEqual(recovered.conversation, model.requests[2])
         self.assertEqual((recovered.tokens, recovered.last_turn, len(recovered.exchanges)), (7, 2, 1))
 
+    def test_tool_normalization_sees_prior_results_in_their_committed_order(self):
+        calls = tuple(ToolCall(str(i), "preview", {}) for i in range(2))
+        registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}), lambda _: (IMAGE,)),))
+        model = Endpoint(answer("", calls), answer())
+
+        def normalize(result, conversation, earlier):
+            self.assertEqual(conversation.messages[-1].calls, calls)
+            if not earlier:
+                return result
+            self.assertEqual(earlier, (ToolResult.from_blocks("0", (IMAGE,)),))
+            return omit_unhandled_tool_media(result)
+
+        model.normalize_tool_result_in_window = Mock(side_effect=normalize)
+        repl = self.repl(model, lambda text: text, registry)
+        repl._open_session()
+        try:
+            repl.send("both images")
+            batch = model.requests[-1].messages[-1]
+            logged = [row["data"] for row in events_of(repl.log.path) if row["event"] == "tool.finished"]
+            self.assertEqual([row["call_id"] for row in logged], ["0", "1"])
+            self.assertIn("content_blocks", logged[0])
+            self.assertNotIn("content_blocks", logged[1])
+            self.assertEqual((logged[1]["text"], logged[1]["is_error"]), (batch.results[1].text, True))
+            self.assertEqual(restore(repl.log.path, repl.settings.started).conversation, repl.conversation)
+        finally:
+            repl._close_session()
+
     def test_refusals_on_the_final_continuation_only_retry_strictly_smaller_batches(self):
         for preflight in (True, False):
             with self.subTest(preflight=preflight):
