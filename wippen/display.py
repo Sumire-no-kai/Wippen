@@ -157,6 +157,20 @@ class TerminalDisplay:
         self.line([("class:dim", "  /help lists commands · ctrl+c stops a turn · /exit or ctrl+d quits")])
         self.line()
 
+    def recap(self, session_id: str, exchanges: tuple[tuple[str, str], ...]) -> None:
+        """Remind the user where a resumed session left off: its last two exchanges."""
+        count = f"{len(exchanges)} earlier message" + ("" if len(exchanges) == 1 else "s")
+        self.notice(f"resumed session {session_id[:8]} · {count}")
+        for user, reply in exchanges[-2:]:
+            self.line()
+            self.line([("class:dim", " ›  "), ("class:bold", _head(user))])
+            lines = reply.splitlines()
+            for text in lines[:4]:
+                self.line([("", INDENT + text)])
+            if len(lines) > 4:
+                self.hint("…")
+        self.line()
+
     def begin_reply(self) -> None:
         """Separate a reply from the input above it."""
         self.line()
@@ -288,6 +302,12 @@ def _describe_arguments(arguments: object) -> str:
         return arguments["path"] + (f" from character {offset}" if offset else "")
     text = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
     return text if len(text) <= 60 else text[:59] + "…"
+
+
+def _head(text: str) -> str:
+    """The first line of a message, marked when more follows."""
+    lines = text.strip().splitlines()
+    return (lines[0] + (" …" if len(lines) > 1 else "")) if lines else ""
 
 
 def _first_line(text: str) -> str:
