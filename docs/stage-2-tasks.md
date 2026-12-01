@@ -132,7 +132,7 @@ Step 4 moves every module, so it waited until every code PR open on 2026-12-01 h
 1. **Revise #68** as the [review](https://github.com/Sumire-no-kai/Wippen/pull/68) and the [live checks](https://github.com/Sumire-no-kai/Wippen/pull/68) on the PR ask. Most important: every `function_result` must carry the function's `name`; the live service rejects it otherwise.
 2. **Revise #66** as its review asks, then add the optional cost limit (`--max-cost`, task 18's last bullet) in its own PR after #66 merges.
 3. **Task 20, fixes from the architecture review.** Five small fixes, one PR each.
-4. **Task 21, split `wippen/` into subpackages (move only).** Propose the layout in an issue first; one PR that only moves files.
+4. **Task 21, split `wippen/` into subpackages (move only).** Done in #98 on 2026-12-01; code PRs can open again.
 5. **Task 2, implementation.** Its first four PRs are open; the remaining ones go on the new layout after task 21: message types, log reading and writing (v2), the attachment store, the withdrawal of refused inputs, and the encoding in every adapter, including Gemini's if #68 has merged. Split it into several PRs merged in sequence.
 6. **Task 27, one path to open a session**, after task 21.
 7. **Task 22, event log and resume rules**, after task 27.
