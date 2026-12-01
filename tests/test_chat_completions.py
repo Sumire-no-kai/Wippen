@@ -202,7 +202,10 @@ class ChatCompletionsTests(unittest.TestCase):
                     lambda arguments: side_effects.append(arguments["path"]) or "saved",
                 )
                 answer = stream(chunk({"content": "done"}), chunk(finish="stop"), chunk(usage=USAGE))
-                with patch.object(cli, "builtin_registry", side_effect=lambda _, log: (ToolRegistry((tool,)), SessionTodos(log))):
+                with patch.object(
+                    cli, "builtin_registry",
+                    side_effect=lambda _, log, *, extra_tools=(), wrap_read_tool=None: (ToolRegistry((tool, *extra_tools)), SessionTodos(log)),
+                ):
                     code, _, events, requests, _ = self.run_cli(
                         tool_stream(tool_name="write_fixture"), answer,
                         extra_args=("--yes",) if granted else (),
@@ -229,7 +232,7 @@ class ChatCompletionsTests(unittest.TestCase):
         ))
         called = stream(chunk({"tool_calls": calls}), chunk(finish="tool_calls"), chunk(usage=USAGE))
         answer = stream(chunk({"content": "done"}), chunk(finish="stop"), chunk(usage=USAGE))
-        with patch.object(cli, "builtin_registry", side_effect=lambda _, log: (registry, SessionTodos(log))):
+        with patch.object(cli, "builtin_registry", side_effect=lambda _, log, *, extra_tools=(), wrap_read_tool=None: (registry, SessionTodos(log))):
             code, _, _, requests, _ = self.run_cli(called, answer)
         self.assertEqual(code, 0)
         self.assertEqual([tool["function"]["name"] for tool in requests[0]["tools"]], ["a", "z"])

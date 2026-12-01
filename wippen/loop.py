@@ -9,9 +9,10 @@ from typing import Protocol
 from .context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from .events import EventLog
 from .messages import (
-    CompactionError, ContextWindowError, Conversation, ModelError, ModelReply,
-    ToolCall, ToolMessage, ToolResult, message_record,
+    FINAL_TURN, CompactionError, ContextWindowError, Conversation, ModelError, ModelReply,
+    ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
 )
+from .tool_batches import execute_tool_batch, record_skipped
 from .tools import ToolApproval, ToolRegistry, read_file_tool
 
 
@@ -26,6 +27,8 @@ class _ContextTiming:
 class ModelSession(Protocol):
     """An adapter encodes a snapshot supplied by the loop."""
 
+    tools: Sequence[dict]
+
     def prepare(
         self,
         conversation: Conversation,
@@ -38,11 +41,17 @@ class ModelSession(Protocol):
 
 @dataclass(frozen=True)
 class RunResult:
-    """The final answer, loop stop reason, and observed cumulative token use."""
+    """The final answer, stop reason and token use of one run, and where it left off.
+
+    `conversation` and `last_turn` let an interactive session continue with
+    the next message: every call in it has a result, and turn numbers go on.
+    """
 
     answer: str
     stop_reason: str
     tokens: int
+    conversation: Conversation
+    last_turn: int
 
 
 def run(
@@ -50,7 +59,8 @@ def run(
     log: EventLog,
     workdir: Path,
     *,
-    task: str,
+    conversation: Conversation,
+    first_turn: int = 1,
     context_limits: ContextLimits,
     max_turns: int,
     token_budget: int,
@@ -58,27 +68,41 @@ def run(
     context_policy: ContextPolicy = ContextPolicy(),
     registry: ToolRegistry | None = None,
     approve_tool: Callable[[ToolCall], ToolApproval] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    on_usage: Callable[[int], None] | None = None,
 ) -> RunResult:
-    """Run admitted model turns and record model, tool, and control outcomes."""
+    """Run admitted model turns and record model, tool, and control outcomes.
+
+    `max_turns` and `token_budget` apply to this run. Turns are numbered from
+    `first_turn`, so one log can hold several runs of the same session.
+    """
     if registry is None:
         registry = ToolRegistry((read_file_tool(workdir),))
     tokens = 0
-    result = RunResult("", "max_turns" if token_budget else "token_budget", tokens)
-    conversation = Conversation.start(task)
+    stop_reason = "max_turns" if token_budget else "token_budget"
+    answer = ""
+    turn = first_turn - 1
+    tool_loading = getattr(session, "tool_loading", None)
 
     turn_limit = max_turns if token_budget else 0
-    for turn in range(1, turn_limit + 1):
+    for next_turn in range(first_turn, first_turn + turn_limit):
+        if should_cancel is not None and should_cancel():
+            stop_reason = "cancelled"
+            break
+        turn = next_turn
         turn_started = monotonic_ns()
-        last_turn = turn == max_turns
+        last_turn = turn == first_turn + max_turns - 1
         log.append("turn.started", turn=turn, allow_tools=not last_turn)
         context_timing = _ContextTiming()
         prepared, conversation, context_stop, compaction_tokens = _prepare_turn(
             session, log, turn, conversation, not last_turn, context_limits, context_policy, context_timing,
         )
         tokens += compaction_tokens
-        if prepared is None or tokens >= token_budget:
-            stop = context_stop if prepared is None else "token_budget"
-            result = RunResult(result.answer, stop, tokens)
+        if compaction_tokens and on_usage is not None:
+            on_usage(tokens)
+        cancel_requested = should_cancel is not None and should_cancel()
+        if prepared is None or tokens >= token_budget or cancel_requested:
+            stop_reason = "cancelled" if cancel_requested else context_stop if prepared is None else "token_budget"
             _record_timing(log, turn, turn_started, context_timing)
             break
 
@@ -91,6 +115,8 @@ def run(
         def mark_output() -> None:
             """Record the first observable output, even on a tool-only turn."""
             nonlocal first_output_ns
+            if should_cancel is not None and should_cancel():
+                raise KeyboardInterrupt
             if first_output_ns is None:
                 first_output_ns = monotonic_ns() - model_started
 
@@ -126,7 +152,7 @@ def run(
                 message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
                 elapsed_ns=model_ns, first_output_ns=first_output_ns, first_text_ns=first_text_ns,
             )
-            result = RunResult(result.answer, stop, tokens)
+            stop_reason = stop
         else:
             model_ns = monotonic_ns() - model_started - display_ns
             reported_tokens = reply.tokens
@@ -134,6 +160,8 @@ def run(
                 reported_tokens = None
             else:
                 tokens += reported_tokens
+                if on_usage is not None:
+                    on_usage(tokens)
             message = reply.message
             # The model's stop reason and the harness's eventual stop reason
             # can differ, such as when the last requested turn ends normally.
@@ -151,61 +179,69 @@ def run(
                 first_output_ns=first_output_ns,
                 first_text_ns=first_text_ns,
             )
-            answer = message.text or result.answer
+            answer = message.text or answer
             stop = reply.stop_reason
             # Providers can report a complete call without reporting what the
             # request cost. A tool continuation must have a known budget.
             if stop == "tool_use" and reported_tokens is None:
                 stop = "usage_unavailable"
+            if should_cancel is not None and should_cancel():
+                stop = "cancelled"
+            if last_turn:
+                # The note preceded this reply in the request. Keep it in the
+                # conversation so a later request repeats the same prefix.
+                conversation = conversation.append(UserMessage(FINAL_TURN, kind="final_turn"))
             conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
             if stop == "tool_use" and not last_turn and tokens < token_budget:
-                results = []
-                for index, call in enumerate(message.calls):
-                    log.append("tool.started", turn=turn, call_id=call.id, name=call.name, arguments=call.arguments)
-                    started = monotonic_ns()
-                    try:
-                        tool_result = registry.execute(
-                            call, approve=approve_tool,
-                            on_approval=lambda decision: log.append(
-                                "tool.approval", turn=turn, call_id=call.id, **asdict(decision),
-                            ),
-                        )
-                    except KeyboardInterrupt:
-                        elapsed_ns = monotonic_ns() - started
-                        tool_ns += elapsed_ns
-                        log.append(
-                            "tool.finished", turn=turn, call_id=call.id, status="interrupted",
-                            elapsed_ns=elapsed_ns, text="Run cancelled during tool execution.", is_error=True,
-                        )
-                        _record_skipped(log, turn, message.calls[index + 1:], "Run cancelled before execution.")
-                        stop = "cancelled"
-                        break
-                    elapsed_ns = monotonic_ns() - started
-                    tool_ns += elapsed_ns
-                    log.append(
-                        "tool.finished", turn=turn, status="completed", elapsed_ns=elapsed_ns, **asdict(tool_result),
-                    )
-                    results.append(tool_result)
-                if stop == "tool_use":
-                    conversation = conversation.append(ToolMessage(tuple(results)))
+                loaded_names = {definition.name for definition in conversation.loaded_tool_definitions()}
+                intercepted = {
+                    call.id: tool_loading.resolve_call(call, loaded_names) for call in message.calls
+                } if tool_loading is not None and tool_loading.active else {}
+
+                def resolve(call: ToolCall) -> ToolResult | None:
+                    return intercepted.get(call.id, (None, None))[0]
+
+                batch = execute_tool_batch(
+                    message.calls, registry, log, turn, approve=approve_tool, resolve=resolve,
+                    available_tokens=token_budget - tokens,
+                )
+                tool_ns = batch.elapsed_ns
+                tokens += batch.child_tokens
+                if batch.child_tokens and on_usage is not None:
+                    on_usage(tokens)
+                if batch.cancelled:
+                    stop = "cancelled"
+                elif tokens >= token_budget:
+                    stop = "token_budget"
+                # Results include interrupted and skipped calls even when a
+                # later user message resumes the conversation after cancellation.
+                definitions = {}
+                for outcome in batch.results:
+                    expected, definition = intercepted.get(outcome.call_id, (None, None))
+                    if definition is not None and outcome == expected:
+                        definitions.setdefault(definition.name, definition)
+                loaded_tools = tuple(definitions.values())
+                if loaded_tools:
+                    log.append("tool.loaded", turn=turn, definitions=[asdict(tool) for tool in loaded_tools])
+                conversation = conversation.append(ToolMessage(batch.results, loaded_tools))
             elif message.calls:
                 if stop == "tool_use":
                     stop = "max_turns" if last_turn else "token_budget"
-                _record_skipped(log, turn, message.calls, f"Tool skipped: {stop}.")
+                skipped = record_skipped(log, turn, message.calls, f"Tool skipped: {stop}.")
+                conversation = conversation.append(ToolMessage(skipped))
             if last_turn and stop == "end_turn":
                 stop = "max_turns"
-            result = RunResult(answer, stop, tokens)
+            stop_reason = stop
 
         _record_timing(
             log, turn, turn_started, context_timing, model_ns=model_ns, tool_ns=tool_ns,
             first_output_ns=first_output_ns, first_text_ns=first_text_ns, display_ns=display_ns,
         )
-        if result.stop_reason != "tool_use":
+        if stop_reason != "tool_use":
             break
 
-    log.append("session.finished", **asdict(result))
-    return result
+    return RunResult(answer, stop_reason, tokens, conversation, turn)
 
 
 def _prepare_turn(
@@ -282,6 +318,8 @@ def _prepare_turn(
                     window={
                         "checkpoint": asdict(compacted.conversation.checkpoint) if compacted.conversation.checkpoint else None,
                         "messages": [message_record(message) for message in compacted.conversation.messages],
+                        **({"restored_tools": [asdict(tool) for tool in compacted.conversation.restored_tools]}
+                           if compacted.conversation.restored_tools else {}),
                     },
                 )
             count = after
@@ -344,9 +382,3 @@ def _record_timing(
         after_first_output_ns=model_ns - first_output_ns if first_output_ns is not None else None,
         first_text_ns=first_text_ns, display_ns=display_ns,
     )
-
-
-def _record_skipped(log: EventLog, turn: int, calls: Sequence[ToolCall], reason: str) -> None:
-    """Record one paired result for each completed call that was not executed."""
-    for call in calls:
-        log.append("tool.finished", turn=turn, call_id=call.id, status="skipped", text=reason, is_error=True)

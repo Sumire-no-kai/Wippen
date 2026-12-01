@@ -1,0 +1,414 @@
+"""The line-based interactive session.
+
+Each message continues one conversation and one event log. Output goes to the
+terminal's own scrollback; only the input line and the status below it are
+redrawn. Other features extend the session through `wippen.interaction`.
+"""
+
+import json
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+
+from prompt_toolkit import PromptSession
+from prompt_toolkit.application import Application
+from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.document import Document
+from prompt_toolkit.filters import to_filter
+from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.input import Input
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.layout import Dimension, Layout, Window
+from prompt_toolkit.layout.controls import FormattedTextControl
+from prompt_toolkit.output import Output, create_output
+
+from .context import ContextLimits, ContextPolicy
+from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
+from .events import EventLog
+from .interaction import (
+    Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
+)
+from .loop import ModelSession, run
+from .messages import Conversation, ToolCall, UserMessage
+from .tools import ToolApproval, ToolRegistry
+
+
+@dataclass(frozen=True)
+class ReplSettings:
+    """What the command line has already decided for every session of this process."""
+
+    new_session: Callable[[], ModelSession]
+    log_dir: Path
+    workdir: Path
+    started: dict
+    limits: ContextLimits
+    max_turns: int
+    token_budget: int
+    policy: ContextPolicy
+    model: str
+    protocol: str
+    instructions: str
+    registry: ToolRegistry
+    # Set by --yes: approve every side-effecting call without asking.
+    approve_all: Callable[[ToolCall], ToolApproval] | None = None
+
+
+class SlashCommands:
+    """Completes command names while the input is a bare `/name`."""
+
+    def __init__(self, commands: dict[str, Command]):
+        """Read the live registry, so commands added later are offered too."""
+        self._commands = commands
+
+    def suggest(self, before_cursor: str) -> Iterable[Suggestion]:
+        """Offer every command whose name starts with what was typed after the slash."""
+        if not before_cursor.startswith("/") or any(char.isspace() for char in before_cursor):
+            return ()
+        typed = before_cursor[1:]
+        return [
+            Suggestion("/" + command.name, len(before_cursor), meta=command.summary)
+            for name, command in sorted(self._commands.items())
+            if name.startswith(typed)
+        ]
+
+
+class _Completer(Completer):
+    """Asks every registered source, in order."""
+
+    def __init__(self, sources: list[CompletionSource]):
+        self._sources = sources
+
+    def get_completions(self, document: Document, complete_event) -> Iterable[Completion]:
+        before = document.text_before_cursor
+        for source in self._sources:
+            for suggestion in source.suggest(before):
+                yield Completion(
+                    suggestion.text, start_position=-suggestion.replace,
+                    display=suggestion.display, display_meta=suggestion.meta,
+                )
+
+
+class Repl:
+    """One interactive process. `/new` replaces the conversation and starts a new log."""
+
+    def __init__(
+        self, settings: ReplSettings, *,
+        input: Input | None = None, output: Output | None = None, display_output: Output | None = None,
+    ):
+        """Use the real terminal unless a test passes its own input and outputs."""
+        self.settings = settings
+        self._input = input
+        self._output = output
+        self.display = TerminalDisplay(display_output or output or create_output())
+        self.commands: dict[str, Command] = {}
+        for command in BUILTIN_COMMANDS:
+            self.add_command(command)
+        self.completion_sources: list[CompletionSource] = [SlashCommands(self.commands)]
+        self.todos: TodoSource = lambda: ()
+        self._allowed: set[tuple[str, str]] = set()
+        bindings = KeyBindings()
+
+        @bindings.add("escape", "enter")
+        @bindings.add("c-j")
+        def _new_line(event) -> None:
+            event.current_buffer.insert_text("\n")
+
+        self._prompt = PromptSession(
+            input=input, output=output, key_bindings=bindings, style=STYLE,
+            include_default_pygments_style=False, completer=_Completer(self.completion_sources),
+            complete_while_typing=True, reserve_space_for_menu=0,
+        )
+        # prompt_toolkit lets the input grow to the bottom of the terminal,
+        # which pushes the status line there. Keep the status under the input,
+        # and open room below it only while the completion menu is showing.
+        window = self._prompt.layout.current_window
+        window.dont_extend_height = to_filter(True)
+        window.height = self._input_height
+        self._log: EventLog | None = None
+        self._quit = False
+
+    def add_command(self, command: Command) -> None:
+        """Register a slash command; names are unique."""
+        if command.name in self.commands:
+            raise ValueError(f"/{command.name} is already registered.")
+        self.commands[command.name] = command
+
+    def run(self) -> int:
+        """Read messages until ctrl+d, then close the log."""
+        self._open_session()
+        try:
+            self.display.banner(self._banner(), self._columns())
+            while True:
+                try:
+                    text = self._prompt.prompt(
+                        self._prompt_message, bottom_toolbar=self._status,
+                        placeholder=FormattedText([("class:placeholder", "Ask Wippen. / opens commands.")]),
+                    )
+                except KeyboardInterrupt:
+                    continue
+                except EOFError:
+                    break
+                text = text.strip()
+                if not text:
+                    continue
+                if text.startswith("/"):
+                    self.run_command(text)
+                else:
+                    self.send(text)
+                if self._quit:
+                    break
+        finally:
+            self._close_session()
+        return 0
+
+    def send(self, text: str) -> None:
+        """Add a message to the conversation and run the loop until it stops."""
+        previous = self.conversation
+        conversation = Conversation.start(text) if previous is None else previous.append(UserMessage(text))
+        self._log.append("user.message", turn=self.turn + 1, text=text)
+        self._timing = ReplyTiming()
+        self.display.begin_reply()
+        try:
+            result = run(
+                self._model, self._log, self.settings.workdir, conversation=conversation,
+                first_turn=self.turn + 1, context_limits=self.settings.limits,
+                max_turns=self.settings.max_turns, token_budget=self.settings.token_budget,
+                on_text=self.display.text, context_policy=self.settings.policy,
+                registry=self.settings.registry, approve_tool=self.settings.approve_all or self._approve_tool,
+            )
+        except KeyboardInterrupt:
+            # The loop turns ctrl+c inside model and tool calls into a stop. One
+            # that lands elsewhere leaves this run's state unknown, so the
+            # conversation stays as it was before the message.
+            self.turn = self._logged_turn
+            self._log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
+            self.display.after_interrupt()
+            self.display.notice("─ stopped with ctrl+c; this message was not added to the conversation")
+            self.display.line()
+            return
+        self.conversation = result.conversation
+        self.turn = result.last_turn
+        self.tokens += result.tokens
+        self.answer = result.answer or self.answer
+        self.last_timing = self._timing
+        self._log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+        self.display.reply_end(result.stop_reason, result.tokens, self._timing)
+
+    def run_command(self, text: str) -> None:
+        """Run `/name args`, or say that the command does not exist."""
+        name, _, args = text[1:].partition(" ")
+        command = self.commands.get(name)
+        if command is None:
+            self.display.error(f"Unknown command /{name}. /help lists the commands.")
+            return
+        command.run(self, args.strip())
+
+    def quit(self) -> None:
+        """Leave after the current command; the log is closed as with ctrl+d."""
+        self._quit = True
+
+    def new_session(self) -> None:
+        """Close the current log and start an empty conversation with a new one."""
+        self._close_session()
+        self._open_session()
+        self.display.notice(f"new session · log {_home(self._log.path)}")
+        self.display.line()
+
+    def approve(self, request: ApprovalRequest) -> Approval:
+        """Ask before a tool with side effects runs. Raises KeyboardInterrupt to stop the turn."""
+        key = (request.tool, request.subject)
+        if key in self._allowed:
+            return Approval(ApprovalChoice.ALLOW_SESSION)
+        self.display.approval(request)
+        choice = self._choose()
+        if choice == "stop":
+            self.display.notice("stopped before the call")
+            raise KeyboardInterrupt
+        if choice == "y":
+            self.display.notice("allowed once")
+            return Approval(ApprovalChoice.ALLOW_ONCE)
+        if choice == "s":
+            self._allowed.add(key)
+            self.display.notice("allowed for this session")
+            return Approval(ApprovalChoice.ALLOW_SESSION)
+        reason = PromptSession(input=self._input, output=self._output).prompt(
+            FormattedText([("", "      reason for the model (enter to skip): ")]), style=STYLE,
+            include_default_pygments_style=False,
+        ).strip()
+        self.display.line([("", "    "), ("class:bad", "✗ "), ("", "denied")])
+        return Approval(ApprovalChoice.DENY, reason or None)
+
+    def _approve_tool(self, call: ToolCall) -> ToolApproval:
+        """Ask the user about a call the registry marks as having side effects.
+
+        The registry records approvals without a reason, so a reason given
+        with a denial is shown here but not yet passed to the model.
+        """
+        approval = self.approve(ApprovalRequest(
+            call.id, call.name, f"Allow {call.name}?", _describe_call(call.arguments),
+            "this tool can change files or run commands",
+        ))
+        return ToolApproval(approval.choice is not ApprovalChoice.DENY, "user")
+
+    def _choose(self) -> str:
+        """Read one key: y, s, n, or esc and ctrl+c to stop the turn."""
+        bindings = KeyBindings()
+        for key in ("y", "s", "n"):
+            bindings.add(key)(lambda event, key=key: event.app.exit(result=key))
+        bindings.add("escape", eager=True)(lambda event: event.app.exit(result="stop"))
+        bindings.add("c-c")(lambda event: event.app.exit(result="stop"))
+        choices = FormattedText([
+            ("", "      "), ("class:bold", "y"), ("", " allow once · "), ("class:bold", "s"),
+            ("", " allow for this session · "), ("class:bold", "n"), ("", " deny · "),
+            ("class:bold", "esc"), ("", " stop the turn"),
+        ])
+        application = Application(
+            layout=Layout(Window(FormattedTextControl(choices), height=1)), key_bindings=bindings,
+            style=STYLE, include_default_pygments_style=False, input=self._input, output=self._output,
+            erase_when_done=True,
+        )
+        return application.run()
+
+    def _open_session(self) -> None:
+        """Start an empty conversation, a fresh model session and a new log."""
+        self.conversation: Conversation | None = None
+        self.turn = 0
+        self.tokens = 0
+        self.answer = ""
+        self.last_timing: ReplyTiming | None = None
+        self.context: tuple[int, int] | None = None
+        self._logged_turn = 0
+        self._timing = ReplyTiming()
+        self._model = self.settings.new_session()
+        log = EventLog(self.settings.log_dir, listeners=[self._on_event])
+        self._log = log.__enter__()
+        self._log.append("session.started", task=None, interactive=True, **self.settings.started)
+
+    def _close_session(self) -> None:
+        if self._log is None:
+            return
+        log, self._log = self._log, None
+        try:
+            log.append("session.finished", answer=self.answer, stop_reason="exit", tokens=self.tokens)
+        finally:
+            log.__exit__(None, None, None)
+
+    def _on_event(self, name: str, data: dict) -> None:
+        """Keep what the status line shows, then let the display render the event."""
+        if name == "turn.started":
+            self._logged_turn = data["turn"]
+        elif name == "turn.finished":
+            self._timing.add(data)
+        elif name == "context.checked" and isinstance(data.get("input_tokens"), int):
+            self.context = (data["input_tokens"], data["context_window_tokens"])
+        self.display.event(name, data)
+
+    def _banner(self) -> BannerInfo:
+        try:
+            installed = version("wippen")
+        except PackageNotFoundError:
+            installed = None
+        return BannerInfo(
+            installed, self.settings.model, self.settings.protocol, _home(self.settings.workdir),
+            self.settings.instructions, self._log.session_id[:8],
+        )
+
+    def _input_height(self) -> Dimension:
+        state = self._prompt.default_buffer.complete_state
+        if state is None or not state.completions:
+            return Dimension()
+        return Dimension(min=1 + min(len(state.completions), 8))
+
+    def _columns(self) -> int:
+        return self._prompt.output.get_size().columns
+
+    def _prompt_message(self) -> FormattedText:
+        return FormattedText([("class:dim", "─" * self._columns() + "\n"), ("class:prompt", "› ")])
+
+    def _status(self) -> FormattedText:
+        """One line under the input: model, context, tokens, the last reply's timings, todos."""
+        columns = self._columns()
+        parts = [self.settings.model]
+        if self.context is not None:
+            used, window = self.context
+            share = used * 100 // window
+            parts.append(f"ctx {share}%" if share or not used else "ctx <1%")
+        parts.append(f"{self.tokens:,} tok")
+        if self.last_timing is not None:
+            parts.append(f"last {self.last_timing.total_ns / 1e9:.1f} s")
+        todos = self.todos()
+        if todos:
+            done = sum(item.status == "completed" for item in todos)
+            parts.append(f"todo {done}/{len(todos)}")
+        right = "/help "
+        left = _fit(" " + " · ".join(parts), columns - len(right) - 1)
+        gap = max(1, columns - len(left) - len(right))
+        fragments = [("class:dim", "─" * columns + "\n")]
+        for index, part in enumerate(left.split(" · ")):
+            fragments += [("class:dim", " · ")] if index else []
+            fragments.append(("", part))
+        return FormattedText([*fragments, ("", " " * gap), ("class:dim", right)])
+
+
+def _describe_call(arguments: object) -> str:
+    """Show the call's arguments as one line of JSON."""
+    return json.dumps(arguments, ensure_ascii=False, separators=(", ", ": "))
+
+
+def _fit(text: str, width: int) -> str:
+    """Cut a line that does not fit, keeping its start."""
+    return text if len(text) <= width else text[:max(0, width - 1)] + "…"
+
+
+def _home(path: Path) -> str:
+    """Show paths under the home directory with `~`."""
+    home = str(Path.home())
+    text = str(path)
+    return "~" + text[len(home):] if text == home or text.startswith(home + "/") else text
+
+
+def _help(repl: Repl, args: str) -> None:
+    for name, command in sorted(repl.commands.items()):
+        repl.display.line([("", f"    /{name:<12}{command.summary}")])
+    repl.display.hint("enter sends · esc enter or ctrl+j adds a line · ctrl+c stops a turn · /exit or ctrl+d quits")
+    repl.display.line()
+
+
+def _exit(repl: Repl, args: str) -> None:
+    repl.quit()
+
+
+def _new(repl: Repl, args: str) -> None:
+    repl.new_session()
+
+
+def _usage(repl: Repl, args: str) -> None:
+    repl.display.notice(f"session    {repl.tokens:,} tokens over {repl.turn} model turns")
+    if repl.context is not None:
+        used, window = repl.context
+        repl.display.notice(f"context    {used:,} of {window:,} tokens in the last request")
+    if repl.last_timing is not None:
+        repl.display.notice(f"last reply {repl.last_timing.describe()}")
+    repl.display.notice(f"log        {_home(repl._log.path)}")
+    repl.display.line()
+
+
+def _todo(repl: Repl, args: str) -> None:
+    items: list[TodoItem] = list(repl.todos())
+    if not items:
+        repl.display.notice("No todo list yet.")
+    marks = {"completed": ("class:ok", "✓"), "in_progress": ("", "›"), "pending": ("class:dim", "·")}
+    for item in items:
+        style, mark = marks[item.status]
+        repl.display.line([("", "    "), (style, mark), ("", f" {item.text}")])
+    repl.display.line()
+
+
+BUILTIN_COMMANDS = (
+    Command("exit", "quit Wippen", _exit),
+    Command("help", "list commands and keys", _help),
+    Command("new", "start a new session with an empty conversation", _new),
+    Command("usage", "tokens, context and the last reply's timings", _usage),
+    Command("todo", "show the task list", _todo),
+)

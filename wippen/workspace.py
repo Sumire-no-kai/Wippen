@@ -88,7 +88,7 @@ class Workspace:
             raise ReadError("Give a path inside the working directory.")
         requested = Path(name)
         path = self.primary / requested
-        if _environment_path(path):
+        if is_environment_path(path):
             raise ReadError("Environment files are private.")
         try:
             target = path.resolve(strict=not allow_missing)
@@ -99,14 +99,14 @@ class Workspace:
         owners = [root for root in self._roots if target.is_relative_to(root.path)]
         if not owners:
             raise ReadError("Path is outside the working directory and its explicitly added roots.")
-        if _environment_path(target):
+        if is_environment_path(target):
             raise ReadError("Environment files are private.")
         if write and any(root.read_only for root in owners):
             raise ReadError("Path is in a read-only workspace directory.")
         return target
 
 
-def _environment_path(path: Path) -> bool:
+def is_environment_path(path: Path) -> bool:
     """Block environment files and path components such as an environment directory."""
     return any(part.casefold() == ".env" or part.casefold().startswith(".env.") for part in path.parts)
 

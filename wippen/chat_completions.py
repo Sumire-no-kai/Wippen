@@ -13,6 +13,8 @@ from .messages import (
     FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, validate_tool_arguments,
 )
+from .presets import CHAT_PRESETS
+from .tool_loading import ToolLoading
 from .tools import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
 
 REQUEST_OPTIONS = {
@@ -58,6 +60,9 @@ class _CallFragments:
         }
 
 
+KIMI_INLINE_MODELS = {"kimi-k3.1-pro", "kimi-k3"}
+
+
 class ChatCompletionsSession:
     """Encode native chat messages without retaining an adapter-owned history."""
 
@@ -71,16 +76,17 @@ class ChatCompletionsSession:
         self._model = model
         self._system = system
         self._output_tokens = output_tokens
-        self.tools = tuple(
-            {"type": "function", "function": {
-                "name": tool.name, "description": tool.description, "parameters": deepcopy(tool.parameters),
-            }}
-            for tool in tools
+        # Only the documented Kimi endpoint and exact models accept a
+        # tools-only system message. Compatible proxies can differ.
+        self.tool_loading = ToolLoading(
+            tools, enabled=model in KIMI_INLINE_MODELS
+            and str(getattr(client, "base_url", "")).rstrip("/") == CHAT_PRESETS["kimi"].base_url,
         )
+        self.tools = tuple(_encode_tool(tool) for tool in self.tool_loading.startup_tools)
 
     def prepare(self, conversation: Conversation, *, allow_tools: bool) -> PreparedTurn[ModelReply]:
         """Bind one chat request, which has no portable token count or compaction endpoint."""
-        messages = _encode_messages(conversation, self._system)
+        messages = _encode_messages(conversation, self._system, inline_tools=self.tool_loading.active)
         if not allow_tools:
             messages.append({"role": "user", "content": FINAL_TURN})
         request = {
@@ -185,7 +191,14 @@ class ChatCompletionsSession:
         )
 
 
-def _encode_messages(conversation: Conversation, system: str) -> list[dict]:
+def _encode_tool(tool: ToolDefinition) -> dict:
+    """Use the same function definition at startup and in Kimi's appended messages."""
+    return {"type": "function", "function": {
+        "name": tool.name, "description": tool.description, "parameters": deepcopy(tool.parameters),
+    }}
+
+
+def _encode_messages(conversation: Conversation, system: str, *, inline_tools: bool = False) -> list[dict]:
     """Replay the native assistant message and pair every tool result by call ID."""
     if conversation.checkpoint is not None:
         raise ModelError("Chat Completions cannot replay a native compaction checkpoint.")
@@ -199,6 +212,10 @@ def _encode_messages(conversation: Conversation, system: str) -> list[dict]:
             messages.extend({
                 "role": "tool", "tool_call_id": result.call_id, "content": result.as_text(),
             } for result in message.results)
+            if message.loaded_tools:
+                if not inline_tools:
+                    raise ModelError("This Chat Completions session cannot replay inline tool definitions.")
+                messages.append({"role": "system", "tools": [_encode_tool(tool) for tool in message.loaded_tools]})
         else:
             messages.append({"role": "user", "content": message.text})
     return messages
