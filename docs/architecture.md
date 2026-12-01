@@ -137,13 +137,14 @@ The table below lists the questions the log must be able to answer, that is, whi
 Tools that may change the workspace run only after their start record has been written successfully. If a log write fails, the core stops dispatching further tools and reports the error to the CLI. When a restart reads a half line or only a start record, it trusts only complete records and points the caller to where the work stopped. **Replay** reads the old results directly. **Resume** continues from the verified boundary. **Fork** opens a new session that references the parent session and a sequence number. Restoring changed files needs the workspace checkpoints of stage 4. Plain JSON transcripts are exported from the log, and Tapedeck's recordings stay on the network proxy side.
 
 **How to measure the duration of a turn.** Record with a monotonic clock:
-- the total duration of the turn;
+- the total duration of the turn, leaving out the approval wait described below;
 - when the model request starts, when the client receives the first observable output, and when the stream ends. The output can come from text, reasoning or tool events. Also record when the first displayable text arrives. If the request received no output, the corresponding fields are left empty.
 - tools: the interval during which tools run. When several files are read in parallel, take the union of the intervals;
+- approval wait: the time spent waiting for the user to answer an approval prompt. It is not one of the four parts: it is taken out of the tool interval and out of the total, recorded on its own, and shown after the four parts when there was any. The statistics then do not depend on how fast someone answers;
 - context API: the cumulative client-side time of counting and recounting, with native compaction time counted separately;
 - display: the time spent writing to the terminal while reading the stream is accumulated separately. Otherwise it would count as model time, and the harness's own overhead would be underestimated.
 
-Model time uses client-side timing, which includes the network and adapter processing, minus terminal writes. In stage 1 the operations happen one after another, so the harness's own time equals the total time minus generation, tool and context API time. Terminal writes count toward the harness. Cold start is measured separately. Usage is accumulated per model call and per native compaction event, and cost is calculated with the price for the corresponding model and date. When usage or a price is missing, the report must show the gap. The two real M1 runs each keep their log and the four timings, and Python's overhead is then evaluated as the plan describes. [M1 acceptance criteria and language choice](plan.md#stages-and-milestones)
+Model time uses client-side timing, which includes the network and adapter processing, minus terminal writes. In stage 1 the operations happen one after another, so the harness's own time equals the total time minus generation, tool and context API time, and the four parts add up to the total. Terminal writes count toward the harness. Cold start is measured separately. Usage is accumulated per model call and per native compaction event, and cost is calculated with the price for the corresponding model and date. When usage or a price is missing, the report must show the gap. The two real M1 runs each keep their log and the four timings, and Python's overhead is then evaluated as the plan describes. [M1 acceptance criteria and language choice](plan.md#stages-and-milestones)
 
 ## Interactive interface
 
@@ -177,7 +178,7 @@ Other features plug in through the types in `wippen/interaction.py` and do not u
 
 Compaction usage counts toward the session's cumulative tokens, and the `trigger` of `context.compacted` is recorded as `user`.
 
-Not done yet: pasting images waits for task 2 to settle the message format for attachments. The status line does not show cost, which first needs a price table checked by model and date. Time spent waiting for user approval is currently counted as tool time.
+Not done yet: pasting images waits for task 2 to settle the message format for attachments. The status line does not show cost, which first needs a price table checked by model and date.
 
 ## Where tools, safety and multiple agents plug in
 

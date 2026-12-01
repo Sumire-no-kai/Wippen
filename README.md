@@ -35,6 +35,8 @@ A wippen is the lever assembly in a piano action that passes the motion of a key
 
 ## Running the offline CLI
 
+To use Wippen every day in your own repositories, start with [Trying Wippen](docs/trying-wippen.md).
+
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -e '.[test]'

@@ -3,10 +3,13 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, get_ident
+from time import sleep
 from unittest.mock import patch
 
+from wippen.context import ContextLimits, InputCount, PreparedTurn
 from wippen.events import EventLog
-from wippen.messages import ToolCall
+from wippen.loop import run
+from wippen.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall
 from wippen.tool_batches import _interval_union_ns, execute_tool_batch, plan_tool_groups
 from wippen.tools import Tool, ToolApproval, ToolDefinition, ToolRegistry
 
@@ -29,6 +32,60 @@ class ToolSchedulingContractTests(unittest.TestCase):
                 except NotImplementedError:
                     self.skipTest("Author-owned grouping hook is pending.")
                 self.assertEqual(actual, expected)
+
+
+class ApprovalTimingTests(unittest.TestCase):
+    """Waiting for the user's approval is not tool time (issue #44)."""
+
+    def test_the_approval_wait_is_reported_apart_from_the_tool(self):
+        def approve(call):
+            sleep(0.05)
+            return ToolApproval(True, "user")
+
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            registry = ToolRegistry((tool("write", lambda arguments: "written", read_only=False),))
+            result = execute_tool_batch([ToolCall("w", "write", {})], registry, log, 1, approve=approve)
+            finished, = [json.loads(line)["data"] for line in log.path.read_text().splitlines()
+                         if json.loads(line)["event"] == "tool.finished"]
+        self.assertGreaterEqual(result.approval_ns, 50_000_000)
+        self.assertLess(result.elapsed_ns, 50_000_000)
+        self.assertEqual(finished["approval_ns"], result.approval_ns)
+        self.assertLess(finished["elapsed_ns"], 50_000_000)
+
+    def test_a_turn_keeps_the_wait_out_of_its_four_parts(self):
+        call = ToolCall("w", "write", {})
+        replies = iter((
+            ModelReply(AssistantMessage("", (call,), NativeContent("anthropic", ())), "tool_use", "tool_use", {}, 10),
+            ModelReply(AssistantMessage("Done.", (), NativeContent("anthropic", ())), "end_turn", "end_turn", {}, 10),
+        ))
+
+        class Session:
+            tools = ()
+
+            def prepare(self, conversation, *, allow_tools):
+                reply = next(replies)
+                return PreparedTurn(100, lambda: InputCount(10), lambda on_output, on_text: reply)
+
+        def approve(call):
+            sleep(0.05)
+            return ToolApproval(True, "user")
+
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            run(
+                Session(), log, Path(tmp), conversation=Conversation.start("Write."), context_limits=ContextLimits(10_000),
+                max_turns=3, token_budget=1_000, on_text=lambda _: None,
+                registry=ToolRegistry((tool("write", lambda arguments: "written", read_only=False),)), approve_tool=approve,
+            )
+            turns = [json.loads(line)["data"] for line in log.path.read_text().splitlines()
+                     if json.loads(line)["event"] == "turn.finished"]
+        first = turns[0]
+        self.assertGreaterEqual(first["approval_ns"], 50_000_000)
+        self.assertLess(first["tool_ns"], 50_000_000)
+        # The approval wait stays out of the four parts and out of the total.
+        parts = ("model_ns", "tool_ns", "context_ns", "harness_ns")
+        self.assertEqual(first["total_ns"], sum(first[part] for part in parts))
+        self.assertLess(first["total_ns"], first["approval_ns"])
+        self.assertGreaterEqual(first["harness_ns"], 0)
 
 
 class ToolBatchTests(unittest.TestCase):
