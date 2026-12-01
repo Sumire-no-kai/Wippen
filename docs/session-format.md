@@ -47,6 +47,7 @@ Anthropic 的 checkpoint 包含签名摘要，当前窗口仍保留最新的完�
 | `model.finished` | 原协议 `stop_reason`、内核 `normalized_stop_reason`、原始 `usage`、已知 token、耗时和 `message`。流未完成时 `message` 为 `null`，已收到的可见文字在 `partial_text` |
 | `tool.started` / `tool.finished` | ID、名称、参数；结束时写 `completed`、`interrupted` 或 `skipped`，并记录结果、错误和实际发生的耗时 |
 | `todo.updated` | 会话待办工具接受的新清单 `items`。每项含 `text` 和 `status`，日志追加记录完整清单，空清单表示清空 |
+| `mcp.server` | 服务器名、传输和状态。连接事件有 `starting`、`ready`、`failed`，请求失败用 `request_failed`，结束用 `exited` 或 `exit_failed` |
 | `tool.approval` | 副作用工具通过校验之后、执行之前写入。含 `turn`、`call_id`、`approved` 和 `by`，来源是 `--yes`、`user` 或默认拒绝的 `policy` |
 | `turn.finished` | `total_ns = model_ns + tool_ns + context_ns + harness_ns`，其中 `context_ns = count_ns + compact_ns` |
 | `reply.finished` | 只在交互会话里出现：一条消息运行结束时的答复、停止原因和这次的 token。中断落在循环处理范围之外时，`answer` 和 `tokens` 为 `null`，这条消息不进入对话 |
@@ -55,6 +56,8 @@ Anthropic 的 checkpoint 包含签名摘要，当前窗口仍保留最新的完�
 正常完成的 `scores.csv` 会话有两条 `model.started`、两条 `model.finished`，以及一组成对的工具记录。若在模型流中取消，当前一轮会保留已显示的文本、空的完整消息和 `cancelled`，本轮未完成的调用不会派发。若在一批工具中取消，已开始的调用写为 `interrupted`，后续写为 `skipped`。
 
 `configuration` 是 v1 的可选新增字段。API origin 只保留协议、主机和端口。MCP 定义的命令、参数和完整 URL 留在本地配置中，日志的 `eligible` 表示配置通过启动审批门槛。有效模型、预算和请求选项仍使用原有字段。
+
+`mcp.server` 是可选的 v1 事件，连接时态在 `session.started` 后写入，`ready` 还带协商后的协议版本和发现的工具数量。失败时只记录分类后的 `reason`。stdio 服务在本地主动关闭前断开时，记为 `exit_failed`，理由为 `connection_closed`。每个 MCP 工具请求仍有独立的工具审批和结果事件。MCP 清理事件在模型运行结束后、`session.finished` 之前写入。
 
 v0 日志保留原文件和版本号。v0 的 `model.finished.data.text`、`calls` 和 `continuation` 在 v1 合为 `message`。非交互命令的最终 JSON 保持原接口。读取历史日志时按记录版本选择字段；会话恢复和分叉的读取器计划在阶段 4 接入。
 

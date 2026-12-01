@@ -170,6 +170,8 @@ The scalar keys are `provider` or `preset`, `model`, `base_url`, `max_turns`, `t
 
 Give each project MCP server startup consent for the current run with `--allow-project-mcp NAME`. Project-provided API endpoints are announced on stderr. If the project endpoint changes the API origin, pass `--allow-project-base-url` after reviewing it or supply an explicit `--base-url`. A user-level base URL applies to its configured provider or preset. If the user settings omit that choice, select it explicitly on the command line to use the user-level URL. Put API keys in the environment or the development checkout's `.env`. The v1 transcript records the effective run options and redacts endpoint paths, queries, and MCP command arguments.
 
+Wippen discovers the tools of eligible MCP servers before the first model request. Tool names use the server namespace, such as `mcp__local-docs__lookup`. Every MCP tool call requires `--yes` in non-interactive mode, independently of startup consent. A failed server does not prevent built-in tools and other servers from running. Use stdio servers you trust because they run as local processes. Server results currently support text.
+
 ## Running the prototype
 
 ```bash

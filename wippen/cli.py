@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -239,15 +240,39 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
 
     try:
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
-            registry, todos = builtin_registry(workspace, log)
-            session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
-            log.append("session.started", task=args.task, tools=list(session.tools), **started)
-            result = run(
-                session, log, workdir, conversation=Conversation.start(args.task), first_turn=1, context_limits=limits,
-                max_turns=args.max_turns, token_budget=args.token_budget, on_text=display,
-                context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
-                registry=registry, approve_tool=approve_yes,
-            )
+            starting = True
+            startup_events: list[dict] = []
+
+            def record_mcp(event: dict) -> None:
+                if starting:
+                    startup_events.append(event)
+                else:
+                    log.append("mcp.server", **event)
+                if event["status"] in {"failed", "exit_failed"}:
+                    print(
+                        f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).",
+                        file=sys.stderr,
+                    )
+
+            servers = config.allowed_mcp_servers(args.allow_project_mcp)
+            extensions = nullcontext(())
+            if servers:
+                from .mcp_tools import open_mcp_tools
+
+                extensions = open_mcp_tools(servers, workdir, record_mcp)
+            with extensions as tools:
+                registry, todos = builtin_registry(workspace, log, extra_tools=tools)
+                session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
+                log.append("session.started", task=args.task, tools=list(session.tools), **started)
+                for event in startup_events:
+                    log.append("mcp.server", **event)
+                starting = False
+                result = run(
+                    session, log, workdir, conversation=Conversation.start(args.task), first_turn=1,
+                    context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
+                    on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
+                    registry=registry, approve_tool=approve_yes,
+                )
             log.append(
                 "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
             )
