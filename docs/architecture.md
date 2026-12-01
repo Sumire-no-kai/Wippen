@@ -148,6 +148,12 @@ CLI 在非交互运行开始时解析一次配置。命令行、主工作目录�
 
 配置位置参考 OpenCode 的用户目录和项目 JSON，覆盖顺序参考 Claude Code 的用户、项目及命令行分层。用标准库 JSON，使 Python 3.10 无需引入 TOML 解析依赖。资料查阅于 2026-12-01。[OpenCode 配置](https://opencode.ai/docs/config/) · [Claude Code 设置](https://code.claude.com/docs/en/settings) · [XDG Base Directory](https://specifications.freedesktop.org/basedir/latest/) · [Python tomllib](https://docs.python.org/3/library/tomllib.html)
 
+### Skills 与自定义斜杠命令
+
+`SkillCatalog` 在会话开始时读取每个 `SKILL.md` 的 YAML `name` 和 `description`，生成固定的 `use_skill` 工具声明。模型调用 `use_skill` 时，正文作为普通工具结果进入历史，system 和工具声明保持稳定。正文和引用文件沿用 `read_file` 的字符分页。正文下发后，模型可用 `skill:<name>/<path>` 读取该技能目录内的资源。默认搜索用户配置与主工作目录的 `skills`，同名项目技能覆盖用户技能；显式配置的目录按顺序覆盖。项目控制的目录必须留在主工作目录内，附加工作目录不会自动参与发现。
+
+`CommandCatalog` 从同样分层的 `commands` 目录发现 Markdown 命令。非交互入口先展开识别出的 `/name`，把 `$ARGUMENTS` 原样替换成其后文本，再把展开结果作为第一条用户任务记录和发送。交互入口可以使用同一个命令表。查阅于 2026-12-01。[Agent Skills 规范](https://agentskills.io/specification) · [Claude Code 参数替换](https://code.claude.com/docs/en/skills)
+
 ## 从已有 harness 借鉴了什么
 
 下面是 2026-11-30 对照官方资料后，针对 Wippen 提出的设计取舍。效果在对应阶段验证。

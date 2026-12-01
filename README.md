@@ -135,6 +135,14 @@ The scalar keys are `provider` or `preset`, `model`, `base_url`, `max_turns`, `t
 
 Give each project MCP server startup consent for the current run with `--allow-project-mcp NAME`. Project-provided API endpoints are announced on stderr. If the project endpoint changes the API origin, pass `--allow-project-base-url` after reviewing it or supply an explicit `--base-url`. Put API keys in the environment or the development checkout's `.env`. The v1 transcript records the effective run options and redacts endpoint paths, queries, and MCP command arguments.
 
+## Skills and custom commands
+
+Place a skill in `skills/<name>/SKILL.md` under a configuration directory. Provide `name` and `description` in YAML frontmatter. The model sees those fields at startup and can call `use_skill` for the instructions, then use `read_file` with `skill:<name>/<path>` for related files.
+
+Place a command such as `review.md` in a `commands` directory. `wippen '/review notes.md' --provider anthropic` sends that template with `$ARGUMENTS` replaced by `notes.md`. Command parameters are plain text.
+
+When the same name is found in multiple enabled directories, the later directory wins. The default order puts the project directory last. Project-configured directories must resolve within the primary working directory. Use user configuration or explicit directory flags for other locations.
+
 ## Running the prototype
 
 ```bash

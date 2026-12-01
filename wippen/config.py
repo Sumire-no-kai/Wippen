@@ -204,13 +204,16 @@ def load_config(
     overrides: Mapping[str, object],
 ) -> RuntimeConfig:
     """Resolve run settings and track MCP trust at the whole-definition boundary."""
+    workdir = _directory(".", workdir)
     user = _user_directory()
     project = workdir / ".wippen"
     options = _RUN_DEFAULTS.copy()
     sources: dict[str, Source] = dict.fromkeys((*_RUN_DEFAULTS, "skill_dirs", "command_dirs"), "default")
     servers: dict[str, MCPServerConfig] = {}
-    skill_dirs = (user / "skills", project / "skills")
-    command_dirs = (user / "commands", project / "commands")
+    extension_dirs = {
+        "skill_dirs": (user / "skills", project / "skills"),
+        "command_dirs": (user / "commands", project / "commands"),
+    }
     user_base_url = None
     layers: tuple[tuple[Source, Path, Mapping[str, object]], ...] = (
         ("user", user, _read_layer(user / "config.json")),
@@ -235,18 +238,28 @@ def load_config(
                     raise ConfigError(f"mcp_servers in the {source} layer must be a mapping.")
                 servers.update({name: _mcp_server(name, spec, source) for name, spec in value.items()})
             else:
-                dirs = tuple(_directory(path, directory) for path in _string_list(value, key))
-                if key == "skill_dirs":
-                    skill_dirs = dirs
-                else:
-                    command_dirs = dirs
+                extension_dirs[key] = tuple(_directory(path, directory) for path in _string_list(value, key))
                 sources[key] = source
         for supplied, replaced in (("provider", "preset"), ("preset", "provider")):
             if supplied in layer:
                 options[replaced] = None
                 sources[replaced] = source
 
-    return RuntimeConfig(options, sources, user_base_url, tuple(servers.values()), skill_dirs, command_dirs)
+    for key, dirs in extension_dirs.items():
+        if sources[key] not in ("default", "project"):
+            continue
+        # Default lists start with the user directory. Project settings must
+        # never widen their own read scope, including via default path symlinks.
+        first_project = 1 if sources[key] == "default" else 0
+        project_dirs = tuple(_directory(str(path), workdir) for path in dirs[first_project:])
+        if any(not path.is_relative_to(workdir) for path in project_dirs):
+            raise ConfigError(f"Project {key} must stay inside the primary working directory.")
+        extension_dirs[key] = dirs[:first_project] + project_dirs
+
+    return RuntimeConfig(
+        options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
+        extension_dirs["command_dirs"],
+    )
 
 
 def cli_overrides(values: Mapping[str, object], mcp_entries: Sequence[str]) -> dict[str, object]:
