@@ -72,6 +72,47 @@ class AuthorDecisionTests(unittest.TestCase):
                 check_plan(messages, plan)
 
 
+class RuleTests(unittest.TestCase):
+    """The author's rule: what it keeps, and a reminder that does not repeat or bloat."""
+
+    def test_what_each_window_keeps(self):
+        expected = {
+            "ends with the final answer": 0,
+            "one user input with a tool call": 1,
+            "several inputs with tool calls between them": 1,
+            "a window compacted once before": 2,
+        }
+        for name, keep in expected.items():
+            with self.subTest(window=name):
+                self.assertEqual(plan_manual_compaction(WINDOWS[name]).keep, keep)
+        unfinished = (UserMessage("Read the scores."), calling("a"), result("a"))
+        self.assertEqual(plan_manual_compaction(unfinished).keep, 2)
+
+    def test_a_kept_request_is_not_repeated_and_answered_work_is_marked(self):
+        plan = plan_manual_compaction(WINDOWS["a window compacted once before"])
+        self.assertNotIn("Now write it to summary.md.", plan.reminder)
+        self.assertIn("already answered", plan.reminder)
+        self.assertIn("Reply to the message that follows this note.", plan.reminder)
+        unfinished = plan_manual_compaction((UserMessage("Read the scores."), calling("a"), result("a")))
+        self.assertIn("not finished", unfinished.reminder)
+        self.assertNotIn("Reply to the message", unfinished.reminder)
+        self.assertEqual(unfinished.reminder.count("Read the scores."), 1)
+
+    def test_long_requests_are_quoted_by_their_first_line(self):
+        expanded = "Summarize @notes.md\n\n" + "file text " * 1000
+        plan = plan_manual_compaction((UserMessage(expanded), answer("Summary."), UserMessage("Thanks."), answer("Sure.")))
+        self.assertIn("Summarize @notes.md …", plan.reminder)
+        self.assertNotIn("file text", plan.reminder)
+        long_line = "x" * 1000
+        plan = plan_manual_compaction((UserMessage(long_line), answer("Ok.")))
+        self.assertIn("x" * 300 + " …", plan.reminder)
+        self.assertNotIn("x" * 301, plan.reminder)
+
+    def test_a_window_without_requests_gets_no_reminder(self):
+        window = (UserMessage("Resume from the summary.", kind="compaction_resume"), answer("Done."))
+        self.assertEqual(plan_manual_compaction(window), ManualCompaction(0, None))
+
+
 class PlanCheckTests(unittest.TestCase):
     def test_invalid_plans_are_rejected_before_any_request(self):
         messages = WINDOWS["one user input with a tool call"]
@@ -170,9 +211,10 @@ class ReplCompactTests(unittest.TestCase):
             self.assertEqual(repl.run(resume=resume), 0)
         return repl, root, shown.getvalue()
 
-    def test_before_the_author_writes_the_rule_nothing_is_sent(self):
+    def test_without_a_rule_nothing_is_sent(self):
         mock = MockAnthropic(sse("end_turn", text="Hi."))
-        _, _, shown = self.drive(mock, "Hello.\r/compact\r/exit\r")
+        with patch("wippen.manual_compaction.plan_manual_compaction", side_effect=NotImplementedError):
+            _, _, shown = self.drive(mock, "Hello.\r/compact\r/exit\r")
         self.assertIn("Compacting between messages is not supported yet.", shown)
         self.assertEqual(len(mock.requests), 1)
 

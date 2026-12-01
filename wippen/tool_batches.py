@@ -16,19 +16,52 @@ Planner = Callable[[Sequence[ToolCall], Sequence[bool]], ToolSchedule]
 
 
 def plan_tool_groups(calls: Sequence[ToolCall], read_only: Sequence[bool]) -> ToolSchedule:
-    """Group call indices in order. A group may share workers only if all flags are true."""
+    """Split one batch of tool calls into groups that run one after another.
+
+    `calls` are the calls the model made in one reply, in the order it made
+    them. `read_only[i]` says whether call `i` may run at the same time as
+    others: the executor sets it when the tool is read-only and also safe to
+    run on a worker thread (`ToolRegistry.can_run_concurrently`). A tool such
+    as `update_todos` reads nothing from disk but changes session state, so
+    it is not safe to run in parallel and gets `False`.
+
+    The result is a tuple of groups, each a tuple of call indices. Groups run
+    in order. The calls inside a group of several run in parallel; a group of
+    one runs alone. The executor checks that every index appears exactly once
+    and in order, and that only flagged calls share a group.
+
+    The rules:
+
+    1. Consecutive flagged calls share one group, so independent reads (for
+       example reading three files the model asked for together) overlap
+       instead of waiting for each other.
+    2. Every other call is a group of its own. It acts as a barrier: the reads
+       before it finish before it starts, and the reads after it start only
+       when it is done. A batch "read, write, read" therefore behaves as the
+       model expects: the second read sees the file after the write. This is
+       the ordering problem study note 01 found in the first prototype.
+    3. Groups keep the model's order, and the executor returns results in
+       that order too, so each result still pairs with its call.
+
+    Example: flags (True, True, False, True) give ((0, 1), (2,), (3,)). Calls
+    0 and 1 read together, call 2 runs alone after both, then call 3.
+    """
     if len(calls) != len(read_only):
         raise ValueError("calls and read_only must have the same length.")
     groups: list[tuple[int, ...]] = []
+    # Indices of the consecutive flagged calls seen since the last barrier.
     current_reads: list[int] = []
     for index, is_read_only in enumerate(read_only):
         if is_read_only:
             current_reads.append(index)
             continue
+        # A call that must run alone closes the open group of reads first, so
+        # those reads finish before it starts.
         if current_reads:
             groups.append(tuple(current_reads))
             current_reads.clear()
         groups.append((index,))
+    # Reads at the end of the batch form the last group.
     if current_reads:
         groups.append(tuple(current_reads))
     return tuple(groups)
