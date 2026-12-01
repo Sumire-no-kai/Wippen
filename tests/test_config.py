@@ -48,7 +48,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(stdout.getvalue().splitlines()), 1)
         path = Path(json.loads(stdout.getvalue())["event_log"])
-        return client, json.loads(path.read_text())["data"], stderr.getvalue()
+        return client, json.loads(path.read_text().splitlines()[0])["data"], stderr.getvalue()
 
     def test_scalar_precedence_and_provider_preset_replace_each_other(self):
         self.write_layer(self.user, {"preset": "deepseek", "max_turns": 9, "model": "user-model"})

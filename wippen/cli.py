@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -160,7 +161,6 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
     workdir = args.workdir.resolve()
     if not workdir.is_dir():
         parser.error("--workdir must be a directory.")
-    registry = ToolRegistry((read_file_tool(workdir),))
     state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     directory = (args.log_dir or state_home / "wippen").resolve()
 
@@ -182,27 +182,52 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
     try:
         client_options = {"api_key": os.environ[key_name]} if chat else {}
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
-            session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
-            log.append(
-                "session.started", task=args.task, workdir=str(workdir), provider=args.provider,
-                model=model, system=system, tools=list(session.tools), final_turn_prompt=FINAL_TURN, preset=args.preset,
-                request_options={
-                    **REQUEST_OPTIONS,
-                    ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
-                },
-                context_window_tokens=limits.window_tokens, max_input_tokens=limits.max_input_tokens,
-                max_turns=args.max_turns, token_budget=args.token_budget,
-                compact_after_turn=args.compact_after_turn, compact_at=args.compact_at,
-                configuration=config.log_data(endpoint, args.allow_project_mcp),
-                **session_options,
-            )
-            result = run(
-                session,
-                log, workdir, task=args.task, context_limits=limits, max_turns=args.max_turns,
-                token_budget=args.token_budget, on_text=display,
-                context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
-                registry=registry, approve_tool=(lambda _: ToolApproval(True, "--yes")) if args.yes else None,
-            )
+            starting = True
+            startup_events: list[dict] = []
+
+            def record_mcp(event: dict) -> None:
+                if starting:
+                    startup_events.append(event)
+                else:
+                    log.append("mcp.server", **event)
+                if event["status"] in {"failed", "exit_failed"}:
+                    print(
+                        f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).",
+                        file=sys.stderr,
+                    )
+
+            servers = config.allowed_mcp_servers(args.allow_project_mcp)
+            extensions = nullcontext(())
+            if servers:
+                from .mcp_tools import open_mcp_tools
+
+                extensions = open_mcp_tools(servers, workdir, record_mcp)
+            with extensions as tools:
+                registry = ToolRegistry((read_file_tool(workdir), *tools))
+                session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
+                log.append(
+                    "session.started", task=args.task, workdir=str(workdir), provider=args.provider,
+                    model=model, system=system, tools=list(session.tools), final_turn_prompt=FINAL_TURN, preset=args.preset,
+                    request_options={
+                        **REQUEST_OPTIONS,
+                        ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
+                    },
+                    context_window_tokens=limits.window_tokens, max_input_tokens=limits.max_input_tokens,
+                    max_turns=args.max_turns, token_budget=args.token_budget,
+                    compact_after_turn=args.compact_after_turn, compact_at=args.compact_at,
+                    configuration=config.log_data(endpoint, args.allow_project_mcp),
+                    **session_options,
+                )
+                for event in startup_events:
+                    log.append("mcp.server", **event)
+                starting = False
+                result = run(
+                    session,
+                    log, workdir, task=args.task, context_limits=limits, max_turns=args.max_turns,
+                    token_budget=args.token_budget, on_text=display,
+                    context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
+                    registry=registry, approve_tool=(lambda _: ToolApproval(True, "--yes")) if args.yes else None,
+                )
         if displayed:
             print(file=sys.stderr)
     except OSError as exc:

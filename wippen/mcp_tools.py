@@ -1,0 +1,186 @@
+"""Publish a fixed session snapshot of tools from eligible MCP servers."""
+
+import json
+import os
+import re
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, asynccontextmanager, contextmanager
+from hashlib import sha256
+from pathlib import Path
+
+import httpx2
+from anyio import fail_after
+from anyio.from_thread import BlockingPortal, start_blocking_portal
+from jsonschema import SchemaError
+from mcp import Client, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
+from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, CallToolResult, TextContent
+
+from .config import MCPServerConfig
+from .tools import Tool, ToolDefinition, ToolError, ToolRegistry
+from .workspace import TEXT_LIMIT
+
+_SERVER_TIMEOUT = 15.0
+_TOOL_NAME_LIMIT = 64
+MCPEvent = dict[str, str | int]
+
+
+def _tool_name(server: str, name: str) -> str:
+    """Use a stable server namespace without overflowing provider name limits."""
+    original = f"mcp__{server}__{name}"
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", original)
+    if safe != original or len(safe) > _TOOL_NAME_LIMIT:
+        digest = sha256(original.encode()).hexdigest()[:12]
+        return f"{safe[:_TOOL_NAME_LIMIT - len(digest) - 1]}_{digest}"
+    return safe
+
+
+def _failure(exc: Exception) -> str:
+    """Identify timeouts and disconnects without forwarding transport diagnostics."""
+    if isinstance(exc, (TimeoutError, httpx2.TimeoutException)):
+        return "timeout"
+    if isinstance(exc, MCPError):
+        if exc.code == REQUEST_TIMEOUT:
+            return "timeout"
+        if exc.code == CONNECTION_CLOSED:
+            return "connection_closed"
+    for failure in getattr(exc, "exceptions", ()):
+        if isinstance(failure, Exception):
+            reason = _failure(failure)
+            if reason in {"timeout", "connection_closed"}:
+                return reason
+    if isinstance(exc, (OSError, ValueError, SchemaError, MCPError, RuntimeError)):
+        return type(exc).__name__
+    return "transport_error"
+
+
+@asynccontextmanager
+async def _connect(server: MCPServerConfig, workdir: Path, timeout: float):
+    """Keep each transport in one async task for the life of its session."""
+    # The pinned SDK negotiates current and older versions. In stdio its
+    # default child environment is an allowlist and excludes provider keys.
+    # Server stderr is private to the transport rather than the CLI log.
+    options = {"read_timeout_seconds": timeout, "cache": None}
+    if server.transport == "stdio":
+        parameters = StdioServerParameters(command=server.command, args=list(server.args), cwd=workdir)
+        with open(os.devnull, "w", encoding="utf-8") as errlog:
+            async with Client(stdio_client(parameters, errlog=errlog), **options) as client:
+                yield client
+    else:
+        # Bound transport shutdown and keep ambient HTTP credentials out.
+        async with httpx2.AsyncClient(timeout=timeout, trust_env=False) as http:
+            transport = streamable_http_client(server.url, http_client=http)
+            async with Client(transport, **options) as client:
+                yield client
+
+
+async def _discover(client: Client, timeout: float):
+    """Read every page of tools once, preserving the discovery snapshot."""
+    discovered = []
+    cursor = None
+    cursors = set()
+    with fail_after(timeout):
+        while True:
+            page = await client.list_tools(cursor=cursor)
+            discovered.extend(page.tools)
+            cursor = page.next_cursor
+            if cursor is None:
+                return discovered
+            if cursor in cursors:
+                raise ToolError("MCP server returned a repeated discovery cursor.")
+            cursors.add(cursor)
+
+
+async def _invoke(client: Client, name: str, arguments: dict, timeout: float) -> CallToolResult:
+    """Perform one approved operation without retrying side effects."""
+    # Use the underlying session. The higher-level Client.call_tool may
+    # repeat a call or drive input requests according to the new revision.
+    return await client.session.call_tool(name, arguments, read_timeout_seconds=timeout)
+
+
+def _result_text(result: CallToolResult) -> str:
+    """Present bounded text results while the content-block contract is pending."""
+    text = "\n".join(item.text for item in result.content if isinstance(item, TextContent))
+    if not text and result.structured_content is not None:
+        text = json.dumps(result.structured_content, ensure_ascii=False, allow_nan=False)
+    if any(not isinstance(item, TextContent) for item in result.content):
+        message = "MCP returned content that this version cannot attach."
+        text = f"{text}\n{message}" if text else message
+    if len(text) > TEXT_LIMIT:
+        text = text[:TEXT_LIMIT] + "\n[More MCP output omitted. Use a narrower or paginated request.]"
+    if result.is_error:
+        raise ToolError(text or "MCP server reported a tool error.")
+    return text
+
+
+def _tool(
+    portal: BlockingPortal, client: Client, spec, server: MCPServerConfig,
+    emit: Callable[[MCPEvent], None], timeout: float,
+) -> Tool:
+    name = _tool_name(server.name, spec.name)
+
+    def invoke(arguments: dict) -> str:
+        running = portal.start_task_soon(_invoke, client, spec.name, arguments, timeout)
+        try:
+            result = running.result()
+        except KeyboardInterrupt:
+            running.cancel()
+            raise
+        except Exception as exc:
+            reason = _failure(exc)
+            emit({"server": server.name, "transport": server.transport, "status": "request_failed", "reason": reason})
+            if reason == "timeout":
+                raise ToolError(f"MCP server {server.name} timed out.") from exc
+            if reason == "connection_closed":
+                raise ToolError(f"MCP server {server.name} disconnected.") from exc
+            raise ToolError(f"MCP server {server.name} could not complete the request ({reason}).") from exc
+        return _result_text(result)
+
+    # Read-only server annotations are hints. Every external call uses the
+    # same execution approval path as other side-effect tools.
+    definition = ToolDefinition(name, spec.description or "MCP tool.", spec.input_schema, source="mcp", read_only=False)
+    return Tool(definition, invoke)
+
+
+@contextmanager
+def open_mcp_tools(
+    servers: Sequence[MCPServerConfig], workdir: Path, emit: Callable[[MCPEvent], None],
+    *, timeout: float = _SERVER_TIMEOUT,
+) -> Iterator[tuple[Tool, ...]]:
+    """Discover eligible servers, keep tools fixed, and isolate lifecycle failures."""
+    if not servers:
+        yield ()
+        return
+
+    with start_blocking_portal() as portal, ExitStack() as sessions:
+        active: dict[str, Tool] = {}
+        for server in servers:
+            scope = {"server": server.name, "transport": server.transport}
+            emit({**scope, "status": "starting"})
+            try:
+                with ExitStack() as pending:
+                    client = pending.enter_context(portal.wrap_async_context_manager(_connect(server, workdir, timeout)))
+                    specs = portal.call(_discover, client, timeout)
+                    tools = [_tool(portal, client, spec, server, emit, timeout) for spec in specs]
+                    ToolRegistry(tools)
+                    if any(tool.definition.name in active for tool in tools):
+                        raise ToolError("MCP tool names collide across configured servers.")
+                    session = pending.pop_all()
+            except Exception as exc:
+                emit({**scope, "status": "failed", "reason": _failure(exc)})
+                continue
+
+            def stop(session: ExitStack = session, scope: dict[str, str] = scope) -> None:
+                try:
+                    session.close()
+                except Exception as exc:
+                    emit({**scope, "status": "exit_failed", "reason": _failure(exc)})
+                else:
+                    emit({**scope, "status": "exited"})
+
+            sessions.callback(stop)
+            active.update((tool.definition.name, tool) for tool in tools)
+            emit({**scope, "status": "ready", "tool_count": len(tools), "protocol_version": client.session.protocol_version})
+        yield tuple(active.values())
