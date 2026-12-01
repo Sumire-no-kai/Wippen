@@ -18,7 +18,7 @@ from .loop import run
 from .messages import FINAL_TURN
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools import ToolApproval, ToolRegistry, read_file_tool
-from .workspace import ReadError, read_instructions
+from .workspace import ReadError, Workspace, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol"}
@@ -40,6 +40,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--model", help="Model ID. Defaults to the selected provider's learning model.")
     parser.add_argument("--base-url", help="Model API base URL, including a local proxy if selected")
     parser.add_argument("--workdir", type=Path, default=Path.cwd())
+    parser.add_argument("--add-dir", type=Path, action="append", default=[], help="Add a workspace directory")
+    parser.add_argument("--load-dir-config", action="store_true", help="Allow configuration from added directories")
     parser.add_argument("--log-dir", type=Path, help="Directory for session JSONL files")
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
     parser.add_argument("--max-turns", type=int, help="Stop after this many turns (default: 10)")
@@ -158,9 +160,11 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
 
         session_options = {}
 
-    workdir = args.workdir.resolve()
-    if not workdir.is_dir():
-        parser.error("--workdir must be a directory.")
+    try:
+        workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config)
+    except ReadError as exc:
+        parser.error(f"Invalid --workdir or --add-dir: {exc}")
+    workdir = workspace.primary
     try:
         expanded = CommandCatalog(config.command_dirs).expand(args.task)
     except ExtensionError as exc:
@@ -169,14 +173,24 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
     skills = SkillCatalog(config.skill_dirs)
     for diagnostic in skills.diagnostics:
         print(f"wippen: {diagnostic}", file=sys.stderr)
-    registry = ToolRegistry(skills.wrap_tools(read_file_tool(workdir)))
+    registry = ToolRegistry(skills.wrap_tools(read_file_tool(workspace)))
     state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     directory = (args.log_dir or state_home / "wippen").resolve()
 
     system = SYSTEM
+    additional = workspace.roots[1:]
+    if additional:
+        paths = json.dumps([str(root.path) for root in additional], ensure_ascii=False)
+        system += f"\n\nAdditional workspace directories for file access: {paths}"
     try:
-        if (workdir / "AGENTS.md").exists():
-            system += "\n\nWorkspace instructions (AGENTS.md):\n" + read_instructions(workdir)
+        for root in workspace.roots:
+            if not root.load_config or not (root.path / "AGENTS.md").exists():
+                continue
+            label = (
+                "Workspace instructions (AGENTS.md)" if root.path == workdir
+                else f"Instructions from {root.path / 'AGENTS.md'}"
+            )
+            system += f"\n\n{label}:\n" + read_instructions(root.path)
     except ReadError as exc:
         parser.error(f"Cannot load AGENTS.md: {exc}")
 
@@ -195,6 +209,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
             log.append(
                 "session.started", task=task, workdir=str(workdir), provider=args.provider,
                 model=model, system=system, tools=list(session.tools), final_turn_prompt=FINAL_TURN, preset=args.preset,
+                workspace_roots=[root.record() for root in workspace.roots],
                 request_options={
                     **REQUEST_OPTIONS,
                     ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,

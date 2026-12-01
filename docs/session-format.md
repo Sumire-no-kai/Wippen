@@ -37,7 +37,8 @@ Anthropic 的 checkpoint 包含签名摘要，当前窗口仍保留最新的完�
 
 | 事件 | 数据与含义 |
 |---|---|
-| `session.started` | `task`、工作目录、协议、平台预设、模型、稳定指令、工具和预算。初始 `UserMessage` 由 `task` 恢复。新增的 `configuration` 记录设置来源、API origin、扩展目录和各 MCP 服务器的名称、来源、传输与启动资格 |
+| `session.started` | `task`、主工作目录、协议、平台预设、模型、稳定指令、工具和预算。初始 `UserMessage` 由 `task` 恢复。`workspace_roots` 按顺序记录主目录和附加目录的 `path`、`load_config` 与 `read_only`。`configuration` 记录设置来源、API origin、扩展目录和各 MCP 服务器的名称、来源、传输与启动资格 |
+| `workspace.directory_added` | 会话中途成功添加目录后记录 `root` 和追加到对话的 `message`。日志回放可以恢复新增路径和当时告诉模型的消息 |
 | `turn.started` | `turn`、`allow_tools`。只表示进入一轮 |
 | `context.checked` | 计数条件、来源、有效输入量、输出预留和准入结果。Chat Completions 在兼容接口上无通用前置计数，记录 `status: "unavailable"`、`input_tokens: null`。提供方本身执行窗口限制 |
 | `context.compacted` | 触发原因、摘要覆盖轮次、前后计数、用量和耗时。成功响应附 `window`，其中 `checkpoint` 带协议和原生项，`messages` 是剩下的统一消息。是否实际生成可结合之后的 `model.started` 判定 |

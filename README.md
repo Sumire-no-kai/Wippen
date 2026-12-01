@@ -70,6 +70,10 @@ can lower a known model's window or specify it for a custom model. The
 forward the corresponding token-count endpoint. A large `read_file` result
 includes an offset for the next page, measured in decoded characters.
 The workspace's `AGENTS.md` must fit within 10,000 characters to load in full.
+Repeat `--add-dir /path/to/directory` to grant file access to additional
+directories. Relative paths still start at `--workdir`. Use absolute paths to
+select files in an additional directory. Their `AGENTS.md` instructions are
+loaded only with `--load-dir-config`.
 Use `--yes` to explicitly authorize registered tools with side effects in a
 non-interactive run. Tool approvals are recorded in the event log.
 
