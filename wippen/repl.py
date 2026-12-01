@@ -30,9 +30,37 @@ from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
 from .loop import ModelSession, run
-from .messages import Conversation, ToolCall, UserMessage
+from .messages import Conversation, Message, ToolCall, UserMessage
 from .sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
 from .tools import ToolApproval, ToolRegistry
+
+
+class CurrentLog:
+    """The log of whichever session the REPL has open.
+
+    Tools are created once per process but write events, such as todo updates
+    and MCP server status, into the session that is open when they happen.
+    Events from before the first session opens are written after its start.
+    """
+
+    def __init__(self) -> None:
+        self.log: EventLog | None = None
+        self._waiting: list[tuple[str, dict]] = []
+
+    def append(self, event: str, **data: object) -> None:
+        """Write to the open session, or hold the event until one opens."""
+        if self.log is None:
+            self._waiting.append((event, data))
+        else:
+            self.log.append(event, **data)
+
+    def attach(self, log: EventLog | None) -> None:
+        """Point at a newly opened session, writing the held events first."""
+        self.log = log
+        if log is not None:
+            waiting, self._waiting = self._waiting, []
+            for event, data in waiting:
+                log.append(event, **data)
 
 
 @dataclass(frozen=True)
@@ -53,6 +81,10 @@ class ReplSettings:
     registry: ToolRegistry
     # Set by --yes: approve every side-effecting call without asking.
     approve_all: Callable[[ToolCall], ToolApproval] | None = None
+    # Shared with tools that write to the session log.
+    current_log: CurrentLog | None = None
+    # Turns typed input into the message sent, for example by expanding @ references.
+    prepare_input: Callable[[str], str] | None = None
 
 
 class SlashCommands:
@@ -107,7 +139,10 @@ class Repl:
             self.add_command(command)
         self.completion_sources: list[CompletionSource] = [SlashCommands(self.commands)]
         self.todos: TodoSource = lambda: ()
+        # Called after a session opens, with the restored session or None for a new one.
+        self.session_hooks: list[Callable[["Repl", RestoredSession | None], None]] = []
         self._allowed: set[tuple[str, str]] = set()
+        self._pending: list[Message] = []
         bindings = KeyBindings()
 
         @bindings.add("escape", "enter")
@@ -118,7 +153,7 @@ class Repl:
         self._prompt = PromptSession(
             input=input, output=output, key_bindings=bindings, style=STYLE,
             include_default_pygments_style=False, completer=_Completer(self.completion_sources),
-            complete_while_typing=True, reserve_space_for_menu=0,
+            complete_while_typing=True, complete_in_thread=True, reserve_space_for_menu=0,
         )
         # prompt_toolkit lets the input grow to the bottom of the terminal,
         # which pushes the status line there. Keep the status under the input,
@@ -128,6 +163,20 @@ class Repl:
         window.height = self._input_height
         self._log: EventLog | None = None
         self._quit = False
+
+    @property
+    def log(self) -> EventLog:
+        """The open session's log."""
+        if self._log is None:
+            raise RuntimeError("No session is open.")
+        return self._log
+
+    def add_message(self, message: Message) -> None:
+        """Add a message from a command to the conversation, or before the first input."""
+        if self.conversation is None:
+            self._pending.append(message)
+        else:
+            self.conversation = self.conversation.append(message)
 
     def add_command(self, command: Command) -> None:
         """Register a slash command; names are unique."""
@@ -175,11 +224,22 @@ class Repl:
             self._close_session()
         return 0
 
-    def send(self, text: str) -> None:
-        """Add a message to the conversation and run the loop until it stops."""
-        previous = self.conversation
-        conversation = Conversation.start(text) if previous is None else previous.append(UserMessage(text))
-        self._log.append("user.message", turn=self.turn + 1, text=text)
+    def send(self, typed: str, *, expanded: str | None = None) -> None:
+        """Add a message to the conversation and run the loop until it stops.
+
+        `expanded` replaces what was typed, for example a custom command's
+        template; the log keeps both.
+        """
+        source = typed if expanded is None else expanded
+        text = source if self.settings.prepare_input is None else self.settings.prepare_input(source)
+        previous, pending = self.conversation, list(self._pending)
+        if previous is None:
+            conversation = Conversation(text, (*pending, UserMessage(text)))
+        else:
+            conversation = previous.append(UserMessage(text))
+        self._pending = []
+        # The log keeps what was sent, so a resumed session sends it again.
+        self._log.append("user.message", turn=self.turn + 1, text=text, **({"typed": typed} if typed != text else {}))
         self._timing = ReplyTiming()
         self.display.begin_reply()
         try:
@@ -195,6 +255,7 @@ class Repl:
             # that lands elsewhere leaves this run's state unknown, so the
             # conversation stays as it was before the message.
             self.turn = self._logged_turn
+            self._pending = pending
             self._log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
             self.display.after_interrupt()
             self.display.notice("─ stopped with ctrl+c; this message was not added to the conversation")
@@ -281,10 +342,8 @@ class Repl:
         The registry records approvals without a reason, so a reason given
         with a denial is shown here but not yet passed to the model.
         """
-        approval = self.approve(ApprovalRequest(
-            call.id, call.name, f"Allow {call.name}?", _describe_call(call.arguments),
-            "this tool can change files or run commands",
-        ))
+        title, subject, effect = _approval_text(call)
+        approval = self.approve(ApprovalRequest(call.id, call.name, title, subject, effect))
         return ToolApproval(approval.choice is not ApprovalChoice.DENY, "user")
 
     def _choose(self) -> str:
@@ -329,10 +388,15 @@ class Repl:
         self._logged_turn = self.turn
         self._timing = ReplyTiming()
         self._model = self.settings.new_session()
+        self._pending = list(restored.pending) if restored else []
         if restored is None:
             self._log.append("session.started", task=None, interactive=True, **self.settings.started)
         else:
             self._log.append("session.resumed", after_sequence=restored.sequence, **self.settings.started)
+        if self.settings.current_log is not None:
+            self.settings.current_log.attach(self._log)
+        for hook in self.session_hooks:
+            hook(self, restored)
 
     def _restore_at_start(self, resume: str) -> RestoredSession | None:
         """Find and rebuild the session to continue, or explain why a new one starts."""
@@ -379,6 +443,8 @@ class Repl:
         if self._log is None:
             return
         log, self._log = self._log, None
+        if self.settings.current_log is not None:
+            self.settings.current_log.attach(None)
         try:
             log.append("session.finished", answer=self.answer, stop_reason="exit", tokens=self.tokens)
         finally:
@@ -439,6 +505,25 @@ class Repl:
             fragments += [("class:dim", " · ")] if index else []
             fragments.append(("", part))
         return FormattedText([*fragments, ("", " " * gap), ("class:dim", right)])
+
+
+def _approval_text(call: ToolCall) -> tuple[str, str, str]:
+    """Title, subject and effect of an approval, in the terms of the tool being called."""
+    arguments = call.arguments if isinstance(call.arguments, dict) else {}
+    if call.name == "run_command" and isinstance(arguments.get("command"), str):
+        where = f" in {arguments['cwd']}" if isinstance(arguments.get("cwd"), str) else ""
+        return "Run a shell command?", arguments["command"], f"runs{where} with your permissions; there is no sandbox yet"
+    if call.name == "edit_file" and isinstance(arguments.get("path"), str):
+        old, new = (len(str(arguments.get(key, "")).splitlines()) for key in ("old_text", "new_text"))
+        return "Edit a file?", arguments["path"], f"replaces {_lines(old)} with {_lines(new)}"
+    if call.name == "write_file" and isinstance(arguments.get("path"), str):
+        count = len(str(arguments.get("text", "")).splitlines())
+        return "Write a file?", arguments["path"], f"creates or replaces the whole file with {_lines(count)}"
+    return f"Allow {call.name}?", _describe_call(call.arguments), "this tool can change files or run commands"
+
+
+def _lines(count: int) -> str:
+    return f"{count} line" if count == 1 else f"{count} lines"
 
 
 def _describe_call(arguments: object) -> str:

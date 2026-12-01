@@ -1,0 +1,101 @@
+"""Connect the stage 2 features to an interactive session through its extension points.
+
+`@` completion, `/add-dir`, custom slash commands and the todo list are built
+elsewhere; this module only plugs them into `wippen.repl`.
+"""
+
+from collections.abc import Iterable
+from pathlib import Path
+
+from .builtins import SessionTodos
+from .extensions import CommandCatalog, ExtensionError
+from .interaction import Command, Suggestion, TodoItem
+from .references import reference_candidates
+from .repl import Repl
+from .sessions import RestoredSession
+from .workspace import ReadError, Workspace, WorkspaceRoot
+from .workspace_commands import add_directory, announce_directory
+
+
+class ReferenceSource:
+    """Completes `@path` with the workspace's visible paths."""
+
+    def __init__(self, workspace: Workspace):
+        self._workspace = workspace
+
+    def suggest(self, before_cursor: str) -> Iterable[Suggestion]:
+        """Offer paths for the `@word` the cursor is in, if any."""
+        start = before_cursor.rfind("@")
+        if start < 0 or (start > 0 and not before_cursor[start - 1].isspace()):
+            return ()
+        query = before_cursor[start + 1:]
+        if query.startswith('"') or any(char.isspace() for char in query):
+            return ()
+        return [
+            Suggestion(f'@"{label}"' if any(char.isspace() for char in label) else f"@{label}", len(query) + 1,
+                       display=label)
+            for label in reference_candidates(self._workspace, query)
+        ]
+
+
+def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, commands: CommandCatalog) -> None:
+    """Register the features on `repl`. Directories added here stay for the whole process."""
+    added: list[WorkspaceRoot] = []
+
+    repl.todos = lambda: [TodoItem(item["text"], item["status"]) for item in todos.items]
+    repl.completion_sources.append(ReferenceSource(workspace))
+
+    def add_dir(session: Repl, args: str) -> None:
+        if not args:
+            session.display.error("Give a directory: /add-dir PATH")
+            return
+        path = Path(args).expanduser()
+        try:
+            root = WorkspaceRoot.from_path(path if path.is_absolute() else workspace.primary / path)
+            session.add_message(add_directory(workspace, session.log, root))
+        except ReadError as exc:
+            session.display.error(str(exc))
+            return
+        added.append(root)
+        session.display.notice(f"added {root.path} for file access; writes still ask first")
+        session.display.line()
+
+    repl.add_command(Command("add-dir", "give the model file access to another directory", add_dir))
+
+    for name in commands.names:
+        if name in repl.commands:
+            repl.display.error(f"The custom command /{name} has the name of a built-in command and is not available.")
+            continue
+
+        def run_custom(session: Repl, args: str, name: str = name) -> None:
+            typed = f"/{name} {args}".strip()
+            try:
+                expanded = commands.expand(typed)
+            except ExtensionError as exc:
+                session.display.error(str(exc))
+                return
+            session.send(typed, expanded=expanded)
+
+        repl.add_command(Command(name, "custom command", run_custom))
+
+    def on_session(session: Repl, restored: RestoredSession | None) -> None:
+        """Bring the todo list and added directories in line with the session that just opened."""
+        todos.restore(list(restored.todos) if restored else [])
+        known = set()
+        for record in restored.added_roots if restored else ():
+            path = Path(record["path"])
+            known.add(path)
+            if any(root.path == path for root in workspace.roots):
+                continue
+            try:
+                root = WorkspaceRoot.from_path(path, load_config=record["load_config"], read_only=record["read_only"])
+                workspace.add_root(root)
+            except ReadError:
+                session.display.error(f"{path} from the earlier session is no longer available; it was not added.")
+                continue
+            added.append(root)
+        for root in added:
+            if root.path not in known:
+                session.add_message(announce_directory(session.log, root))
+
+    repl.session_hooks.append(on_session)

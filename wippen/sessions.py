@@ -51,6 +51,10 @@ class RestoredSession:
     exchanges: tuple[tuple[str, str], ...]
     sequence: int
     read_size: int
+    todos: tuple[dict, ...] = ()
+    added_roots: tuple[dict, ...] = ()
+    # Messages recorded before the first input, such as an added directory.
+    pending: tuple[UserMessage, ...] = ()
 
 
 def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -> list[SessionSummary]:
@@ -109,7 +113,10 @@ def restore(path: Path, started: dict) -> RestoredSession:
 
     task = first.get("task")
     conversation = Conversation.start(task) if task is not None else None
-    before: Conversation | None = None
+    pending: list[Message] = []
+    before: tuple[Conversation | None, list[Message]] = (None, [])
+    todos: list[dict] = []
+    roots: list[dict] = []
     open_input = False
     exchanges: list[list[str]] = [[task, ""]] if task is not None else []
     tokens = 0
@@ -122,11 +129,24 @@ def restore(path: Path, started: dict) -> RestoredSession:
     for record in records[1:]:
         event, data = record["event"], record["data"]
         if event == "user.message":
-            before = conversation
+            before = (conversation, list(pending))
             text = data["text"]
-            conversation = Conversation.start(text) if conversation is None else conversation.append(UserMessage(text))
-            exchanges.append([text, ""])
+            if conversation is None:
+                conversation = Conversation(text, (*pending, UserMessage(text)))
+                pending = []
+            else:
+                conversation = conversation.append(UserMessage(text))
+            exchanges.append([data.get("typed", text), ""])
             open_input = True
+        elif event == "workspace.directory_added":
+            roots.append(data["root"])
+            message = _message(data["message"])
+            if conversation is None:
+                pending.append(message)
+            else:
+                conversation = conversation.append(message)
+        elif event == "todo.updated":
+            todos = data["items"]
         elif event == "turn.started":
             last_turn, allow_tools = data["turn"], data["allow_tools"]
             calls, results, loaded = (), {}, ()
@@ -157,7 +177,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
         elif event == "reply.finished":
             if data["answer"] is None and data["tokens"] is None:
                 # The REPL kept the conversation from before an interrupted message.
-                conversation = before
+                conversation, pending = before
                 exchanges.pop()
             else:
                 tokens += data["tokens"]
@@ -169,13 +189,14 @@ def restore(path: Path, started: dict) -> RestoredSession:
             exchanges[-1][1] = answer
     if open_input:
         # The process stopped during this message, so it never joined the conversation.
-        conversation = before
+        conversation, pending = before
         exchanges.pop()
     if conversation is not None:
         _check_pairs(conversation)
     return RestoredSession(
         path, records[0]["session_id"], first, conversation, last_turn, tokens, answer,
         tuple((user, reply) for user, reply in exchanges), records[-1]["sequence"], len(raw),
+        tuple(todos), tuple(roots), tuple(pending),
     )
 
 
