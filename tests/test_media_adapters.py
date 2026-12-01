@@ -14,12 +14,12 @@ from PIL import Image
 import test_chat_completions as chat
 import test_openai_responses as responses
 from test_repl_features import sse as messages_sse
-from wippen.anthropic_messages import AnthropicSession
-from wippen.attachments import ImageBlock, PdfBlock, TextBlock
-from wippen.chat_completions import ChatCompletionsSession
-from wippen.messages import replace_tool_media
-from wippen.messages import Conversation, MediaRejected, ModelError, ToolMessage, ToolResult, UserMessage
-from wippen.openai_responses import ResponsesSession
+from wippen.providers.anthropic_messages import AnthropicSession
+from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
+from wippen.providers.chat_completions import ChatCompletionsSession
+from wippen.core.messages import replace_tool_media
+from wippen.core.messages import Conversation, MediaRejected, ModelError, ToolMessage, ToolResult, UserMessage
+from wippen.providers.openai_responses import ResponsesSession
 
 def image_block(edge=1, fmt="PNG"):
     raw = io.BytesIO()

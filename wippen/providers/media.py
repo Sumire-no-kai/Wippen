@@ -3,8 +3,8 @@
 from base64 import b64encode
 from hashlib import sha256
 
-from .attachments import ContentBlock, ImageBlock, MediaBlock, PdfBlock, TextBlock
-from .messages import ModelError, ToolResult, UserMessage, omitted_tool_media
+from ..core.attachments import ContentBlock, ImageBlock, MediaBlock, PdfBlock, TextBlock
+from ..core.messages import ModelError, ToolResult, UserMessage, omitted_tool_media
 from .presets import InputCapabilities, STANDARD_IMAGE_TYPES
 
 

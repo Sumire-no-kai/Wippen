@@ -9,7 +9,7 @@ from time import monotonic_ns
 from .cost import SessionCost
 from .events import EventLog
 from .messages import ToolCall, ToolResult, result_record
-from .tools import ToolApproval, ToolBudget, ToolContext, ToolRegistry
+from .tool_registry import ToolApproval, ToolBudget, ToolContext, ToolRegistry
 
 MAX_READ_WORKERS = 8
 ToolSchedule = tuple[tuple[int, ...], ...]

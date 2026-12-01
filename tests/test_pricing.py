@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import unittest
 
-from wippen.pricing import price_call
+from wippen.providers.pricing import price_call
 
 
 NOW = datetime(2026, 12, 1, 2, tzinfo=timezone.utc)

@@ -2,8 +2,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from wippen.references import INLINE_LIMIT, expand_references, reference_candidates
-from wippen.workspace import Workspace
+from wippen.tools.references import INLINE_LIMIT, expand_references, reference_candidates
+from wippen.tools.workspace import Workspace
 
 
 class ReferenceTests(unittest.TestCase):

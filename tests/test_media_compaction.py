@@ -14,15 +14,15 @@ from openai import OpenAI
 import test_openai_responses as responses
 from test_manual_compaction import COMPACTION_USAGE, SIGNED
 from test_repl import events_of, sse
-from wippen.anthropic_messages import AnthropicSession
-from wippen.attachments import ImageBlock, TextBlock
-from wippen.context import ContextLimits, ContextPolicy
-from wippen.events import EventLog
-from wippen.loop import run
-from wippen.messages import AssistantMessage, NativeContent, ToolCall, ToolResult, UserMessage
-from wippen.messages import content_fields, message_record, result_record
-from wippen.openai_responses import ResponsesSession
-from wippen.sessions import restore
+from wippen.providers.anthropic_messages import AnthropicSession
+from wippen.core.attachments import ImageBlock, TextBlock
+from wippen.core.context import ContextLimits, ContextPolicy
+from wippen.core.events import EventLog
+from wippen.core.loop import run
+from wippen.core.messages import AssistantMessage, NativeContent, ToolCall, ToolResult, UserMessage
+from wippen.core.messages import content_fields, message_record, result_record
+from wippen.providers.openai_responses import ResponsesSession
+from wippen.core.sessions import restore
 
 
 USER_IMAGE = ImageBlock(b"older user image", "image/png")

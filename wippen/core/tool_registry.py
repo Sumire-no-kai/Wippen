@@ -10,7 +10,7 @@ from typing import Literal, Protocol
 from .attachments import ContentBlock
 from .cost import SessionCost
 from .messages import ToolCall, ToolResult
-from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, Workspace, read_text
+from ..tools.workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, Workspace, read_text
 
 
 class ToolError(Exception):

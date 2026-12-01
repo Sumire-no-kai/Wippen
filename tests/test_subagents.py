@@ -17,13 +17,13 @@ from openai import OpenAI
 import test_chat_completions as chat_fixtures
 
 from wippen import cli
-from wippen.context import ContextLimits, InputCount, PreparedTurn
-from wippen.events import EventLog
-from wippen.loop import run
-from wippen.messages import AssistantMessage, Conversation, ModelReply, ToolCall
-from wippen.subagents import SubagentTool
-from wippen.tool_batches import execute_tool_batch
-from wippen.tools import Tool, ToolContext, ToolDefinition, ToolRegistry, read_file_tool
+from wippen.core.context import ContextLimits, InputCount, PreparedTurn
+from wippen.core.events import EventLog
+from wippen.core.loop import run
+from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolCall
+from wippen.tools.subagents import SubagentTool
+from wippen.core.tool_batches import execute_tool_batch
+from wippen.core.tool_registry import Tool, ToolContext, ToolDefinition, ToolRegistry, read_file_tool
 
 
 def reply(text="", calls=(), tokens=10, usage=None):
@@ -110,7 +110,7 @@ class SubagentTests(unittest.TestCase):
             self.assertEqual([item["function"]["name"] for item in child_request["tools"]], ["read_file", "search_files"])
             self.assertEqual(requests[-1]["messages"][-1]["content"], "Child result")
 
-    @patch("wippen.events.datetime")
+    @patch("wippen.core.events.datetime")
     def test_child_has_isolated_history_allowlisted_tools_links_and_parent_usage(self, clock):
         clock.now.return_value = datetime(2026, 12, 1, tzinfo=timezone.utc)
         with TemporaryDirectory() as tmp:
@@ -306,7 +306,7 @@ class SubagentTests(unittest.TestCase):
         finished = [row["data"]["status"] for row in parent if row["event"] == "tool.finished"]
         self.assertEqual(finished, ["completed", "skipped", "skipped", "skipped"])
 
-    @patch("wippen.events.datetime")
+    @patch("wippen.core.events.datetime")
     def test_parallel_cancellation_keeps_child_cost_up_to_the_unfinished_call(self, clock):
         clock.now.return_value = datetime(2026, 12, 1, tzinfo=timezone.utc)
         sending, release, finished = Event(), Event(), Event()
@@ -370,7 +370,7 @@ class SubagentTests(unittest.TestCase):
             calls = tuple(ToolCall(str(i), tool.definition.name, {"task": "Read."}) for i in range(2))
             with EventLog(root / "logs") as log:
                 try:
-                    with patch("wippen.tool_batches.as_completed", side_effect=interrupt):
+                    with patch("wippen.core.tool_batches.as_completed", side_effect=interrupt):
                         batch = execute_tool_batch(
                             calls, ToolRegistry((tool,)), log, 1, planner=lambda *_: ((0, 1),),
                         )

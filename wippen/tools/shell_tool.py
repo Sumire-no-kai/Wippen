@@ -6,7 +6,7 @@ import signal
 import subprocess
 from time import monotonic
 
-from .tools import ToolError
+from ..core.tool_registry import ToolError
 from .workspace import ReadError, TEXT_LIMIT, Workspace
 
 DEFAULT_TIMEOUT_SECONDS = 30

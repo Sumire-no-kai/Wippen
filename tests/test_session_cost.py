@@ -6,9 +6,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from wippen.cost import CostLedger, SessionCost
-from wippen.events import EventLog
-from wippen.sessions import restore
+from wippen.core.cost import CostLedger, SessionCost
+from wippen.core.events import EventLog
+from wippen.core.sessions import restore
 
 
 STAMP = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -19,7 +19,7 @@ USAGE = {"input_tokens": 100, "output_tokens": 50}
 
 class SessionCostTests(unittest.TestCase):
     def test_durable_total_ignores_summaries_and_prices_child_once(self):
-        with TemporaryDirectory() as tmp, patch("wippen.events.datetime") as clock:
+        with TemporaryDirectory() as tmp, patch("wippen.core.events.datetime") as clock:
             clock.now.return_value = STAMP
             with EventLog(Path(tmp)) as log:
                 log.append("session.started", task=None, **START)

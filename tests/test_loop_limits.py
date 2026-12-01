@@ -3,11 +3,11 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from wippen.context import ContextLimits, InputCount, PreparedTurn
-from wippen.events import EventLog
-from wippen.loop import run
-from wippen.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall
-from wippen.tools import Tool, ToolDefinition, ToolRegistry
+from wippen.core.context import ContextLimits, InputCount, PreparedTurn
+from wippen.core.events import EventLog
+from wippen.core.loop import run
+from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall
+from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
 
 
 class UnlimitedRunTests(unittest.TestCase):

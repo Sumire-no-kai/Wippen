@@ -22,8 +22,8 @@ from mcp.shared.exceptions import MCPError
 from mcp.shared.message import SessionMessage
 from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, CallToolResult, TextContent
 
-from .config import MCPServerConfig
-from .tools import Tool, ToolDefinition, ToolError, ToolRegistry
+from ..config import MCPServerConfig
+from ..core.tool_registry import Tool, ToolDefinition, ToolError, ToolRegistry
 from .workspace import TEXT_LIMIT
 
 _SERVER_TIMEOUT = 15.0

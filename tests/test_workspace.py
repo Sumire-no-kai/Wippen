@@ -3,10 +3,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from wippen.events import EventLog
-from wippen.messages import Conversation, UserMessage
-from wippen.workspace import ReadError, Workspace, WorkspaceRoot, read_text
-from wippen.workspace_commands import append_directory
+from wippen.core.events import EventLog
+from wippen.core.messages import Conversation, UserMessage
+from wippen.tools.workspace import ReadError, Workspace, WorkspaceRoot, read_text
+from wippen.repl.workspace_commands import append_directory
 
 
 class WorkspaceTests(unittest.TestCase):

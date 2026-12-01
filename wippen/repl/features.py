@@ -1,19 +1,19 @@
 """Connect the stage 2 features to an interactive session through its extension points.
 
 `@` completion, `/add-dir`, custom slash commands and the todo list are built
-elsewhere; this module only plugs them into `wippen.repl`.
+elsewhere; this module only plugs them into `wippen.repl.session`.
 """
 
 from collections.abc import Iterable
 from pathlib import Path
 
-from .builtins import SessionTodos
-from .extensions import CommandCatalog, ExtensionError
+from ..tools.builtins import SessionTodos
+from ..tools.extensions import CommandCatalog, ExtensionError
 from .interaction import Command, Suggestion, TodoItem
-from .references import reference_candidates
-from .repl import Repl
-from .sessions import RestoredSession
-from .workspace import ReadError, Workspace, WorkspaceRoot
+from ..tools.references import reference_candidates
+from .session import Repl
+from ..core.sessions import RestoredSession
+from ..tools.workspace import ReadError, Workspace, WorkspaceRoot
 from .workspace_commands import add_directory, announce_directory
 
 

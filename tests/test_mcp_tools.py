@@ -15,10 +15,10 @@ from unittest.mock import patch
 from fixtures.mcp_server import VERSION, response
 from wippen import cli
 from wippen.config import MCPServerConfig
-from wippen.loop import RunResult
-from wippen.mcp_tools import open_mcp_tools
-from wippen.messages import Conversation, ToolCall
-from wippen.tools import ToolApproval, ToolRegistry
+from wippen.core.loop import RunResult
+from wippen.tools.mcp_tools import open_mcp_tools
+from wippen.core.messages import Conversation, ToolCall
+from wippen.core.tool_registry import ToolApproval, ToolRegistry
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "mcp_server.py"
 
@@ -173,7 +173,7 @@ class MCPToolsTests(unittest.TestCase):
     def test_stdio_exit_without_an_in_flight_request_is_logged(self):
         events = []
         eof = Event()
-        with patch("wippen.mcp_tools.Event", return_value=eof):
+        with patch("wippen.tools.mcp_tools.Event", return_value=eof):
             with open_mcp_tools([stdio("idle", "crash-idle")], Path.cwd(), events.append) as tools:
                 self.assertEqual(len(tools), 1)
                 self.assertTrue(eof.wait(2), "transport did not observe the peer's exit")

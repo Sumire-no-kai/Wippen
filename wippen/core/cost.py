@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 
-from .pricing import price_call
+from ..providers.pricing import price_call
 
 
 @dataclass(frozen=True)

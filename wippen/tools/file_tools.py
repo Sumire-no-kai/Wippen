@@ -5,7 +5,7 @@ import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .tools import ToolError
+from ..core.tool_registry import ToolError
 from .workspace import ReadError, TEXT_LIMIT, Workspace, read_text
 
 

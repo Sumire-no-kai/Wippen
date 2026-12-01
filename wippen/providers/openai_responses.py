@@ -7,16 +7,16 @@ from functools import partial
 
 import openai
 
-from .attachments import ContentBlock, ImageBlock, TextBlock
-from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
+from ..core.attachments import ContentBlock, ImageBlock, TextBlock
+from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
 from .media import INLINE_INPUTS, SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
-from .messages import (
+from ..core.messages import (
     FINAL_TURN, AssistantMessage, CompactionError, Conversation, ModelError, ModelReply, NativeContent,
     ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
-from .tool_loading import ToolLoading
-from .tools import DEFAULT_TOOL_DEFINITIONS, READ_FILE_DEFINITION, ToolDefinition
+from ..tools.tool_loading import ToolLoading
+from ..core.tool_registry import DEFAULT_TOOL_DEFINITIONS, READ_FILE_DEFINITION, ToolDefinition
 
 REQUEST_OPTIONS = {
     "max_output_tokens": DEFAULT_OUTPUT_TOKENS,

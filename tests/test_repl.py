@@ -13,18 +13,18 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from wippen import cli
-from wippen.anthropic_messages import AnthropicSession
-from wippen.context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
-from wippen.display import ReplyTiming
-from wippen.events import EventLog
-from wippen.interaction import Approval, ApprovalChoice, ApprovalRequest, Command
-from wippen.loop import run
-from wippen.messages import (
+from wippen.providers.anthropic_messages import AnthropicSession
+from wippen.core.context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
+from wippen.repl.display import ReplyTiming
+from wippen.core.events import EventLog
+from wippen.repl.interaction import Approval, ApprovalChoice, ApprovalRequest, Command
+from wippen.core.loop import run
+from wippen.core.messages import (
     FINAL_TURN, AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult,
     UserMessage,
 )
-from wippen.repl import Repl, ReplSettings, SlashCommands
-from wippen.tools import Tool, ToolApproval, ToolDefinition, ToolRegistry, read_file_tool
+from wippen.repl.session import Repl, ReplSettings, SlashCommands
+from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry, read_file_tool
 
 
 def sse(stop_reason, *, text=None, tool=None):
@@ -328,7 +328,7 @@ class CliTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=True),
             patch.object(cli, "load_dotenv"),
-            patch("wippen.repl.Repl") as repl,
+            patch("wippen.repl.session.Repl") as repl,
         ):
             repl.return_value.run.return_value = 0
             code = cli.main(["--provider", "anthropic", "--workdir", str(root / "work"), "--log-dir", str(root / "logs")])

@@ -25,7 +25,7 @@ flowchart LR
 | Adapter | Stable system instructions, the model configuration and the protocol encoding rules | Used to build the next request that can continue the conversation |
 | `EventLog` | The session ID, increasing sequence numbers and the records of this run | Used afterwards to inspect tool results, usage, stop reasons and timings |
 
-`ToolCall` carries the call ID, the tool name and the arguments as requested. `ToolResult` carries the same ID, the result text and an error flag. `ModelReply` carries the user-visible content, a stop reason the loop can interpret, the provider's raw status and the full usage, and also the original protocol's continuation content for the log. `RunResult` is the answer, the stop reason and the cumulative tokens that the CLI outputs at the end. For example, on the last turn the provider may return `end_turn`, but Wippen records its own wrap-up reason as `max_turns`, and the log keeps both. [Loop implementation](../wippen/loop.py)
+`ToolCall` carries the call ID, the tool name and the arguments as requested. `ToolResult` carries the same ID, the result text and an error flag. `ModelReply` carries the user-visible content, a stop reason the loop can interpret, the provider's raw status and the full usage, and also the original protocol's continuation content for the log. `RunResult` is the answer, the stop reason and the cumulative tokens that the CLI outputs at the end. For example, on the last turn the provider may return `end_turn`, but Wippen records its own wrap-up reason as `max_turns`, and the log keeps both. [Loop implementation](../wippen/core/loop.py)
 
 ### From the command line to the loop
 
@@ -48,7 +48,7 @@ flowchart LR
 | `tool_batches.record_skipped` | Writes a result for each tool request that was received but not run, keeping the call ID and the reason. |
 | `tool_batches.execute_tool_batch` | Verifies the scheduling groups and runs them in order. Tool time is the union of the execution intervals. The session thread writes the log and collects the results on cancellation. |
 
-[CLI implementation](../wippen/cli.py) · [Loop implementation](../wippen/loop.py) · [Fake adapter](../wippen/_fake_adapter.py)
+[CLI implementation](../wippen/cli.py) · [Loop implementation](../wippen/core/loop.py) · [Fake adapter](../wippen/providers/_fake_adapter.py)
 
 ### How the four protocols connect
 
@@ -80,7 +80,7 @@ In Anthropic Messages, a call is a `tool_use`, the result goes in the user messa
 | `gemini_interactions.GeminiSession._send` | Assembles indexed SSE steps and takes usage from the terminal interaction. A truncated argument cannot become a runnable call. |
 | `messages.validate_tool_arguments` | All four adapters decode first, then check that the value is a JSON object that can be serialized. Invalid arguments are rejected. |
 
-When tools are disabled on the last turn, each protocol still sends the original tool definitions. Keeping the model stream separate from tool dispatch also matters. For example, if "I'll read the file first" has been shown and part of a call's arguments has arrived when the stream breaks, the adapter reports a failed model call, and the execution layer receives no runnable call. If a tool item in a complete OpenAI reply is still marked incomplete, the core also receives an error result with the native diagnostic data. [Anthropic adapter](../wippen/anthropic_messages.py) · [OpenAI adapter](../wippen/openai_responses.py)
+When tools are disabled on the last turn, each protocol still sends the original tool definitions. Keeping the model stream separate from tool dispatch also matters. For example, if "I'll read the file first" has been shown and part of a call's arguments has arrived when the stream breaks, the adapter reports a failed model call, and the execution layer receives no runnable call. If a tool item in a complete OpenAI reply is still marked incomplete, the core also receives an error result with the native diagnostic data. [Anthropic adapter](../wippen/providers/anthropic_messages.py) · [OpenAI adapter](../wippen/providers/openai_responses.py)
 
 ### How the log explains the run
 
@@ -93,7 +93,7 @@ A normal tool turn goes `turn.started` → `context.checked` → `model.started`
 | `events.EventLog.__exit__` | Closes the file and releases the handle. Exceptions propagate to the caller as usual. |
 | `events.EventLog.append` | Receives the event name and data, and adds the format version, the session ID, the sequence number and the UTC time. Each record is written as one line, and the sequence number increases after the flush. |
 
-[Event log implementation](../wippen/events.py) · [v1 fields and samples](session-format.md)
+[Event log implementation](../wippen/core/events.py) · [v1 fields and samples](session-format.md)
 
 ## Context management
 
@@ -115,7 +115,7 @@ What the window actually counts is this turn's prepared protocol request. It inc
 | `workspace.read_text` | Returns one page with a bounded read, and appends a character offset when needed so that the tool can read on from it. |
 | `workspace.read_instructions` | Reads the complete `AGENTS.md`. Raises a clear error when it exceeds the character limit, so that truncated rules and tool paging hints never get into the system instructions. |
 
-The count responses and the generation usage of the two SDKs are recorded separately. Anthropic's documentation describes the up-front count as an estimate, and the raw `usage` that the generation response reports remains authoritative. The count request has its own network round trip, so `context_ns` is listed apart from local time, and generation timing starts when generation is actually requested. [Budget implementation](../wippen/context.py) · [File reading](../wippen/workspace.py) · [Anthropic token counting](https://platform.claude.com/docs/en/build-with-claude/token-counting) · [OpenAI token counting](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count)
+The count responses and the generation usage of the two SDKs are recorded separately. Anthropic's documentation describes the up-front count as an estimate, and the raw `usage` that the generation response reports remains authoritative. The count request has its own network round trip, so `context_ns` is listed apart from local time, and generation timing starts when generation is actually requested. [Budget implementation](../wippen/core/context.py) · [File reading](../wippen/tools/workspace.py) · [Anthropic token counting](https://platform.claude.com/docs/en/build-with-claude/token-counting) · [OpenAI token counting](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count)
 
 ### Measured compaction, clearing and caching
 

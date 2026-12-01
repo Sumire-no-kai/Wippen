@@ -2,7 +2,7 @@
 
 Each message continues one conversation and one event log. Output goes to the
 terminal's own scrollback; only the input line and the status below it are
-redrawn. Other features extend the session through `wippen.interaction`.
+redrawn. Other features extend the session through `wippen.repl.interaction`.
 """
 
 import json
@@ -24,18 +24,18 @@ from prompt_toolkit.layout import Dimension, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import Output, create_output
 
-from . import manual_compaction
-from .context import ContextLimits, ContextPolicy
+from ..core import manual_compaction
+from ..core.context import ContextLimits, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
-from .events import EventLog, LogUnavailable
+from ..core.events import EventLog, LogUnavailable
 from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
-from .loop import ModelSession, run
-from .media_submission import validate_user_media
-from .messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
-from .sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
-from .tools import ToolApproval, ToolRegistry
+from ..core.loop import ModelSession, run
+from ..core.media_submission import validate_user_media
+from ..core.messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
+from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
+from ..core.tool_registry import ToolApproval, ToolRegistry
 
 
 class CurrentLog:

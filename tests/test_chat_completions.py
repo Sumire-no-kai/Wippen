@@ -14,10 +14,10 @@ import httpx2
 from openai import OpenAI
 
 from wippen import cli
-from wippen.builtins import SessionTodos
-from wippen.messages import FINAL_TURN
-from wippen.presets import CHAT_PRESETS
-from wippen.tools import Tool, ToolDefinition, ToolRegistry
+from wippen.tools.builtins import SessionTodos
+from wippen.core.messages import FINAL_TURN
+from wippen.providers.presets import CHAT_PRESETS
+from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
 
 
 USAGE = {"prompt_tokens": 40, "completion_tokens": 5, "total_tokens": 45}
@@ -60,7 +60,7 @@ def tool_stream(*, argument_tail='res.csv"}', finish="tool_calls", include_usage
 class ChatCompletionsTests(unittest.TestCase):
     def test_text_sessions_do_not_import_pillow(self):
         # Pillow measures images only; importing the adapter must not load it.
-        code = "import sys, wippen.chat_completions; print('PIL' in sys.modules)"
+        code = "import sys, wippen.providers.chat_completions; print('PIL' in sys.modules)"
         run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
         self.assertEqual(run.stdout.strip(), "False")
 

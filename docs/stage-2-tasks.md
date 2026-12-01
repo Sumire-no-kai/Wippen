@@ -83,7 +83,7 @@ Do not write a second interface.
 
 ### Interactive interface hooks
 
-The line-based REPL was implemented in [PR #33](https://github.com/Sumire-no-kai/Wippen/pull/33) and merged on 2026-12-01 (master `65cf756`). The definitions in `wippen/interaction.py` and the [interactive interface](architecture.md#interactive-interface) section of the architecture are authoritative.
+The line-based REPL was implemented in [PR #33](https://github.com/Sumire-no-kai/Wippen/pull/33) and merged on 2026-12-01 (master `65cf756`). The definitions in `wippen/repl/interaction.py` and the [interactive interface](architecture.md#interactive-interface) section of the architecture are authoritative.
 
 - **Slash commands**: `repl.add_command(Command(name, summary, run))`.
   - The handler's signature is `run(repl, args)`;
@@ -125,7 +125,7 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 ## Remaining work, in order
 
-Updated on 2026-12-01, second batch. Merged since the first batch: task 17's five fixes (#57, #58, #61, #63, #64), the attachment format proposal (#21, approved by the author), and no turn or token limit by default (#69). In review with changes requested: #66 (task 18, cost) and #68 (task 16, Gemini). An architecture review with the author is in progress; its decisions will be written into the plan. Until then, keep changes to `wippen/sessions.py`, `wippen/loop.py` and `wippen/cli.py` within each task's scope, with no broader restructuring.
+Updated on 2026-12-01, second batch. Merged since the first batch: task 17's five fixes (#57, #58, #61, #63, #64), the attachment format proposal (#21, approved by the author), and no turn or token limit by default (#69). In review with changes requested: #66 (task 18, cost) and #68 (task 16, Gemini). An architecture review with the author is in progress; its decisions will be written into the plan. Until then, keep changes to `wippen/core/sessions.py`, `wippen/core/loop.py` and `wippen/cli.py` within each task's scope, with no broader restructuring.
 
 Step 4 moves every module, so it waited until every code PR open on 2026-12-01 had merged: #66, #68, task 20's (#77, #79, #82, #83, #86) and task 2's first four (#80, #85, #87, #89). **All of them merged on 2026-12-01, and the layout in #92 is approved, so task 21 can start.** Open no new code PR until task 21 has merged; the rest of task 2 continues on the new layout. Step 6 changes no code and can run alongside any of them.
 
@@ -154,7 +154,7 @@ Dependencies are stated in each task. Tasks without dependencies between them ca
 
 ### Task 1: Capability registry and tool execution layer
 
-Replace `_execute` in `loop.py`, which only knows `read_file`, with a registry and an execution layer. The later built-in tools, MCP, skills and subagents all connect here.
+Replace `_execute` in `wippen/core/loop.py`, which only knows `read_file`, with a registry and an execution layer. The later built-in tools, MCP, skills and subagents all connect here.
 
 - Each capability registers: a name, a description for the model, a JSON Schema for its parameters, its source (built-in, MCP, skill, subagent), and whether it is read-only or side-effecting.
 - The execution layer validates the actual arguments against the schema. When validation fails, the reason is returned to the model as an error result.
@@ -480,11 +480,11 @@ Added on 2026-12-01, split out of task 8. When an MCP tool returns an image, pas
 
 Added on 2026-12-01. A read-only review of `master` at 69a12c7 found these. Each is small and independent: one PR each, with a regression test.
 
-1. **A malformed record crashes resume.** `_message` and the batch rebuild in `wippen/sessions.py` construct `ToolResult(**…)` and `ToolDefinition(**…)` directly, so an unexpected or missing field raises `TypeError` or `KeyError`. The callers catch only `ResumeError` (`repl.py` `/resume` and startup resume, `list_sessions`), so `/resume` crashes instead of explaining. Turn any record-decoding error into a `ResumeError` that names the record's sequence number.
-2. **An error from `prepare()` is reported as a counting error.** `_prepare_turn` in `wippen/loop.py` calls `session.prepare()` inside the `try` that guards token counting, so a `ModelError` from encoding (for example a conversation from another protocol) is logged as `context_count_error`. Report it as `error`.
-3. **Billed usage from a failed Responses compaction is dropped.** When the compaction request succeeds but returns an invalid window (`wippen/openai_responses.py`, the checks after the HTTP call), the adapter raises a plain `ModelError`, so usage the provider reported is not counted. Raise `CompactionError` with the usage when it is present, as the Anthropic adapter does.
+1. **A malformed record crashes resume.** `_message` and the batch rebuild in `wippen/core/sessions.py` construct `ToolResult(**…)` and `ToolDefinition(**…)` directly, so an unexpected or missing field raises `TypeError` or `KeyError`. The callers catch only `ResumeError` (`wippen/repl/session.py` `/resume` and startup resume, `list_sessions`), so `/resume` crashes instead of explaining. Turn any record-decoding error into a `ResumeError` that names the record's sequence number.
+2. **An error from `prepare()` is reported as a counting error.** `_prepare_turn` in `wippen/core/loop.py` calls `session.prepare()` inside the `try` that guards token counting, so a `ModelError` from encoding (for example a conversation from another protocol) is logged as `context_count_error`. Report it as `error`.
+3. **Billed usage from a failed Responses compaction is dropped.** When the compaction request succeeds but returns an invalid window (`wippen/providers/openai_responses.py`, the checks after the HTTP call), the adapter raises a plain `ModelError`, so usage the provider reported is not counted. Raise `CompactionError` with the usage when it is present, as the Anthropic adapter does.
 4. **Child session logs record stale directories.** The child `session.started` takes `workspace_roots` from a value computed once when the CLI starts (`wippen/cli.py`, child session options), while child tools read the live workspace. After `/add-dir` the two disagree. Record the roots when each child starts.
-5. **Approval scope is not logged.** `tool.approval` records `by: "user"` for allow-once, allow-for-session and an answer remembered from earlier in the session alike (`wippen/repl.py`). Add the scope to the event and document it in `docs/session-format.md`.
+5. **Approval scope is not logged.** `tool.approval` records `by: "user"` for allow-once, allow-for-session and an answer remembered from earlier in the session alike (`wippen/repl/session.py`). Add the scope to the event and document it in `docs/session-format.md`.
 
 **Depends on**: nothing.
 
@@ -601,11 +601,11 @@ Added on 2026-12-01. Small items left from #66 and #68:
 
 Added on 2026-12-01. An external research draft (not checked into the repository) pointed at these; each was confirmed against Wippen's code and the cited harness source before being listed. One PR each, with a regression test.
 
-1. **`edit_file` fails on files with CRLF line endings.** `file_tools.py` reads with `newline=""`, so `\r\n` stays in the text, while models send `\n` in `old_text`; the match fails. A UTF-8 byte order mark has the same effect on edits that touch the first line. Match on normalised line endings, and write back the file's own line endings and BOM.
+1. **`edit_file` fails on files with CRLF line endings.** `wippen/tools/file_tools.py` reads with `newline=""`, so `\r\n` stays in the text, while models send `\n` in `old_text`; the match fails. A UTF-8 byte order mark has the same effect on edits that touch the first line. Match on normalised line endings, and write back the file's own line endings and BOM.
 2. **`.env.example` is treated as a private environment file.** `is_environment_path` blocks every name starting with `.env.`. Allow the usual template names (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`) and keep blocking the rest.
 3. **Long command output keeps only the beginning.** `shell_tool.py` keeps the first 10,000 bytes and drops the end, where test failures and compiler errors usually are. Keep the head and the tail and say how much was cut from the middle, as Codex does (`codex-rs/utils/string/src/truncate.rs`, `truncate_middle_chars`, at 51957a2). Saving the full output to a file is a stage 3 decision.
 4. **A turn's output limit and broken tool arguments.**
-   - The default output reservation is 4,096 tokens (`context.py`), small for writing a long file or for models that think. Codex sends no output limit and OpenCode uses the model catalog's limit. Use each model's documented output limit where known and keep `--max-output-tokens` to lower it.
+   - The default output reservation is 4,096 tokens (`wippen/core/context.py`), small for writing a long file or for models that think. Codex sends no output limit and OpenCode uses the model catalog's limit. Use each model's documented output limit where known and keep `--max-output-tokens` to lower it.
    - When a Chat Completions model returns tool arguments that are not valid JSON, the run stops with `error`. Return an error result for that call instead, so the model can correct itself; this is not a new stop condition.
 
 **Depends on**: task 21.

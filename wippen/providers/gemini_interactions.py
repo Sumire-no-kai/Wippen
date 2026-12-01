@@ -15,16 +15,16 @@ from functools import partial
 
 import httpx2
 
-from .attachments import ContentBlock, ImageBlock, TextBlock
-from .context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
+from ..core.attachments import ContentBlock, ImageBlock, TextBlock
+from ..core.context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
 from .media import SessionMedia, WireMedia
 from .presets import InputCapabilities
-from .messages import (
+from ..core.messages import (
     FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError, ModelReply,
     NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
-from .tool_loading import ToolLoading
-from .tools import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
+from ..tools.tool_loading import ToolLoading
+from ..core.tool_registry import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
 
 REQUEST_OPTIONS = {"store": False, "stream": True}
 _LOG = logging.getLogger(__name__)

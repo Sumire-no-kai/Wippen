@@ -9,11 +9,11 @@ from unittest.mock import patch
 
 from wippen import cli
 from wippen.config import ConfigError, load_config
-from wippen.extensions import CommandCatalog, ExtensionError, SkillCatalog
-from wippen.loop import RunResult
-from wippen.messages import Conversation, ToolCall
-from wippen.tools import ToolRegistry, read_file_tool
-from wippen.workspace import TEXT_LIMIT
+from wippen.tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
+from wippen.core.loop import RunResult
+from wippen.core.messages import Conversation, ToolCall
+from wippen.core.tool_registry import ToolRegistry, read_file_tool
+from wippen.tools.workspace import TEXT_LIMIT
 
 
 class ExtensionTests(unittest.TestCase):

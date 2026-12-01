@@ -11,7 +11,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
-    from .repl import Repl
+    from .session import Repl
 
 
 @dataclass(frozen=True)

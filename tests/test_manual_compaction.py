@@ -10,14 +10,14 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_repl import MockAnthropic, events_of, settings, sse, workspace
-from wippen.anthropic_messages import COMPACTION_BETA
-from wippen.manual_compaction import ManualCompaction, check_plan, plan_manual_compaction
-from wippen.messages import (
+from wippen.providers.anthropic_messages import COMPACTION_BETA
+from wippen.core.manual_compaction import ManualCompaction, check_plan, plan_manual_compaction
+from wippen.core.messages import (
     AssistantMessage, Conversation, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
 )
-from wippen.openai_responses import ResponsesSession
-from wippen.repl import Repl
-from wippen.sessions import restore
+from wippen.providers.openai_responses import ResponsesSession
+from wippen.repl.session import Repl
+from wippen.core.sessions import restore
 
 SIGNED = {"type": "compaction", "content": "Summary so far.", "signature": "opaque"}
 COMPACTION_USAGE = {
@@ -213,7 +213,7 @@ class ReplCompactTests(unittest.TestCase):
 
     def test_without_a_rule_nothing_is_sent(self):
         mock = MockAnthropic(sse("end_turn", text="Hi."))
-        with patch("wippen.manual_compaction.plan_manual_compaction", side_effect=NotImplementedError):
+        with patch("wippen.core.manual_compaction.plan_manual_compaction", side_effect=NotImplementedError):
             _, _, shown = self.drive(mock, "Hello.\r/compact\r/exit\r")
         self.assertIn("Compacting between messages is not supported yet.", shown)
         self.assertEqual(len(mock.requests), 1)
@@ -228,7 +228,7 @@ class ReplCompactTests(unittest.TestCase):
             sse("end_turn", text="Sure."),
         )
         plan = ManualCompaction(0, "Continue from the latest request.")
-        with patch("wippen.manual_compaction.plan_manual_compaction", return_value=plan):
+        with patch("wippen.core.manual_compaction.plan_manual_compaction", return_value=plan):
             repl, root, shown = self.drive(mock, "Hello.\r/compact\rNext.\r/exit\r")
         self.assertIn("context compacted: 250 → 250 tokens", shown)
         self.assertEqual(mock.requests[2]["messages"][0], {"role": "assistant", "content": [SIGNED]})

@@ -12,13 +12,13 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 from test_compaction import ScriptedSession as CompactingSession
 from test_repl import MockAnthropic, ScriptedSession, calling, events_of, settings, sse, workspace
 from wippen import cli
-from wippen.context import ContextLimits, ContextPolicy
-from wippen.events import EventLog, LogUnavailable
-from wippen.loop import run
-from wippen.messages import FINAL_TURN, Conversation, ToolMessage, ToolResult
-from wippen.repl import Repl
-from wippen.sessions import ResumeError, list_sessions, restore
-from wippen.tools import Tool, ToolDefinition, ToolRegistry
+from wippen.core.context import ContextLimits, ContextPolicy
+from wippen.core.events import EventLog, LogUnavailable
+from wippen.core.loop import run
+from wippen.core.messages import FINAL_TURN, Conversation, ToolMessage, ToolResult
+from wippen.repl.session import Repl
+from wippen.core.sessions import ResumeError, list_sessions, restore
+from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
 
 STARTED = {"workdir": "/work", "provider": "openai", "preset": None, "model": "m", "system": "s",
            "tools": [], "final_turn_prompt": FINAL_TURN}
@@ -234,7 +234,7 @@ class ResumeTests(unittest.TestCase):
         with EventLog(self.root / "logs") as log:
             log.append("session.started", task="Read.", **STARTED)
             log.append("future.audit")
-        with patch("wippen.sessions.CostLedger.advance", side_effect=TypeError("internal error")):
+        with patch("wippen.core.sessions.CostLedger.advance", side_effect=TypeError("internal error")):
             with self.assertRaisesRegex(TypeError, "internal error"):
                 restore(log.path, STARTED)
 
@@ -275,7 +275,7 @@ class CliTests(unittest.TestCase):
                 self.subTest(flags=flags),
                 patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=True),
                 patch.object(cli, "load_dotenv"),
-                patch("wippen.repl.Repl") as repl,
+                patch("wippen.repl.session.Repl") as repl,
             ):
                 repl.return_value.run.return_value = 0
                 self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"), *flags]), 0)

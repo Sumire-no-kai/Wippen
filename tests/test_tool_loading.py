@@ -16,15 +16,15 @@ from test_anthropic_run import stream as anthropic_stream
 from test_chat_completions import USAGE as CHAT_USAGE, chunk as chat_chunk, stream as chat_stream
 from test_openai_responses import ANSWER, CALL, REASONING, USAGE, sse, terminal
 from wippen import cli
-from wippen.anthropic_messages import COMPACTION_BETA, INLINE_TOOLS_BETA, AnthropicSession
-from wippen.chat_completions import ChatCompletionsSession
-from wippen.context import ContextLimits, ContextPolicy, PreparedTurn
-from wippen.events import EventLog
-from wippen.loop import run
-from wippen.messages import AssistantMessage, Conversation, ModelReply, ToolCall, UserMessage
-from wippen.openai_responses import ResponsesSession
-from wippen.tool_loading import LOAD_TOOL, ToolLoading
-from wippen.tools import Tool, ToolApproval, ToolDefinition, ToolRegistry, read_file_tool
+from wippen.providers.anthropic_messages import COMPACTION_BETA, INLINE_TOOLS_BETA, AnthropicSession
+from wippen.providers.chat_completions import ChatCompletionsSession
+from wippen.core.context import ContextLimits, ContextPolicy, PreparedTurn
+from wippen.core.events import EventLog
+from wippen.core.loop import run
+from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolCall, UserMessage
+from wippen.providers.openai_responses import ResponsesSession
+from wippen.tools.tool_loading import LOAD_TOOL, ToolLoading
+from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry, read_file_tool
 
 MCP_NAME = "mcp_fixture_query"
 MCP_TOOL = ToolDefinition(

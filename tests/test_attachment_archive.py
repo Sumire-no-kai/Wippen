@@ -6,8 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from wippen.attachments import AttachmentStore, ImageBlock, PdfBlock, TextBlock, decode_blocks
-from wippen.messages import Conversation, ToolMessage, ToolResult, UserMessage, message_record
+from wippen.core.attachments import AttachmentStore, ImageBlock, PdfBlock, TextBlock, decode_blocks
+from wippen.core.messages import Conversation, ToolMessage, ToolResult, UserMessage, message_record
 
 
 class AttachmentArchiveTests(unittest.TestCase):
