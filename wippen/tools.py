@@ -74,6 +74,11 @@ class ToolRegistry:
         tool = self._tools.get(name)
         return tool is not None and tool.definition.read_only
 
+    def can_run_concurrently(self, name: str) -> bool:
+        """Require both read-only behavior and safety across worker threads."""
+        tool = self._tools.get(name)
+        return tool is not None and tool.definition.read_only and tool.parallel_safe
+
     def execute(
         self,
         call: ToolCall,
