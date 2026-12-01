@@ -1,0 +1,214 @@
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+import httpx2
+from openai import OpenAI
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
+
+from test_repl import MockAnthropic, events_of, settings, sse, workspace
+from wippen.anthropic_messages import COMPACTION_BETA
+from wippen.manual_compaction import ManualCompaction, check_plan, plan_manual_compaction
+from wippen.messages import (
+    AssistantMessage, Conversation, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
+)
+from wippen.openai_responses import ResponsesSession
+from wippen.repl import Repl
+from wippen.sessions import restore
+
+SIGNED = {"type": "compaction", "content": "Summary so far.", "signature": "opaque"}
+COMPACTION_USAGE = {
+    "input_tokens": 0, "output_tokens": 0,
+    "iterations": [{"type": "compaction", "input_tokens": 80, "output_tokens": 20}],
+}
+
+
+def answer(text):
+    return AssistantMessage(text, (), NativeContent("anthropic", ({"type": "text", "text": text},)))
+
+
+def calling(call_id):
+    call = ToolCall(call_id, "read_file", {"path": "scores.csv"})
+    block = {"type": "tool_use", "id": call_id, "name": "read_file", "input": {"path": "scores.csv"}}
+    return AssistantMessage("", (call,), NativeContent("anthropic", (block,)))
+
+
+def result(call_id):
+    return ToolMessage((ToolResult(call_id, "name,score\na,78.75\n"),))
+
+
+# The windows `/compact` sees, named as in task 15 of docs/stage-2-tasks.md.
+WINDOWS = {
+    "ends with the final answer": (UserMessage("What is the average?"), answer("78.75.")),
+    "one user input with a tool call": (
+        UserMessage("What is the average?"), calling("a"), result("a"), answer("78.75."),
+    ),
+    "several inputs with tool calls between them": (
+        UserMessage("What is the average?"), calling("a"), result("a"), answer("78.75."),
+        UserMessage("Now write it to summary.md."), calling("b"), result("b"), answer("Done."),
+    ),
+    "a window compacted once before": (
+        calling("a"), result("a"),
+        UserMessage("Resume the task from the summary.", kind="compaction_resume"), answer("78.75."),
+        UserMessage("Now write it to summary.md."), answer("Done."),
+    ),
+}
+
+
+class AuthorDecisionTests(unittest.TestCase):
+    """Contract for the author's rule. Skipped until plan_manual_compaction is written."""
+
+    def test_every_window_gets_a_plan_the_protocols_accept(self):
+        for name, messages in WINDOWS.items():
+            with self.subTest(window=name):
+                try:
+                    plan = plan_manual_compaction(messages)
+                except NotImplementedError:
+                    self.skipTest("The author-owned /compact rule is pending.")
+                self.assertIsInstance(plan, ManualCompaction)
+                check_plan(messages, plan)
+
+
+class PlanCheckTests(unittest.TestCase):
+    def test_invalid_plans_are_rejected_before_any_request(self):
+        messages = WINDOWS["one user input with a tool call"]
+        for plan, reason in (
+            (ManualCompaction(-1, None), "between"),
+            (ManualCompaction(len(messages), None), "between"),
+            (ManualCompaction(2, None), "cannot start with tool results"),
+            (ManualCompaction(0, "  "), "reminder"),
+        ):
+            with self.subTest(plan=plan), self.assertRaisesRegex(ValueError, reason):
+                check_plan(messages, plan)
+        check_plan(messages, ManualCompaction(3, "Continue."))
+        check_plan(messages, ManualCompaction(0, None))
+
+
+class AnthropicWindowTests(unittest.TestCase):
+    def test_summary_goes_first_and_kept_messages_follow_unchanged(self):
+        mock = MockAnthropic(
+            httpx2.Response(200, json={
+                "id": "msg_compacted", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+                "content": [SIGNED], "stop_reason": "compaction", "usage": COMPACTION_USAGE,
+            }),
+            sse("end_turn", text="Next answer."),
+        )
+        session = mock.session()
+        conversation = Conversation("First.", (
+            UserMessage("First."), answer("One."), UserMessage("Second."), answer("Two."),
+        ))
+        compacted = session.compact_window(conversation, 2, "Continue from the latest request.")
+        self.assertEqual(compacted.tokens, 100)
+        later = compacted.conversation.append(UserMessage("Third."))
+        session.prepare(later, allow_tools=True).send(lambda: None, lambda _: None)
+
+        summary, generation = mock.requests
+        self.assertTrue(summary["compaction"])
+        # The summarized part may end with the model's answer.
+        self.assertEqual(summary["messages"], [
+            {"role": "user", "content": "First."}, {"role": "assistant", "content": [{"type": "text", "text": "One."}]},
+        ])
+        self.assertEqual(generation["messages"], [
+            {"role": "assistant", "content": [SIGNED]},
+            {"role": "user", "content": "Second."},
+            {"role": "assistant", "content": [{"type": "text", "text": "Two."}]},
+            {"role": "user", "content": "Continue from the latest request."},
+            {"role": "user", "content": "Third."},
+        ])
+
+
+class ResponsesWindowTests(unittest.TestCase):
+    def test_the_returned_window_is_used_as_is_with_the_reminder_after_it(self):
+        retained = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "First."}]}
+        checkpoint = {"type": "compaction", "id": "cmp", "encrypted_content": "opaque"}
+        sent = []
+
+        def handle(request):
+            sent.append((request.url.path, json.loads(request.content)))
+            if request.url.path == "/v1/responses/compact":
+                return httpx2.Response(200, json={
+                    "id": "compact", "created_at": 0, "object": "response.compaction",
+                    "output": [retained, checkpoint], "usage": {"input_tokens": 40, "output_tokens": 10, "total_tokens": 50},
+                })
+            return httpx2.Response(200, json={"object": "response.input_tokens", "input_tokens": 31})
+
+        client = OpenAI(api_key="test-key", base_url="http://tapedeck.test/v1", max_retries=0,
+                        http_client=httpx2.Client(transport=httpx2.MockTransport(handle)))
+        session = ResponsesSession(client, "gpt-6.2-sol", "Answer briefly.")
+        reply = {"type": "message", "id": "msg", "role": "assistant", "status": "completed",
+                 "content": [{"type": "output_text", "text": "One.", "annotations": []}]}
+        conversation = Conversation("First.", (
+            UserMessage("First."), AssistantMessage("One.", (), NativeContent("openai", (reply,))),
+        ))
+        compacted = session.compact_window(conversation, 1, "Continue from the latest request.")
+        self.assertEqual(compacted.tokens, 50)
+        compacted.prepared.count_input()
+        session.prepare(compacted.conversation.append(UserMessage("Second.")), allow_tools=True).count_input()
+
+        (_, compact_body), _, (_, next_body) = sent
+        # The endpoint chooses what to retain, so the whole window is sent.
+        self.assertEqual(compact_body["input"], [{"role": "user", "content": "First."}, reply])
+        self.assertEqual(next_body["input"], [
+            retained, checkpoint,
+            {"role": "user", "content": "Continue from the latest request."},
+            {"role": "user", "content": "Second."},
+        ])
+
+
+class ReplCompactTests(unittest.TestCase):
+    def drive(self, mock, keys, resume=None):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            keyboard.send_text(keys)
+            repl = Repl(settings(mock, root), input=keyboard, output=DummyOutput(),
+                        display_output=PlainTextOutput(shown))
+            self.assertEqual(repl.run(resume=resume), 0)
+        return repl, root, shown.getvalue()
+
+    def test_before_the_author_writes_the_rule_nothing_is_sent(self):
+        mock = MockAnthropic(sse("end_turn", text="Hi."))
+        _, _, shown = self.drive(mock, "Hello.\r/compact\r/exit\r")
+        self.assertIn("Compacting between messages is not supported yet.", shown)
+        self.assertEqual(len(mock.requests), 1)
+
+    def test_compact_between_inputs_logs_counts_and_survives_a_resume(self):
+        mock = MockAnthropic(
+            sse("end_turn", text="Hi."),
+            httpx2.Response(200, json={
+                "id": "msg_compacted", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+                "content": [SIGNED], "stop_reason": "compaction", "usage": COMPACTION_USAGE,
+            }),
+            sse("end_turn", text="Sure."),
+        )
+        plan = ManualCompaction(0, "Continue from the latest request.")
+        with patch("wippen.manual_compaction.plan_manual_compaction", return_value=plan):
+            repl, root, shown = self.drive(mock, "Hello.\r/compact\rNext.\r/exit\r")
+        self.assertIn("context compacted: 250 → 250 tokens", shown)
+        self.assertEqual(mock.requests[2]["messages"][0], {"role": "assistant", "content": [SIGNED]})
+        self.assertEqual(repl.tokens, 25 + 100 + 25)
+
+        log, = (root / "logs").glob("*.jsonl")
+        compacted, = [e["data"] for e in events_of(log) if e["event"] == "context.compacted"]
+        self.assertEqual((compacted["trigger"], compacted["status"], compacted["tokens"]), ("user", "ok", 100))
+        restored = restore(log, repl.settings.started)
+        self.assertEqual((restored.conversation, restored.tokens), (repl.conversation, repl.tokens))
+
+    def test_a_protocol_without_native_compaction_says_so(self):
+        class NoCompaction(MockAnthropic):
+            def session(self):
+                session = super().session()
+                return type("ChatLike", (), {"prepare": session.prepare, "tools": session.tools})()
+
+        mock = NoCompaction(sse("end_turn", text="Hi."))
+        _, _, shown = self.drive(mock, "Hello.\r/compact\r/exit\r")
+        self.assertIn("This protocol has no native compaction", shown)
+        self.assertEqual(len(mock.requests), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

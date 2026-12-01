@@ -10,7 +10,7 @@ import openai
 from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
 from .messages import (
     FINAL_TURN, AssistantMessage, Conversation, ModelError, ModelReply, NativeContent,
-    ToolCall, ToolMessage, validate_tool_arguments,
+    ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from .tool_loading import ToolLoading
 from .tools import DEFAULT_TOOL_DEFINITIONS, READ_FILE_DEFINITION, ToolDefinition
@@ -98,10 +98,38 @@ class ResponsesSession:
             # generation re-creates the same developer prefix in its own input.
             history = history[1:]
         closing = history[-1:] if request["tool_choice"] == "none" else []
+        replacement, usage, tokens = self._compact_items(history[:-1] if closing else history)
+        # The standalone compact endpoint returns the entire next window.
+        # Preserve its items and order, including any retained user messages.
+        # The standalone summary omits the effect of earlier additional_tools
+        # items. Re-declare them after the replacement without changing the
+        # top-level tool list, and retain the definitions for later compaction.
+        next_window = Conversation(
+            task, (), NativeContent("openai", tuple(replacement)), restored_tools=loaded_tools,
+        )
+        return CompactedTurn(self.prepare(next_window, allow_tools=not closing), next_window, usage, tokens, "compaction")
+
+    def compact_window(self, conversation: Conversation, keep: int, reminder: str | None) -> CompactedTurn[ModelReply]:
+        """Compact the whole window between two user inputs, for `/compact`.
+
+        The compaction guide (checked 2026-12-01) says to pass the returned
+        window into the next request as is and append new input after it. It
+        does not say that earlier items may be appended after the window, so
+        the endpoint chooses what it retains and `keep` is not used here.
+        """
+        items = _encode_input(conversation, inline_tools=self.tool_loading.active)
+        replacement, usage, tokens = self._compact_items(items)
+        next_window = Conversation(
+            conversation.task, (UserMessage(reminder, kind="compaction_resume"),) if reminder else (),
+            NativeContent("openai", tuple(replacement)), restored_tools=conversation.loaded_tool_definitions(),
+        )
+        return CompactedTurn(self.prepare(next_window, allow_tools=True), next_window, usage, tokens, "compaction")
+
+    def _compact_items(self, items: list[dict]) -> tuple[list[dict], dict, int]:
+        """Send items to the compact endpoint; return the native window, usage and billed tokens."""
         try:
             response = self._client.responses.with_raw_response.compact(
-                model=self._model, instructions=self._system,
-                input=history[:-1] if closing else history,
+                model=self._model, instructions=self._system, input=items,
             )
         except openai.APIStatusError as exc:
             raise ModelError(f"OpenAI compaction returned HTTP {exc.status_code}.") from exc
@@ -126,15 +154,7 @@ class ResponsesSession:
         tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
         if type(tokens) is not int or tokens < 0:
             raise ModelError("OpenAI compaction did not report valid total token usage.")
-        # The standalone compact endpoint returns the entire next window.
-        # Preserve its items and order, including any retained user messages.
-        # The standalone summary omits the effect of earlier additional_tools
-        # items. Re-declare them after the replacement without changing the
-        # top-level tool list, and retain the definitions for later compaction.
-        next_window = Conversation(
-            task, (), NativeContent("openai", tuple(replacement)), restored_tools=loaded_tools,
-        )
-        return CompactedTurn(self.prepare(next_window, allow_tools=not closing), next_window, usage, tokens, "compaction")
+        return replacement, usage, tokens
 
     def _send(
         self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],

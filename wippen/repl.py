@@ -7,9 +7,10 @@ redrawn. Other features extend the session through `wippen.interaction`.
 
 import json
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from time import monotonic_ns
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import Application
@@ -23,6 +24,7 @@ from prompt_toolkit.layout import Dimension, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import Output, create_output
 
+from . import manual_compaction
 from .context import ContextLimits, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
 from .events import EventLog, LogUnavailable
@@ -30,7 +32,7 @@ from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
 from .loop import ModelSession, run
-from .messages import Conversation, Message, ToolCall, UserMessage
+from .messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, message_record
 from .sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
 from .tools import ToolApproval, ToolRegistry
 
@@ -305,6 +307,66 @@ class Repl:
             return
         self.display.recap(restored.session_id, restored.exchanges)
 
+    def compact(self) -> None:
+        """Summarize the conversation between two inputs, keeping what the author's rule chooses."""
+        if self.conversation is None or not self.conversation.messages:
+            self.display.notice("There is nothing new to compact yet.")
+            return
+        compact_window = getattr(self._model, "compact_window", None)
+        if compact_window is None:
+            self.display.error("This protocol has no native compaction, so /compact is not available.")
+            return
+        messages = self.conversation.messages
+        try:
+            plan = manual_compaction.plan_manual_compaction(messages)
+        except NotImplementedError:
+            self.display.notice("Compacting between messages is not supported yet.")
+            return
+        try:
+            manual_compaction.check_plan(messages, plan)
+        except ValueError as exc:
+            self.display.error(f"The /compact plan cannot be used: {exc}")
+            return
+        record = {"turn": self.turn, "covers_through_turn": self.turn, "trigger": "user", "kept_messages": plan.keep}
+        started = monotonic_ns()
+        try:
+            before = self._model.prepare(self.conversation, allow_tools=True).count_input().tokens
+            compacted = compact_window(self.conversation, plan.keep, plan.reminder)
+        except (KeyboardInterrupt, ModelError) as exc:
+            billed = isinstance(exc, CompactionError)
+            if billed:
+                self.tokens += exc.tokens
+            self._log.append(
+                "context.compacted", **record, status="cancelled" if isinstance(exc, KeyboardInterrupt) else "error",
+                elapsed_ns=monotonic_ns() - started, usage=exc.usage if billed else None,
+                tokens=exc.tokens if billed else None, error=str(exc),
+            )
+            self.display.line()
+            return
+        elapsed = monotonic_ns() - started
+        try:
+            after = compacted.prepared.count_input().tokens
+        except ModelError:
+            after = None
+        self.tokens += compacted.tokens
+        self.conversation = compacted.conversation
+        window = compacted.conversation
+        self._log.append(
+            # The window is used even if the recount fails, so the status
+            # stays "ok" and the missing count is recorded as null.
+            "context.compacted", **record, status="ok",
+            input_tokens_before=before, input_tokens_after=after, elapsed_ns=elapsed, usage=compacted.usage,
+            tokens=compacted.tokens, stop_reason=compacted.stop_reason,
+            window={
+                "checkpoint": asdict(window.checkpoint) if window.checkpoint else None,
+                "messages": [message_record(message) for message in window.messages],
+                **({"restored_tools": [asdict(tool) for tool in window.restored_tools]} if window.restored_tools else {}),
+            },
+        )
+        if after is not None:
+            self.context = (after, self.settings.limits.window_tokens)
+        self.display.line()
+
     def new_session(self) -> None:
         """Close the current log and start an empty conversation with a new one."""
         self._close_session()
@@ -573,6 +635,10 @@ def _usage(repl: Repl, args: str) -> None:
     repl.display.line()
 
 
+def _compact(repl: Repl, args: str) -> None:
+    repl.compact()
+
+
 def _todo(repl: Repl, args: str) -> None:
     items: list[TodoItem] = list(repl.todos())
     if not items:
@@ -585,6 +651,7 @@ def _todo(repl: Repl, args: str) -> None:
 
 
 BUILTIN_COMMANDS = (
+    Command("compact", "summarize the conversation so far to free context", _compact),
     Command("exit", "quit Wippen", _exit),
     Command("help", "list commands and keys", _help),
     Command("new", "start a new session with an empty conversation", _new),
