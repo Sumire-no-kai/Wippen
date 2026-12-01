@@ -87,6 +87,8 @@ class ReplSettings:
     current_log: CurrentLog | None = None
     # Turns typed input into the message sent, for example by expanding @ references.
     prepare_input: Callable[[str], str] | None = None
+    # Process-wide MCP servers emit their final events into the last open session.
+    close_extensions: Callable[[], None] | None = None
 
 
 class SlashCommands:
@@ -223,7 +225,11 @@ class Repl:
                 if self._quit:
                     break
         finally:
-            self._close_session()
+            try:
+                if self.settings.close_extensions is not None:
+                    self.settings.close_extensions()
+            finally:
+                self._close_session()
         return 0
 
     def send(self, typed: str, *, expanded: str | None = None) -> None:

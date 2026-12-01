@@ -5,7 +5,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -280,8 +280,9 @@ def _run_provider(
         try:
             with (
                 Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client,
-                open_extensions(record_session_mcp) as tools,
+                ExitStack() as extensions,
             ):
+                tools = extensions.enter_context(open_extensions(record_session_mcp))
                 # The registry lives for the whole process; its tools write to
                 # whichever session is open through `current_log`.
                 registry, todos = builtin_registry(
@@ -300,6 +301,7 @@ def _run_provider(
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
                     registry=registry, approve_all=approve_yes, current_log=current_log,
+                    close_extensions=extensions.close,
                     prepare_input=lambda text: expand_references(workspace, text),
                 ))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
