@@ -1,7 +1,7 @@
-"""不用框架手写的最小 agent loop：两个工具、轮次与 token 上限、工具错误以 is_error 回传。
+"""A minimal agent loop written by hand without a framework: two tools, turn and token limits, and tool errors returned with is_error.
 
-用法（在本文件所在目录，用仓库根目录的 .venv）：
-    python agent.py "scores.csv 里平均分是多少？" --workdir workspace
+Usage (from this file's directory, with the .venv at the repository root):
+    python agent.py "What is the average score in scores.csv?" --workdir workspace
     python agent.py "..." --yes --transcript run.transcript.json
 """
 
@@ -15,8 +15,8 @@ from pathlib import Path
 import anthropic
 from dotenv import load_dotenv
 
-MODEL = "claude-haiku-5-5"  # 学习用，选最便宜的当前一代模型
-MAX_OUTPUT_CHARS = 10_000  # 工具结果截断长度，防止一次读入超大文件撑爆上下文
+MODEL = "claude-haiku-5-5"  # For learning: the cheapest model of the current generation
+MAX_OUTPUT_CHARS = 10_000  # Tool results are cut to this length, so one huge file cannot fill the context
 
 TOOLS = [
     {
@@ -42,11 +42,11 @@ TOOLS = [
         },
     },
 ]
-READ_ONLY_TOOLS = {"read_file"}  # 只读工具可以并行；有副作用的工具串行执行
+READ_ONLY_TOOLS = {"read_file"}  # Read-only tools may run in parallel; tools with side effects run one at a time
 
 
 class ToolError(Exception):
-    """工具执行失败。消息会作为 is_error 的 tool_result 回给模型，所以要写清下一步怎么做。"""
+    """A tool failed. The message goes back to the model as an is_error tool_result, so it should say what to do next."""
 
 
 def truncate(text: str) -> str:
@@ -68,10 +68,10 @@ def read_file(workdir: Path, path: str) -> str:
 
 
 def run_python(workdir: Path, code: str, auto_approve: bool) -> str:
-    # 注意：这里没有沙箱。脚本能读写本机任何当前用户可访问的文件，所以默认每次都让人确认。
+    # Note: there is no sandbox here. The script can read and write any file the current user can, so it asks for confirmation every time by default.
     if not auto_approve:
-        print(f"\n--- run_python 将执行 ---\n{code}\n-----------------------", file=sys.stderr)
-        if input("允许执行？[y/N] ").strip().lower() != "y":
+        print(f"\n--- run_python will run ---\n{code}\n-----------------------", file=sys.stderr)
+        if input("Allow it to run? [y/N] ").strip().lower() != "y":
             raise ToolError("The user declined to run this code. Ask what they want instead of retrying it.")
     try:
         proc = subprocess.run(
@@ -86,7 +86,7 @@ def run_python(workdir: Path, code: str, auto_approve: bool) -> str:
 
 
 def execute(block, workdir: Path, auto_approve: bool) -> dict:
-    """执行一个 tool_use 块，任何失败都转换成 is_error 的 tool_result，而不是让 loop 崩溃。"""
+    """Run one tool_use block and turn any failure into an is_error tool_result instead of crashing the loop."""
     result = {"type": "tool_result", "tool_use_id": block.id}
     try:
         if block.name == "read_file":
@@ -104,7 +104,7 @@ def execute(block, workdir: Path, auto_approve: bool) -> dict:
 
 
 def require_str(tool_input: dict, key: str) -> str:
-    # schema 合法不等于参数可用，harness 自己再校验一次
+    # A valid schema does not make the arguments usable, so the harness checks them again
     value = tool_input.get(key)
     if not isinstance(value, str) or not value:
         raise ToolError(f"Missing or empty string argument {key!r}.")
@@ -112,7 +112,7 @@ def require_str(tool_input: dict, key: str) -> str:
 
 
 def run_tools(blocks: list, workdir: Path, auto_approve: bool) -> list[dict]:
-    """只读工具并发执行，其余按原顺序串行；结果按 tool_use 的原顺序放进同一条 user 消息。"""
+    """Run read-only tools concurrently and the rest in order; put the results in one user message, in the order of the tool_use blocks."""
     results: dict[str, dict] = {}
     read_only = [b for b in blocks if b.name in READ_ONLY_TOOLS]
     with ThreadPoolExecutor() as pool:
@@ -125,7 +125,7 @@ def run_tools(blocks: list, workdir: Path, auto_approve: bool) -> list[dict]:
 
 
 def agent_loop(task: str, workdir: Path, max_turns: int, token_budget: int, auto_approve: bool, transcript: Path | None):
-    client = anthropic.Anthropic()  # 从环境变量 ANTHROPIC_API_KEY 等读取凭据
+    client = anthropic.Anthropic()  # Reads credentials such as ANTHROPIC_API_KEY from the environment
     system = (
         f"You are a careful assistant working in the directory {workdir}. "
         "Use the tools to inspect files and run Python when that helps; answer concisely once you are done."
@@ -149,7 +149,7 @@ def agent_loop(task: str, workdir: Path, max_turns: int, token_budget: int, auto
                 f"in={response.usage.input_tokens} out={response.usage.output_tokens} total={used_tokens}",
                 file=sys.stderr,
             )
-            # 整个 content 原样追加：thinking 块必须原样回传给同一个模型
+            # Append the whole content unchanged: thinking blocks must go back to the same model exactly as they were
             messages.append({"role": "assistant", "content": response.content})
 
             if response.stop_reason != "tool_use":
@@ -177,15 +177,15 @@ def agent_loop(task: str, workdir: Path, max_turns: int, token_budget: int, auto
 
 
 def main():
-    # 仓库根目录的 .env 在本文件往上一级；写明路径，从任何工作目录运行都能读到 ANTHROPIC_API_KEY
+    # The .env at the repository root is one level above this file; naming the path lets any working directory find ANTHROPIC_API_KEY
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("task")
     parser.add_argument("--workdir", type=Path, default=Path.cwd())
     parser.add_argument("--max-turns", type=int, default=10)
-    parser.add_argument("--token-budget", type=int, default=200_000, help="累计 input+output token 上限")
-    parser.add_argument("--yes", action="store_true", help="run_python 不再逐次确认（没有沙箱，慎用）")
-    parser.add_argument("--transcript", type=Path, help="把完整 messages 写成 JSON，便于复盘")
+    parser.add_argument("--token-budget", type=int, default=200_000, help="Limit on total input and output tokens")
+    parser.add_argument("--yes", action="store_true", help="Run run_python without asking each time (there is no sandbox; use with care)")
+    parser.add_argument("--transcript", type=Path, help="Write the full messages as JSON for later review")
     args = parser.parse_args()
 
     text, stop, turns, tokens = agent_loop(
