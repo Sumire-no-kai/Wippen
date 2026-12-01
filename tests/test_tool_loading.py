@@ -1,8 +1,12 @@
+import io
 import json
+import os
+import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import anthropic
 import httpx2
@@ -11,6 +15,7 @@ from openai import OpenAI
 from test_anthropic_run import stream as anthropic_stream
 from test_chat_completions import USAGE as CHAT_USAGE, chunk as chat_chunk, stream as chat_stream
 from test_openai_responses import ANSWER, CALL, REASONING, USAGE, sse, terminal
+from wippen import cli
 from wippen.anthropic_messages import COMPACTION_BETA, INLINE_TOOLS_BETA, AnthropicSession
 from wippen.chat_completions import ChatCompletionsSession
 from wippen.context import ContextLimits, ContextPolicy
@@ -84,8 +89,8 @@ class DeferredLoadingTests(unittest.TestCase):
         approval.assert_called_once()
         self.assertEqual(result.stop_reason, "end_turn")
         self.assertEqual(len(requests), 3)
-        self.assertEqual(len(counts), 0 if not compactions and isinstance(session, ChatCompletionsSession)
-                         else len(requests) + len(compactions))
+        expected_counts = 0 if isinstance(session, ChatCompletionsSession) else len(requests) + len(compactions)
+        self.assertEqual(len(counts), expected_counts)
         for counted, (sent, _) in zip(counts[-1:], requests[-1:]):
             self.assertEqual(counted, {key: sent[key] for key in counted})
         return requests, events, compactions
@@ -200,19 +205,61 @@ class DeferredLoadingTests(unittest.TestCase):
         collision = ToolDefinition(LOAD_TOOL, "Local tool", {"type": "object"})
         self.assertEqual(ToolLoading((MCP_TOOL, collision), enabled=True).startup_tools, (MCP_TOOL, collision))
 
+    def test_noninteractive_cli_loads_a_discovered_stdio_tool(self):
+        name = "mcp__fixture__echo"
+        requests = []
+        responses = iter([
+            messages_call("load", LOAD_TOOL, {"name": name}),
+            messages_call("use", name, {"text": "loaded through the CLI"}),
+            anthropic_stream({"type": "text", "text": ""}, "end_turn"),
+        ])
+
+        def handle(request):
+            if request.url.path.endswith("/count_tokens"):
+                return httpx2.Response(200, json={"input_tokens": 120})
+            requests.append(json.loads(request.content))
+            return next(responses)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = Path(__file__).parent / "fixtures" / "mcp_server.py"
+            server = json.dumps({"transport": "stdio", "command": sys.executable, "args": [str(fixture)]})
+            client = anthropic.Anthropic(
+                base_url="https://api.anthropic.com", api_key="fixture", max_retries=0,
+                http_client=httpx2.Client(transport=httpx2.MockTransport(handle)),
+            )
+            output = io.StringIO()
+            with (
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root), "ANTHROPIC_API_KEY": "fixture"}, clear=True),
+                patch.object(cli, "load_dotenv"), patch("anthropic.Anthropic", return_value=client),
+                redirect_stdout(output), redirect_stderr(io.StringIO()),
+            ):
+                code = cli.main([
+                    "--provider", "anthropic", "--workdir", directory, "--log-dir", str(root / "logs"),
+                    "--max-turns", "4", "--mcp-server", f"fixture={server}", "--yes", "Echo the message",
+                ])
+            events = [json.loads(line) for line in Path(json.loads(output.getvalue())["event_log"]).read_text().splitlines()]
+        self.assertEqual(code, 0)
+        self.assertEqual(events[0]["data"]["tool_loading"], "inline")
+        self.assertEqual([tool["name"] for tool in requests[0]["tools"]], ["read_file", LOAD_TOOL])
+        self.assertEqual(requests[1]["messages"][-1]["content"][0]["tool"]["definition"]["name"], name)
+        self.assertEqual(requests[-1]["messages"][-1]["content"][0]["content"], "loaded through the CLI")
+
     def test_responses_redeclares_tools_after_standalone_compaction(self):
         checkpoint = {"type": "compaction", "id": "cmp_fixture", "encrypted_content": "opaque"}
         requests, events, compactions = self.run_fixture(self.responses_session, [
             sse(terminal([response_call("load", LOAD_TOOL, {"name": MCP_NAME})])),
             sse(terminal([response_call("use", MCP_NAME, {"query": "the record"})])),
             sse(terminal([ANSWER])),
-        ], context_policy=ContextPolicy(compact_after_turn=1), compact={"output": [checkpoint], "usage": USAGE})
+        ], context_policy=ContextPolicy(compact_at=100), compact={"output": [checkpoint], "usage": USAGE})
+        self.assertEqual(len(compactions), 2)
         self.assertEqual(compactions[0][0]["input"][-1]["type"], "additional_tools")
         self.assertEqual(requests[1][0]["input"][1], checkpoint)
         self.assertEqual(requests[1][0]["input"][2], compactions[0][0]["input"][-1])
         self.assertEqual(requests[0][0]["tools"], requests[1][0]["tools"])
-        event = next(event for event in events if event["event"] == "context.compacted")
-        self.assertEqual(event["data"]["window"]["restored_tools"][0]["name"], MCP_NAME)
+        self.assertEqual(requests[2][0]["input"][2], requests[1][0]["input"][2])
+        for event in (event for event in events if event["event"] == "context.compacted"):
+            self.assertEqual(event["data"]["window"]["restored_tools"][0]["name"], MCP_NAME)
 
     def test_messages_compaction_keeps_latest_tool_results_with_inline_addition(self):
         pinned = {"type": "compaction", "content": "Earlier user request.", "signature": "signed"}
@@ -231,3 +278,23 @@ class DeferredLoadingTests(unittest.TestCase):
         self.assertEqual(replacement[2]["content"][0]["tool_use_id"], "load")
         self.assertIn("Find the record.", replacement[2]["content"][1]["text"])
         self.assertEqual(replacement[3]["content"][0]["type"], "tool_addition")
+
+    def test_messages_replays_tool_changes_from_a_compacted_range(self):
+        definition = {"type": "custom", "name": MCP_NAME, "description": MCP_TOOL.description,
+                      "input_schema": MCP_TOOL.parameters}
+        pinned = {
+            "type": "compaction", "content": "Earlier user request.", "signature": "signed",
+            "tool_changes": [{"type": "tool_addition", "tool": {"type": "tool_definition", "definition": definition}}],
+        }
+        requests, events, compactions = self.run_fixture(self.messages_session, [
+            messages_call("load", LOAD_TOOL, {"name": MCP_NAME}),
+            messages_call("use", MCP_NAME, {"query": "the record"}),
+            anthropic_stream({"type": "text", "text": ""}, "end_turn"),
+        ], context_policy=ContextPolicy(compact_after_turn=2), compact={
+            "id": "msg-summary", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+            "content": [pinned], "stop_reason": "compaction", "usage": {"input_tokens": 10, "output_tokens": 0},
+        })
+        self.assertEqual(compactions[0][0]["messages"], requests[1][0]["messages"])
+        self.assertEqual(requests[2][0]["messages"][0]["content"][0], pinned)
+        event = next(event for event in events if event["event"] == "context.compacted")
+        self.assertEqual(event["data"]["window"]["checkpoint"]["items"], [pinned])

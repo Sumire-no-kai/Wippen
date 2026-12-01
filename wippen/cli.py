@@ -216,6 +216,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
                     max_turns=args.max_turns, token_budget=args.token_budget,
                     compact_after_turn=args.compact_after_turn, compact_at=args.compact_at,
                     configuration=config.log_data(endpoint, args.allow_project_mcp),
+                    **({"tool_loading": "inline"} if session.tool_loading.active else {}),
                     **session_options,
                 )
                 for event in startup_events:
