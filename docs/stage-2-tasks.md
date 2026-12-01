@@ -104,7 +104,7 @@
 - `loop.run()` 的参数从 `task` 改成了 `conversation` 加 `first_turn`。`RunResult` 多了 `conversation` 和 `last_turn` 两个字段。`session.finished` 改由命令行在运行结束后写。
 - 被中断或被跳过的工具调用，现在都会在对话里留下错误结果。改工具执行层时必须保留这一点。
 
-如果任务 1 或 6 在 PR #33 合并之前开工，提 PR 前要先同步 master，按上面这些改动解决冲突。
+这两处改动是全项目统一的做法，后面所有任务都照它来：调用 `loop.run()` 一律传 `conversation` 和 `first_turn`；工具执行层任何一条没有真正执行完的调用，都要在对话里留下错误结果。如果任务 1 或 6 在 PR #33 合并之前开工，就先按这个约定写；PR #33 合并后、提 PR 前同步 master，冲突一律按 PR #33 的版本解决。
 
 ## 任务
 
