@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from .messages import ToolCall, ToolResult
-from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, read_text
+from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, Workspace, read_text
 
 
 class ToolError(Exception):
@@ -168,7 +168,7 @@ READ_FILE_DEFINITION = ToolDefinition(READ_FILE_NAME, READ_FILE_DESCRIPTION, REA
 DEFAULT_TOOL_DEFINITIONS = (READ_FILE_DEFINITION,)
 
 
-def read_file_tool(workdir: Path) -> Tool:
+def read_file_tool(workdir: Path | Workspace) -> Tool:
     """Bind the built-in read operation to the selected workspace."""
     def read(arguments: dict) -> str:
         offset = arguments.get("offset")
@@ -177,4 +177,20 @@ def read_file_tool(workdir: Path) -> Tool:
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
 
+    if isinstance(workdir, Workspace):
+        definition = replace(
+            READ_FILE_DEFINITION,
+            description=(
+                READ_FILE_DESCRIPTION
+                + " Use absolute paths for files in additional workspace directories."
+            ),
+            parameters={
+                **READ_FILE_PARAMETERS,
+                "properties": {
+                    **READ_FILE_PARAMETERS["properties"],
+                    "path": {"type": "string", "description": "Workspace-relative or approved absolute path"},
+                },
+            },
+        )
+        return Tool(definition, read)
     return Tool(READ_FILE_DEFINITION, read)
