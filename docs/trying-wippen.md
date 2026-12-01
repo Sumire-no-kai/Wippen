@@ -49,6 +49,8 @@ Without `--workdir`, Wippen works in the current directory. The default model is
 
 If the directory has an `AGENTS.md`, Wippen adds it to the system prompt. It must be at most 10,000 characters, or Wippen refuses to start. Wippen does not read other instruction files such as `CLAUDE.md`.
 
+Gemini Interactions uses the full local history for each request. Its stateless mode has no native compaction.
+
 A Chat Completions preset needs the model ID and its context window, because Wippen does not choose them for you. `--provider chat-completions` needs `--base-url` as well.
 
 ```bash
@@ -206,5 +208,5 @@ A log holds the system prompt with `AGENTS.md`, every message as sent (including
 
 - No attachments or screenshots yet. `@` on an image or PDF passes only its path, and there is no `/screenshot`.
 - The status line and `/usage` show tokens, not cost.
-- `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions and stateless Gemini Interactions do not offer native compaction.
+- `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions has no native compaction.
 - There is no sandbox or permission system yet. Both are planned for stage 3.
