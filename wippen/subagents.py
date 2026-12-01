@@ -8,6 +8,7 @@ from threading import BoundedSemaphore
 from time import monotonic
 
 from .context import ContextLimits
+from .cost import SessionCost
 from .events import EventLog
 from .loop import ModelSession, run
 from .messages import Conversation, ToolCall
@@ -43,7 +44,7 @@ class SubagentTool:
         provider: str,
         system: str,
         context_limits: ContextLimits,
-        log_configuration: dict | None = None,
+        log_configuration: Callable[[], dict] | dict | None = None,
         max_turns: int = 4,
         token_budget: int = 10_000,
         max_concurrent: int = 2,
@@ -58,7 +59,9 @@ class SubagentTool:
         self._provider = provider
         self._system = system
         self._context_limits = context_limits
-        self._log_configuration = dict(log_configuration or {})
+        # CLI workspaces change during a session. Embedders can still supply
+        # a static configuration, snapshotted at construction as before.
+        self._log_configuration = log_configuration if callable(log_configuration) else dict(log_configuration or {}).copy
         self._max_turns = max_turns
         self._token_budget = token_budget
         self._slots = BoundedSemaphore(max_concurrent)
@@ -109,7 +112,19 @@ class SubagentTool:
         with self._session_factory(registry.definitions) as session:
             if parent.cancelled():
                 raise ToolError("Child session was cancelled by its parent.")
-            log = EventLog(self._log_dir)
+
+            def report_cost(event: str, _data: dict) -> None:
+                if parent.report_child_cost is None:
+                    return
+                if event in ("model.started", "context.compaction_started", "session.finished"):
+                    # A started call already counts as unpriced until its usage arrives.
+                    parent.report_child_cost(log.cost)
+                elif event in ("model.finished", "context.compacted"):
+                    # The parent can stop waiting before the child publishes a final
+                    # total. Preserve the subtotal and flag the rest as unknown.
+                    parent.report_child_cost(log.cost.plus(SessionCost.from_record(None)))
+
+            log = EventLog(self._log_dir, listeners=[report_cost])
             # Register the ID with the session writer before creating a log.
             # Parallel cancellation can freeze the parent's linkage while
             # the client's startup is blocked.
@@ -120,7 +135,7 @@ class SubagentTool:
                     "session.started", task=task, workdir=str(self._workdir), provider=self._provider,
                     model=self._model, system=self._system, parent_session_id=parent.session_id,
                     parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
-                    token_budget=token_budget, tools=list(session.tools), **self._log_configuration,
+                    token_budget=token_budget, tools=list(session.tools), **self._log_configuration(),
                 )
                 result = run(
                     session, log, self._workdir, conversation=Conversation.start(task), first_turn=1,

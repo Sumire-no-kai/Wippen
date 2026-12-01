@@ -90,6 +90,8 @@ class CliTests(unittest.TestCase):
             ("anthropic", ["--compact-after-turn", "2", "--max-turns", "2"], "subsequent generation"),
             ("openai", ["--clear-old-at", "10"], "require --provider anthropic"),
             ("openai", ["--anthropic-prompt-cache"], "require --provider anthropic"),
+            ("gemini", ["--compact-at", "100"], "Native compaction requires"),
+            ("gemini", ["--compact-after-turn", "1"], "Native compaction requires"),
         ]
         for provider, flags, message in cases:
             with self.subTest(flags=flags):
@@ -130,3 +132,21 @@ class CliTests(unittest.TestCase):
         self.assertIn("AGENTS.md exceeds", stderr.getvalue())
         self.assertNotIn("next_offset", stderr.getvalue())
         client.assert_not_called()
+
+    def test_gemini_requires_its_own_key_and_checks_model_limits_before_connecting(self):
+        for env, flags, expected in (
+            ({"GOOGLE_API_KEY": "unrelated"}, [], "requires GEMINI_API_KEY"),
+            ({"GEMINI_API_KEY": "test"}, ["--max-output-tokens", "65537"], "cap of 65536"),
+            ({"GEMINI_API_KEY": "test"}, ["--model", "custom"], "Use --context-window"),
+        ):
+            with self.subTest(flags=flags), TemporaryDirectory() as directory:
+                stderr = io.StringIO()
+                with (
+                    patch.dict(os.environ, {**env, "XDG_CONFIG_HOME": directory}, clear=True),
+                    patch.object(cli, "load_dotenv"), patch("httpx2.Client") as client,
+                    redirect_stderr(stderr), self.assertRaises(SystemExit) as error,
+                ):
+                    cli.main(["--provider", "gemini", "--workdir", directory, *flags, "test"])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(expected, stderr.getvalue())
+                client.assert_not_called()
