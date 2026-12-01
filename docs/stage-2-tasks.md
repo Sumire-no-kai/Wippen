@@ -125,20 +125,19 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 ## Remaining work, in order
 
-Updated on 2026-12-01. Merged so far: tasks 1, 3, 4, 5, 6, 7, 9, 10 and 15; task 8 except image results; task 11's `@` references; task 12's input capability declarations (#22); task 13's research (#20). The author decided task 13 on 2026-12-01: Gemini uses the native Interactions API in stateless mode, see task 16. The trial guide for task 14 is written by the interactive interface's session.
+Updated on 2026-12-01, second batch. Merged since the first batch: task 17's five fixes (#57, #58, #61, #63, #64), the attachment format proposal (#21, approved by the author), and no turn or token limit by default (#69). In review with changes requested: #66 (task 18, cost) and #68 (task 16, Gemini). An architecture review with the author is in progress; its decisions will be written into the plan. Until then, keep changes to `wippen/sessions.py`, `wippen/loop.py` and `wippen/cli.py` within each task's scope, with no broader restructuring.
 
-Work through the steps below in order. Steps 2 to 4 do not depend on #21, so do them while #21 waits for the author's approval, and move to step 5 as soon as #21 is merged. The attachment work in steps 5 and 6 is what the author most wants from stage 2.
+Steps 1 to 3 are small and can go first. Steps 4 and 5 are large and independent of each other, so they can run in parallel.
 
-1. **#21, the attachment format proposal.** Address the [follow-up review](https://github.com/Sumire-no-kai/Wippen/pull/21#issuecomment-7301278965): specify how an input the provider refuses is withdrawn from the conversation and the log. Push to the same PR and wait for the author's approval. Do not merge it.
-2. **Task 17, fixes from the first trial.** Five small, independent fixes, one PR each.
-3. **Task 18, cost.** A checked price table, and cost in the status line, `/usage` and the final JSON.
-4. **Task 16, the Gemini Interactions adapter**, text and tools first.
-5. **Task 2, implementation**, once #21 is merged: message types, log reading and writing, the attachment store, the withdrawal of refused inputs, and the encoding in every adapter, including Gemini's if task 16 has merged.
-6. **Task 11, the rest:** attachments, PDF, `/screenshot`, and the skeleton for the author's old-image clearing.
-7. **Task 19, image results from MCP tools**, in task 2's format.
-8. **Task 14, the gap inventory**, last, once everything above has merged.
+1. **Revise #68** as the [review](https://github.com/Sumire-no-kai/Wippen/pull/68) and the [live checks](https://github.com/Sumire-no-kai/Wippen/pull/68) on the PR ask. Most important: every `function_result` must carry the function's `name`; the live service rejects it otherwise.
+2. **Revise #66** as its review asks, then add the optional cost limit (`--max-cost`, task 18's last bullet) in its own PR after #66 merges.
+3. **Task 20, fixes from the architecture review.** Five small fixes, one PR each.
+4. **Task 2, implementation.** #21 is merged, so implement it now: message types, log reading and writing (v2), the attachment store, the withdrawal of refused inputs, and the encoding in every adapter, including Gemini's if #68 has merged. Split it into several PRs merged in sequence.
+5. **Task 14, the gap inventory: research now, final pass at M2.** The feature-by-harness research does not change code, so start it now. The Wippen column is filled in against `master` at the time of writing and checked again once tasks 2, 11 and 19 have merged.
+6. **Task 11, the rest** (attachments, PDF, `/screenshot`, the skeleton for the author's old-image clearing), after task 2.
+7. **Task 19, image results from MCP tools**, after tasks 2 and 8.
 
-Real model calls for task 12 (DeepSeek and Kimi) and task 16 (Gemini) wait for the author, as the general rules say: list the commands in the PR. M2's daily use is done by the author.
+Real model calls wait for the author, as the general rules say: list the commands in the PR. `DEEPSEEK_API_KEY` and `MOONSHOT_API_KEY` are not set on the author's machine yet. M2's daily use is done by the author.
 
 ## Tasks
 
@@ -373,7 +372,7 @@ Implemented as in the plan's "Attachments and file references" section, with the
   - Every harness's features are checked at the time, with sources and dates, not from memory;
   - the author decides item by item what to add and what not to.
 
-**Depends on**: do it after all the earlier tasks are done, including task 15, which is listed after it.
+**Depends on**: the research part can start now (author's go-ahead, 2026-12-01). The Wippen column is checked again, and the inventory finished, after all the earlier tasks are done, including task 15, which is listed after it.
 
 ### Task 15: `/compact` in the interactive interface: compacting between two user inputs
 
@@ -464,3 +463,15 @@ Added on 2026-12-01. The plan requires cost "calculated with the price for the c
 Added on 2026-12-01, split out of task 8. When an MCP tool returns an image, pass it to the model in task 2's format, checked against the model's input capabilities like an attachment. Until then, image content is replaced by a text note saying an image was left out.
 
 **Depends on**: tasks 2 and 8.
+
+### Task 20: Fixes from the architecture review
+
+Added on 2026-12-01. A read-only review of `master` at 69a12c7 found these. Each is small and independent: one PR each, with a regression test.
+
+1. **A malformed record crashes resume.** `_message` and the batch rebuild in `wippen/sessions.py` construct `ToolResult(**…)` and `ToolDefinition(**…)` directly, so an unexpected or missing field raises `TypeError` or `KeyError`. The callers catch only `ResumeError` (`repl.py` `/resume` and startup resume, `list_sessions`), so `/resume` crashes instead of explaining. Turn any record-decoding error into a `ResumeError` that names the record's sequence number.
+2. **An error from `prepare()` is reported as a counting error.** `_prepare_turn` in `wippen/loop.py` calls `session.prepare()` inside the `try` that guards token counting, so a `ModelError` from encoding (for example a conversation from another protocol) is logged as `context_count_error`. Report it as `error`.
+3. **Billed usage from a failed Responses compaction is dropped.** When the compaction request succeeds but returns an invalid window (`wippen/openai_responses.py`, the checks after the HTTP call), the adapter raises a plain `ModelError`, so usage the provider reported is not counted. Raise `CompactionError` with the usage when it is present, as the Anthropic adapter does.
+4. **Child session logs record stale directories.** The child `session.started` takes `workspace_roots` from a value computed once when the CLI starts (`wippen/cli.py`, child session options), while child tools read the live workspace. After `/add-dir` the two disagree. Record the roots when each child starts.
+5. **Approval scope is not logged.** `tool.approval` records `by: "user"` for allow-once, allow-for-session and an answer remembered from earlier in the session alike (`wippen/repl.py`). Add the scope to the event and document it in `docs/session-format.md`.
+
+**Depends on**: nothing.
