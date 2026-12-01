@@ -20,7 +20,7 @@ python3 -m venv .venv
 .venv/bin/wippen --fake "hello"
 ```
 
-The last command calls no model and prints a fixed JSON answer. Install with `-e '.[test]'` instead if you also want to run the tests.
+The last command runs the offline smoke test and prints a fixed JSON answer. You can run the same CLI through the interpreter with `.venv/bin/python -m wippen --fake "hello"`. Install with `-e '.[test]'` instead if you also want to run the tests.
 
 Put API keys in a `.env` file at the root of the Wippen checkout (copy `.env.example`), or export them in your shell. A variable already set in the environment wins over `.env`. Wippen reads `.env` only when it runs from an editable checkout like this one.
 
