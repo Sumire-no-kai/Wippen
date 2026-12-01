@@ -42,18 +42,19 @@ The outer fields are `version: 1`, `session_id`, `sequence`, `event`, UTC `time`
 | `workspace.directory_added` | After a directory is added successfully mid-session, records `root` and the `message` appended to the conversation. Log replay can restore the added path and the message the model was given at the time |
 | `turn.started` | `turn`, `allow_tools`. Only marks entry into a turn |
 | `context.checked` | Counting conditions, source, effective input size, output reserve and admission result. Chat Completions has no general pre-request count on compatible endpoints, so it records `status: "unavailable"` and `input_tokens: null`. The provider itself enforces the window limit |
-| `context.compacted` | Trigger, turns covered by the summary, counts before and after, usage and duration. A successful response adds `window`, where `checkpoint` carries the protocol and native items and `messages` holds the remaining unified messages. Whether generation actually happened can be judged together with the later `model.started`. In an interactive session, the record that `/compact` writes has `trigger` set to `user` and also records `kept_messages`; it belongs to no run, so its `tokens` are not included in `reply.finished` |
+| `context.compaction_started` | `turn` and `trigger`. Written before a native compaction request. An unmatched start contributes an unknown charge on resume. |
+| `context.compacted` | Trigger, turns covered by the summary, counts before and after, usage and duration. A successful response adds `window`, where `checkpoint` carries the protocol and native items and `messages` holds the remaining unified messages. Whether generation actually happened can be judged together with the later `model.started`. In an interactive session, the record that `/compact` writes has `trigger` set to `user` and also records `kept_messages`; it belongs to no run, so its `tokens` are not included in `reply.finished`. Includes optional `service_tier` and the per-call `cost` for submitted attempts. `request_sent: false` means manual compaction failed before its native request and did not add a charge. |
 | `model.started` | `turn`. Written before generation is requested, so the attempt can still be located if the process is interrupted |
-| `model.finished` | The protocol's own `stop_reason`, the core's `normalized_stop_reason`, the raw `usage`, known tokens, duration and `message`. If the stream did not complete, `message` is `null` and the visible text already received is in `partial_text` |
+| `model.finished` | The protocol's own `stop_reason`, the core's `normalized_stop_reason`, the raw `usage`, known tokens, duration and `message`. If the stream did not complete, `message` is `null` and the visible text already received is in `partial_text`. Includes per-call `cost` and the optional provider-reported `service_tier`. |
 | `tool.started` / `tool.finished` | ID, name, arguments; on finish, writes `completed`, `interrupted` or `skipped`, and records the result, the error and the time actually spent |
 | `tool.loaded` | `turn`, and the `definitions` persisted in declaration order. Recorded only after every `tool.finished` of the same batch; on continuation, native tool declarations are appended from this position. `session.started.tools` keeps the native tool list of the first turn, and `tool_loading: "inline"` means deferred loading is enabled |
 | `todo.updated` | The new list `items` accepted by the session todo tool. Each item has `text` and `status`. The log appends the full list each time, and an empty list means the list was cleared |
 | `mcp.server` | Server name, transport and status. Connection events are `starting`, `ready` and `failed`; a failed request uses `request_failed`; shutdown uses `exited` or `exit_failed` |
 | `tool.approval` | Written for a tool with side effects after it passes validation and before it runs. Contains `turn`, `call_id`, `approved` and `by`; the source is `--yes`, `user`, or `policy` for the default denial. `reason` is present only when the user supplies a denial reason |
-| `subagent.linked` | The parent session records `turn`, `call_id`, `child_session_id` and the reported `tokens` (`null` if unknown) |
+| `subagent.linked` | The parent session records `turn`, `call_id`, `child_session_id` and the reported `tokens` (`null` if unknown). The `cost` object contains the child’s reported subtotal and any unknown charges. |
 | `turn.finished` | `total_ns = model_ns + tool_ns + context_ns + harness_ns`, where `context_ns = count_ns + compact_ns`. `approval_ns` is the time spent waiting for approval prompts. It is recorded on its own and is not part of `total_ns`, so the turn's wall-clock time is `total_ns + approval_ns`. Logs written before `approval_ns` existed count that wait inside `tool_ns` and `total_ns`. A `tool.finished` that waited for approval records the wait as `approval_ns`, and its `elapsed_ns` leaves it out |
 | `reply.finished` | Only in interactive sessions: the answer, stop reason and tokens of the run when the run for one message ends. If an interruption falls outside what the loop handles, `answer` and `tokens` are `null` and the message does not enter the conversation |
-| `session.finished` | Final answer, stop reason and known cumulative tokens. The CLI writes it at the end of the session: non-interactive mode has only one run; in an interactive session the stop reason is `exit` and the tokens are the total for the whole session |
+| `session.finished` | Final answer, stop reason and known cumulative tokens. The CLI writes it at the end of the session: non-interactive mode has only one run; in an interactive session the stop reason is `exit` and the tokens are the total for the whole session. The `cost` object summarizes the full session. |
 | `session.resumed` | Only when a session is resumed: `after_sequence` (the last record read at resume) and the configuration in effect for this process, with the same fields as `session.started`. It is written at the end of the original log, so records may follow `session.finished` |
 
 A `scores.csv` session that completes normally has two `model.started`, two `model.finished` and one pair of tool records. If the run is cancelled during the model stream, the current turn keeps the text already shown, an empty complete message and `cancelled`, and the turn's unfinished calls are not dispatched. If the run is cancelled during a tool batch, calls already started are written as `interrupted` and the rest as `skipped`.
@@ -64,9 +65,25 @@ A `scores.csv` session that completes normally has two `model.started`, two `mod
 
 v0 logs keep their original files and version number. The v0 fields `model.finished.data.text`, `calls` and `continuation` are merged into `message` in v1. The final JSON of the non-interactive command keeps its original interface. Readers of older logs choose fields by the record's version; the readers for session resume and forking are planned for stage 4.
 
-A child session's `session.started` adds `parent_session_id`, `parent_turn` and `parent_call_id`. The parent session's cumulative tokens include the usage reported by child sessions. When usage is unknown or the call was interrupted, the unreported call is still kept in the child log.
+A child session's `session.started` adds `parent_session_id`, `parent_turn` and `parent_call_id`. Its `configuration.endpoint_origin` records the parent’s API origin for selecting the child’s rate. The parent session's cumulative tokens include the usage reported by child sessions. When usage is unknown or the call was interrupted, the unreported call is still kept in the child log.
 
 Sessions with MCP deferred loading enabled append `tool.loaded`, and the log version stays v1. After compaction, the active window records the kept definitions in `context.compacted.data.window.restored_tools`. Responses resends these definitions; Anthropic continues from the signed summary, which is kept as is. A kept tool batch can carry `loaded_tools`, the definitions added only after all its results were returned.
+
+### Estimated cost
+
+Each `model.finished` and submitted `context.compacted` event carries a `cost` object. The estimate uses the provider, endpoint origin, exact model, date and reported usage. A response's optional `service_tier` is recorded separately from the native usage. A manual compaction that fails before its request goes out records `request_sent: false` and contributes no charge.
+
+| Field | Meaning |
+|---|---|
+| `currency` | `USD` |
+| `total_usd` | Decimal string when every billable call was priced, otherwise `null` |
+| `known_usd` | Decimal string containing the subtotal for priced calls |
+| `priced_calls`, `unpriced_calls` | Counts of priced calls and gaps, including an unfinished attempt or child whose final cost is unavailable |
+| `status` | `complete`, `partial` (some charges known) or `unknown` (no charge could be priced) |
+
+`subagent.linked.cost` records the child's contribution once. `session.finished.cost` and the one-shot final JSON report the cumulative estimate. Resume sums the individual events, including native compaction and linked children, and ignores session and reply summaries to prevent double counting. Earlier logs without cost fields can be priced only when their timestamp, origin, model and usage match verified rates. A started generation without a completion is a gap. The optional v1 event `context.compaction_started` records the turn and trigger immediately before a compaction request. An unmatched start contributes one unpriced call on resume. The price table and its official sources are in [the pricing module](../wippen/pricing.py). The table is a dated snapshot. Before a release, recheck the provider sources and add effective-dated rows for confirmed changes. Keep previous rates for historical calls and keep prices of existing recorded events on resume. Terminal views round to six decimal places. The JSON and JSONL retain the exact decimal values.
+
+The restored token count follows completed replies and the existing compaction rules. If an interrupted reply is rolled back, its recorded model calls still contribute to cost, even when their tokens are absent from the restored conversation total.
 
 ## How an interactive session continues
 
@@ -74,7 +91,7 @@ In an interactive session, each message starts a run on the same `Conversation`,
 
 The next request must start with exactly the previous request plus its response, so before it continues, the conversation must meet two conditions:
 
-- **The final-turn prompt stays in the conversation.** When the turn limit is reached, the adapter appends the final-turn prompt to the end of the request. After the response arrives, the core places this prompt before the response as `UserMessage(kind="final_turn")`, and each of the three adapters encodes it with the role it was sent with (`system` for Anthropic, `developer` for Responses, `user` for Chat Completions).
+- **The final-turn prompt stays in the conversation.** When the turn limit is reached, the adapter appends the final-turn prompt to the end of the request. After the response arrives, the core places this prompt before the response as `UserMessage(kind="final_turn")`, and each adapter encodes it as it was sent (`system` for Anthropic, `developer` for Responses, `user` for Chat Completions and a `user_input` step for Gemini).
 - **Every tool call has a result.** In a tool batch, an interrupted call is recorded as `Run cancelled during tool execution.` and a call that never got its turn as `Run cancelled before execution.`; a call not run because of the budget or the turn limit is recorded as `Tool skipped: <stop reason>.`. All of these go into the conversation as error results, so that the protocol accepts the next message.
 
 ## Resuming a session
@@ -106,6 +123,14 @@ Input capabilities are declared per exact model ID. Custom endpoints and unliste
 | Kimi | `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k3` | Inline images are supported. The vision documentation recommends a resolution of at most 4096×2160 but does not list it as a hard limit | Use `file-extract` to get the extracted text, then send it as text with the request |
 
 Checked on 2026-12-01. [DeepSeek model list](https://api-docs.deepseek.com/api/list-models/) · [DeepSeek vision](https://api-docs.deepseek.com/guides/vision/) · [DeepSeek document parsing](https://api-docs.deepseek.com/guides/document_parsing/) · [Kimi model list](https://platform.kimi.ai/docs/models) · [Kimi vision](https://platform.kimi.ai/docs/guide/use-kimi-vision-model) · [Kimi file extraction](https://platform.kimi.ai/docs/guide/use-kimi-api-for-file-based-qa)
+
+## Gemini Interactions
+
+`session.started.provider` and `message.native.protocol` use `gemini`. The adapter posts to the native Interactions endpoint with `store: false`. Every request includes the full ordered local history. The assistant's `native.items` contain the assembled output steps, including thought signatures, model output and function calls in their original order. Subsequent requests replay those steps verbatim and append each `function_result` with its `call_id` and the matching function `name` from the assistant message. This includes error and skipped results. Resume rebuilds this history from the same JSONL without a server-side interaction ID.
+
+`model.finished` keeps the provider's terminal status and usage separately from the normalized stop reason. The final tool-disabled turn retains the tool declarations and sets the native tool choice to `none`. The protocol has no verified exact preflight token count or native compaction for this stateless request shape. Wippen records an unavailable count. When Gemini reports an explicitly oversized input, Wippen maps the error to `context_limit`. The exact wording of that live error still needs verification. The author observed a plain `invalid_request` code for a separate validation error. When the error code is a short identifier, `model.finished.error` includes it alongside the HTTP status or stream failure. Provider messages can echo request content, so they stay out of that diagnostic. Protocol checked on 2026-12-01. [Interactions reference](https://aistudio.google.com/api-reference/interactions-api) · [Streaming](https://aistudio.google.com/docs/streaming) · [Stateless thought steps](https://aistudio.google.com/docs/thinking#stateless-mode)
+
+Gemini `model.finished` can include a `service_tier` string from the terminal interaction, kept separately from raw `usage`. Malformed tier values are omitted. An `incomplete` reply preserves reported usage and valid partial output. Any function step with truncated arguments is omitted and never dispatched. A provider-reported `cancelled` is recorded as a provider failure with its original status.
 
 ## Verification
 

@@ -11,7 +11,7 @@ import httpx2
 from openai import OpenAI
 
 from wippen import cli, file_tools
-from wippen.messages import FINAL_TURN, Conversation, ModelError, ToolMessage, ToolResult
+from wippen.messages import FINAL_TURN, CompactionError, Conversation, ModelError, ToolMessage, ToolResult
 from wippen.openai_responses import ResponsesSession
 
 
@@ -37,12 +37,13 @@ def sse(*events):
     )
 
 
-def terminal(output, status="completed", detail=None):
+def terminal(output, status="completed", detail=None, *, service_tier=None):
     return {
         "type": f"response.{status}", "sequence_number": 1,
         "response": {
             "id": "resp_test", "object": "response", "created_at": 0, "model": "gpt-6.2-sol",
             "status": status, "output": output, "usage": USAGE,
+            **({"service_tier": service_tier} if service_tier else {}),
             "incomplete_details": {"reason": detail} if detail else None,
         },
     }
@@ -179,6 +180,16 @@ class OpenAIResponsesTests(unittest.TestCase):
         with self.assertRaisesRegex(ModelError, r"\(server_error\)\.$"):
             reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
 
+    def test_unusable_compaction_retains_usage_and_tier(self):
+        session, _, _ = self.create_session(
+            compacted=json.dumps({"output": [], "usage": USAGE, "service_tier": "priority"}),
+        )
+        with self.assertRaises(CompactionError) as caught:
+            conversation = Conversation.start("Read scores.csv.").append(ToolMessage((ToolResult("call_read", "file"),)))
+            session.prepare(conversation, allow_tools=True).compact()
+        self.assertEqual(caught.exception.usage, USAGE)
+        self.assertEqual(caught.exception.service_tier, "priority")
+
     def test_compaction_rejects_nonfinite_native_usage_and_window(self):
         for extra_value in ("NaN", "Infinity", "1e999"):
             with self.subTest(extra_value=extra_value):
@@ -235,8 +246,9 @@ class OpenAIResponsesTests(unittest.TestCase):
         checkpoint = {"type": "compaction", "id": "cmp_test", "encrypted_content": "opaque"}
         second_call = {**CALL, "id": "fc_other", "call_id": "call_other"}
         _, requests, client = self.create_session(
-            sse(terminal([CALL])), sse(terminal([REASONING, second_call])), sse(terminal([ANSWER])),
-            compacted=json.dumps({"output": [checkpoint], "usage": USAGE}),
+            sse(terminal([CALL], service_tier="priority")), sse(terminal([REASONING, second_call])),
+            sse(terminal([ANSWER])),
+            compacted=json.dumps({"output": [checkpoint], "usage": USAGE, "service_tier": "flex"}),
         )
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -262,6 +274,12 @@ class OpenAIResponsesTests(unittest.TestCase):
             {"role": "developer", "content": FINAL_TURN},
         ])
         compacted = next(event["data"] for event in events if event["event"] == "context.compacted")
+        calls = [event["data"] for event in events if event["event"] == "model.finished"]
+        self.assertEqual(calls[0]["service_tier"], "priority")
+        self.assertNotIn("service_tier", calls[1])
+        self.assertEqual(compacted["service_tier"], "flex")
+        self.assertEqual(compacted["usage"], USAGE)
+        self.assertEqual(calls[0]["usage"], USAGE)
         self.assertEqual(compacted["window"], {
             "checkpoint": {"protocol": "openai", "items": [checkpoint]}, "messages": [],
         })
