@@ -153,7 +153,7 @@ def execute_tool_batch(
                     call, approve=timed_approve if approve is not None else None,
                     on_approval=lambda decision: log.append(
                         "tool.approval", turn=turn, call_id=call.id, approved=decision.approved, by=decision.by,
-                        **({"reason": decision.reason} if decision.reason else {}),
+                        **({"reason": decision.reason} if decision.approved is not True and decision.reason else {}),
                     ),
                     context=context,
                 )
