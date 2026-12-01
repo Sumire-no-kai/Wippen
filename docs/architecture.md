@@ -128,6 +128,26 @@ flowchart TD
 
 模型时间采用客户端计时，包含网络与适配层处理，扣掉终端写入。阶段 1 的操作依次发生，harness 自身耗时等于总耗时减去生成、工具和上下文 API 耗时，终端写入计入 harness。冷启动单独测。按模型调用和原生压缩事件累计用量，使用对应模型和日期的价格计算费用。遇到缺失的用量或价格，要让报告显示缺口。M1 的两次真实运行各自保留日志和四项耗时，再按计划评估 Python 的开销。[M1 验收条件与语言选择](plan.md#路线与里程碑)
 
+## 交互界面
+
+阶段 2 的交互界面是逐行 REPL（2026-12-01 的决定，见[项目计划](plan.md)）：输出直接印进终端自己的滚动记录，只有输入行和它下面一行状态会重画。不带任务启动 `wippen` 就进入交互会话，启动时先显示标志、模型、工作目录和加载的指令。
+
+- **显示层只读事件。** `TerminalDisplay` 只靠事件日志写出的事件（`EventLog` 的 `listeners`）和流式文本来显示，不读循环内部的状态。以后要加别的显示方式，再写一个读同样事件的显示层即可。
+- **一个会话一个日志。** 每条消息在同一份对话上开始一次运行；`/new` 关闭当前日志，开始新的会话。续接时对话必须满足的条件见[消息与事件日志](session-format.md#交互会话怎样续接)。
+- **Ctrl+C。** 运行中按 Ctrl+C，循环把它记成 `cancelled`，会话继续等下一条消息；输入时按 Ctrl+C 清空输入，Ctrl+D 退出。
+- **颜色。** 只用标准 ANSI 色，按[品牌规范](brand/README.md)映射：黄色只用在开机标志中间那根琴键和等待确认的 `?`，绿和红只表示成败，次要文字用亮黑。
+
+其他功能通过 `wippen/interaction.py` 里的类型接进来，不直接使用 prompt_toolkit：
+
+| 接口 | 用法 |
+|---|---|
+| `repl.add_command(Command(name, summary, run))` | 注册斜杠命令。`run(repl, args)` 拿到会话和命令名后面的文字，名字重复会报错。内置 `/help`、`/new`、`/usage`、`/todo` |
+| `repl.completion_sources.append(source)` | 补全来源，实现 `suggest(before_cursor) -> Iterable[Suggestion]`。`Suggestion(text, replace, display, meta)` 用 `text` 替换光标前的 `replace` 个字符。`@` 文件补全接在这里 |
+| `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | 有副作用的工具执行前询问。返回 `ALLOW_ONCE`、`ALLOW_SESSION`（同一工具、同一 `subject` 在本会话里不再询问）或 `DENY`（可带用户给的理由）。用户按 esc 或 Ctrl+C 时抛出 `KeyboardInterrupt`，按中断处理这一轮 |
+| `repl.todos = source` | 待办清单来源，返回 `TodoItem(text, status)` 的列表。状态行显示完成数，`/todo` 列出全部 |
+
+还没有做的：`/compact` 需要在两条消息之间做原生压缩，现在的压缩只发生在一批工具结果之后；粘贴图片要等任务 2 定下附件的消息格式；状态行不显示费用，要先有按模型和日期核对过的价格表。
+
 ## 工具、安全和多 agent 在哪里接进来
 
 | 阶段 | 接进哪个模块 | 需要保持的约束 |

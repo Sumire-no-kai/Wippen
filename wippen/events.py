@@ -3,6 +3,7 @@
 import json
 import os
 from datetime import datetime, timezone
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TextIO
 from uuid import uuid4
@@ -13,12 +14,17 @@ LOG_VERSION = 1
 class EventLog:
     """A private JSONL file and its single in-process writer."""
 
-    def __init__(self, directory: Path):
-        """Allocate an independent session ID without touching the filesystem."""
+    def __init__(self, directory: Path, listeners: Sequence[Callable[[str, dict], None]] = ()):
+        """Allocate an independent session ID without touching the filesystem.
+
+        Each listener receives every event after it is written, which is how
+        an interface shows a run without reaching into the loop.
+        """
         self.session_id = uuid4().hex
         self.path = directory / f"{self.session_id}.jsonl"
         self._sequence = 0
         self._file: TextIO | None = None
+        self._listeners = tuple(listeners)
 
     def __enter__(self) -> "EventLog":
         """Create the run's new file exclusively with owner-only permissions."""
@@ -48,3 +54,5 @@ class EventLog:
         self._file.write(json.dumps(record, allow_nan=False) + "\n")
         self._file.flush()
         self._sequence += 1
+        for listener in self._listeners:
+            listener(event, data)

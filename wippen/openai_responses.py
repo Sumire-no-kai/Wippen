@@ -217,6 +217,9 @@ def _encode_input(conversation: Conversation) -> list[dict]:
             items.extend({
                 "type": "function_call_output", "call_id": result.call_id, "output": result.as_text(),
             } for result in message.results)
+        elif message.kind == "final_turn":
+            # Same encoding as the note `prepare` appends to the last request.
+            items.append({"role": "developer", "content": message.text})
         else:
             items.append({"role": "user", "content": message.text})
     return items
