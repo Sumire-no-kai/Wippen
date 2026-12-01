@@ -2,6 +2,7 @@ import io
 import json
 import os
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -166,6 +167,38 @@ class FeatureRepl(unittest.TestCase):
 
 
 class CliWiringTests(unittest.TestCase):
+    def test_mcp_shutdown_is_recorded_before_the_last_session_closes(self):
+        for outcome, exit_input in (("exited", "/exit"), ("exit_failed", EOFError())):
+            with self.subTest(outcome=outcome):
+                directory, root = workspace()
+                self.addCleanup(directory.cleanup)
+
+                @contextmanager
+                def server(servers, workdir, record):
+                    record({"server": "demo", "transport": "stdio", "status": "ready"})
+                    try:
+                        yield ()
+                    finally:
+                        record({"server": "demo", "transport": "stdio", "status": outcome,
+                                **({"reason": "connection_closed"} if outcome == "exit_failed" else {})})
+
+                with (
+                    patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root)}, clear=True),
+                    patch.object(cli, "load_dotenv"),
+                    patch("wippen.mcp_tools.open_mcp_tools", server),
+                    patch("wippen.repl.TerminalDisplay"),
+                    patch("sys.stderr", io.StringIO()),
+                    patch("wippen.repl.PromptSession") as prompt,
+                ):
+                    prompt.return_value.prompt.side_effect = ["/new", exit_input]
+                    self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
+                                               "--log-dir", str(root / "logs"), "--mcp-server",
+                                               'demo={"transport":"stdio","command":"demo"}']), 0)
+                logs = sorted((events_of(p) for p in (root / "logs").glob("*.jsonl")), key=lambda es: es[0]["time"])
+                self.assertEqual([[e["data"]["status"] for e in log if e["event"] == "mcp.server"]
+                                  for log in logs], [["ready"], [outcome]])
+                self.assertEqual([e["event"] for e in logs[-1][-2:]], ["mcp.server", "session.finished"])
+
     def test_the_interactive_cli_gets_the_same_tools_as_one_shot_runs(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)

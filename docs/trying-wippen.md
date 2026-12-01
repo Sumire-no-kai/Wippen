@@ -193,7 +193,7 @@ A custom command is a Markdown file such as `commands/review.md`. `/review src/a
 - `{"transport": "stdio", "command": "...", "args": ["..."]}`: a local process started in `--workdir` with your permissions;
 - `{"transport": "streamable-http", "url": "http://localhost:8000/mcp"}`: a URL with no credentials, query or fragment.
 
-Servers from the user file and from `--mcp-server NAME=JSON` start without a flag. Project servers need `--allow-project-mcp NAME`. Wippen connects before the first request. A server that fails is reported on stderr, and the other tools still work. Every MCP call asks first, and a one-shot run needs `--yes` for it. Only text results are supported. On some models and endpoints, the model first sees a catalog of MCP tools and calls `load_tool` to get a tool's schema.
+Servers from the user file and from `--mcp-server NAME=JSON` start without a flag. Project servers need `--allow-project-mcp NAME`. Wippen connects before the first request. In the REPL, servers stay connected across session switches. Their shutdown events appear in the last active session’s log when you leave Wippen. A server that fails is reported on stderr, and the other tools still work. Every MCP call asks first, and a one-shot run needs `--yes` for it. Only text results are supported. On some models and endpoints, the model first sees a catalog of MCP tools and calls `load_tool` to get a tool's schema.
 
 ## Logs
 
