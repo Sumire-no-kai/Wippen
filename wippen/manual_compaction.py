@@ -9,7 +9,7 @@ messages stay verbatim after the summary and what to tell the model next.
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from .messages import AssistantMessage, Message, ToolMessage
+from .messages import AssistantMessage, Message, ToolMessage, UserMessage
 
 
 @dataclass(frozen=True)
@@ -41,9 +41,47 @@ def plan_manual_compaction(messages: Sequence[Message]) -> ManualCompaction:
     The plan must pass `check_plan`: leave at least one message to summarize,
     and keep each tool call on the same side of the cut as its results.
     """
-    # TODO: the author writes this decision. Until then `/compact` says it is
-    # not supported yet and sends no request.
-    raise NotImplementedError("The /compact retention rule is reserved for the author.")
+    if not messages:
+        raise ValueError("Cannot compact an empty message window.")
+    keep = 0
+    last = messages[-1]
+    if isinstance(last, AssistantMessage) and not last.calls:
+        if len(messages) > 2:
+            previous = messages[-2]
+            if isinstance(previous, UserMessage) and previous.kind == "input":
+                keep = 2
+            elif not (isinstance(previous, AssistantMessage) and previous.calls):
+                keep = 1
+    elif isinstance(last, ToolMessage):
+        if (
+            len(messages) > 2
+            and isinstance(messages[-2], AssistantMessage)
+            and messages[-2].calls
+        ):
+            keep = 2
+
+    user_inputs = [
+        message.text.strip()
+        for message in messages
+        if isinstance(message, UserMessage) and message.kind == "input" and message.text.strip()
+    ]
+    if len(user_inputs) >= 2:
+        reminder = (
+            "Continue the conversation from the summary above. "
+            "Prioritize the latest user request while keeping earlier constraints that still apply.\n\n"
+            f"Original request:\n{user_inputs[0]}\n\n"
+            f"Latest user request:\n{user_inputs[-1]}"
+        )
+    elif len(user_inputs) == 1:
+        reminder = (
+            "Continue the conversation from the summary above. "
+            "Keep the requirements from the user request below.\n\n"
+            f"User request:\n{user_inputs[0]}"
+        )
+    else:
+        reminder = None
+
+    return ManualCompaction(keep, reminder)
 
 
 def check_plan(messages: Sequence[Message], plan: ManualCompaction) -> None:
