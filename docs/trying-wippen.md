@@ -67,7 +67,7 @@ wippen --provider anthropic --workdir ~/code/my-project --resume 3f2a
 
 `--continue` opens the latest session for the same directory, protocol and model. `--resume` lists up to ten earlier sessions and asks for a number. `--resume ID` opens the session whose ID starts with `ID`. Inside a session, `/resume` does the same. Wippen rebuilds the conversation from the log and keeps writing to that log. One-shot runs can be continued too.
 
-Wippen resumes a session only if the next request would start exactly like the earlier ones: same directory, protocol, model, system prompt and tool list. Start with the same `--add-dir`, `--load-dir-config`, `--allow-project-mcp` and `--log-dir` flags as before. If `AGENTS.md`, your skills or your MCP servers changed, Wippen refuses with a short reason that names only the recorded setting, such as "a different system", and at startup opens a new session instead. A session that another Wippen process has open is not listed.
+Wippen resumes a session only if the next request would start exactly like the earlier ones: same directory, protocol, model, system prompt and tool list. Start with the same `--add-dir`, `--load-dir-config`, `--allow-project-mcp` and `--log-dir` flags as before. If the saved prompt or tool list differs, Wippen tells you which part to check. For example, a changed skill catalog points you to skill names and descriptions. Restore the original settings to resume, or start a new session with the current configuration. At startup a refused resume opens a new session. A session that another Wippen process has open is not listed.
 
 ## What the model can do, and what asks first
 
