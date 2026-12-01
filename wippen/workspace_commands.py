@@ -16,7 +16,10 @@ def append_directory(
     if any(entry.path == root.path for entry in workspace.roots):
         raise ReadError("That directory is already in the workspace.")
     quoted_path = json.dumps(str(root.path), ensure_ascii=False)
-    message = UserMessage(f"Additional workspace directory approved for file access: {quoted_path}")
+    message = UserMessage(
+        f"Additional workspace directory approved for file access: {quoted_path}. "
+        "Write operations still require approval."
+    )
     log.append("workspace.directory_added", root=root.record(), message=message_record(message))
     workspace.add_root(root)
     return conversation.append(message)
