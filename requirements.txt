@@ -3,3 +3,4 @@ openai==3.60.0
 python-dotenv==1.2.4
 jsonschema==4.26.0
 referencing==0.37.0
+pathspec==0.12.1

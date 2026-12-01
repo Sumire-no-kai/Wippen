@@ -1,0 +1,136 @@
+import json
+import os
+import shlex
+import sys
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from wippen.builtins import builtin_registry, workspace_read_tools
+from wippen.events import EventLog
+from wippen.messages import ToolCall
+from wippen.tools import ToolApproval, ToolRegistry
+from wippen.workspace import TEXT_LIMIT, Workspace
+
+
+class BuiltinToolsTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.project = self.root / "project"
+        self.extra = self.root / "extra"
+        self.project.mkdir()
+        self.extra.mkdir()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.log = stack.enter_context(EventLog(self.root / "logs"))
+        self.registry, self.todos = builtin_registry(Workspace(self.project, (self.extra,)), self.log)
+
+    def call(self, name, arguments, *, approve=True):
+        authorize = (lambda _: ToolApproval(True, "--yes")) if approve else None
+        return self.registry.execute(ToolCall("call-id", name, arguments), approve=authorize)
+
+    def test_line_and_character_reads_use_bounded_utf8_output(self):
+        path = self.extra / "lines.txt"
+        path.write_bytes(b"one\r\ntwo\r\nthree\r\n")
+        selected = {"path": str(path)}
+        line = self.call("read_file", {**selected, "start_line": 2, "end_line": 2})
+        self.assertEqual((line.text, line.is_error), ("two\r\n", False))
+        self.assertEqual(self.call("read_file", {**selected, "offset": 5}).text, "two\r\nthree\r\n")
+        invalid = self.call("read_file", {**selected, "start_line": 3, "end_line": 1})
+        self.assertTrue(invalid.is_error)
+        self.assertIn("greater than or equal", invalid.text)
+        path.write_text("x" * (TEXT_LIMIT + 10) + "\n", encoding="utf-8")
+        capped = self.call("read_file", {**selected, "start_line": 1})
+        self.assertIn(f"offset={TEXT_LIMIT}", capped.text)
+
+    def test_edit_requires_a_fresh_read_and_one_exact_match(self):
+        path = self.project / "sample.txt"
+        path.write_bytes(b"before\r\nvalue=value\r\nafter\r\n")
+        args = {"path": "sample.txt", "old_text": "value", "new_text": "updated"}
+        self.assertIn("Read the file", self.call("edit_file", args).text)
+        self.assertFalse(self.call("read_file", {"path": "sample.txt"}).is_error)
+        self.assertIn("more than once", self.call("edit_file", args).text)
+        self.assertIn("zero times", self.call("edit_file", {**args, "old_text": "absent"}).text)
+        path.write_bytes(b"before\r\nvalue=value\r\nexternal\r\n")
+        self.assertIn("changed after", self.call("edit_file", args).text)
+        self.call("read_file", {"path": "sample.txt"})
+        result = self.call("edit_file", {**args, "old_text": "value=value"})
+        self.assertFalse(result.is_error)
+        self.assertEqual(path.read_bytes(), b"before\r\nupdated\r\nexternal\r\n")
+        self.assertIn("Read the file", self.call("edit_file", args).text)
+
+    def test_atomic_writes_require_approval_and_respect_roots(self):
+        path = self.extra / "file.txt"
+        args = {"path": str(path), "text": "complete"}
+        self.assertTrue(self.call("write_file", args, approve=False).is_error)
+        self.assertFalse(path.exists())
+        self.assertFalse(self.call("write_file", args).is_error)
+        self.assertEqual(path.read_text(), "complete")
+        blocked = self.call("write_file", {"path": str(self.root / "outside.txt"), "text": "bad"})
+        self.assertTrue(blocked.is_error)
+        self.assertFalse((self.root / "outside.txt").exists())
+        with patch("wippen.file_tools.os.replace", side_effect=OSError("simulated rename failure")):
+            failed = self.call("write_file", {**args, "text": "replacement"})
+        self.assertTrue(failed.is_error)
+        self.assertEqual(path.read_text(), "complete")
+        self.assertEqual(list(self.extra.iterdir()), [path])
+
+    def test_shell_reports_exit_code_and_does_not_inherit_api_keys(self):
+        interpreter = shlex.quote(sys.executable)
+        script = shlex.quote("import os; print('key present', bool(os.getenv('WIPPEN_CHAT_API_KEY'))); raise SystemExit(7)")
+        with patch.dict(os.environ, {"WIPPEN_CHAT_API_KEY": "test-fixture"}, clear=False):
+            result = self.call("run_command", {"command": f"{interpreter} -c {script}", "cwd": str(self.extra)})
+        self.assertFalse(result.is_error)
+        self.assertIn("Exit code: 7", result.text)
+        self.assertIn("key present False", result.text)
+        huge = shlex.quote(f"print('x' * {TEXT_LIMIT + 19})")
+        truncated = self.call("run_command", {"command": f"{interpreter} -c {huge}"})
+        self.assertIn("Omitted the last 20 output bytes", truncated.text)
+        sleeper = shlex.quote("import time; time.sleep(5)")
+        timed_out = self.call("run_command", {"command": f"{interpreter} -c {sleeper}", "timeout_seconds": 1})
+        self.assertTrue(timed_out.is_error)
+        self.assertIn("timed out", timed_out.text)
+
+    def test_search_respects_nested_gitignores_workspace_boundaries_and_limits(self):
+        (self.project / ".gitignore").write_text("*.txt\nprivate/\n")
+        for relative in ("visible", "private", ".git", "ignored"):
+            (self.project / relative).mkdir()
+        (self.project / "visible" / ".gitignore").write_text("!keep.txt\n")
+        (self.project / "visible" / "keep.txt").write_text("match-1")
+        (self.project / "visible" / "other.txt").write_text("match hidden")
+        (self.project / "private" / "file.py").write_text("match hidden")
+        (self.project / ".git" / "hidden.py").write_text("match hidden")
+        (self.extra / "data.txt").write_text("match-2")
+        (self.extra / ".ENV").write_text("match hidden")
+        glob = self.call("search_files", {"mode": "glob", "pattern": "*.txt"})
+        self.assertIn("visible/keep.txt", glob.text)
+        self.assertIn(str(self.extra / "data.txt"), glob.text)
+        self.assertNotIn("other.txt", glob.text)
+        with patch("wippen.search.SEARCH_LIMIT", 1):
+            regex = self.call("search_files", {"mode": "regex", "pattern": "match"})
+        self.assertIn("match-1", regex.text)
+        self.assertIn("1 more matches", regex.text)
+        self.assertTrue(self.call("search_files", {"mode": "regex", "pattern": "["}).is_error)
+
+    def test_todo_list_is_logged_and_schema_checked(self):
+        items = [{"text": "Read the source", "status": "in_progress"}]
+        self.assertFalse(self.call("update_todos", {"items": items}, approve=False).is_error)
+        self.assertEqual(self.todos.items, items)
+        invalid = self.call("update_todos", {"items": [{"text": "Read the source", "status": "done"}]})
+        self.assertTrue(invalid.is_error)
+        record, = [json.loads(line) for line in self.log.path.read_text().splitlines()]
+        self.assertEqual(record["event"], "todo.updated")
+        self.assertEqual(record["data"], {"items": items})
+
+    def test_read_only_child_registry_has_independent_file_versions(self):
+        (self.project / "fixture.txt").write_text("initial")
+        child = ToolRegistry(workspace_read_tools(Workspace(self.project)))
+        self.assertEqual([tool.name for tool in child.definitions], ["read_file", "search_files"])
+        result = child.execute(ToolCall("child", "read_file", {"path": "fixture.txt"}))
+        self.assertFalse(result.is_error)
+        parent_edit = self.call("edit_file", {"path": "fixture.txt", "old_text": "initial", "new_text": "updated"})
+        self.assertIn("Read the file", parent_edit.text)
