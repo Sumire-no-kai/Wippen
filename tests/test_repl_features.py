@@ -167,6 +167,47 @@ class FeatureRepl(unittest.TestCase):
 
 
 class CliWiringTests(unittest.TestCase):
+    def test_each_child_records_the_directories_it_can_read_at_start(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        extra = root / "extra"
+        extra.mkdir()
+        (extra / "score.txt").write_text("78.75", encoding="utf-8")
+        responses = iter((
+            sse("tool_use", tool=("before", "run_readonly_subagent", {"task": "Inspect the workspace."})),
+            sse("end_turn", text="First child finished."),
+            sse("end_turn", text="Done."),
+            sse("tool_use", tool=("after", "run_readonly_subagent", {"task": "Read the extra score."})),
+            sse("tool_use", tool=("read", "read_file", {"path": "../extra/score.txt"})),
+            sse("end_turn", text="78.75"),
+            sse("end_turn", text="Done."),
+        ))
+
+        def respond(request):
+            if request.url.path.endswith("/count_tokens"):
+                return httpx2.Response(200, json={"input_tokens": 100})
+            return next(responses)
+
+        client = anthropic.Anthropic
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root)}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch("anthropic.Anthropic", side_effect=lambda **opts: client(
+                **opts, http_client=httpx2.Client(transport=httpx2.MockTransport(respond)))),
+            patch("wippen.repl.TerminalDisplay"), patch("wippen.repl.PromptSession") as prompt,
+        ):
+            prompt.return_value.prompt.side_effect = ["First child", "/add-dir ../extra", "Second child", "/exit"]
+            self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
+                                       "--log-dir", str(root / "logs")]), 0)
+        logs = [events_of(p) for p in (root / "logs").glob("*.jsonl")]
+        children = {log[0]["data"]["parent_call_id"]: log for log in logs if "parent_call_id" in log[0]["data"]}
+        main_root = {"path": str((root / "work").resolve()), "read_only": True, "load_config": True}
+        extra_root = {"path": str(extra.resolve()), "read_only": True, "load_config": False}
+        self.assertEqual(children["before"][0]["data"]["workspace_roots"], [main_root])
+        read, = [e["data"] for e in children["after"] if e["event"] == "tool.finished"]
+        self.assertEqual((read["is_error"], read["text"]), (False, "78.75"))
+        self.assertEqual(children["after"][0]["data"]["workspace_roots"], [main_root, extra_root])
+
     def test_mcp_shutdown_is_recorded_before_the_last_session_closes(self):
         for outcome, exit_input in (("exited", "/exit"), ("exit_failed", EOFError())):
             with self.subTest(outcome=outcome):
