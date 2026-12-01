@@ -7,6 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import httpx2
+
 from wippen import cli
 from wippen.config import ConfigError, cli_overrides, load_config
 from wippen.loop import RunResult
@@ -226,6 +228,54 @@ class ConfigTests(unittest.TestCase):
         client, _, stderr = self.run_cli()
         client.assert_called_once_with(base_url="https://api.anthropic.com:443/proxy", max_retries=0, timeout=60)
         self.assertIn("project configuration sets the API base URL", stderr)
+
+    def test_gemini_endpoint_uses_the_version_path_and_never_forwards_the_key_on_redirect(self):
+        self.write_layer(self.project, {"provider": "gemini"})
+        for setting, expected_url in (
+            ({}, "https://generativelanguage.googleapis.com/v1beta/interactions"),
+            ({"GEMINI_BASE_URL": "https://proxy.invalid/custom/v1"}, "https://proxy.invalid/custom/v1/interactions"),
+        ):
+            requests = []
+
+            def redirect(request):
+                requests.append(request)
+                return httpx2.Response(307, headers={"location": "https://another.invalid/interactions"})
+
+            with self.subTest(setting=setting):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    patch.dict(os.environ, {"GEMINI_API_KEY": "local-only-test-value", **setting}),
+                    patch("httpx2.HTTPTransport", return_value=httpx2.MockTransport(redirect)) as transport,
+                    redirect_stdout(stdout), redirect_stderr(stderr),
+                ):
+                    code = cli.main(["--workdir", str(self.workdir), "--log-dir", str(self.logs), "test"])
+                self.assertEqual(code, 1)
+                transport.assert_called_once_with(retries=0)
+                request, = requests
+                self.assertEqual(str(request.url), expected_url)
+                self.assertEqual(request.headers["x-goog-api-key"], "local-only-test-value")
+                result = json.loads(stdout.getvalue())
+                self.assertEqual(result["stop_reason"], "error")
+                log = Path(result["event_log"]).read_text()
+                started = json.loads(log.splitlines()[0])["data"]
+                self.assertEqual(started["model"], "gemini-3.8-flash")
+                self.assertEqual(started["max_input_tokens"], 1_048_576)
+                self.assertFalse(started["request_options"]["store"])
+                self.assertNotIn("local-only-test-value", log + stdout.getvalue() + stderr.getvalue())
+
+    def test_gemini_project_endpoint_requires_approval_before_opening_a_client(self):
+        self.write_layer(self.project, {"provider": "gemini", "base_url": "https://untrusted.invalid/path"})
+        stderr = io.StringIO()
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "local-only-test-value"}),
+            patch("httpx2.Client") as client,
+            redirect_stderr(stderr), self.assertRaises(SystemExit) as error,
+        ):
+            cli.main(["--workdir", str(self.workdir), "test"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--allow-project-base-url", stderr.getvalue())
+        self.assertNotIn("local-only-test-value", stderr.getvalue())
+        client.assert_not_called()
 
     def test_cli_base_url_override_takes_precedence_without_a_project_warning(self):
         self.write_layer(self.project, {"provider": "anthropic", "base_url": "https://proxy.invalid/v1"})

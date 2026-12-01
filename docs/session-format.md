@@ -74,7 +74,7 @@ In an interactive session, each message starts a run on the same `Conversation`,
 
 The next request must start with exactly the previous request plus its response, so before it continues, the conversation must meet two conditions:
 
-- **The final-turn prompt stays in the conversation.** When the turn limit is reached, the adapter appends the final-turn prompt to the end of the request. After the response arrives, the core places this prompt before the response as `UserMessage(kind="final_turn")`, and each of the three adapters encodes it with the role it was sent with (`system` for Anthropic, `developer` for Responses, `user` for Chat Completions).
+- **The final-turn prompt stays in the conversation.** When the turn limit is reached, the adapter appends the final-turn prompt to the end of the request. After the response arrives, the core places this prompt before the response as `UserMessage(kind="final_turn")`, and each adapter encodes it as it was sent (`system` for Anthropic, `developer` for Responses, `user` for Chat Completions and a `user_input` step for Gemini).
 - **Every tool call has a result.** In a tool batch, an interrupted call is recorded as `Run cancelled during tool execution.` and a call that never got its turn as `Run cancelled before execution.`; a call not run because of the budget or the turn limit is recorded as `Tool skipped: <stop reason>.`. All of these go into the conversation as error results, so that the protocol accepts the next message.
 
 ## Resuming a session
@@ -106,6 +106,12 @@ Input capabilities are declared per exact model ID. Custom endpoints and unliste
 | Kimi | `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k3` | Inline images are supported. The vision documentation recommends a resolution of at most 4096×2160 but does not list it as a hard limit | Use `file-extract` to get the extracted text, then send it as text with the request |
 
 Checked on 2026-12-01. [DeepSeek model list](https://api-docs.deepseek.com/api/list-models/) · [DeepSeek vision](https://api-docs.deepseek.com/guides/vision/) · [DeepSeek document parsing](https://api-docs.deepseek.com/guides/document_parsing/) · [Kimi model list](https://platform.kimi.ai/docs/models) · [Kimi vision](https://platform.kimi.ai/docs/guide/use-kimi-vision-model) · [Kimi file extraction](https://platform.kimi.ai/docs/guide/use-kimi-api-for-file-based-qa)
+
+## Gemini Interactions
+
+`session.started.provider` and `message.native.protocol` use `gemini`. The adapter posts to the native Interactions endpoint with `store: false`. Every request includes the full ordered local history. The assistant's `native.items` contain the assembled output steps, including thought signatures, model output and function calls in their original order. Subsequent requests replay those steps verbatim and append each tool result with its call ID. Resume rebuilds this history from the same JSONL without a server-side interaction ID.
+
+`model.finished` keeps the provider's terminal status and usage separately from the normalized stop reason. The final tool-disabled turn retains the tool declarations and sets the native tool choice to `none`. The protocol has no verified exact preflight token count or native compaction for this stateless request shape. Wippen records an unavailable count and surfaces context-limit errors. Protocol checked on 2026-12-01. [Interactions reference](https://aistudio.google.com/api-reference/interactions-api) · [Streaming](https://aistudio.google.com/docs/streaming) · [Stateless thought steps](https://aistudio.google.com/docs/thinking#stateless-mode)
 
 ## Verification
 

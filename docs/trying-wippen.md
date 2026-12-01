@@ -6,7 +6,7 @@ This guide takes you from a fresh checkout to using Wippen every day in your own
 
 - Python 3.10 or newer.
 - macOS or Linux. Session logs use `fcntl` file locks, which Windows does not have.
-- An API key for one of the supported services: Anthropic, OpenAI, DeepSeek, Kimi (Moonshot), or another Chat Completions endpoint.
+- An API key for one of the supported services: Anthropic, OpenAI, Google Gemini, DeepSeek, Kimi (Moonshot), or another Chat Completions endpoint.
 
 ## Install
 
@@ -28,6 +28,7 @@ Put API keys in a `.env` file at the root of the Wippen checkout (copy `.env.exa
 |---|---|---|
 | Anthropic Messages | `--provider anthropic` | `ANTHROPIC_API_KEY` |
 | OpenAI Responses | `--provider openai` | `OPENAI_API_KEY` |
+| Gemini Interactions | `--provider gemini` | `GEMINI_API_KEY` |
 | DeepSeek | `--preset deepseek` | `DEEPSEEK_API_KEY` |
 | Kimi | `--preset kimi` | `MOONSHOT_API_KEY` |
 | Other Chat Completions endpoint | `--provider chat-completions --base-url URL` | `WIPPEN_CHAT_API_KEY` |
@@ -44,7 +45,7 @@ alias wippen="$HOME/path/to/Wippen/.venv/bin/wippen"
 wippen --provider anthropic --workdir ~/code/my-project
 ```
 
-Without `--workdir`, Wippen works in the current directory. The default model is `claude-haiku-5-5` for `anthropic` and `gpt-6.2-sol` for `openai`. Wippen knows the context window of these two models only, so any other `--model` also needs `--context-window`.
+Without `--workdir`, Wippen works in the current directory. The default model is `claude-haiku-5-5` for `anthropic`, `gpt-6.2-sol` for `openai` and `gemini-3.8-flash` for `gemini`. Wippen knows the context windows of these default models, so any other `--model` also needs `--context-window`.
 
 If the directory has an `AGENTS.md`, Wippen adds it to the system prompt. It must be at most 10,000 characters, or Wippen refuses to start. Wippen does not read other instruction files such as `CLAUDE.md`.
 
@@ -206,5 +207,5 @@ A log holds the system prompt with `AGENTS.md`, every message as sent (including
 - No attachments or screenshots yet. `@` on an image or PDF passes only its path, and there is no `/screenshot`.
 - The status line and `/usage` show tokens, not cost.
 - A reason you give when denying a tool call is not passed to the model.
-- `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions has no native compaction.
+- `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions and stateless Gemini Interactions do not offer native compaction.
 - There is no sandbox or permission system yet. Both are planned for stage 3.

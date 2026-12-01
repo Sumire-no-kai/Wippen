@@ -25,9 +25,9 @@
 
 Wippen is an open-source Python harness for running a coding agent locally from the terminal. It sends the task and available tool definitions to a language model, runs the tools the model requests, and feeds their results back into the conversation. The project aims to make each step inspectable, so you can see what the agent tried, resume a session, replay a run, and measure what happened.
 
-The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, and compatible Chat Completions endpoints. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
+The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, compatible Chat Completions endpoints and Gemini Interactions. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
 
-**In development · Stage 2.** The `wippen` package runs tasks through three protocols, with optional approval for edits and shell commands. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](docs/plan.md#stages-and-milestones)
+**In development · Stage 2.** The `wippen` package runs tasks through four protocols, with optional approval for edits and shell commands. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](docs/plan.md#stages-and-milestones)
 
 ## The name
 
@@ -106,6 +106,17 @@ at a chosen input count. The next request is counted again. Anthropic also
 supports `--clear-old-at 50000` for server-side tool-result clearing and
 `--anthropic-prompt-cache` for automatic prefix caching. OpenAI uses its
 automatic cache and its native compaction window to retire older history.
+
+### Gemini Interactions
+
+Set `GEMINI_API_KEY` and run the native Gemini Developer API in stateless mode:
+
+```bash
+.venv/bin/wippen --provider gemini --workdir prototype/workspace \
+  "Use read_file to read scores.csv and report the average."
+```
+
+The default model is `gemini-3.8-flash`, with a documented input limit of 1,048,576 tokens and an output limit of 65,536. To use a proxy, give its API root, including the version path, with `--base-url`. Every generation sends the full local history with `store: false`. Wippen supports text and tool exchanges and keeps the provider's thought signatures for resume. The endpoint enforces its context limit. Model limits checked on 2026-12-01. [Gemini model reference](https://aistudio.google.com/docs/models/gemini-3.8-flash)
 
 ### Chat Completions endpoints
 

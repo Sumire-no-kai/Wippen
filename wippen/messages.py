@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from .tools import ToolDefinition
 
-ProtocolName = Literal["anthropic", "openai", "chat-completions"]
+ProtocolName = Literal["anthropic", "openai", "chat-completions", "gemini"]
 FINAL_TURN = "This is the last turn. Use the information you have, and say what is still missing."
 
 
@@ -143,6 +143,7 @@ class ModelReply:
     tokens: int | None
     provider_detail: str | None = None
     context_edits: dict[str, object] | None = None
+    service_tier: str | None = None
 
 
 def message_record(message: Message) -> dict:

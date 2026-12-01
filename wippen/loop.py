@@ -173,6 +173,7 @@ def run(
                 normalized_stop_reason=reply.stop_reason,
                 provider_detail=reply.provider_detail,
                 usage=reply.usage,
+                **({"service_tier": reply.service_tier} if reply.service_tier is not None else {}),
                 tokens=reported_tokens,
                 message=message_record(message),
                 context_edits=reply.context_edits,
