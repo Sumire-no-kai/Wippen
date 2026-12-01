@@ -11,7 +11,7 @@ import httpx2
 from openai import OpenAI
 
 from wippen import cli, loop
-from wippen.loop import FINAL_TURN, ModelError, ToolResult
+from wippen.messages import FINAL_TURN, Conversation, ModelError, ToolMessage, ToolResult
 from wippen.openai_responses import ResponsesSession
 
 
@@ -48,8 +48,8 @@ def terminal(output, status="completed", detail=None):
     }
 
 
-def reply(session, results, *, allow_tools, on_output, on_text):
-    prepared = session.prepare(results, allow_tools=allow_tools)
+def reply(session, conversation, *, allow_tools, on_output, on_text):
+    prepared = session.prepare(conversation, allow_tools=allow_tools)
     prepared.count_input()
     return prepared.send(on_output, on_text)
 
@@ -80,7 +80,7 @@ class OpenAIResponsesTests(unittest.TestCase):
             http_client=httpx2.Client(transport=httpx2.MockTransport(handle)),
         )
         self.addCleanup(client.close)
-        return ResponsesSession(client, "gpt-6.2-sol", "Stable instructions", "Read scores.csv."), requests, client
+        return ResponsesSession(client, "gpt-6.2-sol", "Stable instructions"), requests, client
 
     def test_replays_reasoning_tool_output_and_last_turn_without_server_state(self):
         session, requests, _ = self.create_session(
@@ -91,18 +91,19 @@ class OpenAIResponsesTests(unittest.TestCase):
                 terminal([ANSWER])),
         )
         observed = []
-        first = reply(session, [], allow_tools=True, on_output=lambda: observed.append("tool"), on_text=self.fail)
+        first = reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: observed.append("tool"), on_text=self.fail)
         self.assertEqual(observed, ["tool"])
-        self.assertEqual(first.calls[0].id, "call_read")
-        self.assertEqual(first.calls[0].arguments, {"path": "scores.csv"})
+        self.assertEqual(first.message.calls[0].id, "call_read")
+        self.assertEqual(first.message.calls[0].arguments, {"path": "scores.csv"})
         self.assertEqual(first.stop_reason, "tool_use")
         self.assertEqual((first.tokens, first.usage), (38, USAGE))
 
+        conversation = Conversation.start("Read scores.csv.").append(first.message)
         last = reply(
-            session, [ToolResult("call_read", "name,score\na,78.75\n")],
+            session, conversation.append(ToolMessage((ToolResult("call_read", "name,score\na,78.75\n"),))),
             allow_tools=False, on_output=lambda: None, on_text=observed.append,
         )
-        self.assertEqual((last.stop_reason, last.text, observed[-1]), ("end_turn", "78.75", "78.75"))
+        self.assertEqual((last.stop_reason, last.message.text, observed[-1]), ("end_turn", "78.75", "78.75"))
         first_request, last_request = requests
         for request in requests:
             self.assertFalse(request["store"])
@@ -118,7 +119,7 @@ class OpenAIResponsesTests(unittest.TestCase):
 
     def test_incomplete_response_retains_usage_and_reason_without_a_runnable_status(self):
         session, _, _ = self.create_session(sse(terminal([CALL], "incomplete", "max_output_tokens")))
-        result = reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+        result = reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
         self.assertEqual(
             (result.stop_reason, result.provider_stop_reason, result.provider_detail, result.usage),
             ("max_tokens", "incomplete", "max_output_tokens", USAGE),
@@ -129,13 +130,13 @@ class OpenAIResponsesTests(unittest.TestCase):
             "type": "response.output_item.added", "item": CALL, "output_index": 0, "sequence_number": 0,
         }))
         with self.assertRaisesRegex(ModelError, "terminal response"):
-            reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+            reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
 
     def test_completed_response_cannot_dispatch_an_incomplete_function_call(self):
         session, _, _ = self.create_session(sse(terminal([{**CALL, "status": "incomplete"}])))
-        result = reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+        result = reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
         self.assertEqual(
-            (result.stop_reason, result.provider_detail, result.calls, result.usage),
+            (result.stop_reason, result.provider_detail, result.message.calls, result.usage),
             ("error", "invalid_function_calls", (), USAGE),
         )
 
@@ -150,12 +151,15 @@ class OpenAIResponsesTests(unittest.TestCase):
             compacted=json.dumps({"id": "compact_test", "created_at": 0, "object": "response.compaction",
                                   "output": [retained, checkpoint], "usage": USAGE}),
         )
-        reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
-        compacted = session.prepare([ToolResult("call_read", "file")], allow_tools=False).compact()
-        self.assertEqual(compacted.replacement, [retained, checkpoint])
+        conversation = Conversation.start("Read scores.csv.")
+        first = reply(session, conversation, allow_tools=True, on_output=lambda: None, on_text=self.fail)
+        conversation = conversation.append(first.message).append(ToolMessage((ToolResult("call_read", "file"),)))
+        compacted = session.prepare(conversation, allow_tools=False).compact()
+        self.assertEqual(compacted.conversation.checkpoint.items, (retained, checkpoint))
+        self.assertEqual(compacted.conversation.messages, ())
         compacted.prepared.count_input()
         answer = compacted.prepared.send(lambda: None, self.fail)
-        self.assertEqual(answer.text, "78.75")
+        self.assertEqual(answer.message.text, "78.75")
         self.assertEqual(requests[-1]["input"], [retained, checkpoint, {"role": "developer", "content": FINAL_TURN}])
 
     def test_invalid_tool_arguments_fail_and_valid_empty_object_survives(self):
@@ -163,17 +167,17 @@ class OpenAIResponsesTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 session, _, _ = self.create_session(sse(terminal([{**CALL, "arguments": arguments}])))
                 with self.assertRaisesRegex(ModelError, "invalid tool arguments"):
-                    reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+                    reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
         session, _, _ = self.create_session(sse(terminal([{**CALL, "arguments": "{}"}])))
-        result = reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
-        self.assertEqual(result.calls[0].arguments, {})
+        result = reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
+        self.assertEqual(result.message.calls[0].arguments, {})
 
     def test_stream_error_reports_code_without_echoing_message(self):
         session, _, _ = self.create_session(sse({
             "type": "error", "code": "server_error", "message": "details", "sequence_number": 0,
         }))
         with self.assertRaisesRegex(ModelError, r"\(server_error\)\.$"):
-            reply(session, [], allow_tools=True, on_output=lambda: None, on_text=self.fail)
+            reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
 
     def test_compaction_rejects_nonfinite_native_usage_and_window(self):
         for extra_value in ("NaN", "Infinity", "1e999"):
@@ -184,7 +188,8 @@ class OpenAIResponsesTests(unittest.TestCase):
                 )
                 session, _, _ = self.create_session(compacted=compacted)
                 with self.assertRaisesRegex(ModelError, "invalid compaction JSON"):
-                    session.prepare([ToolResult("call_read", "file")], allow_tools=True).compact()
+                    conversation = Conversation.start("Read scores.csv.").append(ToolMessage((ToolResult("call_read", "file"),)))
+                    session.prepare(conversation, allow_tools=True).compact()
 
     def test_cli_read_only_chain_and_tool_interrupt(self):
         second_call = {**CALL, "id": "fc_other", "call_id": "call_other"}
@@ -221,3 +226,38 @@ class OpenAIResponsesTests(unittest.TestCase):
                 else:
                     self.assertEqual((code, output["answer"], len(requests)), (0, "78.75", 2))
                     self.assertEqual(requests[-1]["input"][-2]["output"], "name,score\na,78.75\n")
+
+    def test_cli_keeps_compacted_checkpoint_through_a_second_tool_turn(self):
+        checkpoint = {"type": "compaction", "id": "cmp_test", "encrypted_content": "opaque"}
+        second_call = {**CALL, "id": "fc_other", "call_id": "call_other"}
+        _, requests, client = self.create_session(
+            sse(terminal([CALL])), sse(terminal([REASONING, second_call])), sse(terminal([ANSWER])),
+            compacted=json.dumps({"output": [checkpoint], "usage": USAGE}),
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.joinpath("scores.csv").write_text("name,score\na,78.75\n")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True),
+                patch.object(cli, "load_dotenv"),
+                patch("openai.OpenAI", return_value=client),
+                redirect_stdout(stdout), redirect_stderr(stderr),
+            ):
+                code = cli.main([
+                    "--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
+                    "--max-turns", "3", "--compact-after-turn", "1", "Read scores.csv.",
+                ])
+            result = json.loads(stdout.getvalue())
+            events = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]
+        self.assertEqual((code, result["answer"], result["tokens"]), (0, "78.75", 4 * USAGE["total_tokens"]))
+        self.assertEqual(requests[1]["input"], [checkpoint])
+        self.assertEqual(requests[2]["input"], [
+            checkpoint, REASONING, second_call,
+            {"type": "function_call_output", "call_id": "call_other", "output": "name,score\na,78.75\n"},
+            {"role": "developer", "content": FINAL_TURN},
+        ])
+        compacted = next(event["data"] for event in events if event["event"] == "context.compacted")
+        self.assertEqual(compacted["window"], {
+            "checkpoint": {"protocol": "openai", "items": [checkpoint]}, "messages": [],
+        })

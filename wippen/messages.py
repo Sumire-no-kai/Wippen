@@ -1,0 +1,140 @@
+"""Provider-neutral conversation data and the boundary with native replay."""
+
+import json
+from dataclasses import asdict, dataclass, replace
+from typing import Literal
+
+ProtocolName = Literal["anthropic", "openai", "chat-completions"]
+FINAL_TURN = "This is the last turn. Use the information you have, and say what is still missing."
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """A call identified by the ID needed for its result."""
+
+    id: str
+    name: str
+    arguments: object
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """Content to return to a particular call, including recoverable errors."""
+
+    call_id: str
+    text: str
+    is_error: bool = False
+
+    def as_text(self) -> str:
+        """Carry error metadata through protocols whose tool output is only text."""
+        if self.is_error:
+            return json.dumps({"is_error": True, "message": self.text})
+        return self.text
+
+
+class ModelError(Exception):
+    """A model operation could not produce a usable response."""
+
+
+class ContextWindowError(ModelError):
+    """The provider rejected a request because its context window was exceeded."""
+
+
+class CompactionError(ModelError):
+    """A completed compaction call supplied usage but no usable summary."""
+
+    def __init__(self, stop_reason: str, usage: dict, tokens: int):
+        """Keep the provider status and billed tokens available to the loop."""
+        super().__init__(f"Compaction did not return a usable summary ({stop_reason}).")
+        self.stop_reason = stop_reason
+        self.usage = usage
+        self.tokens = tokens
+
+
+@dataclass(frozen=True)
+class NativeContent:
+    """Ordered provider items retained for replay by the protocol that emitted them."""
+
+    protocol: ProtocolName
+    items: tuple[dict, ...]
+
+    def for_protocol(self, protocol: ProtocolName) -> tuple[dict, ...]:
+        """Check ownership before forwarding the opaque items without rewriting them."""
+        if self.protocol != protocol:
+            raise ModelError("Conversation contains continuation data for a different protocol.")
+        return self.items
+
+
+@dataclass(frozen=True)
+class UserMessage:
+    """New user input or a task reminder appended during compaction."""
+
+    text: str
+    kind: Literal["input", "compaction_resume"] = "input"
+
+
+@dataclass(frozen=True)
+class AssistantMessage:
+    """Visible text and calls for the loop, with an opaque snapshot for replay."""
+
+    text: str
+    calls: tuple[ToolCall, ...] = ()
+    native: NativeContent | None = None
+
+
+@dataclass(frozen=True)
+class ToolMessage:
+    """One complete batch of tool results, in the order of the original calls."""
+
+    results: tuple[ToolResult, ...]
+
+
+Message = UserMessage | AssistantMessage | ToolMessage
+
+
+@dataclass(frozen=True)
+class Conversation:
+    """The active window owned by the loop, with an optional native checkpoint."""
+
+    task: str
+    messages: tuple[Message, ...]
+    checkpoint: NativeContent | None = None
+
+    @classmethod
+    def start(cls, task: str) -> "Conversation":
+        """Seed a new run with the same task later used by a compaction reminder."""
+        return cls(task, (UserMessage(task),))
+
+    def append(self, message: Message) -> "Conversation":
+        """Create a snapshot without mutating history bound to a prepared request."""
+        return replace(self, messages=(*self.messages, message))
+
+
+@dataclass(frozen=True)
+class ModelReply:
+    """One terminal model response with normalized control and raw metering."""
+
+    message: AssistantMessage
+    stop_reason: str
+    provider_stop_reason: str
+    usage: dict[str, object] | None
+    tokens: int | None
+    provider_detail: str | None = None
+    context_edits: dict[str, object] | None = None
+
+
+def message_record(message: Message) -> dict:
+    """Discriminate message variants in the stable v1 event payload."""
+    if isinstance(message, UserMessage):
+        return {"role": "user", "text": message.text, "kind": message.kind}
+    if isinstance(message, AssistantMessage):
+        return {"role": "assistant", **asdict(message)}
+    return {"role": "tool", "results": [asdict(result) for result in message.results]}
+
+
+def validate_tool_arguments(arguments: object) -> dict:
+    """Require a JSON object that can round-trip without non-finite values."""
+    if not isinstance(arguments, dict):
+        raise ValueError("Tool arguments must be a JSON object.")
+    json.dumps(arguments, allow_nan=False)
+    return arguments

@@ -5,24 +5,27 @@ from tempfile import TemporaryDirectory
 
 from wippen.context import CompactedTurn, ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from wippen.events import EventLog
-from wippen.loop import CompactionError, ModelError, ModelReply, ToolCall, run
+from wippen.loop import run
+from wippen.messages import AssistantMessage, CompactionError, Conversation, ModelError, ModelReply, NativeContent, ToolCall, ToolMessage
 
 
 class ScriptedSession:
     """Recipe for one read followed by a generation that can use compacted history."""
 
-    def __init__(self, *, recount_fails=False, compact_fails=False, cleared_count=None, raw_count=950):
+    def __init__(self, *, recount_fails=False, compact_fails=False, cleared_count=None, raw_count=950, missing_usage=False):
         self.recount_fails = recount_fails
         self.compact_fails = compact_fails
         self.cleared_count = cleared_count
         self.raw_count = raw_count
+        self.missing_usage = missing_usage
         self.compacted = 0
         self.sent = []
 
-    def prepare(self, results, *, allow_tools):
-        if not results:
+    def prepare(self, conversation, *, allow_tools):
+        tail = conversation.messages[-1]
+        if not isinstance(tail, ToolMessage):
             return PreparedTurn(100, lambda: InputCount(80), self.first)
-        assert [(r.call_id, r.text) for r in results] == [("read-1", "fixture")]
+        assert [(r.call_id, r.text) for r in tail.results] == [("read-1", "fixture")]
         count = InputCount(
             self.cleared_count if self.cleared_count is not None else self.raw_count,
             self.raw_count if self.cleared_count is not None else None,
@@ -31,13 +34,15 @@ class ScriptedSession:
 
     def first(self, on_output, on_text):
         self.sent.append("first")
-        return ModelReply("", "tool_use", "tool_use", {"input": 80}, 80,
-                          (ToolCall("read-1", "read_file", {"path": "file.txt"}),), [])
+        message = AssistantMessage("", (ToolCall("read-1", "read_file", {"path": "file.txt"}),))
+        if self.missing_usage:
+            return ModelReply(message, "tool_use", "tool_use", None, None)
+        return ModelReply(message, "tool_use", "tool_use", {"input": 80}, 80)
 
     def complete(self, on_output, on_text):
         self.sent.append("second")
         on_text("result")
-        return ModelReply("result", "end_turn", "end_turn", {"input": 300}, 300, (), [])
+        return ModelReply(AssistantMessage("result"), "end_turn", "end_turn", {"input": 300}, 300)
 
     def compact(self):
         self.compacted += 1
@@ -46,7 +51,8 @@ class ScriptedSession:
         if self.compact_fails:
             raise ModelError("Compaction request failed.")
         return CompactedTurn(
-            PreparedTurn(100, self.recount, self.complete), [{"type": "summary"}],
+            PreparedTurn(100, self.recount, self.complete),
+            Conversation("Read file.txt.", (), NativeContent("openai", ({"type": "summary"},))),
             {"input": 950, "output": 250}, 1200, "compaction",
         )
 
@@ -63,7 +69,7 @@ class CompactionTests(unittest.TestCase):
             (root / "file.txt").write_text("fixture")
             with EventLog(root / "logs") as log:
                 result = run(
-                    session, log, root, context_limits=ContextLimits(1000), max_turns=max_turns,
+                    session, log, root, task="Read file.txt.", context_limits=ContextLimits(1000), max_turns=max_turns,
                     token_budget=budget, on_text=lambda _: None, context_policy=policy,
                 )
             events = [json.loads(line) for line in log.path.read_text().splitlines()]
@@ -77,6 +83,9 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual((compacted["trigger"], compacted["input_tokens_before"], compacted["input_tokens_after"]),
                          ("manual", 950, 300))
         self.assertEqual(compacted["covers_through_turn"], 1)
+        self.assertEqual(compacted["window"], {
+            "checkpoint": {"protocol": "openai", "items": [{"type": "summary"}]}, "messages": [],
+        })
         timing = [event["data"] for event in events if event["event"] == "turn.finished"][-1]
         self.assertGreater(timing["count_ns"], 0)
         self.assertGreater(timing["compact_ns"], 0)
@@ -124,6 +133,15 @@ class CompactionTests(unittest.TestCase):
         session = ScriptedSession()
         result, _ = self.exercise(ContextPolicy(compact_after_turn=1), session, budget=1000)
         self.assertEqual((result.stop_reason, result.tokens, session.sent), ("token_budget", 1280, ["first"]))
+
+    def test_unknown_generation_usage_cannot_spend_the_budget_on_another_turn(self):
+        session = ScriptedSession(missing_usage=True)
+        result, events = self.exercise(ContextPolicy(), session)
+        self.assertEqual((result.stop_reason, session.sent), ("usage_unavailable", ["first"]))
+        self.assertFalse(any(event["event"] == "tool.started" for event in events))
+        terminal = next(event["data"] for event in events if event["event"] == "model.finished")
+        self.assertEqual(terminal["normalized_stop_reason"], "tool_use")
+        self.assertIsNone(terminal["tokens"])
 
     def test_compaction_failure_stops_with_a_log(self):
         session = ScriptedSession(compact_fails=True)

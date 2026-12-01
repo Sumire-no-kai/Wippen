@@ -1,15 +1,15 @@
-"""Anthropic Messages adapter for the first read-only run."""
+"""Encode an active conversation as Anthropic Messages."""
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from functools import partial
 
 import anthropic
 
 from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
-from .loop import (
-    FINAL_TURN, CompactionError, ModelError, ModelReply, ToolCall, ToolResult,
-    validate_tool_arguments,
+from .messages import (
+    FINAL_TURN, AssistantMessage, CompactionError, Conversation, ModelError,
+    ModelReply, NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS
 
@@ -24,44 +24,35 @@ COMPACTION_BETA = "compact-2026-09-04"
 
 
 class AnthropicSession:
-    """Keep Anthropic content blocks in their original order for replay."""
+    """Encode Anthropic content blocks in their original order for replay."""
 
     def __init__(
-        self, client: anthropic.Anthropic, model: str, system: str, task: str,
+        self, client: anthropic.Anthropic, model: str, system: str,
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
         clear_old_at: int | None = None, prompt_cache: bool = False,
     ):
-        """Seed history with the task and fix the system prompt for the session."""
+        """Fix the client, model, system prompt and provider options for the run."""
         self._client = client
         self._model = model
         self._system = system
-        self._messages = [{"role": "user", "content": task}]
         self._output_tokens = output_tokens
-        self._task = task
         self._clear_old_at = clear_old_at
         self._prompt_cache = prompt_cache
 
     def prepare(
         self,
-        results: Sequence[ToolResult],
+        conversation: Conversation,
         *,
         allow_tools: bool,
     ) -> PreparedTurn[ModelReply]:
-        """Append new input and keep the same request fields for counting and sending."""
-        messages = self._messages.copy()
-        if results:
-            messages.append({
-                "role": "user",
-                "content": [
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": result.call_id,
-                        "content": result.text,
-                        "is_error": result.is_error,
-                    }
-                    for result in results
-                ],
-            })
+        """Encode the core's snapshot once, including any retained signed summary."""
+        messages = _encode_messages(conversation)
+        tail = conversation.messages[-1] if conversation.messages else None
+        latest_batch = tail
+        if isinstance(tail, UserMessage) and tail.kind == "compaction_resume":
+            # The appended reminder still belongs to the retained tool batch.
+            latest_batch = conversation.messages[-2] if len(conversation.messages) > 1 else None
+        results = latest_batch.results if isinstance(latest_batch, ToolMessage) else ()
         if not allow_tools:
             messages.append({"role": "system", "content": FINAL_TURN})
 
@@ -71,7 +62,7 @@ class AnthropicSession:
         }
         # A signed summary must retain its beta header during both count and
         # generation. Service-side clearing preserves the original call inputs.
-        betas = [COMPACTION_BETA] if _has_summary(messages) else []
+        betas = [COMPACTION_BETA] if conversation.checkpoint is not None else []
         if self._clear_old_at is not None and results:
             betas.append(CLEAR_BETA)
             request["context_management"] = {"edits": [{
@@ -84,15 +75,17 @@ class AnthropicSession:
             request["betas"] = betas
         if self._prompt_cache:
             request["cache_control"] = {"type": "ephemeral"}
-        return self._prepared(request, can_compact=bool(results))
+        return self._prepared(request, conversation if isinstance(tail, ToolMessage) and results else None)
 
-    def _prepared(self, request: dict, *, can_compact: bool) -> PreparedTurn[ModelReply]:
+    def _prepared(
+        self, request: dict, source: Conversation | None = None,
+    ) -> PreparedTurn[ModelReply]:
         """Bind all context operations to the same ordered Messages payload."""
         return PreparedTurn(
             self._output_tokens,
             partial(self._count_input, request),
             partial(self._send, request),
-            partial(self._compact, request) if can_compact else None,
+            partial(self._compact, request, source) if source is not None else None,
         )
 
     def _messages_api(self, request: dict):
@@ -110,13 +103,12 @@ class AnthropicSession:
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic token count failed ({type(exc).__name__}).") from exc
 
-    def _compact(self, request: dict) -> CompactedTurn[ModelReply]:
+    def _compact(self, request: dict, conversation: Conversation) -> CompactedTurn[ModelReply]:
         """Request a signed summary at a complete tool boundary and prepare its continuation."""
         history = request["messages"]
         closing = history[-1:] if request["tool_choice"]["type"] == "none" else []
         boundary = len(history) - len(closing)
         source = history[:boundary - 2]
-        recent = history[boundary - 2:boundary]
         # On-demand compaction is a separate native request. The model's
         # latest tool call and its result stay together after the summary.
         # Preserve the exact adjacent suffix so signed thinking stays valid.
@@ -139,20 +131,19 @@ class AnthropicSession:
         block = reply.content[0].to_dict()
         if block.get("type") != "compaction" or not block.get("signature"):
             raise CompactionError("invalid_signature", usage, tokens)
-        replacement = [
-            {"role": "assistant", "content": [block]},
-            *recent,
-            {"role": "user", "content": (
+        replacement = Conversation(
+            conversation.task,
+            (*conversation.messages[-2:], UserMessage(
                 "Resume the original task below from the signed conversation summary. "
                 "Completed tool calls described there already happened. "
                 "Keep the original requirements and give the answer when the available evidence is sufficient."
-                f"\n\nOriginal task:\n{self._task}"
-            )},
-        ]
-        betas = [COMPACTION_BETA, *(beta for beta in request.get("betas", []) if beta != COMPACTION_BETA)]
-        next_request = {**request, "messages": [*replacement, *closing], "betas": betas}
+                f"\n\nOriginal task:\n{conversation.task}",
+                kind="compaction_resume",
+            )),
+            NativeContent("anthropic", (block,)),
+        )
         return CompactedTurn(
-            self._prepared(next_request, can_compact=False), replacement, usage, tokens,
+            self.prepare(replacement, allow_tools=not closing), replacement, usage, tokens,
             reply.stop_reason, retained_tool_batch=True,
         )
 
@@ -211,32 +202,47 @@ class AnthropicSession:
         ):
             raise ModelError("Anthropic returned an invalid set of tool call IDs.")
 
-        # Retain signed thinking and tool blocks together with visible text.
-        self._messages = [*request["messages"], {"role": "assistant", "content": content}]
         usage = message.usage
         usage_data = usage.to_dict()
         edits = getattr(message, "context_management", None)
         return ModelReply(
-            text="".join(block.text for block in message.content if block.type == "text"),
+            message=AssistantMessage(
+                "".join(block.text for block in message.content if block.type == "text"),
+                tuple(calls), NativeContent("anthropic", tuple(content)),
+            ),
             stop_reason=reason,
             provider_stop_reason=reason,
             usage=usage_data,
             tokens=_usage_tokens(usage_data),
-            calls=tuple(calls),
-            continuation=content,
             context_edits=edits.to_dict() if edits is not None else None,
         )
 
 
-def _has_summary(messages: list[dict]) -> bool:
-    """Recognize the signed summary at the start of a compacted conversation."""
-    if not messages or messages[0].get("role") != "assistant":
-        return False
-    content = messages[0].get("content")
-    return (
-        isinstance(content, list) and bool(content)
-        and isinstance(content[0], dict) and content[0].get("type") == "compaction"
-    )
+def _encode_messages(conversation: Conversation) -> list[dict]:
+    """Encode each core message without rebuilding signed assistant blocks."""
+    messages = []
+    checkpoint = conversation.checkpoint
+    if checkpoint is not None:
+        messages.append({"role": "assistant", "content": list(checkpoint.for_protocol("anthropic"))})
+    for message in conversation.messages:
+        if isinstance(message, AssistantMessage):
+            if message.native is None:
+                raise ModelError("Anthropic assistant message is missing its native blocks.")
+            messages.append({"role": "assistant", "content": list(message.native.for_protocol("anthropic"))})
+        elif isinstance(message, ToolMessage):
+            messages.append({
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result", "tool_use_id": result.call_id,
+                        "content": result.text, "is_error": result.is_error,
+                    }
+                    for result in message.results
+                ],
+            })
+        else:
+            messages.append({"role": "user", "content": message.text})
+    return messages
 
 
 def _usage_tokens(usage: dict) -> int:

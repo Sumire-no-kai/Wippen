@@ -1,0 +1,202 @@
+"""Stream a compatible Chat Completions request through the shared loop."""
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import partial
+
+import openai
+
+from .context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
+from .messages import (
+    FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError,
+    ModelReply, NativeContent, ToolCall, ToolMessage, validate_tool_arguments,
+)
+from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS
+
+READ_FILE = {
+    "type": "function",
+    "function": {
+        "name": READ_FILE_NAME, "description": READ_FILE_DESCRIPTION, "parameters": READ_FILE_PARAMETERS,
+    },
+}
+REQUEST_OPTIONS = {
+    "max_tokens": DEFAULT_OUTPUT_TOKENS, "stream": True, "stream_options": {"include_usage": True},
+}
+
+
+@dataclass
+class _CallFragments:
+    """Accumulate the native ID, function name and JSON argument fragments by index."""
+
+    id: str | None = None
+    names: list[str] = field(default_factory=list)
+    arguments: list[str] = field(default_factory=list)
+
+    def add(self, delta) -> None:
+        """Require stable call identity while the provider streams the arguments."""
+        if delta.type not in (None, "function"):
+            raise ModelError("Chat Completions returned an unsupported tool call type.")
+        if delta.id is not None:
+            if not isinstance(delta.id, str) or (self.id is not None and self.id != delta.id):
+                raise ModelError("Chat Completions changed a streamed tool call ID.")
+            self.id = delta.id
+        if delta.function is not None:
+            if delta.function.name is not None:
+                if not isinstance(delta.function.name, str):
+                    raise ModelError("Chat Completions returned an invalid function name.")
+                self.names.append(delta.function.name)
+            if delta.function.arguments is not None:
+                if not isinstance(delta.function.arguments, str):
+                    raise ModelError("Chat Completions returned invalid argument fragments.")
+                self.arguments.append(delta.function.arguments)
+
+    def finish(self) -> tuple[ToolCall, dict]:
+        """Validate the complete call while saving the original argument string for replay."""
+        name = "".join(self.names)
+        if not self.id or not self.id.strip() or not name.strip():
+            raise ModelError("Chat Completions finished with an incomplete tool call.")
+        arguments = "".join(self.arguments)
+        parsed = validate_tool_arguments(json.loads(arguments))
+        return ToolCall(self.id, name, parsed), {
+            "id": self.id, "type": "function", "function": {"name": name, "arguments": arguments},
+        }
+
+
+class ChatCompletionsSession:
+    """Encode native chat messages without retaining an adapter-owned history."""
+
+    def __init__(
+        self, client: openai.OpenAI, model: str, system: str,
+        output_tokens: int = DEFAULT_OUTPUT_TOKENS,
+    ):
+        """Keep the client, model, stable instructions and output reservation."""
+        self._client = client
+        self._model = model
+        self._system = system
+        self._output_tokens = output_tokens
+
+    def prepare(self, conversation: Conversation, *, allow_tools: bool) -> PreparedTurn[ModelReply]:
+        """Bind one chat request, which has no portable token count or compaction endpoint."""
+        messages = _encode_messages(conversation, self._system)
+        if not allow_tools:
+            messages.append({"role": "user", "content": FINAL_TURN})
+        request = {
+            **REQUEST_OPTIONS,
+            "model": self._model, "max_tokens": self._output_tokens,
+            "messages": messages, "tools": [READ_FILE], "tool_choice": "auto" if allow_tools else "none",
+        }
+        return PreparedTurn(self._output_tokens, None, partial(self._send, request))
+
+    def _send(
+        self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
+    ) -> ModelReply:
+        """Read one terminal choice and its usage trailer before exposing tool calls."""
+        content: list[str] = []
+        reasoning: list[str] = []
+        refusals: list[str] = []
+        fragments: dict[int, _CallFragments] = {}
+        finish_reason = None
+        usage = None
+        try:
+            with self._client.chat.completions.create(**request) as stream:
+                for chunk in stream:
+                    if not chunk.choices:
+                        if finish_reason is not None and chunk.usage is not None:
+                            usage = chunk.usage.to_dict()
+                        continue
+                    if len(chunk.choices) != 1 or chunk.choices[0].index != 0 or finish_reason is not None:
+                        raise ModelError("Chat Completions returned an unexpected choice.")
+                    choice = chunk.choices[0]
+                    delta = choice.delta
+                    if delta is not None:
+                        if delta.content:
+                            if not isinstance(delta.content, str):
+                                raise ModelError("Chat Completions returned invalid text.")
+                            content.append(delta.content)
+                            on_text(delta.content)
+                        thought = getattr(delta, "reasoning_content", None)
+                        if thought is not None:
+                            if not isinstance(thought, str):
+                                raise ModelError("Chat Completions returned invalid reasoning content.")
+                            reasoning.append(thought)
+                            on_output()
+                        if delta.refusal:
+                            refusals.append(delta.refusal)
+                            on_output()
+                        for call in delta.tool_calls or ():
+                            if type(call.index) is not int or call.index < 0:
+                                raise ModelError("Chat Completions returned an invalid tool call index.")
+                            fragments.setdefault(call.index, _CallFragments()).add(call)
+                            on_output()
+                    finish_reason = choice.finish_reason
+                    if finish_reason is not None and chunk.usage is not None:
+                        usage = chunk.usage.to_dict()
+        except openai.APIStatusError as exc:
+            if exc.code == "context_length_exceeded":
+                raise ContextWindowError("Chat Completions rejected the input context length.") from exc
+            raise ModelError(f"Chat Completions returned HTTP {exc.status_code}.") from exc
+        except openai.APIError as exc:
+            raise ModelError(f"Chat Completions request failed ({type(exc).__name__}).") from exc
+        except (TypeError, ValueError) as exc:
+            raise ModelError("Chat Completions returned an invalid stream.") from exc
+
+        if finish_reason is None:
+            raise ModelError("Chat Completions stream ended without a finish reason.")
+        text = "".join(content)
+        native = {"role": "assistant", "content": text if content else None}
+        if reasoning:
+            native["reasoning_content"] = "".join(reasoning)
+        if refusals:
+            native["refusal"] = "".join(refusals)
+        tokens = usage.get("total_tokens") if usage is not None else None
+        if type(tokens) is not int or tokens < 0:
+            tokens = None
+        calls: tuple[ToolCall, ...] = ()
+        detail = None
+        if finish_reason == "tool_calls" and not refusals:
+            try:
+                indices = sorted(fragments)
+                if indices != list(range(len(indices))):
+                    raise ModelError("Chat Completions returned a gap in the tool call batch.")
+                pairs = [fragments[index].finish() for index in indices]
+                calls = tuple(call for call, _ in pairs)
+                if not calls or len({call.id for call in calls}) != len(calls):
+                    raise ModelError("Chat Completions returned an invalid set of tool call IDs.")
+                native["tool_calls"] = [wire for _, wire in pairs]
+            except (ModelError, ValueError):
+                calls = ()
+                stop, detail = "error", "invalid_function_calls"
+            else:
+                stop = "tool_use"
+        elif refusals or finish_reason == "content_filter":
+            stop = "refusal"
+        elif finish_reason == "stop" and not fragments:
+            stop = "end_turn"
+        elif finish_reason == "length":
+            stop = "max_tokens"
+        else:
+            stop, detail = "error", "unexpected_finish_reason"
+        return ModelReply(
+            AssistantMessage(text, calls, NativeContent("chat-completions", (native,))),
+            stop, finish_reason, usage, tokens, provider_detail=detail,
+        )
+
+
+def _encode_messages(conversation: Conversation, system: str) -> list[dict]:
+    """Replay the native assistant message and pair every tool result by call ID."""
+    if conversation.checkpoint is not None:
+        raise ModelError("Chat Completions cannot replay a native compaction checkpoint.")
+    messages = [{"role": "system", "content": system}]
+    for message in conversation.messages:
+        if isinstance(message, AssistantMessage):
+            if message.native is None:
+                raise ModelError("Chat Completions assistant message is missing its native item.")
+            messages.extend(message.native.for_protocol("chat-completions"))
+        elif isinstance(message, ToolMessage):
+            messages.extend({
+                "role": "tool", "tool_call_id": result.call_id, "content": result.as_text(),
+            } for result in message.results)
+        else:
+            messages.append({"role": "user", "content": message.text})
+    return messages

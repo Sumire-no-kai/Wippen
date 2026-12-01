@@ -86,6 +86,21 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn(message, stderr.getvalue())
 
+    def test_chat_configuration_requires_compatible_settings(self):
+        base = ["--model", "example", "--context-window", "16000"]
+        cases = (
+            (["--preset", "deepseek"], "requires --model and --context-window"),
+            (["--provider", "chat-completions", *base], "Use --base-url"),
+            (["--preset", "kimi", *base, "--compact-at", "100"], "Native compaction requires"),
+        )
+        for flags, message in cases:
+            with self.subTest(flags=flags):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                    cli.main([*flags, "Read scores.csv."])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(message, stderr.getvalue())
+
     def test_oversized_workspace_instructions_fail_before_provider_requests(self):
         with TemporaryDirectory() as directory:
             Path(directory, "AGENTS.md").write_text("x" * (TEXT_LIMIT + 1))

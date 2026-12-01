@@ -1,13 +1,16 @@
 """Stateless OpenAI Responses adapter."""
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from functools import partial
 
 import openai
 
 from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
-from .loop import FINAL_TURN, ModelError, ModelReply, ToolCall, ToolResult, validate_tool_arguments
+from .messages import (
+    FINAL_TURN, AssistantMessage, Conversation, ModelError, ModelReply, NativeContent,
+    ToolCall, ToolMessage, validate_tool_arguments,
+)
 from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS
 
 READ_FILE = {
@@ -28,40 +31,26 @@ TERMINAL_EVENTS = {"response.completed", "response.incomplete", "response.failed
 
 
 class ResponsesSession:
-    """Maintain a Responses session using a local, stateless input history."""
+    """Encode the loop's active conversation for stateless Responses requests."""
 
     def __init__(
-        self, client: openai.OpenAI, model: str, system: str, task: str,
+        self, client: openai.OpenAI, model: str, system: str,
         output_tokens: int = DEFAULT_OUTPUT_TOKENS,
     ):
-        """Save stable instructions and seed the input array with the task."""
+        """Save the client, model, stable instructions and output reservation."""
         self._client = client
         self._model = model
         self._system = system
-        self._input = [{"role": "user", "content": task}]
         self._output_tokens = output_tokens
 
     def prepare(
         self,
-        results: Sequence[ToolResult],
+        conversation: Conversation,
         *,
         allow_tools: bool,
     ) -> PreparedTurn[ModelReply]:
         """Prepare one stateless input array for both counting and generation."""
-        items = [
-            *self._input,
-            *(
-                {
-                    "type": "function_call_output",
-                    "call_id": result.call_id,
-                    "output": (
-                        json.dumps({"is_error": True, "message": result.text})
-                        if result.is_error else result.text
-                    ),
-                }
-                for result in results
-            ),
-        ]
+        items = _encode_input(conversation)
         if not allow_tools:
             items.append({"role": "developer", "content": FINAL_TURN})
 
@@ -69,15 +58,15 @@ class ResponsesSession:
             "model": self._model, "instructions": self._system, "input": items, "tools": [READ_FILE],
             "tool_choice": "auto" if allow_tools else "none", "reasoning": REQUEST_OPTIONS["reasoning"],
         }
-        return self._prepared(request)
+        return self._prepared(request, conversation.task)
 
-    def _prepared(self, request: dict) -> PreparedTurn[ModelReply]:
+    def _prepared(self, request: dict, task: str | None = None) -> PreparedTurn[ModelReply]:
         """Bind count, generation, and compaction to one Responses input array."""
         return PreparedTurn(
             self._output_tokens,
             partial(self._count_input, request),
             partial(self._send, request),
-            partial(self._compact, request),
+            partial(self._compact, request, task) if task is not None else None,
         )
 
     def _count_input(self, request: dict) -> InputCount:
@@ -90,7 +79,7 @@ class ResponsesSession:
         except openai.APIError as exc:
             raise ModelError(f"OpenAI token count failed ({type(exc).__name__}).") from exc
 
-    def _compact(self, request: dict) -> CompactedTurn[ModelReply]:
+    def _compact(self, request: dict, task: str) -> CompactedTurn[ModelReply]:
         """Replace the history with the complete canonical window returned by OpenAI."""
         history = request["input"]
         closing = history[-1:] if request["tool_choice"] == "none" else []
@@ -124,8 +113,8 @@ class ResponsesSession:
             raise ModelError("OpenAI compaction did not report valid total token usage.")
         # The standalone compact endpoint returns the entire next window.
         # Preserve its items and order, including any retained user messages.
-        next_request = {**request, "input": [*replacement, *closing]}
-        return CompactedTurn(self._prepared(next_request), replacement, usage, tokens, "compaction")
+        next_window = Conversation(task, (), NativeContent("openai", tuple(replacement)))
+        return CompactedTurn(self.prepare(next_window, allow_tools=not closing), next_window, usage, tokens, "compaction")
 
     def _send(
         self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
@@ -202,18 +191,32 @@ class ResponsesSession:
                 raise ModelError("OpenAI returned incomplete or invalid tool arguments.") from exc
             stop = "tool_use" if calls else "end_turn"
 
-        # Encrypted reasoning and function calls keep their provider-native
-        # representation when carried into the next request.
-        if status == "completed" and stop != "error":
-            self._input = [*request["input"], *output]
         usage = response.usage
         return ModelReply(
-            text=response.output_text,
+            message=AssistantMessage(
+                response.output_text, calls, NativeContent("openai", tuple(output)),
+            ),
             stop_reason=stop,
             provider_stop_reason=status,
             provider_detail=detail,
             usage=usage.to_dict() if usage is not None else None,
-            tokens=usage.total_tokens if usage is not None else 0,
-            calls=calls,
-            continuation=output,
+            tokens=usage.total_tokens if usage is not None else None,
         )
+
+
+def _encode_input(conversation: Conversation) -> list[dict]:
+    """Replay native output items and encode new user input and tool results."""
+    checkpoint = conversation.checkpoint
+    items = list(checkpoint.for_protocol("openai")) if checkpoint is not None else []
+    for message in conversation.messages:
+        if isinstance(message, AssistantMessage):
+            if message.native is None:
+                raise ModelError("Responses assistant message is missing its native items.")
+            items.extend(message.native.for_protocol("openai"))
+        elif isinstance(message, ToolMessage):
+            items.extend({
+                "type": "function_call_output", "call_id": result.call_id, "output": result.as_text(),
+            } for result in message.results)
+        else:
+            items.append({"role": "user", "content": message.text})
+    return items
