@@ -1,4 +1,4 @@
-"""Non-interactive command-line entry point."""
+"""Command-line entry point: one task with a JSON result, or an interactive session."""
 
 import argparse
 import json
@@ -13,7 +13,7 @@ from . import _fake_adapter
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
 from .loop import run
-from .messages import FINAL_TURN
+from .messages import FINAL_TURN, Conversation
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools import ToolApproval, ToolRegistry, read_file_tool
 from .workspace import ReadError, read_instructions
@@ -27,7 +27,7 @@ SYSTEM = "Work inside the selected directory. Use read_file when needed and answ
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse one task, load local configuration and choose its execution mode."""
     parser = argparse.ArgumentParser(prog="wippen", description=__doc__, allow_abbrev=False)
-    parser.add_argument("task", help="Task for the agent")
+    parser.add_argument("task", nargs="?", help="Task for the agent. Omit it to start an interactive session.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fake", action="store_true", help="Run the offline smoke test")
     mode.add_argument("--provider", choices=PROVIDERS, help="Model protocol to use")
@@ -51,6 +51,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.provider = "chat-completions"
     if not args.fake and args.provider is None:
         parser.error("Select --provider or --preset. Use --fake for an offline smoke test.")
+    if args.fake and args.task is None:
+        parser.error("--fake needs a task.")
     if args.max_turns < 0 or args.token_budget < 0:
         parser.error("--max-turns and --token-budget must be nonnegative.")
     if args.max_output_tokens < 1 or (args.context_window is not None and args.context_window < 1):
@@ -128,11 +130,49 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     directory = (args.log_dir or state_home / "wippen").resolve()
 
     system = SYSTEM
+    instructions = "no AGENTS.md in this directory"
     try:
         if (workdir / "AGENTS.md").exists():
-            system += "\n\nWorkspace instructions (AGENTS.md):\n" + read_instructions(workdir)
+            agents = read_instructions(workdir)
+            system += "\n\nWorkspace instructions (AGENTS.md):\n" + agents
+            instructions = f"AGENTS.md · {len(agents):,} characters"
     except ReadError as exc:
         parser.error(f"Cannot load AGENTS.md: {exc}")
+
+    started = {
+        "workdir": str(workdir), "provider": args.provider, "model": model, "system": system,
+        "final_turn_prompt": FINAL_TURN, "preset": args.preset,
+        "request_options": {
+            **REQUEST_OPTIONS,
+            ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
+        },
+        "context_window_tokens": limits.window_tokens, "max_input_tokens": limits.max_input_tokens,
+        "max_turns": args.max_turns, "token_budget": args.token_budget,
+        "compact_after_turn": args.compact_after_turn, "compact_at": args.compact_at,
+        **session_options,
+    }
+    base_url = args.base_url or (preset.base_url if preset else None)
+    client_options = {"api_key": os.environ[key_name]} if chat else {}
+    approve_yes = (lambda _: ToolApproval(True, "--yes")) if args.yes else None
+    if args.task is None:
+        from .repl import Repl, ReplSettings
+
+        try:
+            with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client:
+                def new_session():
+                    return Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
+
+                return Repl(ReplSettings(
+                    new_session=new_session, log_dir=directory, workdir=workdir,
+                    started={**started, "tools": list(new_session().tools)}, limits=limits,
+                    max_turns=args.max_turns, token_budget=args.token_budget,
+                    policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
+                    protocol=args.preset or args.provider, instructions=instructions,
+                    registry=registry, approve_all=approve_yes,
+                )).run()
+        except OSError as exc:
+            print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
+            return 1
 
     displayed = False
 
@@ -143,28 +183,17 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         displayed = True
 
     try:
-        base_url = args.base_url or (preset.base_url if preset else None)
-        client_options = {"api_key": os.environ[key_name]} if chat else {}
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
             session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
-            log.append(
-                "session.started", task=args.task, workdir=str(workdir), provider=args.provider,
-                model=model, system=system, tools=list(session.tools), final_turn_prompt=FINAL_TURN, preset=args.preset,
-                request_options={
-                    **REQUEST_OPTIONS,
-                    ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
-                },
-                context_window_tokens=limits.window_tokens, max_input_tokens=limits.max_input_tokens,
-                max_turns=args.max_turns, token_budget=args.token_budget,
-                compact_after_turn=args.compact_after_turn, compact_at=args.compact_at,
-                **session_options,
-            )
+            log.append("session.started", task=args.task, tools=list(session.tools), **started)
             result = run(
-                session,
-                log, workdir, task=args.task, context_limits=limits, max_turns=args.max_turns,
-                token_budget=args.token_budget, on_text=display,
+                session, log, workdir, conversation=Conversation.start(args.task), context_limits=limits,
+                max_turns=args.max_turns, token_budget=args.token_budget, on_text=display,
                 context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
-                registry=registry, approve_tool=(lambda _: ToolApproval(True, "--yes")) if args.yes else None,
+                registry=registry, approve_tool=approve_yes,
+            )
+            log.append(
+                "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
             )
         if displayed:
             print(file=sys.stderr)

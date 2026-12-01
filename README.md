@@ -114,6 +114,21 @@ The model IDs and streaming behavior were checked against the official docs on 2
 [Core code walkthrough and context measurements (中文)](docs/core-walkthrough.md) ·
 [Unified messages and JSONL v1 (中文)](docs/session-format.md)
 
+## Running an interactive session
+
+Start `wippen` without a task to open a line-based session in the terminal:
+
+```bash
+.venv/bin/wippen --provider anthropic --workdir prototype/workspace
+```
+
+Each message continues the same conversation and event log. Replies, tool
+calls and per-reply timings print into the terminal's scrollback; only the
+input line and the status line below it are redrawn. Press Enter to send,
+Esc then Enter or Ctrl+J for a new line, Ctrl+C to stop the current turn,
+and Ctrl+D to quit. `/help` lists the commands. `--max-turns` and
+`--token-budget` apply to each message.
+
 ## Running the prototype
 
 ```bash
