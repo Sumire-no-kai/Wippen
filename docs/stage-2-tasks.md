@@ -101,7 +101,7 @@ The line-based REPL was implemented in [PR #33](https://github.com/Sumire-no-kai
     - `DENY`: refuse, optionally with a reason given by the user;
   - when the user presses Esc or Ctrl+C it raises `KeyboardInterrupt`, and the turn is handled as interrupted;
   - already connected: the interactive session wires `repl.approve` to the tool registry's `approve_tool` callback, and does not ask when `--yes` is given;
-  - **one gap remains**: the registry's `ToolApproval` has no reason field, so the reason the user gives when refusing is only shown in the interface and not passed to the model. To add it, change the registry side so the reason goes into the error result returned to the model and into the log.
+  - when the user gives a reason for a denial, the registry records it in the approval event and passes it to the model in the tool result.
 - **Todo list**: `repl.todos = source`.
   - `source` returns a list of `TodoItem(text, status)`;
   - `status` is one of `pending`, `in_progress` and `completed`;

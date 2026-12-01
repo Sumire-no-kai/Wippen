@@ -96,7 +96,7 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 
 - `y` runs this call.
 - `s` runs it and stops asking for the same tool with the same command, path or arguments until you quit Wippen. This still holds after `/new` and `/resume`.
-- `n` denies it. Wippen asks for a reason but does not pass it to the model. The model gets "Tool was not approved and was not executed." and may try something else.
+- `n` denies it. You can type a reason for the model or press Enter to leave it blank. Wippen includes the reason in the tool error and the session log.
 - `esc` or Ctrl+C stops the turn before the call runs.
 
 `--yes` approves every such call without asking, in a session and in a one-shot run. No configuration key does this.
