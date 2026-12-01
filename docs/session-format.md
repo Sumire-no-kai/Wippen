@@ -46,6 +46,7 @@ Anthropic 的 checkpoint 包含签名摘要，当前窗口仍保留最新的完�
 | `model.started` | `turn`。在发起生成前已写入，进程中断时仍能定位这次尝试 |
 | `model.finished` | 原协议 `stop_reason`、内核 `normalized_stop_reason`、原始 `usage`、已知 token、耗时和 `message`。流未完成时 `message` 为 `null`，已收到的可见文字在 `partial_text` |
 | `tool.started` / `tool.finished` | ID、名称、参数；结束时写 `completed`、`interrupted` 或 `skipped`，并记录结果、错误和实际发生的耗时 |
+| `tool.loaded` | `turn`、按声明顺序持久化的 `definitions`。同批所有 `tool.finished` 之后才会记录，续接时从这个位置追加原生工具声明。`session.started.tools` 保留首轮原生工具列表，`tool_loading: "inline"` 表示已启用延迟加载 |
 | `todo.updated` | 会话待办工具接受的新清单 `items`。每项含 `text` 和 `status`，日志追加记录完整清单，空清单表示清空 |
 | `mcp.server` | 服务器名、传输和状态。连接事件有 `starting`、`ready`、`failed`，请求失败用 `request_failed`，结束用 `exited` 或 `exit_failed` |
 | `tool.approval` | 副作用工具通过校验之后、执行之前写入。含 `turn`、`call_id`、`approved` 和 `by`，来源是 `--yes`、`user` 或默认拒绝的 `policy` |
@@ -60,6 +61,8 @@ Anthropic 的 checkpoint 包含签名摘要，当前窗口仍保留最新的完�
 `mcp.server` 是可选的 v1 事件，连接时态在 `session.started` 后写入，`ready` 还带协商后的协议版本和发现的工具数量。失败时只记录分类后的 `reason`。stdio 服务在本地主动关闭前断开时，记为 `exit_failed`，理由为 `connection_closed`。每个 MCP 工具请求仍有独立的工具审批和结果事件。MCP 清理事件在模型运行结束后、`session.finished` 之前写入。
 
 v0 日志保留原文件和版本号。v0 的 `model.finished.data.text`、`calls` 和 `continuation` 在 v1 合为 `message`。非交互命令的最终 JSON 保持原接口。读取历史日志时按记录版本选择字段；会话恢复和分叉的读取器计划在阶段 4 接入。
+
+启用 MCP 延迟加载的会话追加 `tool.loaded`，日志版本继续使用 v1。压缩后的活跃窗口用 `context.compacted.data.window.restored_tools` 记录保留下来的定义。Responses 重发这些定义，Anthropic 从原样保留的签名摘要续接。保留的工具批次可以带 `loaded_tools`，表示结果全部交回后才添加的定义。
 
 ## 交互会话怎样续接
 

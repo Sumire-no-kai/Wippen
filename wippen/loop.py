@@ -10,7 +10,7 @@ from .context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from .events import EventLog
 from .messages import (
     FINAL_TURN, CompactionError, ContextWindowError, Conversation, ModelError, ModelReply,
-    ToolCall, ToolMessage, UserMessage, message_record,
+    ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
 )
 from .tool_batches import execute_tool_batch, record_skipped
 from .tools import ToolApproval, ToolRegistry, read_file_tool
@@ -78,6 +78,7 @@ def run(
     stop_reason = "max_turns" if token_budget else "token_budget"
     answer = ""
     turn = first_turn - 1
+    tool_loading = getattr(session, "tool_loading", None)
 
     turn_limit = max_turns if token_budget else 0
     for turn in range(first_turn, first_turn + turn_limit):
@@ -176,13 +177,29 @@ def run(
             conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
             if stop == "tool_use" and not last_turn and tokens < token_budget:
-                batch = execute_tool_batch(message.calls, registry, log, turn, approve=approve_tool)
+                loaded_names = {definition.name for definition in conversation.loaded_tool_definitions()}
+                intercepted = {
+                    call.id: tool_loading.resolve_call(call, loaded_names) for call in message.calls
+                } if tool_loading is not None and tool_loading.active else {}
+
+                def resolve(call: ToolCall) -> ToolResult | None:
+                    return intercepted.get(call.id, (None, None))[0]
+
+                batch = execute_tool_batch(message.calls, registry, log, turn, approve=approve_tool, resolve=resolve)
                 tool_ns = batch.elapsed_ns
                 if batch.cancelled:
                     stop = "cancelled"
-                # Every call gets a result, including interrupted and skipped
-                # ones, so the protocols accept a later request.
-                conversation = conversation.append(ToolMessage(batch.results))
+                # Results include interrupted and skipped calls even when a
+                # later user message resumes the conversation after cancellation.
+                definitions = {}
+                for outcome in batch.results:
+                    expected, definition = intercepted.get(outcome.call_id, (None, None))
+                    if definition is not None and outcome == expected:
+                        definitions.setdefault(definition.name, definition)
+                loaded_tools = tuple(definitions.values())
+                if loaded_tools:
+                    log.append("tool.loaded", turn=turn, definitions=[asdict(tool) for tool in loaded_tools])
+                conversation = conversation.append(ToolMessage(batch.results, loaded_tools))
             elif message.calls:
                 if stop == "tool_use":
                     stop = "max_turns" if last_turn else "token_budget"
@@ -276,6 +293,8 @@ def _prepare_turn(
                     window={
                         "checkpoint": asdict(compacted.conversation.checkpoint) if compacted.conversation.checkpoint else None,
                         "messages": [message_record(message) for message in compacted.conversation.messages],
+                        **({"restored_tools": [asdict(tool) for tool in compacted.conversation.restored_tools]}
+                           if compacted.conversation.restored_tools else {}),
                     },
                 )
             count = after

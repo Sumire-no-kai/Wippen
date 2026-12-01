@@ -263,7 +263,8 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
             with extensions as tools:
                 registry, todos = builtin_registry(workspace, log, extra_tools=tools)
                 session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
-                log.append("session.started", task=args.task, tools=list(session.tools), **started)
+                tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}
+                log.append("session.started", task=args.task, tools=list(session.tools), **started, **tool_options)
                 for event in startup_events:
                     log.append("mcp.server", **event)
                 starting = False

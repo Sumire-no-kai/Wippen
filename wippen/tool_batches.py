@@ -45,6 +45,7 @@ def execute_tool_batch(
     calls: Sequence[ToolCall], registry: ToolRegistry, log: EventLog, turn: int, *,
     approve: Callable[[ToolCall], ToolApproval] | None = None,
     planner: Planner = plan_tool_groups,
+    resolve: Callable[[ToolCall], ToolResult | None] | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
     eligible = tuple(registry.can_run_concurrently(call.name) for call in calls)
@@ -67,7 +68,8 @@ def execute_tool_batch(
             _started(log, turn, call)
             started = monotonic_ns()
             try:
-                result = registry.execute(
+                intercepted = resolve(call) if resolve is not None else None
+                result = intercepted if intercepted is not None else registry.execute(
                     call, approve=approve,
                     on_approval=lambda decision: log.append(
                         "tool.approval", turn=turn, call_id=call.id, **asdict(decision),
@@ -80,7 +82,7 @@ def execute_tool_batch(
                 invocations = [_Invocation(call, started, monotonic_ns(), result)]
                 cancelled = False
         else:
-            invocations, cancelled = _run_read_group([calls[index] for index in group], registry)
+            invocations, cancelled = _run_read_group([calls[index] for index in group], registry, resolve)
             # Workers can only perform eligible reads and never write the log.
             for invocation in sorted(invocations, key=lambda item: item.started_ns or 0):
                 if invocation.started_ns is not None:
@@ -97,7 +99,9 @@ def execute_tool_batch(
     return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals), False)
 
 
-def _run_read_group(calls: Sequence[ToolCall], registry: ToolRegistry) -> tuple[list[_Invocation], bool]:
+def _run_read_group(
+    calls: Sequence[ToolCall], registry: ToolRegistry, resolve: Callable[[ToolCall], ToolResult | None] | None,
+) -> tuple[list[_Invocation], bool]:
     """Collect read outcomes and freeze the exact started set when interrupted."""
     stop = Event()
     lock = Lock()
@@ -109,7 +113,8 @@ def _run_read_group(calls: Sequence[ToolCall], registry: ToolRegistry) -> tuple[
                 return
             invocation.started_ns = monotonic_ns()
         try:
-            result = registry.execute(invocation.call)
+            intercepted = resolve(invocation.call) if resolve is not None else None
+            result = intercepted if intercepted is not None else registry.execute(invocation.call)
         except KeyboardInterrupt:
             stop.set()
             raise

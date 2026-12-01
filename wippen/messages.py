@@ -2,7 +2,10 @@
 
 import json
 from dataclasses import asdict, dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from .tools import ToolDefinition
 
 ProtocolName = Literal["anthropic", "openai", "chat-completions"]
 FINAL_TURN = "This is the last turn. Use the information you have, and say what is still missing."
@@ -91,6 +94,9 @@ class ToolMessage:
     """One complete batch of tool results, in the order of the original calls."""
 
     results: tuple[ToolResult, ...]
+    # A definition is visible only after all results from this batch. Keeping
+    # both together makes the replay position independent of the adapter.
+    loaded_tools: tuple["ToolDefinition", ...] = ()
 
 
 Message = UserMessage | AssistantMessage | ToolMessage
@@ -103,6 +109,18 @@ class Conversation:
     task: str
     messages: tuple[Message, ...]
     checkpoint: NativeContent | None = None
+    # Track the definitions restored from before the current tool batches.
+    # Responses must resend them. Messages carries them in the signed checkpoint.
+    restored_tools: tuple["ToolDefinition", ...] = ()
+
+    def loaded_tool_definitions(self) -> tuple["ToolDefinition", ...]:
+        """Collect published schemas to carry into a replacement window when needed."""
+        appended = tuple(
+            definition
+            for message in self.messages if isinstance(message, ToolMessage)
+            for definition in message.loaded_tools
+        )
+        return self.restored_tools + appended
 
     @classmethod
     def start(cls, task: str) -> "Conversation":
@@ -133,7 +151,10 @@ def message_record(message: Message) -> dict:
         return {"role": "user", "text": message.text, "kind": message.kind}
     if isinstance(message, AssistantMessage):
         return {"role": "assistant", **asdict(message)}
-    return {"role": "tool", "results": [asdict(result) for result in message.results]}
+    record = {"role": "tool", "results": [asdict(result) for result in message.results]}
+    if message.loaded_tools:
+        record["loaded_tools"] = [asdict(definition) for definition in message.loaded_tools]
+    return record
 
 
 def validate_tool_arguments(arguments: object) -> dict:
