@@ -134,9 +134,17 @@ Step 4 moves every module, so it waits until every code PR open on 2026-12-01 ha
 3. **Task 20, fixes from the architecture review.** Five small fixes, one PR each.
 4. **Task 21, split `wippen/` into subpackages (move only).** Propose the layout in an issue first; one PR that only moves files.
 5. **Task 2, implementation.** Its first four PRs are open; the remaining ones go on the new layout after task 21: message types, log reading and writing (v2), the attachment store, the withdrawal of refused inputs, and the encoding in every adapter, including Gemini's if #68 has merged. Split it into several PRs merged in sequence.
-6. **Task 14, the gap inventory: research now, final pass at M2.** The feature-by-harness research does not change code, so start it now. The Wippen column is filled in against `master` at the time of writing and checked again once tasks 2, 11 and 19 have merged.
-7. **Task 11, the rest** (attachments, PDF, `/screenshot`, the skeleton for the author's old-image clearing), after task 2.
-8. **Task 19, image results from MCP tools**, after tasks 2 and 8.
+6. **Task 27, one path to open a session**, after task 21.
+7. **Task 22, event log and resume rules**, after task 27.
+8. **Task 24, a protocol-neutral core**, after task 22.
+9. **Task 25, context management**, after task 24.
+10. **Task 26, retries**, after task 24.
+11. **Tasks 23, 28, 29 and 30**, small and independent of each other; any time after task 21.
+12. **Task 14, the gap inventory: research now, final pass at M2.** The feature-by-harness research does not change code, so it continues alongside everything else. The Wippen column is checked again once the tasks above have merged.
+13. **Task 11, the rest** (attachments, PDF, `/screenshot`, the skeleton for the author's old-image clearing), after task 2.
+14. **Task 19, image results from MCP tools**, after tasks 2 and 8.
+
+Tasks 22 to 30 come from the author's architecture review on 2026-12-01; the target design and the comparison with Codex and OpenCode are in [Decisions from the 2026-12-01 architecture review](architecture.md#decisions-from-the-2026-12-01-architecture-review), and the principles are in `AGENTS.md`. Tasks 27, 22, 24 and 25 change the same core files, so do them one at a time in that order.
 
 Real model calls wait for the author, as the general rules say: list the commands in the PR. `DEEPSEEK_API_KEY` and `MOONSHOT_API_KEY` are not set on the author's machine yet. M2's daily use is done by the author.
 
@@ -221,7 +229,7 @@ Every tool gives the model a clear description and, on error, returns informatio
   - PDF reading is connected in task 11.
 - **Edit file**: exact replacement.
   - The text to be replaced must appear exactly once in the file; zero or several occurrences return an error explaining which;
-  - following Claude Code: the file must have been read earlier in this session; if it was changed externally after being read, the edit is refused and the model is told to read it again.
+  - following Claude Code: the file must have been read earlier in this session; if it was changed externally after being read, the edit is refused and the model is told to read it again. *Superseded on 2026-12-01: task 23 removes this rule.*
   - It is a side-effecting tool.
 - **Write file**: create a new file or overwrite one entirely.
   - Writes are atomic: write a temporary file, then rename it;
@@ -502,3 +510,87 @@ Added on 2026-12-01 by the author's decision. `wippen/` holds about thirty modul
 - Every relative link to a moved module resolves.
 
 **Depends on**: the code PRs listed in step 2 merged. Task 2's later PRs start after it.
+
+### Task 22: Event log and resume rules
+
+Added on 2026-12-01 from the architecture review. The event log is a session's only source of truth (`AGENTS.md`).
+
+- **Every event states its replay effect.** For each event in `docs/session-format.md`, say whether resume rebuilds the conversation from it, restores another piece of state, or ignores it. Readers ignore unknown fields and unknown events with no replay effect; a missing required field is a `ResumeError` naming the record's sequence number. Check that task 20's resume fix (#79) follows this.
+- **A call that started but has no result** (the process stopped mid-tool) gets an error result on resume: "Interrupted: this call may or may not have run. Check before repeating it." Write it as an event, so the log stays the source of truth; keep the user's input instead of rolling it back, and do not continue the run automatically. Update the promise in `docs/architecture.md` that the code did not keep.
+- **Resume uses the recorded prefix.** Take the system prompt, the tool list and the request-shaping settings (Anthropic prompt cache, `clear_old_at`, request options) from the log instead of refusing when the current ones differ. When the current `AGENTS.md` text differs from what the log recorded, append one message with the new instructions. Tools added since are available after `/new`; a call to a tool that no longer exists returns an "unknown tool" error. Provider, preset and model must still match. Turn and token limits and compaction thresholds come from the current start.
+- **Billed usage of an interrupted or cut-off message counts toward token totals**, live and after resume, so tokens and cost cover the same calls.
+
+**Acceptance**: tests for each replay rule; a resume after a mid-tool crash; a resume after an `AGENTS.md` edit whose next request starts with the previous request byte for byte; a resume with a different prompt-cache flag that keeps the recorded one; tokens after an interrupted message.
+
+**Depends on**: tasks 21 and 27.
+
+### Task 23: Drop read-before-edit
+
+Added on 2026-12-01 from the architecture review. `edit_file` requires the file to have been read in this session, but the read state lives only in process memory: after resume in a new process every edit fails, and the state leaks across `/new`. Codex and OpenCode keep no such state. Remove the rule and the state; keep the exact-once `old_string` match and its error messages. Update the tool description, the docs and the trial guide.
+
+**Depends on**: task 21.
+
+### Task 24: A protocol-neutral core
+
+Added on 2026-12-01 from the architecture review. Move protocol details out of the core:
+
+- Declare the optional capabilities on the session interface instead of probing with `getattr`: token counting, native compaction, manual compaction (`compact_window`), deferred tool loading, and the compaction cut rules that `manual_compaction.check_plan` now applies to every protocol.
+- Adapters map every provider stop reason onto the core's closed set, including context-window stops such as Anthropic's `model_context_window_exceeded`, which the loop now matches by name. An unknown value is an error whose note shows the raw value; in one-shot mode it exits non-zero.
+- Move `before_edits` handling and the model limits table out of the core into the adapters and the provider catalog.
+- Each adapter maps its provider's context-overflow errors to `ContextWindowError`, citing the provider's documented signal.
+- The REPL's messages no longer name protocols.
+
+**Acceptance**: no module in the core branches on a protocol or provider name (a test can scan for it); existing behaviour unchanged for all four adapters.
+
+**Depends on**: task 22.
+
+### Task 25: Context management
+
+Added on 2026-12-01 from the architecture review.
+
+- **Estimate fullness for every protocol**: the last reported usage plus a local estimate of what was added since. Use the count endpoint only when the estimate is near the limit; protocols without one keep a safety margin. State the estimate's unit and margin in the docs.
+- **Automatic compaction is on by default** at 90% of the usable input (configurable), checked before a new user message and between tool steps.
+- **A summary fallback** for protocols without native compaction: the same model writes a handoff summary, and messages are kept by the author's `/compact` retention rule. Draft the summary prompt as Wippen's own text, structured after Codex's handoff prompt and OpenCode's template (goal, requirements, decisions, current state, next step, relevant files, important context), and put it up for the author's approval in the PR.
+- **Overflow**: when a request does not fit or the provider rejects it for length, compact and retry once; if it still does not fit, withdraw the input with the mechanism from the attachment design and tell the user why.
+- **One implementation**: automatic, manual and overflow compaction share one core function; the REPL only triggers it, and manual compaction respects the token budget.
+- **`--compact-after-turn` counts turns within the current message**, like `--max-turns`.
+
+**Depends on**: task 24.
+
+### Task 26: Retries
+
+Added on 2026-12-01 from the architecture review; retrying moves forward from stage 4. Retry transient errors (HTTP 429, 5xx, connection failures, timeouts) up to 4 times with exponential backoff, honouring `Retry-After`, and only when no output has arrived yet. Adapters classify the errors; the loop owns the retry. Write each retry as an event with the error class and the wait. The wait counts as model time in the four-part timing. SDK retries stay off (`max_retries=0`).
+
+**Depends on**: task 24.
+
+### Task 27: One path to open a session
+
+Added on 2026-12-01 from the architecture review. One-shot runs, the REPL and child sessions each build the client, the adapter session, the event log with its `session.started` record, and the tool registry separately (three copies of most of it). Move this into one function all three call, as Codex and OpenCode do. No behaviour change.
+
+**Depends on**: task 21.
+
+### Task 28: Projects and folders
+
+Added on 2026-12-01 from the architecture review. A project is the start directory; there is no project entity.
+
+- **Fixed folders in configuration**: a new key (propose its name in the PR) lists folders to add at start, like `--add-dir`. Folders from the user configuration apply directly; folders from project configuration need the user's consent the first time (asked in a session, an explicit flag in one-shot mode), like project MCP servers. They grant file access only, as added folders do now.
+- **Session-scoped `/add-dir`**: a new session starts with the folders from `--add-dir` and configuration; folders added with `/add-dir` belong to the current session only; `/resume` restores that session's own folders from the log. Today a process-wide list carries `/add-dir` folders into every later session.
+- **Resume by ID from anywhere**: `--resume <id>` finds the session from any directory and runs it in its own start directory, saying so. `--continue` and the `--resume` list stay per directory.
+
+**Depends on**: task 21.
+
+### Task 29: Child session limits
+
+Added on 2026-12-01 from the architecture review. Remove the fixed defaults of 4 turns, 10,000 tokens and the 120-second timeout from child sessions; they follow the same rule as the main session (no limit unless set) and can be configured. Keep at most two children at once and children cannot start children. When the parent has a token budget, children draw from it as now.
+
+**Depends on**: task 21.
+
+### Task 30: Follow-ups from the cost and Gemini reviews
+
+Added on 2026-12-01. Small items left from #66 and #68:
+
+- Give the price table a "verified through" date per entry and report cost as unknown after it, so a later price change is never applied silently.
+- `docs/session-format.md`'s attachment section still says "all three adapters"; there are four.
+- Say in the docs that Gemini cost shows as unknown until its prices are added (issue #71).
+
+**Depends on**: task 21.
