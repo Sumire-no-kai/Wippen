@@ -5,17 +5,19 @@ import json
 import os
 import sys
 from collections.abc import Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from . import _fake_adapter
-from .builtins import builtin_registry
+from .builtins import builtin_registry, workspace_read_tools
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
 from .loop import run
 from .messages import FINAL_TURN
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
+from .subagents import SubagentTool
 from .tools import ToolApproval
 from .workspace import ReadError, Workspace, read_instructions
 
@@ -159,21 +161,41 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     try:
         base_url = args.base_url or (preset.base_url if preset else None)
         client_options = {"api_key": os.environ[key_name]} if chat else {}
+        log_configuration = {
+            "final_turn_prompt": FINAL_TURN,
+            "preset": args.preset,
+            "workspace_roots": [root.record() for root in workspace.roots],
+            "request_options": {
+                **REQUEST_OPTIONS,
+                ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
+            },
+            "context_window_tokens": limits.window_tokens,
+            "max_input_tokens": limits.max_input_tokens,
+            **session_options,
+        }
+
+        @contextmanager
+        def child_session(definitions):
+            """Give each child its own client and the same provider settings."""
+            with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as child_client:
+                yield Session(
+                    child_client, model, system, args.max_output_tokens, tools=definitions, **session_options,
+                )
+
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
-            registry, todos = builtin_registry(workspace, log)
+            child_tool = SubagentTool(
+                child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
+                model=model, provider=args.provider, system=system, context_limits=limits,
+                log_configuration=log_configuration,
+            )
+            registry, todos = builtin_registry(workspace, log, extra_tools=(child_tool,))
             session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
             log.append(
                 "session.started", task=args.task, workdir=str(workdir), provider=args.provider,
-                model=model, system=system, tools=list(session.tools), final_turn_prompt=FINAL_TURN, preset=args.preset,
-                workspace_roots=[root.record() for root in workspace.roots],
-                request_options={
-                    **REQUEST_OPTIONS,
-                    ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
-                },
-                context_window_tokens=limits.window_tokens, max_input_tokens=limits.max_input_tokens,
+                model=model, system=system, tools=list(session.tools),
                 max_turns=args.max_turns, token_budget=args.token_budget,
                 compact_after_turn=args.compact_after_turn, compact_at=args.compact_at,
-                **session_options,
+                **log_configuration,
             )
             result = run(
                 session,

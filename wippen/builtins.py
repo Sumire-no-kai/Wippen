@@ -8,7 +8,7 @@ from .events import EventLog
 from .file_tools import FileTools
 from .search import search
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, run_command
-from .tools import Tool, ToolDefinition, ToolRegistry, read_file_tool
+from .tools import Capability, Tool, ToolDefinition, ToolRegistry, read_file_tool
 from .workspace import Workspace
 
 
@@ -66,7 +66,7 @@ def workspace_read_tools(workspace: Workspace, files: FileTools | None = None) -
 
 
 def builtin_registry(
-    workspace: Workspace, log: EventLog, *, extra_tools: Iterable[Tool] = (),
+    workspace: Workspace, log: EventLog, *, extra_tools: Iterable[Capability] = (),
 ) -> tuple[ToolRegistry, SessionTodos]:
     """Give the CLI these handlers and the session-owned todo state."""
     files = FileTools(workspace)

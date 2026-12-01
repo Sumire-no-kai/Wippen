@@ -1,11 +1,20 @@
+import io
 import json
+import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
+from unittest.mock import patch
 
+import httpx2
+from openai import OpenAI
+
+import test_chat_completions as chat_fixtures
+
+from wippen import cli
 from wippen.context import ContextLimits, InputCount, PreparedTurn
 from wippen.events import EventLog
 from wippen.loop import run
@@ -53,6 +62,50 @@ def entries(path):
 
 
 class SubagentTests(unittest.TestCase):
+    def test_noninteractive_cli_routes_children_through_fresh_clients(self):
+        usage = chat_fixtures.USAGE
+        call = {
+            "index": 0, "id": "delegate", "type": "function",
+            "function": {"name": "run_readonly_subagent", "arguments": '{"task":"Inspect the fixture."}'},
+        }
+        step = chat_fixtures.chunk
+        response = chat_fixtures.stream
+        responses = iter((
+            response(step({"tool_calls": [call]}), step(finish="tool_calls"), step(usage=usage)),
+            response(step({"content": "Child result"}), step(finish="stop"), step(usage=usage)),
+            response(step({"content": "Parent result"}), step(finish="stop"), step(usage=usage)),
+        ))
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return next(responses)
+
+        def client(**options):
+            return OpenAI(**options, http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stdout = io.StringIO()
+            with (
+                patch.dict(os.environ, {"WIPPEN_CHAT_API_KEY": "fixture-key"}, clear=True),
+                patch.object(cli, "load_dotenv"), patch("openai.OpenAI", side_effect=client) as constructor,
+                redirect_stdout(stdout), redirect_stderr(io.StringIO()),
+            ):
+                code = cli.main([
+                    "--provider", "chat-completions", "--base-url", "http://test.invalid/v1",
+                    "--model", "fixture-model", "--context-window", "16000", "--max-turns", "3",
+                    "--workdir", tmp, "--log-dir", str(root / "logs"), "Parent task.",
+                ])
+            output = json.loads(stdout.getvalue())
+            self.assertEqual((code, output["answer"], output["tokens"]), (0, "Parent result", 135))
+            self.assertEqual(constructor.call_count, 2)
+            child_request = requests[1]
+            self.assertEqual(child_request["model"], requests[0]["model"])
+            self.assertEqual(child_request["messages"][-1]["content"], "Inspect the fixture.")
+            self.assertEqual([item["function"]["name"] for item in child_request["tools"]], ["read_file", "search_files"])
+            self.assertEqual(requests[-1]["messages"][-1]["content"], "Child result")
+
     def test_child_has_isolated_history_allowlisted_tools_links_and_parent_usage(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
