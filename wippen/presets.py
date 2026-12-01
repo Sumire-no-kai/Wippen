@@ -1,6 +1,17 @@
 """Connection settings for services using the Chat Completions adapter."""
 
 from dataclasses import dataclass
+from typing import Literal
+
+
+@dataclass(frozen=True)
+class InputCapabilities:
+    """Documented input routes for a known model, which always accepts text."""
+
+    image_media_types: frozenset[str] = frozenset()
+    pdf_mode: Literal["file_id", "text_extraction"] | None = None
+    # Each pair is (minimum image count in a request, hard maximum pixels per edge).
+    image_edge_limits: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -9,12 +20,45 @@ class ChatPreset:
 
     base_url: str
     key_env: str
+    _model_inputs: tuple[tuple[str, InputCapabilities], ...] = ()
+
+    def input_capabilities(self, model: str) -> InputCapabilities | None:
+        """Look up an exact model ID, leaving unlisted models unknown."""
+        for model_id, capabilities in self._model_inputs:
+            if model_id == model:
+                return capabilities
+        return None
 
 
-# Official API references checked on 2026-12-01. Models and limits are chosen
-# explicitly because the compatible endpoint can serve several model families.
+# Official model and input references checked on 2026-12-01.
+# https://api-docs.deepseek.com/api/list-models/
+# https://api-docs.deepseek.com/guides/vision/
+# https://api-docs.deepseek.com/guides/document_parsing/
+_DEEPSEEK_FLASH = InputCapabilities(
+    image_media_types=frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"}),
+    pdf_mode="file_id",
+    image_edge_limits=((1, 8192), (15, 4096)),
+)
+
+# https://platform.kimi.ai/docs/models
+# https://platform.kimi.ai/docs/guide/use-kimi-vision-model
+# https://platform.kimi.ai/docs/guide/use-kimi-api-for-file-based-qa
+_KIMI_K3 = InputCapabilities(
+    image_media_types=frozenset({
+        "image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "image/heic", "image/heif",
+    }),
+    pdf_mode="text_extraction",
+)
+
 CHAT_PRESETS = {
-    "deepseek": ChatPreset("https://api.deepseek.com", "DEEPSEEK_API_KEY"),
-    "kimi": ChatPreset("https://api.moonshot.ai/v1", "MOONSHOT_API_KEY"),
+    "deepseek": ChatPreset("https://api.deepseek.com", "DEEPSEEK_API_KEY", (
+        ("deepseek-flash", _DEEPSEEK_FLASH),
+        ("deepseek-v4-pro", InputCapabilities()),
+    )),
+    "kimi": ChatPreset("https://api.moonshot.ai/v1", "MOONSHOT_API_KEY", (
+        ("kimi-k3.1-pro", _KIMI_K3),
+        ("kimi-k3.1-pro-highspeed", _KIMI_K3),
+        ("kimi-k3", _KIMI_K3),
+    )),
 }
 CUSTOM_CHAT_KEY = "WIPPEN_CHAT_API_KEY"
