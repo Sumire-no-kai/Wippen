@@ -178,7 +178,7 @@ The architecture requires:
 
 Until the author has written it, the execution layer runs calls one at a time, which is the current behaviour.
 
-**Progress:** the execution layer was merged in #27. Known problem, [issue #44](https://github.com/Sumire-no-kai/Wippen/issues/44): in interactive mode, time spent waiting for the user's approval is counted as tool time, so the "tools" part of the four-part timing is too large; the batch executor has to take the approval wait out. The scheduling decision is written ([issue #39](https://github.com/Sumire-no-kai/Wippen/issues/39), closed on 2026-12-01) and its contract tests now run and pass, so consecutive read-only calls run in parallel.
+**Progress:** the execution layer was merged in #27. [Issue #44](https://github.com/Sumire-no-kai/Wippen/issues/44), where time spent waiting for the user's approval in interactive mode was counted as tool time, was fixed in #51 (2026-12-01): `turn.finished` now records the wait separately as `approval_ns`, and `harness_ns = total − model − tool − context − approval`. The scheduling decision is written ([issue #39](https://github.com/Sumire-no-kai/Wippen/issues/39), closed on 2026-12-01) and its contract tests now run and pass, so consecutive read-only calls run in parallel.
 
 **Depends on**: task 1.
 
