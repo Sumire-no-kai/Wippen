@@ -87,6 +87,23 @@ flowchart TD
 
 模型的 base URL 可以指向 Tapedeck。API key 只用来发请求，不写进日志，也不进上下文。
 
+### MCP 工具定义的延迟加载
+
+注册表在会话启动时就固定 MCP 工具的名字、完整参数 schema 和权限。支持追加定义的适配层会在初始 `tools` 里放入完整的内置工具和 `load_tool`。目录随 `load_tool` 的说明发送，每个 MCP 工具在目录中只有名字和一行摘要。其他工具照常在启动时完整声明。
+
+模型先调用 `load_tool` 并给出目录里的准确名字。内核从注册表的快照取定义，等本批所有调用结果都配对后再追加。相同名字只追加一次。同批提前调用仍会收到错误，因为它发出调用时还没看到 schema。下一轮正常调用 MCP 时，注册表仍检查参数和执行权限。
+
+以下协议行为于 2026-12-01 查阅官方文档。首次请求根据端点和确切模型 ID 选择策略。当前支持名单以 Wippen 已采用的模型为起点，代理端点和其他模型使用启动时完整声明的路径。
+
+| 端点和模型 | 请求里如何追加 |
+|---|---|
+| 原生 Anthropic Messages 的 `claude-haiku-5-5` | 从首条请求携带 `inline-tools-2026-09-15`。完整工具定义放进 `role: system` 消息的 `tool_addition`，紧接完整的 `tool_result` 用户消息。[Anthropic 中途添加工具](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
+| 原生 OpenAI Responses 的 `gpt-6.2-sol` | 将 developer `additional_tools` 输入项追加在所有 `function_call_output` 之后。可复用的指令放在 `input` 的首个 developer 项，保证它们先于后续输入。[OpenAI 临时增加工具](https://developers.openai.com/api/docs/guides/tools-tool-search#add-tools-at-a-specific-point-in-the-input) · [GPT-6.2 使用指南](https://developers.openai.com/api/docs/guides/latest-model) |
+| Kimi Chat Completions 的 `kimi-k3.1-pro`、`kimi-k3` | 追加只包含 `role: system` 和 `tools` 的消息。后续原样重发。其他模型使用完整目录。[Kimi 动态加载](https://platform.kimi.ai/docs/guide/use-dynamic-tool-loading) |
+| DeepSeek Chat Completions 与通用 Chat 端点 | 第一轮发完整定义，同一会话保持列表不变。DeepSeek 官方仅在它自己的其他协议入口提供延迟加载。[DeepSeek 工具调用](https://api-docs.deepseek.com/guides/tool_calls/#deferred-tool-loading) |
+
+普通续接时，初始工具定义和已发出的输入项保持固定。从工具批次到追加定义的边界由内核记录，适配层负责 wire 格式。Anthropic 原样保留签名摘要中的 `tool_changes`，并保留未被压缩的最后一个工具批次及其追加定义。Responses 的独立压缩接口会丢失早期追加声明的生效状态，因此在返回的 checkpoint 窗口后重新追加已加载定义，初始工具列表继续固定。离线测试可检查 SDK 发出的请求前缀。供应商实际缓存命中和节省的 token 需要真实 API 测量。[Anthropic Beta Messages](https://platform.claude.com/docs/en/api/beta/messages) · [Responses 压缩](https://developers.openai.com/api/docs/guides/compaction)
+
 ### 上下文的两条约束
 
 1. **已经发出的内容保持不变。**

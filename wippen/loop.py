@@ -65,6 +65,8 @@ def run(
     tokens = 0
     result = RunResult("", "max_turns" if token_budget else "token_budget", tokens)
     conversation = Conversation.start(task)
+    tool_loading = getattr(session, "tool_loading", None)
+    loaded_names: set[str] = set()
 
     turn_limit = max_turns if token_budget else 0
     for turn in range(1, turn_limit + 1):
@@ -161,11 +163,17 @@ def run(
             # A tool result is useful only if another model request can follow.
             if stop == "tool_use" and not last_turn and tokens < token_budget:
                 results = []
+                definitions = {}
                 for index, call in enumerate(message.calls):
                     log.append("tool.started", turn=turn, call_id=call.id, name=call.name, arguments=call.arguments)
                     started = monotonic_ns()
                     try:
-                        tool_result = registry.execute(
+                        intercepted, definition = (
+                            tool_loading.resolve_call(call, loaded_names) if tool_loading is not None else (None, None)
+                        )
+                        if definition is not None:
+                            definitions.setdefault(definition.name, definition)
+                        tool_result = intercepted if intercepted is not None else registry.execute(
                             call, approve=approve_tool,
                             on_approval=lambda decision: log.append(
                                 "tool.approval", turn=turn, call_id=call.id, **asdict(decision),
@@ -188,7 +196,13 @@ def run(
                     )
                     results.append(tool_result)
                 if stop == "tool_use":
-                    conversation = conversation.append(ToolMessage(tuple(results)))
+                    # Calls in this response saw the previous tool catalog. Only
+                    # publish new schemas after every sibling result is paired.
+                    loaded_tools = tuple(definitions.values())
+                    if loaded_tools:
+                        log.append("tool.loaded", turn=turn, definitions=[asdict(tool) for tool in loaded_tools])
+                        loaded_names.update(definitions)
+                    conversation = conversation.append(ToolMessage(tuple(results), loaded_tools))
             elif message.calls:
                 if stop == "tool_use":
                     stop = "max_turns" if last_turn else "token_budget"
@@ -282,6 +296,8 @@ def _prepare_turn(
                     window={
                         "checkpoint": asdict(compacted.conversation.checkpoint) if compacted.conversation.checkpoint else None,
                         "messages": [message_record(message) for message in compacted.conversation.messages],
+                        **({"restored_tools": [asdict(tool) for tool in compacted.conversation.restored_tools]}
+                           if compacted.conversation.restored_tools else {}),
                     },
                 )
             count = after

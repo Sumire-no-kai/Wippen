@@ -12,11 +12,14 @@ from .messages import (
     FINAL_TURN, AssistantMessage, CompactionError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
+from .tool_loading import ToolLoading
 from .tools import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
 
 REQUEST_OPTIONS = {"max_tokens": DEFAULT_OUTPUT_TOKENS}
 CLEAR_BETA = "context-management-2025-06-27"
 COMPACTION_BETA = "compact-2026-09-04"
+INLINE_TOOLS_BETA = "inline-tools-2026-09-15"
+INLINE_TOOL_MODELS = {"claude-haiku-5-5"}
 
 
 class AnthropicSession:
@@ -35,10 +38,11 @@ class AnthropicSession:
         self._output_tokens = output_tokens
         self._clear_old_at = clear_old_at
         self._prompt_cache = prompt_cache
-        self.tools = tuple(
-            {"name": tool.name, "description": tool.description, "input_schema": deepcopy(tool.parameters)}
-            for tool in tools
+        self.tool_loading = ToolLoading(
+            tools, enabled=model in INLINE_TOOL_MODELS
+            and str(getattr(client, "base_url", "")).rstrip("/") == "https://api.anthropic.com",
         )
+        self.tools = tuple(_encode_tool(tool) for tool in self.tool_loading.startup_tools)
 
     def prepare(
         self,
@@ -47,7 +51,7 @@ class AnthropicSession:
         allow_tools: bool,
     ) -> PreparedTurn[ModelReply]:
         """Encode the core's snapshot once, including any retained signed summary."""
-        messages = _encode_messages(conversation)
+        messages = _encode_messages(conversation, inline_tools=self.tool_loading.active)
         tail = conversation.messages[-1] if conversation.messages else None
         latest_batch = tail
         if isinstance(tail, UserMessage) and tail.kind == "compaction_resume":
@@ -64,6 +68,10 @@ class AnthropicSession:
         # A signed summary must retain its beta header during both count and
         # generation. Service-side clearing preserves the original call inputs.
         betas = [COMPACTION_BETA] if conversation.checkpoint is not None else []
+        if self.tool_loading.active:
+            # Fix the capability header at startup, before any inline schema
+            # appears, and send it to both generation and token counting.
+            betas.append(INLINE_TOOLS_BETA)
         if self._clear_old_at is not None and results:
             betas.append(CLEAR_BETA)
             request["context_management"] = {"edits": [{
@@ -109,7 +117,9 @@ class AnthropicSession:
         history = request["messages"]
         closing = history[-1:] if request["tool_choice"]["type"] == "none" else []
         boundary = len(history) - len(closing)
-        source = history[:boundary - 2]
+        tail = Conversation(conversation.task, conversation.messages[-2:])
+        retained = _encode_messages(tail, inline_tools=self.tool_loading.active)
+        source = history[:boundary - len(retained)]
         # On-demand compaction is a separate native request. The model's
         # latest tool call and its result stay together after the summary.
         # Preserve the exact adjacent suffix so signed thinking stays valid.
@@ -117,7 +127,8 @@ class AnthropicSession:
             reply = self._client.beta.messages.create(
                 model=self._model, max_tokens=self._output_tokens,
                 system=self._system, tools=request["tools"], messages=source,
-                betas=[COMPACTION_BETA], compaction={"type": "summarize"},
+                betas=[COMPACTION_BETA, *([INLINE_TOOLS_BETA] if self.tool_loading.active else [])],
+                compaction={"type": "summarize"},
             )
         except anthropic.APIStatusError as exc:
             raise ModelError(f"Anthropic compaction returned HTTP {exc.status_code}.") from exc
@@ -219,7 +230,12 @@ class AnthropicSession:
         )
 
 
-def _encode_messages(conversation: Conversation) -> list[dict]:
+def _encode_tool(tool: ToolDefinition) -> dict:
+    """Use the same schema for a top-level tool and a tool added by value."""
+    return {"name": tool.name, "description": tool.description, "input_schema": deepcopy(tool.parameters)}
+
+
+def _encode_messages(conversation: Conversation, *, inline_tools: bool = False) -> list[dict]:
     """Encode each core message without rebuilding signed assistant blocks."""
     messages = []
     checkpoint = conversation.checkpoint
@@ -241,8 +257,23 @@ def _encode_messages(conversation: Conversation) -> list[dict]:
                     for result in message.results
                 ],
             })
+            if message.loaded_tools:
+                if not inline_tools:
+                    raise ModelError("This Messages session cannot replay inline tool definitions.")
+                messages.append({"role": "system", "content": [
+                    {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": _encode_tool(tool)}}
+                    for tool in message.loaded_tools
+                ]})
         else:
-            messages.append({"role": "user", "content": message.text})
+            if (
+                message.kind == "compaction_resume" and messages and messages[-1]["role"] == "system"
+            ):
+                # The loading message must be followed by an assistant turn.
+                # Fold the unsent recovery reminder into the user tool result
+                # group immediately before that loading message.
+                messages[-2]["content"].append({"type": "text", "text": message.text})
+            else:
+                messages.append({"role": "user", "content": message.text})
     return messages
 
 

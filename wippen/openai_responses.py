@@ -12,6 +12,7 @@ from .messages import (
     FINAL_TURN, AssistantMessage, Conversation, ModelError, ModelReply, NativeContent,
     ToolCall, ToolMessage, validate_tool_arguments,
 )
+from .tool_loading import ToolLoading
 from .tools import DEFAULT_TOOL_DEFINITIONS, READ_FILE_DEFINITION, ToolDefinition
 
 REQUEST_OPTIONS = {
@@ -20,6 +21,7 @@ REQUEST_OPTIONS = {
     "include": ["reasoning.encrypted_content"],
     "reasoning": {"effort": "medium", "context": "all_turns"},
 }
+INLINE_TOOL_MODELS = {"gpt-6.2-sol"}
 TERMINAL_EVENTS = {"response.completed", "response.incomplete", "response.failed"}
 
 
@@ -36,7 +38,11 @@ class ResponsesSession:
         self._model = model
         self._system = system
         self._output_tokens = output_tokens
-        self.tools = tuple(_encode_tool(tool) for tool in tools)
+        self.tool_loading = ToolLoading(
+            tools, enabled=model in INLINE_TOOL_MODELS
+            and str(getattr(client, "base_url", "")).rstrip("/") == "https://api.openai.com/v1",
+        )
+        self.tools = tuple(_encode_tool(tool) for tool in self.tool_loading.startup_tools)
 
     def prepare(
         self,
@@ -45,23 +51,31 @@ class ResponsesSession:
         allow_tools: bool,
     ) -> PreparedTurn[ModelReply]:
         """Prepare one stateless input array for both counting and generation."""
-        items = _encode_input(conversation)
+        items = _encode_input(conversation, inline_tools=self.tool_loading.active)
         if not allow_tools:
             items.append({"role": "developer", "content": FINAL_TURN})
 
         request = {
-            "model": self._model, "instructions": self._system, "input": items, "tools": list(self.tools),
+            "model": self._model, "input": items, "tools": list(self.tools),
             "tool_choice": "auto" if allow_tools else "none", "reasoning": REQUEST_OPTIONS["reasoning"],
         }
-        return self._prepared(request, conversation.task)
+        if self.tool_loading.active:
+            # GPT-6.2 renders the top-level instructions after input. Keep
+            # stable instructions before the append-only history instead.
+            items.insert(0, {"role": "developer", "content": self._system})
+        else:
+            request["instructions"] = self._system
+        return self._prepared(request, conversation.task, conversation.loaded_tool_definitions())
 
-    def _prepared(self, request: dict, task: str | None = None) -> PreparedTurn[ModelReply]:
+    def _prepared(
+        self, request: dict, task: str | None = None, loaded_tools: tuple[ToolDefinition, ...] = (),
+    ) -> PreparedTurn[ModelReply]:
         """Bind count, generation, and compaction to one Responses input array."""
         return PreparedTurn(
             self._output_tokens,
             partial(self._count_input, request),
             partial(self._send, request),
-            partial(self._compact, request, task) if task is not None else None,
+            partial(self._compact, request, task, loaded_tools) if task is not None else None,
         )
 
     def _count_input(self, request: dict) -> InputCount:
@@ -74,9 +88,15 @@ class ResponsesSession:
         except openai.APIError as exc:
             raise ModelError(f"OpenAI token count failed ({type(exc).__name__}).") from exc
 
-    def _compact(self, request: dict, task: str) -> CompactedTurn[ModelReply]:
+    def _compact(
+        self, request: dict, task: str, loaded_tools: tuple[ToolDefinition, ...],
+    ) -> CompactedTurn[ModelReply]:
         """Replace the history with the complete canonical window returned by OpenAI."""
         history = request["input"]
+        if self.tool_loading.active:
+            # Pass instructions separately to the compact endpoint. The next
+            # generation re-creates the same developer prefix in its own input.
+            history = history[1:]
         closing = history[-1:] if request["tool_choice"] == "none" else []
         try:
             response = self._client.responses.with_raw_response.compact(
@@ -108,7 +128,12 @@ class ResponsesSession:
             raise ModelError("OpenAI compaction did not report valid total token usage.")
         # The standalone compact endpoint returns the entire next window.
         # Preserve its items and order, including any retained user messages.
-        next_window = Conversation(task, (), NativeContent("openai", tuple(replacement)))
+        # The standalone summary omits the effect of earlier additional_tools
+        # items. Re-declare them after the replacement without changing the
+        # top-level tool list, and retain the definitions for later compaction.
+        next_window = Conversation(
+            task, (), NativeContent("openai", tuple(replacement)), restored_tools=loaded_tools,
+        )
         return CompactedTurn(self.prepare(next_window, allow_tools=not closing), next_window, usage, tokens, "compaction")
 
     def _send(
@@ -212,10 +237,19 @@ def _encode_tool(tool: ToolDefinition) -> dict:
     }
 
 
-def _encode_input(conversation: Conversation) -> list[dict]:
+def _additional_tools(definitions: Sequence[ToolDefinition]) -> dict:
+    """Declare tools at this position in the stateless Responses input."""
+    return {"type": "additional_tools", "role": "developer", "tools": [_encode_tool(tool) for tool in definitions]}
+
+
+def _encode_input(conversation: Conversation, *, inline_tools: bool = False) -> list[dict]:
     """Replay native output items and encode new user input and tool results."""
     checkpoint = conversation.checkpoint
     items = list(checkpoint.for_protocol("openai")) if checkpoint is not None else []
+    if conversation.restored_tools:
+        if not inline_tools:
+            raise ModelError("This Responses session cannot replay inline tool definitions.")
+        items.append(_additional_tools(conversation.restored_tools))
     for message in conversation.messages:
         if isinstance(message, AssistantMessage):
             if message.native is None:
@@ -225,6 +259,10 @@ def _encode_input(conversation: Conversation) -> list[dict]:
             items.extend({
                 "type": "function_call_output", "call_id": result.call_id, "output": result.as_text(),
             } for result in message.results)
+            if message.loaded_tools:
+                if not inline_tools:
+                    raise ModelError("This Responses session cannot replay inline tool definitions.")
+                items.append(_additional_tools(message.loaded_tools))
         else:
             items.append({"role": "user", "content": message.text})
     return items
