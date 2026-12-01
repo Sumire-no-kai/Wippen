@@ -1,0 +1,73 @@
+"""Run an approved command with bounded output and a session-owned process group."""
+
+import os
+import selectors
+import signal
+import subprocess
+from time import monotonic
+
+from .tools import ToolError
+from .workspace import ReadError, TEXT_LIMIT, Workspace
+
+DEFAULT_TIMEOUT_SECONDS = 30
+MAX_TIMEOUT_SECONDS = 120
+
+
+def run_command(workspace: Workspace, args: dict) -> str:
+    """Launch a command only after the registry has approved this tool call."""
+    try:
+        directory = workspace.resolve(args.get("cwd") or ".", write=True)
+        if not directory.is_dir():
+            raise ToolError("The command working directory must be a directory.")
+    except ReadError as exc:
+        raise ToolError(str(exc)) from exc
+
+    command = args["command"]
+    if not command.strip():
+        raise ToolError("Provide a non-empty shell command.")
+    timeout = args.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS
+    environment = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().endswith(("API_KEY", "API_TOKEN"))
+    }
+    output = bytearray()
+    omitted = 0
+    deadline = monotonic() + timeout
+    try:
+        with subprocess.Popen(
+            command, shell=True, cwd=directory, env=environment,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        ) as process:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    while selector.get_map():
+                        remaining = deadline - monotonic()
+                        if remaining <= 0 or not selector.select(remaining):
+                            raise subprocess.TimeoutExpired(command, timeout)
+                        chunk = os.read(process.stdout.fileno(), 8192)
+                        if not chunk:
+                            selector.unregister(process.stdout)
+                            break
+                        portion = chunk[:TEXT_LIMIT - len(output)]
+                        output.extend(portion)
+                        omitted += len(chunk) - len(portion)
+                process.wait(timeout=max(0, deadline - monotonic()))
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError, ValueError):
+                # The group was created by this call; descendants can retain
+                # the pipe after the shell itself exits.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                raise
+    except subprocess.TimeoutExpired as exc:
+        raise ToolError(f"Command timed out after {timeout} seconds. Exit code: {process.returncode}.") from exc
+    except (OSError, ValueError) as exc:
+        raise ToolError("Could not start or read the shell command.") from exc
+    text = output.decode("utf-8", errors="replace")
+    if omitted:
+        text += f"\n[Omitted the last {omitted} output bytes. Run a more specific command to see them.]"
+    return f"Exit code: {process.returncode}\n{text}"

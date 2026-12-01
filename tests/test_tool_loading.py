@@ -18,10 +18,10 @@ from test_openai_responses import ANSWER, CALL, REASONING, USAGE, sse, terminal
 from wippen import cli
 from wippen.anthropic_messages import COMPACTION_BETA, INLINE_TOOLS_BETA, AnthropicSession
 from wippen.chat_completions import ChatCompletionsSession
-from wippen.context import ContextLimits, ContextPolicy
+from wippen.context import ContextLimits, ContextPolicy, PreparedTurn
 from wippen.events import EventLog
 from wippen.loop import run
-from wippen.messages import Conversation, ToolCall
+from wippen.messages import AssistantMessage, Conversation, ModelReply, ToolCall, UserMessage
 from wippen.openai_responses import ResponsesSession
 from wippen.tool_loading import LOAD_TOOL, ToolLoading
 from wippen.tools import Tool, ToolApproval, ToolDefinition, ToolRegistry, read_file_tool
@@ -80,7 +80,8 @@ class DeferredLoadingTests(unittest.TestCase):
             client, session = build_session(httpx2.Client(transport=transport), registry.definitions)
             with client, EventLog(root / "logs") as log:
                 result = run(
-                    session, log, root, task="Find the record.", context_limits=ContextLimits(18_000),
+                    session, log, root, conversation=Conversation.start("Find the record."), first_turn=1,
+                    context_limits=ContextLimits(18_000),
                     max_turns=4, token_budget=10_000, on_text=lambda _: None,
                     registry=registry, approve_tool=approval, context_policy=context_policy,
                 )
@@ -205,6 +206,56 @@ class DeferredLoadingTests(unittest.TestCase):
         collision = ToolDefinition(LOAD_TOOL, "Local tool", {"type": "object"})
         self.assertEqual(ToolLoading((MCP_TOOL, collision), enabled=True).startup_tools, (MCP_TOOL, collision))
 
+    def test_cancelled_batch_pairs_every_call_and_resumes_loaded_tool_in_a_later_run(self):
+        def interrupted(_):
+            raise KeyboardInterrupt
+
+        def prepared(message, stop_reason):
+            reply = ModelReply(message, stop_reason, stop_reason, {"total_tokens": 1}, 1)
+            return PreparedTurn(10, None, lambda *_: reply)
+
+        calls = (
+            ToolCall("load", LOAD_TOOL, {"name": MCP_NAME}),
+            ToolCall("interrupted", "interrupt", {}),
+            ToolCall("skipped", MCP_NAME, {"query": "too late"}),
+        )
+        handler = Mock(return_value="MCP answer")
+        registry = ToolRegistry((
+            Tool(MCP_TOOL, handler),
+            Tool(ToolDefinition("interrupt", "Simulate cancellation", {"type": "object"}), interrupted),
+        ))
+        session = Mock()
+        session.tool_loading = ToolLoading(registry.definitions, enabled=True)
+        session.prepare.side_effect = [
+            prepared(AssistantMessage("", calls), "tool_use"),
+            prepared(AssistantMessage("", (ToolCall("use", MCP_NAME, {"query": "continue"}),)), "tool_use"),
+            prepared(AssistantMessage("done"), "end_turn"),
+        ]
+        options = dict(
+            context_limits=ContextLimits(100), max_turns=2, token_budget=10, on_text=lambda _: None,
+            registry=registry, approve_tool=lambda _: ToolApproval(True, "--yes"),
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with EventLog(root) as log:
+                first = run(session, log, root, conversation=Conversation.start("Load it."), first_turn=4, **options)
+                self.assertEqual((first.stop_reason, first.last_turn), ("cancelled", 4))
+                batch = first.conversation.messages[-1]
+                self.assertEqual([(item.call_id, item.is_error) for item in batch.results], [
+                    ("load", False), ("interrupted", True), ("skipped", True),
+                ])
+                self.assertEqual(batch.loaded_tools, (MCP_TOOL,))
+                handler.assert_not_called()
+                resumed = first.conversation.append(UserMessage("Use it."))
+                second = run(session, log, root, conversation=resumed, first_turn=5, **options)
+                self.assertEqual(second.last_turn, 6)
+                handler.assert_called_once_with({"query": "continue"})
+            events = [json.loads(line) for line in log.path.read_text().splitlines()]
+        self.assertEqual(
+            [event["event"] for event in events if event["event"] in ("tool.loaded", "session.finished")],
+            ["tool.loaded"],
+        )
+
     def test_noninteractive_cli_loads_a_discovered_stdio_tool(self):
         name = "mcp__fixture__echo"
         requests = []
@@ -241,7 +292,10 @@ class DeferredLoadingTests(unittest.TestCase):
             events = [json.loads(line) for line in Path(json.loads(output.getvalue())["event_log"]).read_text().splitlines()]
         self.assertEqual(code, 0)
         self.assertEqual(events[0]["data"]["tool_loading"], "inline")
-        self.assertEqual([tool["name"] for tool in requests[0]["tools"]], ["read_file", LOAD_TOOL])
+        startup_names = [tool["name"] for tool in requests[0]["tools"]]
+        self.assertIn("read_file", startup_names)
+        self.assertNotIn(name, startup_names)
+        self.assertEqual(startup_names[-1], LOAD_TOOL)
         self.assertEqual(requests[1]["messages"][-1]["content"][0]["tool"]["definition"]["name"], name)
         self.assertEqual(requests[-1]["messages"][-1]["content"][0]["content"], "loaded through the CLI")
 

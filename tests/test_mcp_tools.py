@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import os
 import sys
 import unittest
@@ -8,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 
 from fixtures.mcp_server import VERSION, response
@@ -15,7 +17,7 @@ from wippen import cli
 from wippen.config import MCPServerConfig
 from wippen.loop import RunResult
 from wippen.mcp_tools import open_mcp_tools
-from wippen.messages import ToolCall
+from wippen.messages import Conversation, ToolCall
 from wippen.tools import ToolApproval, ToolRegistry
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "mcp_server.py"
@@ -84,9 +86,9 @@ class MCPToolsTests(unittest.TestCase):
                             call = ToolCall("one", "mcp__local__echo", {"text": "granted"})
                             outcome = registry.execute(call, approve=approve_tool)
                             self.assertEqual((outcome.text, outcome.is_error), ("granted", False))
-                        return RunResult("ok", "end_turn", 0)
+                        return RunResult("ok", "end_turn", 0, Conversation.start("task"), 1)
 
-                    options = ["--allow-project-mcp", "local", "--yes"] if authorized else []
+                    options = ["--allow-project-mcp", "local", "--yes"] if authorized else ["--yes"]
                     with (
                         patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root / "config"), "ANTHROPIC_API_KEY": "test-key"}, clear=True),
                         patch.object(cli, "load_dotenv"),
@@ -106,7 +108,11 @@ class MCPToolsTests(unittest.TestCase):
                     )
                     statuses = [event["data"]["status"] for event in events if event["event"] == "mcp.server"]
                     self.assertEqual(statuses, ["starting", "ready", "exited"] if authorized else [])
-                    self.assertEqual(seen, ["mcp__local__echo", "read_file"] if authorized else ["read_file"])
+                    self.assertIn("read_file", seen)
+                    self.assertEqual([name for name in seen if name.startswith("mcp__")],
+                                     ["mcp__local__echo"] if authorized else [])
+                    self.assertEqual(events[-1]["event"], "session.finished")
+                    self.assertEqual(sum(event["event"] == "session.finished" for event in events), 1)
 
     def test_stdio_discovery_and_text_use_session_approval(self):
         events = []
@@ -149,6 +155,30 @@ class MCPToolsTests(unittest.TestCase):
             ("missing", "starting"), ("missing", "failed"),
             ("local", "starting"), ("local", "ready"), ("local", "exited"),
         ])
+
+    def test_invalid_transport_messages_do_not_echo_server_content(self):
+        events = []
+        diagnostic = io.StringIO()
+        logger = logging.getLogger("mcp.client.stdio")
+        handler = logging.StreamHandler(diagnostic)
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+        with open_mcp_tools([stdio("invalid", "malformed")], Path.cwd(), events.append) as tools:
+            self.assertEqual(tools, ())
+        self.assertEqual([event["status"] for event in events], ["starting", "failed"])
+        self.assertNotIn("private-malformed-mcp-test-marker", diagnostic.getvalue())
+        logger.warning("fixture after Wippen transport closed")
+        self.assertIn("fixture after Wippen transport closed", diagnostic.getvalue())
+
+    def test_stdio_exit_without_an_in_flight_request_is_logged(self):
+        events = []
+        eof = Event()
+        with patch("wippen.mcp_tools.Event", return_value=eof):
+            with open_mcp_tools([stdio("idle", "crash-idle")], Path.cwd(), events.append) as tools:
+                self.assertEqual(len(tools), 1)
+                self.assertTrue(eof.wait(2), "transport did not observe the peer's exit")
+        self.assertEqual([event["status"] for event in events], ["starting", "ready", "exit_failed"])
+        self.assertEqual(events[-1]["reason"], "connection_closed")
 
     def test_crash_and_timeout_return_errors_while_good_server_keeps_working(self):
         events = []

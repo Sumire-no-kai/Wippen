@@ -1,21 +1,25 @@
 """Publish a fixed session snapshot of tools from eligible MCP servers."""
 
 import json
+import logging
 import os
 import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 
 import httpx2
-from anyio import fail_after
+from anyio import EndOfStream, fail_after
+from anyio.abc import ObjectReceiveStream
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 from jsonschema import SchemaError
 from mcp import Client, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
+from mcp.shared.message import SessionMessage
 from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, CallToolResult, TextContent
 
 from .config import MCPServerConfig
@@ -56,8 +60,26 @@ def _failure(exc: Exception) -> str:
     return "transport_error"
 
 
+class _StdioReader(ObjectReceiveStream[SessionMessage | Exception]):
+    """Record peer EOF without consuming an additional message or RPC."""
+
+    def __init__(self, source: ObjectReceiveStream, disconnected: Event):
+        self.source = source
+        self.disconnected = disconnected
+
+    async def receive(self) -> SessionMessage | Exception:
+        try:
+            return await self.source.receive()
+        except EndOfStream:
+            self.disconnected.set()
+            raise
+
+    async def aclose(self) -> None:
+        await self.source.aclose()
+
+
 @asynccontextmanager
-async def _connect(server: MCPServerConfig, workdir: Path, timeout: float):
+async def _connect(server: MCPServerConfig, workdir: Path, timeout: float, disconnected: Event):
     """Keep each transport in one async task for the life of its session."""
     # The pinned SDK negotiates current and older versions. In stdio its
     # default child environment is an allowlist and excludes provider keys.
@@ -66,7 +88,12 @@ async def _connect(server: MCPServerConfig, workdir: Path, timeout: float):
     if server.transport == "stdio":
         parameters = StdioServerParameters(command=server.command, args=list(server.args), cwd=workdir)
         with open(os.devnull, "w", encoding="utf-8") as errlog:
-            async with Client(stdio_client(parameters, errlog=errlog), **options) as client:
+            @asynccontextmanager
+            async def transport():
+                async with stdio_client(parameters, errlog=errlog) as (read, write):
+                    yield _StdioReader(read, disconnected), write
+
+            async with Client(transport(), **options) as client:
                 yield client
     else:
         # Bound transport shutdown and keep ambient HTTP credentials out.
@@ -155,13 +182,23 @@ def open_mcp_tools(
         return
 
     with start_blocking_portal() as portal, ExitStack() as sessions:
+        # The pinned SDK's transport loggers can include raw invalid responses
+        # or endpoint details. Wippen emits categorized errors below.
+        hide_transport_diagnostics = lambda _: False
+        for name in ("mcp.client.stdio", "mcp.client.streamable_http"):
+            logger = logging.getLogger(name)
+            logger.addFilter(hide_transport_diagnostics)
+            sessions.callback(logger.removeFilter, hide_transport_diagnostics)
         active: dict[str, Tool] = {}
         for server in servers:
             scope = {"server": server.name, "transport": server.transport}
             emit({**scope, "status": "starting"})
+            disconnected = Event()
             try:
                 with ExitStack() as pending:
-                    client = pending.enter_context(portal.wrap_async_context_manager(_connect(server, workdir, timeout)))
+                    client = pending.enter_context(portal.wrap_async_context_manager(
+                        _connect(server, workdir, timeout, disconnected),
+                    ))
                     specs = portal.call(_discover, client, timeout)
                     tools = [_tool(portal, client, spec, server, emit, timeout) for spec in specs]
                     ToolRegistry(tools)
@@ -172,13 +209,17 @@ def open_mcp_tools(
                 emit({**scope, "status": "failed", "reason": _failure(exc)})
                 continue
 
-            def stop(session: ExitStack = session, scope: dict[str, str] = scope) -> None:
+            def stop(session: ExitStack = session, scope: dict[str, str] = scope, peer: Event = disconnected) -> None:
+                peer_closed = peer.is_set()
                 try:
                     session.close()
                 except Exception as exc:
                     emit({**scope, "status": "exit_failed", "reason": _failure(exc)})
                 else:
-                    emit({**scope, "status": "exited"})
+                    if peer_closed:
+                        emit({**scope, "status": "exit_failed", "reason": "connection_closed"})
+                    else:
+                        emit({**scope, "status": "exited"})
 
             sessions.callback(stop)
             active.update((tool.definition.name, tool) for tool in tools)

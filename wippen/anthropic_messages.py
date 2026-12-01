@@ -143,6 +143,10 @@ class AnthropicSession:
         block = reply.content[0].to_dict()
         if block.get("type") != "compaction" or not block.get("signature"):
             raise CompactionError("invalid_signature", usage, tokens)
+        compacted_tool_names = {
+            change["tool"]["definition"]["name"] for change in (block.get("tool_changes") or ())
+            if change["type"] == "tool_addition" and change["tool"]["type"] == "tool_definition"
+        }
         replacement = Conversation(
             conversation.task,
             (*conversation.messages[-2:], UserMessage(
@@ -153,6 +157,10 @@ class AnthropicSession:
                 kind="compaction_resume",
             )),
             NativeContent("anthropic", (block,)),
+            restored_tools=tuple(
+                definition for definition in conversation.loaded_tool_definitions()
+                if definition.name in compacted_tool_names
+            ),
         )
         return CompactedTurn(
             self.prepare(replacement, allow_tools=not closing), replacement, usage, tokens,
@@ -264,6 +272,9 @@ def _encode_messages(conversation: Conversation, *, inline_tools: bool = False) 
                     {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": _encode_tool(tool)}}
                     for tool in message.loaded_tools
                 ]})
+        elif message.kind == "final_turn":
+            # Same encoding as the note `prepare` appends to the last request.
+            messages.append({"role": "system", "content": message.text})
         else:
             if (
                 message.kind == "compaction_resume" and messages and messages[-1]["role"] == "system"

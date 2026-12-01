@@ -2,7 +2,7 @@ import io
 import json
 import os
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -10,6 +10,7 @@ from unittest.mock import patch
 from wippen import cli
 from wippen.config import ConfigError, cli_overrides, load_config
 from wippen.loop import RunResult
+from wippen.messages import Conversation
 
 
 class ConfigTests(unittest.TestCase):
@@ -40,7 +41,8 @@ class ConfigTests(unittest.TestCase):
         stderr = io.StringIO()
         with (
             patch("anthropic.Anthropic") as client,
-            patch.object(cli, "run", return_value=RunResult("ok", "end_turn", 13)),
+            patch("wippen.mcp_tools.open_mcp_tools", return_value=nullcontext(())),
+            patch.object(cli, "run", return_value=RunResult("ok", "end_turn", 13, Conversation.start("task"), 1)),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
@@ -48,7 +50,31 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(stdout.getvalue().splitlines()), 1)
         path = Path(json.loads(stdout.getvalue())["event_log"])
-        return client, json.loads(path.read_text().splitlines()[0])["data"], stderr.getvalue()
+        events = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual([event["event"] for event in events], ["session.started", "session.finished"])
+        return client, events[0]["data"], stderr.getvalue()
+
+    def test_interactive_uses_the_same_effective_settings_and_startup_approval(self):
+        self.write_layer(self.user, {"max_turns": 10})
+        self.write_layer(self.project, {
+            "provider": "anthropic",
+            "max_turns": 6,
+            "mcp_servers": {"project-tool": {"transport": "stdio", "command": "local-command"}},
+        })
+        stderr = io.StringIO()
+        with (
+            patch("anthropic.Anthropic"),
+            patch("wippen.repl.Repl") as repl,
+            redirect_stderr(stderr),
+        ):
+            repl.return_value.run.return_value = 0
+            code = cli.main(["--workdir", str(self.workdir), "--max-turns", "4", "--yes"])
+        self.assertEqual(code, 0)
+        settings = repl.call_args.args[0]
+        self.assertEqual(settings.max_turns, 4)
+        self.assertEqual(settings.started["configuration"]["sources"]["max_turns"], "cli")
+        self.assertFalse(settings.started["configuration"]["mcp_servers"][0]["eligible"])
+        self.assertIn("--allow-project-mcp project-tool", stderr.getvalue())
 
     def test_scalar_precedence_and_provider_preset_replace_each_other(self):
         self.write_layer(self.user, {"preset": "deepseek", "max_turns": 9, "model": "user-model"})
@@ -94,6 +120,46 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.skill_dirs, (self.workdir / "cli-skills",))
         self.assertEqual(config.command_dirs, (self.project / "project-commands",))
         self.assertEqual(config.sources["skill_dirs"], "cli")
+
+    def test_project_config_and_extension_paths_stay_in_the_selected_workspace(self):
+        self.write_layer(self.user, {"max_turns": 9})
+        project_config = self.project / "config.json"
+        project_config.symlink_to(self.user / "config.json")
+        with self.assertRaisesRegex(ConfigError, "working directory"):
+            load_config(self.workdir, {})
+        project_config.unlink()
+        (self.project / "outside").symlink_to(self.user, target_is_directory=True)
+        self.write_layer(self.project, {"skill_dirs": ["outside"]})
+        with self.assertRaisesRegex(ConfigError, "working directory"):
+            load_config(self.workdir, {})
+        effective = load_config(self.workdir, {"skill_dirs": [str(self.user)]})
+        self.assertEqual(effective.skill_dirs, (self.user,))
+
+    def test_project_provider_does_not_inherit_a_url_from_a_different_user_provider(self):
+        self.write_layer(self.user, {"preset": "deepseek", "base_url": "https://proxy.invalid/v1"})
+        self.write_layer(self.project, {"provider": "anthropic"})
+        client, started, _ = self.run_cli()
+        client.assert_called_once_with(base_url=None, max_retries=0, timeout=60)
+        self.assertEqual(started["configuration"]["endpoint_origin"], "https://api.anthropic.com")
+
+    def test_project_url_cannot_use_a_different_user_provider_as_its_trusted_origin(self):
+        self.write_layer(self.user, {"preset": "deepseek", "base_url": "https://proxy.invalid/v1"})
+        self.write_layer(self.project, {"provider": "anthropic", "base_url": "https://proxy.invalid/other"})
+        stderr = io.StringIO()
+        with (
+            patch("anthropic.Anthropic") as client,
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as exc,
+        ):
+            cli.main(["--workdir", str(self.workdir), "task"])
+        self.assertEqual(exc.exception.code, 2)
+        client.assert_not_called()
+        self.assertIn("--allow-project-base-url", stderr.getvalue())
+
+    def test_explicit_cli_provider_can_use_a_user_url_with_no_configured_provider(self):
+        self.write_layer(self.user, {"base_url": "https://proxy.invalid/v1"})
+        client, _, _ = self.run_cli("--provider", "anthropic")
+        client.assert_called_once_with(base_url="https://proxy.invalid/v1", max_retries=0, timeout=60)
 
     def test_config_credentials_are_rejected_without_echoing_input(self):
         for bad in (

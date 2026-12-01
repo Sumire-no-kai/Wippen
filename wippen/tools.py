@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 from .messages import ToolCall, ToolResult
-from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, read_text
+from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, Workspace, read_text
 
 
 class ToolError(Exception):
@@ -31,6 +31,7 @@ class Tool:
 
     definition: ToolDefinition
     handler: Callable[[dict], str]
+    parallel_safe: bool = True
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,11 @@ class ToolRegistry:
         """Treat an unregistered capability as ineligible for parallel execution."""
         tool = self._tools.get(name)
         return tool is not None and tool.definition.read_only
+
+    def can_run_concurrently(self, name: str) -> bool:
+        """Require both read-only behavior and safety across worker threads."""
+        tool = self._tools.get(name)
+        return tool is not None and tool.definition.read_only and tool.parallel_safe
 
     def execute(
         self,
@@ -135,7 +141,7 @@ READ_FILE_DEFINITION = ToolDefinition(READ_FILE_NAME, READ_FILE_DESCRIPTION, REA
 DEFAULT_TOOL_DEFINITIONS = (READ_FILE_DEFINITION,)
 
 
-def read_file_tool(workdir: Path) -> Tool:
+def read_file_tool(workdir: Path | Workspace) -> Tool:
     """Bind the built-in read operation to the selected workspace."""
     def read(arguments: dict) -> str:
         offset = arguments.get("offset")
@@ -144,4 +150,20 @@ def read_file_tool(workdir: Path) -> Tool:
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
 
+    if isinstance(workdir, Workspace):
+        definition = replace(
+            READ_FILE_DEFINITION,
+            description=(
+                READ_FILE_DESCRIPTION
+                + " Use absolute paths for files in additional workspace directories."
+            ),
+            parameters={
+                **READ_FILE_PARAMETERS,
+                "properties": {
+                    **READ_FILE_PARAMETERS["properties"],
+                    "path": {"type": "string", "description": "Workspace-relative or approved absolute path"},
+                },
+            },
+        )
+        return Tool(definition, read)
     return Tool(READ_FILE_DEFINITION, read)

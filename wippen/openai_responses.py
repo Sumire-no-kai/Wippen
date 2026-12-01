@@ -263,6 +263,9 @@ def _encode_input(conversation: Conversation, *, inline_tools: bool = False) -> 
                 if not inline_tools:
                     raise ModelError("This Responses session cannot replay inline tool definitions.")
                 items.append(_additional_tools(message.loaded_tools))
+        elif message.kind == "final_turn":
+            # Same encoding as the note `prepare` appends to the last request.
+            items.append({"role": "developer", "content": message.text})
         else:
             items.append({"role": "user", "content": message.text})
     return items
