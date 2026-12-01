@@ -4,7 +4,7 @@ import anthropic
 import httpx2
 import openai
 
-from wippen.media_rejection import classify_media_rejection
+from wippen.providers.media_rejection import classify_media_rejection
 
 
 def http_error(sdk, status, detail):

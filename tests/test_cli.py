@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from wippen import cli
-from wippen.workspace import TEXT_LIMIT
+from wippen.tools.workspace import TEXT_LIMIT
 
 
 class CliTests(unittest.TestCase):

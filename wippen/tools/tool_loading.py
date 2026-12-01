@@ -4,8 +4,8 @@ import json
 from collections.abc import Sequence
 from copy import deepcopy
 
-from .messages import ToolCall, ToolResult
-from .tools import ToolDefinition
+from ..core.messages import ToolCall, ToolResult
+from ..core.tool_registry import ToolDefinition
 
 LOAD_TOOL = "load_tool"
 

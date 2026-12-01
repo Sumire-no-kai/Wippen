@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .tools import Tool, ToolDefinition, ToolError
+from ..core.tool_registry import Tool, ToolDefinition, ToolError
 from .workspace import TEXT_LIMIT, ReadError, is_environment_path, read_text
 
 _SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")

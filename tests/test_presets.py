@@ -1,6 +1,6 @@
 import unittest
 
-from wippen.presets import CHAT_PRESETS, ChatPreset, InputCapabilities
+from wippen.providers.presets import CHAT_PRESETS, ChatPreset, InputCapabilities
 
 
 class PresetInputTests(unittest.TestCase):

@@ -14,17 +14,17 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_repl import events_of, workspace
 from wippen import cli
-from wippen.anthropic_messages import AnthropicSession
-from wippen.builtins import builtin_registry
-from wippen.context import ContextLimits, ContextPolicy
-from wippen.events import EventLog
-from wippen.extensions import CommandCatalog
-from wippen.messages import FINAL_TURN
-from wippen.references import expand_references
-from wippen.repl import CurrentLog, Repl, ReplSettings
-from wippen.repl_features import ReferenceSource, connect_features
-from wippen.sessions import restore
-from wippen.workspace import Workspace
+from wippen.providers.anthropic_messages import AnthropicSession
+from wippen.tools.builtins import builtin_registry
+from wippen.core.context import ContextLimits, ContextPolicy
+from wippen.core.events import EventLog
+from wippen.tools.extensions import CommandCatalog
+from wippen.core.messages import FINAL_TURN
+from wippen.tools.references import expand_references
+from wippen.repl.session import CurrentLog, Repl, ReplSettings
+from wippen.repl.features import ReferenceSource, connect_features
+from wippen.core.sessions import restore
+from wippen.tools.workspace import Workspace
 
 
 def sse(stop_reason, *, text=None, tool=None):
@@ -236,7 +236,7 @@ class CliWiringTests(unittest.TestCase):
             patch.object(cli, "load_dotenv"),
             patch("anthropic.Anthropic", side_effect=lambda **opts: client(
                 **opts, http_client=httpx2.Client(transport=httpx2.MockTransport(respond)))),
-            patch("wippen.repl.TerminalDisplay"), patch("wippen.repl.PromptSession") as prompt,
+            patch("wippen.repl.session.TerminalDisplay"), patch("wippen.repl.session.PromptSession") as prompt,
         ):
             prompt.return_value.prompt.side_effect = ["First child", "/add-dir ../extra", "Second child", "/exit"]
             self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
@@ -268,10 +268,10 @@ class CliWiringTests(unittest.TestCase):
                 with (
                     patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root)}, clear=True),
                     patch.object(cli, "load_dotenv"),
-                    patch("wippen.mcp_tools.open_mcp_tools", server),
-                    patch("wippen.repl.TerminalDisplay"),
+                    patch("wippen.tools.mcp_tools.open_mcp_tools", server),
+                    patch("wippen.repl.session.TerminalDisplay"),
                     patch("sys.stderr", io.StringIO()),
-                    patch("wippen.repl.PromptSession") as prompt,
+                    patch("wippen.repl.session.PromptSession") as prompt,
                 ):
                     prompt.return_value.prompt.side_effect = ["/new", exit_input]
                     self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
@@ -290,7 +290,7 @@ class CliWiringTests(unittest.TestCase):
             patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root / "config")}, clear=True),
             patch.object(cli, "load_dotenv"),
             patch.object(Repl, "run", lambda repl, resume=None: seen.append(repl) or 0),
-            patch("wippen.repl.PromptSession"),
+            patch("wippen.repl.session.PromptSession"),
         ):
             self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
                                        "--log-dir", str(root / "logs")]), 0)

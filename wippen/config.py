@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from .context import DEFAULT_OUTPUT_TOKENS
-from .presets import CHAT_PRESETS
-from .workspace import is_environment_path
+from .core.context import DEFAULT_OUTPUT_TOKENS
+from .providers.presets import CHAT_PRESETS
+from .tools.workspace import is_environment_path
 
 PROVIDERS = ("anthropic", "openai", "chat-completions", "gemini")
 Source = Literal["default", "user", "project", "cli"]

@@ -1,8 +1,8 @@
 import unittest
 from unittest.mock import Mock
 
-from wippen.messages import ToolCall
-from wippen.tools import Tool, ToolApproval, ToolDefinition, ToolError, ToolRegistry
+from wippen.core.messages import ToolCall
+from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolError, ToolRegistry
 
 
 SCHEMA = {

@@ -11,9 +11,10 @@ from unittest.mock import patch
 import httpx2
 from openai import OpenAI
 
-from wippen import cli, file_tools
-from wippen.messages import FINAL_TURN, CompactionError, Conversation, ModelError, ToolMessage, ToolResult
-from wippen.openai_responses import ResponsesSession
+from wippen import cli
+from wippen.tools import file_tools
+from wippen.core.messages import FINAL_TURN, CompactionError, Conversation, ModelError, ToolMessage, ToolResult
+from wippen.providers.openai_responses import ResponsesSession
 
 
 REASONING = {"type": "reasoning", "id": "rs_test", "summary": [], "encrypted_content": "opaque"}
@@ -135,10 +136,10 @@ class OpenAIResponsesTests(unittest.TestCase):
             reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
 
     def test_foreign_checkpoint_is_an_encoding_error_before_count_or_generation(self):
-        from wippen.context import ContextLimits
-        from wippen.events import EventLog
-        from wippen.loop import run
-        from wippen.messages import NativeContent
+        from wippen.core.context import ContextLimits
+        from wippen.core.events import EventLog
+        from wippen.core.loop import run
+        from wippen.core.messages import NativeContent
 
         session, _, client = self.create_session()
         conversation = Conversation("Continue.", (), NativeContent("anthropic", ()))
@@ -330,7 +331,7 @@ class OpenAIResponsesTests(unittest.TestCase):
                 with (
                     patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True),
                     patch.object(cli, "load_dotenv"), patch("openai.OpenAI", return_value=client),
-                    patch("wippen.events.datetime") as clock,
+                    patch("wippen.core.events.datetime") as clock,
                     redirect_stdout(stdout), redirect_stderr(io.StringIO()),
                 ):
                     clock.now.return_value = datetime(2026, 12, 1, tzinfo=timezone.utc)

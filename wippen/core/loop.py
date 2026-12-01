@@ -15,7 +15,7 @@ from .messages import (
     ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
 )
 from .tool_batches import execute_tool_batch, record_skipped
-from .tools import ToolApproval, ToolRegistry, read_file_tool
+from .tool_registry import ToolApproval, ToolRegistry, read_file_tool
 
 
 @dataclass

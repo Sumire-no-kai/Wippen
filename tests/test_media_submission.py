@@ -14,18 +14,18 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_repl import events_of, settings, workspace
 from wippen import cli
-from wippen.attachments import ImageBlock, PdfBlock, TextBlock
-from wippen.context import InputCount, PreparedTurn
-from wippen.events import EventLog
-from wippen.media import INLINE_INPUTS, SessionMedia
-from wippen.media_submission import omit_unhandled_tool_media, validate_user_media
-from wippen.messages import (
+from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
+from wippen.core.context import InputCount, PreparedTurn
+from wippen.core.events import EventLog
+from wippen.providers.media import INLINE_INPUTS, SessionMedia
+from wippen.core.media_submission import omit_unhandled_tool_media, validate_user_media
+from wippen.core.messages import (
     AssistantMessage, Conversation, MediaRejected, ModelError, ModelReply, ToolCall, ToolResult, UserMessage,
 )
-from wippen.presets import CHAT_PRESETS
-from wippen.repl import Repl
-from wippen.sessions import ResumeError, list_sessions, restore
-from wippen.tools import Tool, ToolDefinition, ToolRegistry
+from wippen.providers.presets import CHAT_PRESETS
+from wippen.repl.session import Repl
+from wippen.core.sessions import ResumeError, list_sessions, restore
+from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
 
 
 IMAGE = ImageBlock(b"pixel", "image/png")
@@ -191,7 +191,7 @@ class MediaSubmissionTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with (patch.dict(os.environ, {"OPENAI_API_KEY": "offline"}, clear=True),
               patch.object(cli, "load_dotenv"), patch.object(cli, "expand_references", return_value=MIXED),
-              patch("wippen.openai_responses.ResponsesSession", return_value=model), redirect_stdout(stdout),
+              patch("wippen.providers.openai_responses.ResponsesSession", return_value=model), redirect_stdout(stdout),
               redirect_stderr(stderr)):
             status = cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                "--log-dir", str(self.root / "logs"), "describe"])
@@ -224,7 +224,7 @@ class MediaSubmissionTests(unittest.TestCase):
         stdout = io.StringIO()
         with (patch.dict(os.environ, {"OPENAI_API_KEY": "offline"}, clear=True),
               patch.object(cli, "load_dotenv"), patch.object(cli, "expand_references", return_value=MIXED),
-              patch("wippen.openai_responses.ResponsesSession", return_value=model),
+              patch("wippen.providers.openai_responses.ResponsesSession", return_value=model),
               redirect_stdout(stdout), redirect_stderr(io.StringIO())):
             status = cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                "--log-dir", str(directory), "describe"])
@@ -241,7 +241,7 @@ class MediaSubmissionTests(unittest.TestCase):
         success = io.StringIO()
         with (patch.dict(os.environ, {"OPENAI_API_KEY": "offline"}, clear=True),
               patch.object(cli, "load_dotenv"),
-              patch("wippen.openai_responses.ResponsesSession", return_value=Endpoint(answer("ok"))),
+              patch("wippen.providers.openai_responses.ResponsesSession", return_value=Endpoint(answer("ok"))),
               redirect_stdout(success), redirect_stderr(io.StringIO())):
             self.assertEqual(cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                        "--log-dir", str(directory), "describe"]), 0)
@@ -441,8 +441,8 @@ class MediaSubmissionTests(unittest.TestCase):
             raise KeyboardInterrupt
 
         with (patch.object(repl._prompt, "prompt", side_effect=["run"]),
-              patch("wippen.repl.run", side_effect=interrupt),
-              patch("wippen.repl.restore", side_effect=ResumeError("corrupt replacement")),
+              patch("wippen.repl.session.run", side_effect=interrupt),
+              patch("wippen.repl.session.restore", side_effect=ResumeError("corrupt replacement")),
               patch.object(repl.display, "error") as error):
             self.assertEqual(repl.run(), 1)
         self.assertIn("corrupt replacement", error.call_args.args[0])

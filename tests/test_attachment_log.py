@@ -4,15 +4,15 @@ from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from wippen.attachments import ImageBlock, TextBlock
-from wippen.events import EventLog
-from wippen.messages import (
+from wippen.core.attachments import ImageBlock, TextBlock
+from wippen.core.events import EventLog
+from wippen.core.messages import (
     AssistantMessage, Conversation, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
     content_fields, message_record, result_record,
 )
-from wippen.sessions import ResumeError, restore
-from wippen.tool_batches import execute_tool_batch
-from wippen.tools import ToolRegistry
+from wippen.core.sessions import ResumeError, restore
+from wippen.core.tool_batches import execute_tool_batch
+from wippen.core.tool_registry import ToolRegistry
 
 
 class AttachmentLogTests(unittest.TestCase):

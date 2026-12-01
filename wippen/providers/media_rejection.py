@@ -4,7 +4,7 @@ import re
 
 import openai
 
-from .messages import MediaRejected
+from ..core.messages import MediaRejected
 
 
 # Checked 2026-12-01 against the pinned OpenAI SDK and the Responses API reference:

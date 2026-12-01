@@ -10,20 +10,20 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from . import _fake_adapter
-from .builtins import SessionTodos, builtin_registry, workspace_read_tools
+from .providers import _fake_adapter
+from .tools.builtins import SessionTodos, builtin_registry, workspace_read_tools
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
-from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
-from .events import EventLog
-from .extensions import CommandCatalog, ExtensionError, SkillCatalog
-from .loop import run
-from .media_submission import validate_user_media
-from .messages import FINAL_TURN, Conversation, ModelError, UserMessage, content_fields
-from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
-from .references import expand_references
-from .subagents import SubagentTool
-from .tools import ToolApproval
-from .workspace import ReadError, Workspace, read_instructions
+from .core.context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
+from .core.events import EventLog
+from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
+from .core.loop import run
+from .core.media_submission import validate_user_media
+from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage, content_fields
+from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
+from .tools.references import expand_references
+from .tools.subagents import SubagentTool
+from .core.tool_registry import ToolApproval
+from .tools.workspace import ReadError, Workspace, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol", "gemini": "gemini-3.8-flash"}
@@ -170,25 +170,25 @@ def _run_provider(
     if args.provider == "anthropic":
         from anthropic import Anthropic as Client
 
-        from .anthropic_messages import REQUEST_OPTIONS, AnthropicSession as Session
+        from .providers.anthropic_messages import REQUEST_OPTIONS, AnthropicSession as Session
 
         session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": args.anthropic_prompt_cache}
     elif args.provider == "openai":
         from openai import OpenAI as Client
 
-        from .openai_responses import REQUEST_OPTIONS, ResponsesSession as Session
+        from .providers.openai_responses import REQUEST_OPTIONS, ResponsesSession as Session
 
         session_options = {}
     elif args.provider == "gemini":
         import httpx2
 
-        from .gemini_interactions import REQUEST_OPTIONS, GeminiSession as Session
+        from .providers.gemini_interactions import REQUEST_OPTIONS, GeminiSession as Session
 
         session_options = {}
     else:
         from openai import OpenAI as Client
 
-        from .chat_completions import REQUEST_OPTIONS, ChatCompletionsSession as Session
+        from .providers.chat_completions import REQUEST_OPTIONS, ChatCompletionsSession as Session
 
         session_options = {}
 
@@ -280,7 +280,7 @@ def _run_provider(
         """Start the allowed MCP servers for the length of the run or session."""
         if not servers:
             return nullcontext(())
-        from .mcp_tools import open_mcp_tools
+        from .tools.mcp_tools import open_mcp_tools
 
         return open_mcp_tools(servers, workdir, record)
 
@@ -289,8 +289,8 @@ def _run_provider(
             print(f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).", file=sys.stderr)
 
     if args.task is None:
-        from .repl import CurrentLog, Repl, ReplSettings
-        from .repl_features import connect_features
+        from .repl.session import CurrentLog, Repl, ReplSettings
+        from .repl.features import connect_features
 
         current_log = CurrentLog()
 

@@ -3,10 +3,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from wippen.context import CompactedTurn, ContextLimits, ContextPolicy, InputCount, PreparedTurn
-from wippen.events import EventLog
-from wippen.loop import run
-from wippen.messages import AssistantMessage, CompactionError, Conversation, ModelError, ModelReply, NativeContent, ToolCall, ToolMessage
+from wippen.core.context import CompactedTurn, ContextLimits, ContextPolicy, InputCount, PreparedTurn
+from wippen.core.events import EventLog
+from wippen.core.loop import run
+from wippen.core.messages import AssistantMessage, CompactionError, Conversation, ModelError, ModelReply, NativeContent, ToolCall, ToolMessage
 
 
 class ScriptedSession:

@@ -8,11 +8,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from wippen.builtins import builtin_registry, workspace_read_tools
-from wippen.events import EventLog
-from wippen.messages import ToolCall
-from wippen.tools import ToolApproval, ToolRegistry
-from wippen.workspace import TEXT_LIMIT, Workspace
+from wippen.tools.builtins import builtin_registry, workspace_read_tools
+from wippen.core.events import EventLog
+from wippen.core.messages import ToolCall
+from wippen.core.tool_registry import ToolApproval, ToolRegistry
+from wippen.tools.workspace import TEXT_LIMIT, Workspace
 
 
 class BuiltinToolsTests(unittest.TestCase):
@@ -73,7 +73,7 @@ class BuiltinToolsTests(unittest.TestCase):
         blocked = self.call("write_file", {"path": str(self.root / "outside.txt"), "text": "bad"})
         self.assertTrue(blocked.is_error)
         self.assertFalse((self.root / "outside.txt").exists())
-        with patch("wippen.file_tools.os.replace", side_effect=OSError("simulated rename failure")):
+        with patch("wippen.tools.file_tools.os.replace", side_effect=OSError("simulated rename failure")):
             failed = self.call("write_file", {**args, "text": "replacement"})
         self.assertTrue(failed.is_error)
         self.assertEqual(path.read_text(), "complete")
@@ -110,7 +110,7 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertIn("visible/keep.txt", glob.text)
         self.assertIn(str(self.extra / "data.txt"), glob.text)
         self.assertNotIn("other.txt", glob.text)
-        with patch("wippen.search.SEARCH_LIMIT", 1):
+        with patch("wippen.tools.search.SEARCH_LIMIT", 1):
             regex = self.call("search_files", {"mode": "regex", "pattern": "match"})
         self.assertIn("match-1", regex.text)
         self.assertIn("1 more matches", regex.text)

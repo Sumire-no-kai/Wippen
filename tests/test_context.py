@@ -2,8 +2,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from wippen.context import ContextLimits
-from wippen.workspace import TEXT_LIMIT, ReadError, read_text
+from wippen.core.context import ContextLimits
+from wippen.tools.workspace import TEXT_LIMIT, ReadError, read_text
 
 
 class ContextTests(unittest.TestCase):

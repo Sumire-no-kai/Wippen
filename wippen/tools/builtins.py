@@ -4,11 +4,11 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
 
-from .events import EventLog
+from ..core.events import EventLog
 from .file_tools import FileTools
 from .search import search
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, run_command
-from .tools import Capability, Tool, ToolDefinition, ToolRegistry, read_file_tool
+from ..core.tool_registry import Capability, Tool, ToolDefinition, ToolRegistry, read_file_tool
 from .workspace import Workspace
 
 

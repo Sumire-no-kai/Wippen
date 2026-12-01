@@ -11,8 +11,8 @@ import httpx2
 
 from wippen import cli
 from wippen.config import ConfigError, cli_overrides, load_config
-from wippen.loop import RunResult
-from wippen.messages import Conversation
+from wippen.core.loop import RunResult
+from wippen.core.messages import Conversation
 
 
 class ConfigTests(unittest.TestCase):
@@ -43,7 +43,7 @@ class ConfigTests(unittest.TestCase):
         stderr = io.StringIO()
         with (
             patch("anthropic.Anthropic") as client,
-            patch("wippen.mcp_tools.open_mcp_tools", return_value=nullcontext(())),
+            patch("wippen.tools.mcp_tools.open_mcp_tools", return_value=nullcontext(())),
             patch.object(cli, "run", return_value=RunResult("ok", "end_turn", 13, Conversation.start("task"), 1)),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
@@ -66,7 +66,7 @@ class ConfigTests(unittest.TestCase):
         stderr = io.StringIO()
         with (
             patch("anthropic.Anthropic"),
-            patch("wippen.repl.Repl") as repl,
+            patch("wippen.repl.session.Repl") as repl,
             redirect_stderr(stderr),
         ):
             repl.return_value.run.return_value = 0

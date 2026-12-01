@@ -17,7 +17,7 @@ from .events import LOG_VERSION, block_locations, log_in_use
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
 )
-from .tools import ToolDefinition
+from .tool_registry import ToolDefinition
 
 # A resumed session must send what the original one sent: the same model,
 # protocol, instructions and tool list. Anything else changes the prefix.

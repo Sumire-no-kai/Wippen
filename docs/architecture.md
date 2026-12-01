@@ -161,9 +161,9 @@ The stage 2 interactive interface is a line-by-line REPL (decided on 2026-12-01,
 - **Ctrl+C.** Pressing Ctrl+C during a run makes the loop record it as `cancelled`, and the session keeps waiting for the next message. Ctrl+C while typing clears the input, and Ctrl+D exits.
 - **Colors.** Only standard ANSI colors are used, mapped by the [brand guide](brand/README.md). Yellow appears only on the middle key of the startup logo and on the `?` that awaits confirmation. Green and red mean only success and failure. Secondary text uses bright black.
 
-Interactive sessions and one-off runs use the same set of tools: reading, searching, editing and writing files, running commands, a todo list, read-only child sessions, skills and allowed MCP servers. They are built once when the process starts. These tools write events to the currently open session through `CurrentLog`. Calls with side effects ask before they run. `@` references in the input are expanded before sending. Directories added with `/add-dir` are announced to the new conversation after `/new` and `/resume`. Custom commands are registered as slash commands with the same name. The wiring is in `wippen/repl_features.py`.
+Interactive sessions and one-off runs use the same set of tools: reading, searching, editing and writing files, running commands, a todo list, read-only child sessions, skills and allowed MCP servers. They are built once when the process starts. These tools write events to the currently open session through `CurrentLog`. Calls with side effects ask before they run. `@` references in the input are expanded before sending. Directories added with `/add-dir` are announced to the new conversation after `/new` and `/resume`. Custom commands are registered as slash commands with the same name. The wiring is in `wippen/repl/features.py`.
 
-Other features plug in through the types in `wippen/interaction.py` and do not use prompt_toolkit directly:
+Other features plug in through the types in `wippen/repl/interaction.py` and do not use prompt_toolkit directly:
 
 | Interface | Usage |
 |---|---|

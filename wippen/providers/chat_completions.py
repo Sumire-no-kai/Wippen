@@ -9,17 +9,17 @@ from io import BytesIO
 
 import openai
 
-from .attachments import ContentBlock, ImageBlock, TextBlock
-from .context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
+from ..core.attachments import ContentBlock, ImageBlock, TextBlock
+from ..core.context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
 from .media import SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
-from .messages import (
+from ..core.messages import (
     FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, validate_tool_arguments,
 )
 from .presets import CHAT_PRESETS
-from .tool_loading import ToolLoading
-from .tools import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
+from ..tools.tool_loading import ToolLoading
+from ..core.tool_registry import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
 
 REQUEST_OPTIONS = {
     "max_tokens": DEFAULT_OUTPUT_TOKENS, "stream": True, "stream_options": {"include_usage": True},

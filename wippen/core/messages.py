@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 from .attachments import AttachmentStore, ContentBlock, ImageBlock, MediaBlock, PdfBlock, TextBlock, encode_blocks, text_projection
 
 if TYPE_CHECKING:
-    from .tools import ToolDefinition
+    from .tool_registry import ToolDefinition
 
 ProtocolName = Literal["anthropic", "openai", "chat-completions", "gemini"]
 FINAL_TURN = "This is the last turn. Use the information you have, and say what is still missing."

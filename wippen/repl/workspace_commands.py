@@ -3,9 +3,9 @@
 import json
 from pathlib import Path
 
-from .events import EventLog
-from .messages import Conversation, UserMessage, message_record
-from .workspace import ReadError, Workspace, WorkspaceRoot
+from ..core.events import EventLog
+from ..core.messages import Conversation, UserMessage, message_record
+from ..tools.workspace import ReadError, Workspace, WorkspaceRoot
 
 
 def append_directory(

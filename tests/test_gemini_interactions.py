@@ -13,13 +13,13 @@ from unittest.mock import patch
 import httpx2
 
 from wippen import cli
-from wippen.attachments import ImageBlock, PdfBlock, TextBlock
-from wippen.events import EventLog
-from wippen.sessions import restore
-from wippen.gemini_interactions import GeminiSession
-from wippen.messages import FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, MediaRejected, ModelError, NativeContent
-from wippen.messages import ToolMessage, ToolResult, UserMessage, content_fields, message_record, result_record
-from wippen.tools import READ_FILE_DEFINITION
+from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
+from wippen.core.events import EventLog
+from wippen.core.sessions import restore
+from wippen.providers.gemini_interactions import GeminiSession
+from wippen.core.messages import FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, MediaRejected, ModelError, NativeContent
+from wippen.core.messages import ToolMessage, ToolResult, UserMessage, content_fields, message_record, result_record
+from wippen.core.tool_registry import READ_FILE_DEFINITION
 
 
 MODEL = "gemini-3.8-flash"
@@ -239,7 +239,7 @@ class GeminiInteractionsTests(unittest.TestCase):
 
         # Resume via the CLI in a fresh client. The next wire request must
         # include the prior closing note, the answer, and the new user input.
-        with patch("wippen.repl.PromptSession.prompt", side_effect=["Confirm.", "/exit"]):
+        with patch("wippen.repl.session.PromptSession.prompt", side_effect=["Confirm.", "/exit"]):
             self.assertEqual(self.run_cli("--continue")[0], 0)
         self.assertEqual(len(self.requests), 3)
         resumed = self.requests[-1]
@@ -304,7 +304,7 @@ class GeminiInteractionsTests(unittest.TestCase):
                 self.send(stream(*events))
 
     def test_unknown_event_is_skipped_but_unknown_native_steps_and_deltas_fail(self):
-        with self.assertLogs("wippen.gemini_interactions", "DEBUG") as log:
+        with self.assertLogs("wippen.providers.gemini_interactions", "DEBUG") as log:
             reply = self.send(stream(event("interaction.heartbeat"),
                                      start(0, "model_output"), delta(0, "text", text="Done."),
                                      stop(0), completed("completed")))

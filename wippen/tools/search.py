@@ -8,7 +8,7 @@ from pathlib import Path
 
 from pathspec import GitIgnoreSpec
 
-from .tools import ToolError
+from ..core.tool_registry import ToolError
 from .workspace import ReadError, TEXT_LIMIT, Workspace
 
 SEARCH_LIMIT = 100

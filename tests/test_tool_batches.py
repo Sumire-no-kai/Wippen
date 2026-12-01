@@ -6,12 +6,12 @@ from threading import Barrier, Event, get_ident
 from time import sleep
 from unittest.mock import patch
 
-from wippen.context import ContextLimits, InputCount, PreparedTurn
-from wippen.events import EventLog
-from wippen.loop import run
-from wippen.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall
-from wippen.tool_batches import _interval_union_ns, execute_tool_batch, plan_tool_groups
-from wippen.tools import Tool, ToolApproval, ToolDefinition, ToolRegistry
+from wippen.core.context import ContextLimits, InputCount, PreparedTurn
+from wippen.core.events import EventLog
+from wippen.core.loop import run
+from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall
+from wippen.core.tool_batches import _interval_union_ns, execute_tool_batch, plan_tool_groups
+from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
 
 
 def tool(name, handler, *, read_only=True, parallel_safe=True):
@@ -158,7 +158,7 @@ class ToolBatchTests(unittest.TestCase):
 
         calls = [ToolCall(str(i), "read", {"cancel": i == 0}) for i in range(3)]
         try:
-            with patch("wippen.tool_batches.MAX_READ_WORKERS", 2):
+            with patch("wippen.core.tool_batches.MAX_READ_WORKERS", 2):
                 result, events = self.run_batch(calls, (tool("read", read),), planner=lambda *_: ((0, 1, 2),))
         finally:
             let_return.set()

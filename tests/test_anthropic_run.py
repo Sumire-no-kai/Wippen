@@ -11,8 +11,8 @@ import anthropic
 import httpx2
 
 from wippen import cli
-from wippen.anthropic_messages import CLEAR_BETA, COMPACTION_BETA, AnthropicSession
-from wippen.messages import Conversation, ToolMessage, ToolResult
+from wippen.providers.anthropic_messages import CLEAR_BETA, COMPACTION_BETA, AnthropicSession
+from wippen.core.messages import Conversation, ToolMessage, ToolResult
 
 
 def stream(block, stop_reason, *, finished=True, path="scores.csv", partial_json=None):
