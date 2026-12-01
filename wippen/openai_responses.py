@@ -145,23 +145,30 @@ class ResponsesSession:
         # Read the native JSON so that no retained item is coerced on replay.
         try:
             body = response.http_response.json()
-            # json.loads accepts NaN, Infinity and floats that overflow.
-            # Reject them before using the native objects for replay or logging.
-            json.dumps(body, allow_nan=False)
+            usage = body.get("usage") if isinstance(body, dict) else None
+            # A failure event can carry usage only if it is valid log JSON.
+            json.dumps(usage, allow_nan=False)
         except ValueError as exc:
             raise ModelError("OpenAI returned invalid compaction JSON.") from exc
         if not isinstance(body, dict):
             raise ModelError("OpenAI did not return a valid compaction window.")
-        usage = body.get("usage")
         tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
         if type(tokens) is not int or tokens < 0:
             raise ModelError("OpenAI compaction did not report valid total token usage.")
         # A completed call can still be billable when its window cannot be used.
         tier = body.get("service_tier")
+        if tier is not None and not isinstance(tier, str):
+            tier = "unknown"
+        try:
+            # The decoder accepts nonfinite numbers; never replay or log them.
+            json.dumps(body, allow_nan=False)
+        except ValueError as exc:
+            raise CompactionError("invalid_window", usage, tokens, service_tier=tier) from exc
         replacement = body.get("output")
         if not isinstance(replacement, list) or not all(isinstance(item, dict) for item in replacement):
             raise CompactionError("invalid_window", usage, tokens, service_tier=tier)
-        if not any(item.get("type") == "compaction" and item.get("encrypted_content") for item in replacement):
+        if not any(item.get("type") == "compaction" and isinstance(item.get("encrypted_content"), str)
+                   and item["encrypted_content"] for item in replacement):
             raise CompactionError("missing_compaction_item", usage, tokens, service_tier=tier)
         return replacement, usage, tokens, tier
 

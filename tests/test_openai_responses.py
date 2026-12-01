@@ -3,6 +3,7 @@ import json
 import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -304,3 +305,54 @@ class OpenAIResponsesTests(unittest.TestCase):
         self.assertEqual(compacted["window"], {
             "checkpoint": {"protocol": "openai", "items": [checkpoint]}, "messages": [],
         })
+
+    def test_cli_accounts_for_failed_compaction_only_with_valid_usage(self):
+        # 27 ordinary input tokens, 4 cache hits and 7 output tokens cost $0.0001244.
+        priced = {**USAGE, "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 0}}
+        for window, usage, tier, reason in (
+            (None, priced, "default", "invalid_window"),
+            ([{"type": "compaction", "encrypted_content": ""}], priced, "priority", "missing_compaction_item"),
+            ([{"type": "compaction", "encrypted_content": True}], priced, "default", "missing_compaction_item"),
+            ([{"value": float("inf")}], priced, "default", "invalid_window"),
+            ([], priced, float("nan"), "invalid_window"),
+            ([], {"total_tokens": False}, None, None),
+            ([], None, None, None),
+        ):
+            with self.subTest(window=window, usage=usage, tier=tier), TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "scores.csv").write_text("name,score\na,78.75\n")
+                first = terminal([CALL])
+                first["response"]["usage"] = priced
+                _, requests, client = self.create_session(
+                    sse(first), compacted=json.dumps({"output": window, "usage": usage, "service_tier": tier}),
+                )
+                stdout = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True),
+                    patch.object(cli, "load_dotenv"), patch("openai.OpenAI", return_value=client),
+                    patch("wippen.events.datetime") as clock,
+                    redirect_stdout(stdout), redirect_stderr(io.StringIO()),
+                ):
+                    clock.now.return_value = datetime(2026, 12, 1, tzinfo=timezone.utc)
+                    code = cli.main(["--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
+                                     "--compact-after-turn", "1", "Read scores.csv."])
+                result = json.loads(stdout.getvalue())
+                rows = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]
+                event, = [row["data"] for row in rows if row["event"] == "context.compacted"]
+                self.assertEqual((code, result["stop_reason"], len(requests)), (1, "compaction_error", 1))
+                self.assertEqual((event["status"], event["stop_reason"]), ("compaction_error", reason))
+                self.assertEqual(event["usage"], usage if reason else None)
+                self.assertEqual(event["tokens"], USAGE["total_tokens"] if reason else None)
+                self.assertNotIn("window", event)
+                expected_tier = tier if isinstance(tier, str) else "unknown" if reason else None
+                self.assertEqual(event.get("service_tier"), expected_tier)
+                cost = event["cost"]
+                if expected_tier == "default":
+                    self.assertEqual(cost["total_usd"], "0.0001244")
+                    self.assertEqual(result["cost"]["total_usd"], "0.0002488")
+                else:
+                    self.assertEqual(cost["status"], "unknown")
+                    self.assertEqual(result["cost"]["status"], "partial")
+                self.assertEqual(result["cost"], rows[-1]["data"]["cost"])
+                total = USAGE["total_tokens"] + (event["tokens"] or 0)
+                self.assertEqual((result["tokens"], rows[-1]["data"]["tokens"]), (total, total))
