@@ -2,6 +2,7 @@ import io
 import json
 import os
 import shlex
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -57,6 +58,12 @@ def tool_stream(*, argument_tail='res.csv"}', finish="tool_calls", include_usage
 
 
 class ChatCompletionsTests(unittest.TestCase):
+    def test_text_sessions_do_not_import_pillow(self):
+        # Pillow measures images only; importing the adapter must not load it.
+        code = "import sys, wippen.chat_completions; print('PIL' in sys.modules)"
+        run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        self.assertEqual(run.stdout.strip(), "False")
+
     def run_cli(self, *responses, preset=None, extra_args=()):
         requests = []
         queue = iter(responses)

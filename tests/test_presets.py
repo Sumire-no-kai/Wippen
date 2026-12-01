@@ -11,6 +11,7 @@ class PresetInputTests(unittest.TestCase):
             image_media_types=frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"}),
             pdf_mode="file_id",
             image_edge_limits=((1, 8192), (15, 4096)),
+            tool_image_media_types=frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"}),
         ))
         self.assertEqual(preset.input_capabilities("deepseek-v4-pro"), InputCapabilities())
 

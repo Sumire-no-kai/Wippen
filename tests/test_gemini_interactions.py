@@ -4,6 +4,7 @@ import io
 import json
 import os
 import unittest
+from base64 import b64encode
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,8 +13,12 @@ from unittest.mock import patch
 import httpx2
 
 from wippen import cli
+from wippen.attachments import ImageBlock, PdfBlock, TextBlock
+from wippen.events import EventLog
+from wippen.sessions import restore
 from wippen.gemini_interactions import GeminiSession
-from wippen.messages import FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError, NativeContent
+from wippen.messages import FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, MediaRejected, ModelError, NativeContent
+from wippen.messages import ToolMessage, ToolResult, UserMessage, content_fields, message_record, result_record
 from wippen.tools import READ_FILE_DEFINITION
 
 
@@ -121,6 +126,78 @@ class GeminiInteractionsTests(unittest.TestCase):
             self.assertIsNone(prepared.count_input)
             self.assertIsNone(prepared.compact)
             return prepared.send(lambda: None, lambda _: None)
+
+    def test_user_and_tool_media_survive_a_stateless_exchange_and_cold_replay(self):
+        requests = []
+        replies = [file_calls(), answer("fine"), answer("fine")]
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return replies.pop(0)
+
+        image = ImageBlock(b"fixture png", "image/png")
+        pdf = PdfBlock(b"fixture pdf")
+        text = TextBlock("between")
+        image_wire = {"type": "image", "mime_type": "image/png", "data": b64encode(image.data).decode()}
+        pdf_wire = {"type": "document", "mime_type": "application/pdf", "data": b64encode(pdf.data).decode()}
+        user = UserMessage.from_blocks((image, text, pdf))
+        original = Conversation.start(user)
+        base = "https://generativelanguage.googleapis.com/v1beta/"
+        with CLIENT(base_url=base, transport=httpx2.MockTransport(handler)) as client:
+            session = GeminiSession(client, MODEL, "Stable instructions", tools=(READ_FILE_DEFINITION,))
+            first = session.prepare(original, allow_tools=True).send(lambda: None, lambda _: None)
+            results = (
+                ToolResult.from_blocks(first.message.calls[0].id, (pdf, text, image), True),
+                ToolResult(first.message.calls[1].id, "plain text"),
+            )
+            continued = original.append(first.message).append(ToolMessage(results))
+            session.prepare(continued, allow_tools=False).send(lambda: None, lambda _: None)
+            with EventLog(self.root) as log:
+                log.append("session.started", task=user.text, **content_fields(user, log.attachments, key="task_blocks"))
+                log.append("turn.started", turn=1, allow_tools=True)
+                log.append("model.finished", message=message_record(first.message))
+                for result in results:
+                    log.append("tool.finished", **result_record(result, log.attachments))
+                log.append("turn.finished", turn=1)
+            restored = restore(log.path, {})
+            session.prepare(restored.conversation, allow_tools=False).send(lambda: None, lambda _: None)
+
+            with self.assertRaisesRegex(ModelError, "image/gif"):
+                session.validate_input(UserMessage.from_blocks((ImageBlock(b"gif", "image/gif"),)))
+            unsupported = ToolResult.from_blocks("test", (ImageBlock(b"heic", "image/heic"),))
+            fallback = session.normalize_tool_result(unsupported)
+            self.assertTrue(fallback.is_error)
+            self.assertIn("image/heic", fallback.text)
+
+        first, following, replay = requests
+        self.assertEqual(first["input"], [{"type": "user_input", "content": [
+            image_wire, {"type": "text", "text": "between"}, pdf_wire,
+        ]}])
+        self.assertEqual(following["input"][:len(first["input"])], first["input"])
+        self.assertFalse(following["store"])
+        self.assertNotIn("previous_interaction_id", following)
+        self.assertEqual(following["tools"], first["tools"])
+        self.assertEqual(following["input"][-3:-1], [
+            {"type": "function_result", "name": "read_file", "call_id": "read-a", "is_error": True,
+             "result": [pdf_wire, {"type": "text", "text": "between"}, image_wire]},
+            {"type": "function_result", "name": "unknown_tool", "call_id": "read-b",
+             "result": "plain text", "is_error": False},
+        ])
+        self.assertEqual(replay, following)
+
+    def test_unattributed_media_errors_do_not_select_a_part_for_withdrawal(self):
+        image = ImageBlock(b"fixture", "image/png")
+        conv = Conversation.start(UserMessage.from_blocks((image, image)))
+        for status in (400, 503):
+            with self.subTest(status=status):
+                response = httpx2.Response(status, json={"error": {
+                    "code": "invalid_request", "message": "Unsupported image MIME type: private fixture",
+                }})
+                with self.assertRaises(ModelError) as caught:
+                    self.send(response, conv)
+                self.assertNotIsInstance(caught.exception, MediaRejected)
+                self.assertNotIn("private fixture", str(caught.exception))
+                self.assertEqual(conv.messages[0].content_blocks, (image, image))
 
     def test_parallel_tool_results_signatures_and_resumed_prefix(self):
         self.responses.extend([file_calls(), answer("78", ".75"), answer("Yes.")])
