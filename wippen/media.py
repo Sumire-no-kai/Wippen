@@ -4,7 +4,6 @@ from base64 import b64encode
 from hashlib import sha256
 
 from .attachments import ContentBlock, ImageBlock, MediaBlock, PdfBlock, TextBlock
-from .media_rejection import classify_media_rejection
 from .messages import ModelError, ProtocolName, ToolResult, UserMessage
 from .presets import CHAT_PRESETS, STANDARD_IMAGE_TYPES, InputCapabilities
 
@@ -96,6 +95,12 @@ class WireMedia:
         self.locations: dict[int, tuple[int, int, str | None]] = {}
 
     def http_error(self, exc: Exception, request: dict, fallback: str) -> ModelError:
+        if not self.locations:
+            return ModelError(fallback)
+        # Keep the standalone fake CLI and ordinary text-only runs independent
+        # of other providers' SDK imports.
+        from .media_rejection import classify_media_rejection
+
         return classify_media_rejection(exc, request, self.locations) or ModelError(fallback)
 
     def user(self, message: UserMessage, index: int) -> str | list[dict]:
