@@ -1,0 +1,179 @@
+import io
+import json
+import os
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
+
+from test_compaction import ScriptedSession as CompactingSession
+from test_repl import MockAnthropic, ScriptedSession, calling, events_of, settings, sse, workspace
+from wippen import cli
+from wippen.context import ContextLimits, ContextPolicy
+from wippen.events import EventLog, LogUnavailable
+from wippen.loop import run
+from wippen.messages import FINAL_TURN, Conversation, ToolMessage
+from wippen.repl import Repl
+from wippen.sessions import ResumeError, list_sessions, restore
+from wippen.tools import Tool, ToolDefinition, ToolRegistry
+
+STARTED = {"workdir": "/work", "provider": "openai", "preset": None, "model": "m", "system": "s",
+           "tools": [], "final_turn_prompt": FINAL_TURN}
+
+
+class RebuildTests(unittest.TestCase):
+    """The rebuilt conversation equals the one the loop returned."""
+
+    def logged_run(self, session, task, **options):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        (root / "work" / "file.txt").write_text("fixture", encoding="utf-8")
+        with EventLog(root / "logs") as log:
+            log.append("session.started", task=task, **STARTED)
+            result = run(
+                session, log, root / "work", conversation=Conversation.start(task),
+                context_limits=ContextLimits(10_000), on_text=lambda _: None,
+                **{"max_turns": 3, "token_budget": 10_000, **options},
+            )
+            log.append("session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+        return result, restore(log.path, STARTED)
+
+    def test_compaction_window_and_last_turn_note(self):
+        result, restored = self.logged_run(
+            CompactingSession(), "Read file.txt.", context_policy=ContextPolicy(compact_after_turn=1), max_turns=2,
+        )
+        self.assertIsNotNone(result.conversation.checkpoint)
+        self.assertEqual(restored.conversation, result.conversation)
+        self.assertEqual((restored.last_turn, restored.tokens, restored.answer), (2, result.tokens, "result"))
+
+    def test_interrupted_and_skipped_calls(self):
+        outcomes = iter(["text", KeyboardInterrupt])
+
+        def read(arguments):
+            outcome = next(outcomes)
+            if outcome is KeyboardInterrupt:
+                raise KeyboardInterrupt
+            return outcome
+
+        registry = ToolRegistry((Tool(ToolDefinition("read_file", "Read.", {"type": "object"}), read, parallel_safe=False),))
+        result, restored = self.logged_run(ScriptedSession(calling("a", "b", "c")), "Read.", registry=registry)
+        self.assertEqual(result.stop_reason, "cancelled")
+        self.assertIsInstance(restored.conversation.messages[-1], ToolMessage)
+        self.assertEqual(restored.conversation, result.conversation)
+
+
+class ResumeTests(unittest.TestCase):
+    def setUp(self):
+        directory, self.root = workspace()
+        self.addCleanup(directory.cleanup)
+
+    def repl(self, mock, keys, *, resume=None, max_turns=2):
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            keyboard.send_text(keys)
+            repl = Repl(settings(mock, self.root, max_turns=max_turns), input=keyboard, output=DummyOutput(),
+                        display_output=PlainTextOutput(shown))
+            self.assertEqual(repl.run(resume=resume), 0)
+        return repl, shown.getvalue()
+
+    def logs(self):
+        return sorted((self.root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
+
+    def test_continue_rebuilds_the_exact_conversation_and_prefix(self):
+        first = MockAnthropic(
+            sse("tool_use", tool=("call_read", {"path": "scores.csv"})),
+            sse("end_turn", text="78.75"),
+            sse("end_turn", text="Noted."),
+        )
+        original, _ = self.repl(first, "Read the score.\rRemember it.\r/exit\r")
+        (path,) = self.logs()
+        restored = restore(path, original.settings.started)
+        self.assertEqual(restored.conversation, original.conversation)
+        self.assertIn(("Read the score.", "78.75"), restored.exchanges)
+
+        second = MockAnthropic(sse("end_turn", text="It was 78.75."))
+        resumed, shown = self.repl(second, "What was it?\r/exit\r", resume="latest")
+        last = first.requests[-1]["messages"]
+        sent = second.requests[0]["messages"]
+        self.assertEqual(sent[:len(last)], last)
+        self.assertEqual(sent[len(last)]["role"], "assistant")
+        self.assertEqual(sent[-1], {"role": "user", "content": "What was it?"})
+        self.assertIn("resumed session", shown)
+        self.assertIn(" ›  Remember it.", shown)
+
+        self.assertEqual(self.logs(), [path])
+        events = events_of(path)
+        self.assertEqual([event["sequence"] for event in events], list(range(1, len(events) + 1)))
+        names = [event["event"] for event in events]
+        self.assertEqual(names.count("session.resumed"), 1)
+        self.assertEqual(names[-1], "session.finished")
+        turns = [event["data"]["turn"] for event in events if event["event"] == "turn.started"]
+        self.assertEqual(turns, sorted(set(turns)))
+        self.assertEqual(resumed.tokens, restored.tokens + 25)
+
+    def test_resume_switches_sessions_from_the_list(self):
+        mock = MockAnthropic(sse("end_turn", text="A."), sse("end_turn", text="B."), sse("end_turn", text="A again."))
+        repl, shown = self.repl(mock, "First topic.\r/new\rSecond topic.\r/resume\r1\rBack to the first.\r/exit\r")
+        self.assertIn("First topic.", shown)
+        a, b = self.logs()
+        self.assertEqual([e["data"]["text"] for e in events_of(a) if e["event"] == "user.message"],
+                         ["First topic.", "Back to the first."])
+        self.assertEqual([e["event"] for e in events_of(b)][-1], "session.finished")
+        self.assertEqual(mock.requests[2]["messages"][0], {"role": "user", "content": "First topic."})
+
+    def test_busy_changed_and_incomplete_logs_are_not_resumed(self):
+        original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
+        (path,) = self.logs()
+        restored = restore(path, original.settings.started)
+        with EventLog.reopen(path, restored.session_id, restored.sequence, restored.read_size):
+            self.assertEqual(list_sessions(self.root / "logs", original.settings.started), [])
+            with self.assertRaisesRegex(LogUnavailable, "another Wippen process"):
+                EventLog.reopen(path, restored.session_id, restored.sequence, restored.read_size).__enter__()
+        with path.open("a") as log:
+            log.write('{"version": 1')
+        with self.assertRaisesRegex(LogUnavailable, "changed after it was read"):
+            EventLog.reopen(path, restored.session_id, restored.sequence, restored.read_size).__enter__()
+        with self.assertRaisesRegex(ResumeError, "incomplete record"):
+            restore(path, original.settings.started)
+        self.assertEqual(list_sessions(self.root / "logs", original.settings.started), [])
+
+    def test_other_settings_and_child_sessions_are_left_out(self):
+        original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
+        (path,) = self.logs()
+        started = original.settings.started
+        with self.assertRaisesRegex(ResumeError, "different system"):
+            restore(path, {**started, "system": "Changed instructions."})
+        self.assertEqual(list_sessions(self.root / "logs", {**started, "model": "other"}), [])
+        with EventLog(self.root / "logs") as child:
+            child.append("session.started", task="Look.", parent_session_id="x", **started)
+        self.assertEqual([s.path for s in list_sessions(self.root / "logs", started)], [path])
+
+    def test_nothing_to_continue_starts_a_new_session(self):
+        _, shown = self.repl(MockAnthropic(), "/exit\r", resume="latest")
+        self.assertIn("There is no earlier session for this directory and model. Starting a new session.", shown)
+
+
+class CliTests(unittest.TestCase):
+    def test_continue_and_resume_open_the_repl(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        for flags, expected in ((["--continue"], "latest"), (["--resume"], "pick"), (["--resume", "ab12"], "ab12")):
+            with (
+                self.subTest(flags=flags),
+                patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=True),
+                patch.object(cli, "load_dotenv"),
+                patch("wippen.repl.Repl") as repl,
+            ):
+                repl.return_value.run.return_value = 0
+                self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"), *flags]), 0)
+                repl.return_value.run.assert_called_once_with(resume=expected)
+        with patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            cli.main(["--provider", "anthropic", "--continue", "Do it."])
+        self.assertIn("leave out the task", stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

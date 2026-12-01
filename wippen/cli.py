@@ -37,6 +37,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Parse one task, load local configuration and choose its execution mode."""
     parser = argparse.ArgumentParser(prog="wippen", description=__doc__, allow_abbrev=False)
     parser.add_argument("task", nargs="?", help="Task for the agent. Omit it to start an interactive session.")
+    earlier = parser.add_mutually_exclusive_group()
+    earlier.add_argument("--continue", dest="continue_session", action="store_true",
+                         help="Continue the latest session for this directory and model")
+    earlier.add_argument("--resume", nargs="?", const="pick", metavar="SESSION",
+                         help="Choose an earlier session to continue, or give the start of its ID")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fake", action="store_true", help="Run the offline smoke test")
     mode.add_argument("--provider", choices=PROVIDERS, help="Model protocol to use")
@@ -96,6 +101,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.max_output_tokens = args.max_output_tokens if args.max_output_tokens is not None else DEFAULT_OUTPUT_TOKENS
         if args.task is None:
             parser.error("--fake needs a task.")
+    if (args.continue_session or args.resume is not None) and (args.task is not None or args.fake):
+        parser.error("--continue and --resume open an interactive session; leave out the task.")
     if args.max_turns < 0 or args.token_budget < 0:
         parser.error("--max-turns and --token-budget must be nonnegative.")
     if args.max_output_tokens < 1 or (args.context_window is not None and args.context_window < 1):
@@ -235,7 +242,7 @@ def _run_provider(
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
                     registry=registry, approve_all=approve_yes,
-                )).run()
+                )).run(resume="latest" if args.continue_session else args.resume)
         except OSError as exc:
             print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
             return 1

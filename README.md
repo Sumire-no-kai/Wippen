@@ -151,8 +151,13 @@ Each message continues the same conversation and event log. Replies, tool
 calls and per-reply timings print into the terminal's scrollback; only the
 input line and the status line below it are redrawn. Press Enter to send,
 Esc then Enter or Ctrl+J for a new line, Ctrl+C to stop the current turn,
-and Ctrl+D to quit. `/help` lists the commands. `--max-turns` and
-`--token-budget` apply to each message.
+and Ctrl+D or `/exit` to quit. `/help` lists the commands. `--max-turns`
+and `--token-budget` apply to each message.
+
+To pick up where you left off, `--continue` opens the latest session for the
+same directory and model, `--resume` lists earlier sessions to choose from, and
+`/resume` switches sessions from inside the REPL. The conversation is rebuilt
+from the session's event log, and new events are appended to the same log.
 
 ## Layered configuration
 

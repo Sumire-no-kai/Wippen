@@ -1,5 +1,6 @@
-"""Versioned append-only JSONL written by one run."""
+"""Versioned append-only JSONL, written by one process at a time."""
 
+import fcntl
 import json
 import os
 from datetime import datetime, timezone
@@ -9,6 +10,22 @@ from typing import TextIO
 from uuid import uuid4
 
 LOG_VERSION = 1
+
+
+class LogUnavailable(Exception):
+    """A session log cannot be written now; the message says why."""
+
+
+def log_in_use(path: Path) -> bool:
+    """Whether another process holds the session's lock."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
 
 
 class EventLog:
@@ -25,12 +42,44 @@ class EventLog:
         self._sequence = 0
         self._file: TextIO | None = None
         self._listeners = tuple(listeners)
+        self._read_size: int | None = None
+
+    @classmethod
+    def reopen(
+        cls, path: Path, session_id: str, sequence: int, read_size: int,
+        listeners: Sequence[Callable[[str, dict], None]] = (),
+    ) -> "EventLog":
+        """Continue a session's own log after it was read up to `read_size` bytes."""
+        log = cls(path.parent, listeners)
+        log.session_id = session_id
+        log.path = path
+        log._sequence = sequence
+        log._read_size = read_size
+        return log
 
     def __enter__(self) -> "EventLog":
-        """Create the run's new file exclusively with owner-only permissions."""
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        self._file = os.fdopen(fd, "w", encoding="utf-8")
+        """Open the log and hold its lock, so one session has one writer at a time.
+
+        A new log is created exclusively with owner-only permissions. A
+        reopened log must still end where it was read, or appending would
+        follow records the reader never saw.
+        """
+        if self._read_size is None:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        else:
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if self._read_size is not None and os.fstat(fd).st_size != self._read_size:
+                raise LogUnavailable("The session log changed after it was read.")
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise LogUnavailable("The session is open in another Wippen process.") from exc
+        except LogUnavailable:
+            os.close(fd)
+            raise
+        self._file = os.fdopen(fd, "a", encoding="utf-8")
         return self
 
     def __exit__(self, *_exc: object) -> None:

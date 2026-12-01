@@ -54,6 +54,7 @@ Anthropic 的 checkpoint 包含签名摘要，当前窗口仍保留最新的完�
 | `turn.finished` | `total_ns = model_ns + tool_ns + context_ns + harness_ns`，其中 `context_ns = count_ns + compact_ns` |
 | `reply.finished` | 只在交互会话里出现：一条消息运行结束时的答复、停止原因和这次的 token。中断落在循环处理范围之外时，`answer` 和 `tokens` 为 `null`，这条消息不进入对话 |
 | `session.finished` | 最终答复、停止原因和已知累计 token。由命令行写在会话末尾：非交互模式只有一次运行；交互会话的停止原因是 `exit`，token 是整个会话的累计 |
+| `session.resumed` | 只在恢复会话时出现：`after_sequence`（恢复时读到的最后一条记录）和这次进程生效的配置，字段同 `session.started`。它写在原来的日志末尾，所以 `session.finished` 之后还可能有记录 |
 
 正常完成的 `scores.csv` 会话有两条 `model.started`、两条 `model.finished`，以及一组成对的工具记录。若在模型流中取消，当前一轮会保留已显示的文本、空的完整消息和 `cancelled`，本轮未完成的调用不会派发。若在一批工具中取消，已开始的调用写为 `interrupted`，后续写为 `skipped`。
 
@@ -75,6 +76,19 @@ v0 日志保留原文件和版本号。v0 的 `model.finished.data.text`、`call
 
 - **最后一轮的收尾提示留在对话里。** 到轮次上限时，适配层在请求末尾追加收尾提示。拿到响应后，内核把这条提示作为 `UserMessage(kind="final_turn")` 放在响应前面，三个适配层按发出时的角色编码它（Anthropic 是 `system`，Responses 是 `developer`，Chat Completions 是 `user`）。
 - **每个工具调用都有结果。** 一批工具里被中断的调用记为 `Run cancelled during tool execution.`，没轮到执行的记为 `Run cancelled before execution.`；因为预算或轮次上限没执行的调用，记为 `Tool skipped: <停止原因>.`。这些结果都作为错误结果放进对话，协议才接受下一条消息。
+
+## 恢复会话
+
+`wippen --continue`、`wippen --resume` 和 `/resume` 从日志重建对话，再接着写同一个日志。重建按循环修改对话的位置逐步还原（`wippen/sessions.py`）：
+
+- `user.message` 追加一条输入；`model.finished` 的 `message` 追加回复，若这一轮 `allow_tools` 为假，先补上 `final_turn` 收尾提示；
+- 这一轮的 `tool.finished` 按原调用的顺序组成一批结果，连同 `tool.loaded` 的定义在 `turn.finished` 时加入；
+- `context.compacted` 成功时，用 `window` 里的 checkpoint、消息和恢复的工具定义替换当前窗口；
+- `reply.finished` 的 `answer` 和 `tokens` 都为 `null` 时，退回这条消息之前的对话；日志停在一条消息中途时同样处理。
+
+只有和原会话的工作目录、协议、平台预设、模型、稳定指令、工具定义和收尾提示都相同，才允许恢复，否则下一次请求的开头会变。日志最后一行不完整、记录序号不连续、有工具调用缺结果时，拒绝恢复并说明原因。
+
+每个会话日志在写入期间持有排他锁（`flock`），所以同一个会话同一时间只有一个写入者；另一个进程正在写的会话不会出现在列表里，强行恢复会报错。重新打开时还会核对文件长度，和读取时不同就拒绝。子会话（`session.started` 带 `parent_session_id`）不出现在列表里。
 
 ## Chat Completions 的兼容范围
 

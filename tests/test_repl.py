@@ -73,7 +73,11 @@ class MockAnthropic:
 
 def settings(mock, root, *, max_turns=4):
     return ReplSettings(
-        new_session=mock.session, log_dir=root / "logs", workdir=root / "work", started={"model": "claude-haiku-5-5"},
+        new_session=mock.session, log_dir=root / "logs", workdir=root / "work",
+        started={
+            "workdir": str(root / "work"), "provider": "anthropic", "preset": None, "model": "claude-haiku-5-5",
+            "system": "Answer briefly.", "tools": [], "final_turn_prompt": FINAL_TURN,
+        },
         limits=ContextLimits(1_000_000), max_turns=max_turns, token_budget=100_000, policy=ContextPolicy(),
         model="claude-haiku-5-5", protocol="anthropic", instructions="no AGENTS.md in this directory",
         registry=ToolRegistry((read_file_tool(root / "work"),)),
@@ -163,7 +167,7 @@ class ReplSessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             repl.add_command(Command("help", "again", lambda session, args: None))
         source = SlashCommands(repl.commands)
-        self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/exit", "/help", "/new", "/todo", "/usage"])
+        self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/exit", "/help", "/new", "/resume", "/todo", "/usage"])
         self.assertEqual([(s.text, s.replace) for s in source.suggest("/us")], [("/usage", 3)])
         self.assertEqual(list(source.suggest("/usage now")), [])
         self.assertEqual(list(source.suggest("read /us")), [])

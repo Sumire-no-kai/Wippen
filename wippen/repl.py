@@ -25,12 +25,13 @@ from prompt_toolkit.output import Output, create_output
 
 from .context import ContextLimits, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
-from .events import EventLog
+from .events import EventLog, LogUnavailable
 from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
 from .loop import ModelSession, run
 from .messages import Conversation, ToolCall, UserMessage
+from .sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
 from .tools import ToolApproval, ToolRegistry
 
 
@@ -134,11 +135,23 @@ class Repl:
             raise ValueError(f"/{command.name} is already registered.")
         self.commands[command.name] = command
 
-    def run(self) -> int:
-        """Read messages until ctrl+d, then close the log."""
-        self._open_session()
+    def run(self, resume: str | None = None) -> int:
+        """Read messages until /exit or ctrl+d, then close the log.
+
+        `resume` is None for a new session, "latest" for the newest earlier
+        session here, "pick" to choose from a list, or the start of a session ID.
+        """
+        restored = self._restore_at_start(resume) if resume is not None else None
+        try:
+            self._open_session(restored)
+        except LogUnavailable as exc:
+            self.display.error(f"{exc} Starting a new session.")
+            restored = None
+            self._open_session()
         try:
             self.display.banner(self._banner(), self._columns())
+            if restored is not None:
+                self.display.recap(restored.session_id, restored.exchanges)
             while True:
                 try:
                     text = self._prompt.prompt(
@@ -208,6 +221,29 @@ class Repl:
         """Leave after the current command; the log is closed as with ctrl+d."""
         self._quit = True
 
+    def resume(self, reference: str | None = None) -> None:
+        """Switch to an earlier session: by ID prefix, or chosen from a list."""
+        current = self._log.session_id if self._log is not None else None
+        try:
+            if reference:
+                summary = find_session(self.settings.log_dir, self.settings.started, reference, exclude=current)
+            else:
+                summary = self._pick("enter keeps this session", exclude=current)
+                if summary is None:
+                    return
+            restored = restore(summary.path, self.settings.started)
+        except ResumeError as exc:
+            self.display.error(str(exc))
+            return
+        self._close_session()
+        try:
+            self._open_session(restored)
+        except LogUnavailable as exc:
+            self._open_session()
+            self.display.error(f"{exc} Started a new session instead.")
+            return
+        self.display.recap(restored.session_id, restored.exchanges)
+
     def new_session(self) -> None:
         """Close the current log and start an empty conversation with a new one."""
         self._close_session()
@@ -270,20 +306,74 @@ class Repl:
         )
         return application.run()
 
-    def _open_session(self) -> None:
-        """Start an empty conversation, a fresh model session and a new log."""
-        self.conversation: Conversation | None = None
-        self.turn = 0
-        self.tokens = 0
-        self.answer = ""
+    def _open_session(self, restored: RestoredSession | None = None) -> None:
+        """Start a fresh model session with an empty conversation and a new log, or continue a restored one.
+
+        A restored session appends to its own log. Raises LogUnavailable when
+        another process holds that log or it changed after it was read.
+        """
+        if restored is None:
+            log = EventLog(self.settings.log_dir, listeners=[self._on_event])
+        else:
+            log = EventLog.reopen(
+                restored.path, restored.session_id, restored.sequence, restored.read_size,
+                listeners=[self._on_event],
+            )
+        self._log = log.__enter__()
+        self.conversation: Conversation | None = restored.conversation if restored else None
+        self.turn = restored.last_turn if restored else 0
+        self.tokens = restored.tokens if restored else 0
+        self.answer = restored.answer if restored else ""
         self.last_timing: ReplyTiming | None = None
         self.context: tuple[int, int] | None = None
-        self._logged_turn = 0
+        self._logged_turn = self.turn
         self._timing = ReplyTiming()
         self._model = self.settings.new_session()
-        log = EventLog(self.settings.log_dir, listeners=[self._on_event])
-        self._log = log.__enter__()
-        self._log.append("session.started", task=None, interactive=True, **self.settings.started)
+        if restored is None:
+            self._log.append("session.started", task=None, interactive=True, **self.settings.started)
+        else:
+            self._log.append("session.resumed", after_sequence=restored.sequence, **self.settings.started)
+
+    def _restore_at_start(self, resume: str) -> RestoredSession | None:
+        """Find and rebuild the session to continue, or explain why a new one starts."""
+        try:
+            if resume == "pick":
+                summary = self._pick("enter starts a new session")
+                if summary is None:
+                    return None
+            else:
+                summary = find_session(self.settings.log_dir, self.settings.started, resume)
+            return restore(summary.path, self.settings.started)
+        except ResumeError as exc:
+            self.display.error(f"{exc} Starting a new session.")
+            return None
+
+    def _pick(self, cancel: str, *, exclude: str | None = None) -> SessionSummary | None:
+        """List up to ten earlier sessions and read the number of one."""
+        sessions = list_sessions(self.settings.log_dir, self.settings.started, exclude=exclude)[:10]
+        if not sessions:
+            self.display.notice("No earlier sessions for this directory and model.")
+            return None
+        for number, session in enumerate(sessions, 1):
+            title = session.title.strip().splitlines()[0] if session.title.strip() else "(empty)"
+            count = f"{session.inputs} message" + ("" if session.inputs == 1 else "s")
+            self.display.line([
+                ("", f"    {number:>2}  {session.updated:%m-%d %H:%M}  {_fit(title, 48)}"),
+                ("class:dim", "  · "), ("", count),
+            ])
+        try:
+            answer = PromptSession(input=self._input, output=self._output).prompt(
+                FormattedText([("", f"    number to resume ({cancel}): ")]), style=STYLE,
+                include_default_pygments_style=False,
+            ).strip()
+        except (KeyboardInterrupt, EOFError):
+            return None
+        if not answer:
+            return None
+        if not answer.isdigit() or not 1 <= int(answer) <= len(sessions):
+            self.display.error("No session with that number.")
+            return None
+        return sessions[int(answer) - 1]
 
     def _close_session(self) -> None:
         if self._log is None:
@@ -379,6 +469,10 @@ def _exit(repl: Repl, args: str) -> None:
     repl.quit()
 
 
+def _resume(repl: Repl, args: str) -> None:
+    repl.resume(args or None)
+
+
 def _new(repl: Repl, args: str) -> None:
     repl.new_session()
 
@@ -409,6 +503,7 @@ BUILTIN_COMMANDS = (
     Command("exit", "quit Wippen", _exit),
     Command("help", "list commands and keys", _help),
     Command("new", "start a new session with an empty conversation", _new),
+    Command("resume", "continue an earlier session in this directory", _resume),
     Command("usage", "tokens, context and the last reply's timings", _usage),
     Command("todo", "show the task list", _todo),
 )
