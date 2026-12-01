@@ -1,6 +1,6 @@
 # Wippen 核心代码导读
 
-拿「算出 `scores.csv` 的平均分」走一遍。第一轮，模型请求 `read_file`。Wippen 校验参数、读取文件，把结果和调用 ID 对上。第二轮，模型看到文件内容，给出 **78.75**。在两轮发送前，Wippen 都先对准备好的请求做 token 计数，确认输入与预留的输出能放进模型窗口。以下按当前 `wippen` 包的实际行为讲解，并记录上下文转换与缓存实验。[样例文件](../prototype/workspace/scores.csv) · [当前架构](architecture.md)
+拿「算出 `scores.csv` 的平均分」走一遍。第一轮，模型请求 `read_file`。Wippen 校验参数、读取文件，把结果和调用 ID 对上。第二轮，模型看到文件内容，给出 **78.75**。在 Anthropic Messages 和 OpenAI Responses 的两轮发送前，Wippen 都先对准备好的请求做 token 计数，确认输入与预留的输出能放进模型窗口。以下按当前 `wippen` 包的实际行为讲解，并记录上下文转换与缓存实验。[样例文件](../prototype/workspace/scores.csv) · [当前架构](architecture.md)
 
 ## Agent loop
 
@@ -9,7 +9,7 @@ flowchart LR
     CLI["CLI 选模型和工作目录"] --> Entry["内核开始一轮"]
     Entry --> Prepare["适配层组装请求"]
     Prepare --> Count["计数并检查上下文"]
-    Count -->|放得下| Send["流式调用模型"]
+    Count -->|放得下或提供方负责窗口| Send["流式调用模型"]
     Count -->|超限或计数失败| Stop["记日志并结束"]
     Send -->|完整工具调用且可继续| Tool["校验并执行工具"]
     Tool -->|结果匹配调用 ID| Entry
@@ -21,8 +21,8 @@ flowchart LR
 | 位置 | 持有的东西 | 谁使用 |
 |---|---|---|
 | CLI | 用户任务、工作目录、选择的模型、预算和日志目录 | CLI 在开始时把配置交给内核与适配层 |
-| `loop.run` | 轮次、累计用量、最近的可用回答、上一批工具结果 | 内核按这些信息决定叫模型、派工具还是结束 |
-| 适配层 | 原协议的已提交历史、稳定的系统指令和工具定义 | 用来构建下一次可续接的请求 |
+| `loop.run` | 轮次、累计用量、最近的可用回答和统一的当前会话 | 内核按这些信息决定叫模型、派工具还是结束 |
+| 适配层 | 稳定的系统指令、模型配置和协议编码规则 | 用来构建下一次可续接的请求 |
 | `EventLog` | 会话 ID、递增序号和本次运行的记录 | 事后查看工具结果、用量、停止原因和耗时 |
 
 `ToolCall` 带调用 ID、工具名和原请求参数。`ToolResult` 带同一个 ID、结果文本和错误标记。`ModelReply` 带用户可见内容、循环可判读的停止原因、提供方原始状态及完整用量，还带原协议的续接内容供日志记录。`RunResult` 是 CLI 最后输出的答案、停止原因和累计 token。比如最后一轮提供方可以返回 `end_turn`，但 Wippen 把自己的收尾原因记成 `max_turns`，日志保留两者。[循环实现](../wippen/loop.py)
@@ -36,7 +36,7 @@ flowchart LR
 | `cli._run_provider.display` | 接收一段模型文本，直接写 stderr。它同时通知外层本次是否真的显示过文本，以便在结束时换行。 |
 | `cli._resolve_limits` | 通过模型 ID 找窗口配置。已知模型的窗口允许调小，并继续使用其输入和输出上限。自定义模型通过参数声明窗口。 |
 | `_fake_adapter.complete` | 接收任务参数，返回固定文本。这个入口用来验证包、CLI 和 JSON 输出可以离线运行。 |
-| `loop.ModelSession.prepare` | 内核依赖的协议接口。输入上一批 `ToolResult` 及本轮是否可调工具，输出绑定了计数和发送操作的 `PreparedTurn`。 |
+| `loop.ModelSession.prepare` | 内核依赖的协议接口。输入只读的会话快照和本轮工具许可，输出绑定了适用操作的 `PreparedTurn`。 |
 | `loop.run` | 每轮先检查上下文，再计模型和工具时间。收到完整模型响应后先记 `model.finished`，只有工具可用、累计预算未耗尽且还有下一轮时才执行工具。返回 `RunResult`。 |
 | `loop.run.mark_output` | 在第一条可观测输出到达时记一次时间。工具调用或推理输出也可能先于正文。 |
 | `loop.run.show` | 处理非空文本片段，记录第一次正文到达，并累计实际写终端的时间。 |
@@ -48,34 +48,39 @@ flowchart LR
 
 [CLI 实现](../wippen/cli.py) · [循环实现](../wippen/loop.py) · [假适配层](../wippen/_fake_adapter.py)
 
-### 两种协议各自怎么接
+### 三种协议各自怎么接
 
-在 Anthropic Messages 中，调用对应 `tool_use`，结果放进紧跟其后的用户消息，匹配字段是 `tool_use_id`。在 OpenAI Responses 中，调用和结果在输入数组里各占一个项，匹配字段是 `call_id`。内核只需认识 Wippen 的 `ToolCall` 和 `ToolResult`，而原协议的 thinking 或 reasoning 项由各自适配层保存。
+在 Anthropic Messages 中，调用对应 `tool_use`，结果放进紧跟其后的用户消息，匹配字段是 `tool_use_id`。在 OpenAI Responses 中，调用和结果在输入数组里各占一个项，匹配字段是 `call_id`。Chat Completions 的结果是带 `tool_call_id` 的 tool 消息。内核读取通用调用及结果，适配层按协议回传保存在消息上的 thinking 或 reasoning 项。
 
 | 函数 | 输入、输出与关键判断 |
 |---|---|
-| `anthropic_messages.AnthropicSession.__init__` | 保存客户端、模型、固定系统指令和输出上限，以任务创建第一条 user 消息。 |
-| `anthropic_messages.AnthropicSession.prepare` | 在当前消息副本上追加一批 `tool_result`。最后一轮还追加一条 system 收尾提示，并用 `tool_choice` 禁用工具。计数与发送都绑定这些字段。 |
+| `anthropic_messages.AnthropicSession.__init__` | 保存客户端、模型、固定系统指令和输出上限。 |
+| `anthropic_messages.AnthropicSession.prepare` | 从内核快照编码用户消息、原生助手块和整批 `tool_result`。最后一轮还追加一条 system 收尾提示，并用 `tool_choice` 禁用工具。计数与发送都绑定这些字段。 |
 | `anthropic_messages.AnthropicSession._prepared` | 将计数、发送和压缩绑定到同一份有序 Messages 请求。 |
 | `anthropic_messages.AnthropicSession._messages_api` | 按本轮是否携带 beta header，选择标准或 beta Messages 资源。 |
 | `anthropic_messages.AnthropicSession._count_input` | 向 API 请求输入计数。启用旧结果清理时，也保留服务返回的原始计数，用有效计数做准入。 |
 | `anthropic_messages.AnthropicSession._compact` | 在完成批次后只摘要较早的前缀，将签名摘要和未经修改的最后一对调用及结果依次放回。续接后仍能开启服务端清理。摘要使用本轮的输出上限，用量按 `usage.iterations` 累计，失败也保留已报告的用量。 |
 | `anthropic_messages.AnthropicSession._send` | 读取事件直至 `message_stop`，按内容块索引收集参数片段。工具轮只接受完整且可解析的参数，校验调用 ID。保留原始 assistant 块，包括签过名的 thinking，累计输入、输出和缓存读写 token。 |
-| `anthropic_messages._has_summary` | 识别历史头部的原生摘要，确保下一轮继续携带签名摘要的 beta。 |
+| `anthropic_messages._encode_messages` | 编码签名摘要、原生助手块和普通输入，保留原生项的顺序与内容。 |
 | `anthropic_messages._usage_tokens` | 对一次 Anthropic 用量记录加总普通输入、缓存读写和输出。 |
-| `openai_responses.ResponsesSession.__init__` | 保存客户端及稳定配置，输入数组以 user 任务开头。 |
-| `openai_responses.ResponsesSession.prepare` | 在输入数组副本后追加 `function_call_output`。工具失败时输出带错误标记的 JSON 文本。最后一轮追加 developer 收尾提示。 |
+| `openai_responses.ResponsesSession.__init__` | 保存客户端、模型与稳定配置。 |
+| `openai_responses.ResponsesSession.prepare` | 由内核快照生成原生输入数组。工具失败时输出带错误标记的 JSON 文本。最后一轮追加 developer 收尾提示。 |
 | `openai_responses.ResponsesSession._prepared` | 将计数、发送和压缩绑定到同一个 Responses 输入数组。 |
 | `openai_responses.ResponsesSession._count_input` | 把同一份输入、instructions、工具、推理设置和工具选择送到 Responses 计数接口。请求显式使用 `truncation="disabled"`。 |
 | `openai_responses.ResponsesSession._compact` | 调用独立压缩接口，从原生 JSON 完整采用返回的窗口。这样保留的用户输入项不会被 SDK 的输出类型转换。核对窗口含加密压缩项，再追加本轮控制消息。 |
 | `openai_responses.ResponsesSession._send` | 通过 `store: false` 流式调用，等待终止事件。把协议状态规范化为循环能用的结果。`response.completed` 内还会检查函数项状态与 ID，完整有效的返回项才进入续接历史。累计量取 API 的 `total_tokens`。 |
-| `loop.validate_tool_arguments` | 两个适配层先解码，再检查值是可序列化的 JSON 对象。非有限数值或坏 JSON 会结束请求，避免将非法参数当成空对象执行。 |
+| `openai_responses._encode_input` | 将 checkpoint、原生助手项和由内核提供的新输入依序写入无状态请求。 |
+| `chat_completions.ChatCompletionsSession.prepare` | 从内核快照构造 system、user、assistant 和 tool 消息，使用流式请求和独立的用量记录。 |
+| `chat_completions.ChatCompletionsSession._send` | 按调用索引拼接并验证参数片段，收到结束原因后继续读取用量。内核用已知总用量判定工具轮是否有预算。 |
+| `chat_completions._CallFragments.add` / `.finish` | 验证 ID 稳定并收集片段。完成时生成通用调用，同时保留原始参数字符串供后续请求发送。 |
+| `chat_completions._encode_messages` | 保留 assistant 的原始消息及 reasoning 字段，用 `tool_call_id` 配对结果。 |
+| `messages.validate_tool_arguments` | 三个适配层先解码，再检查值是可序列化的 JSON 对象。非法参数会被拒绝。 |
 
-最后一轮关闭工具时两边的声明仍在。区分模型流和工具派发也很重要。比如已显示了「我先读文件」，且已经收到了部分调用参数，此时断流，适配层会报模型调用失败，执行层收不到可运行的调用。完整的 OpenAI 回复里如果某个工具项仍被标为未完成，内核也会收到错误结果及原生诊断数据。[Anthropic 适配层](../wippen/anthropic_messages.py) · [OpenAI 适配层](../wippen/openai_responses.py)
+最后一轮关闭工具时，各协议仍发送原工具定义。区分模型流和工具派发也很重要。比如已显示了「我先读文件」，且已经收到了部分调用参数，此时断流，适配层会报模型调用失败，执行层收不到可运行的调用。完整的 OpenAI 回复里如果某个工具项仍被标为未完成，内核也会收到错误结果及原生诊断数据。[Anthropic 适配层](../wippen/anthropic_messages.py) · [OpenAI 适配层](../wippen/openai_responses.py)
 
 ### 日志怎样解释这次运行
 
-正常工具轮的顺序是 `turn.started` → `context.checked` → `model.finished` → `tool.started` → `tool.finished` → `turn.finished`。上下文超限时仍能看到 `context.checked` 和这一轮的时间，生成时间是 0。这让单次请求没能发出、请求已发但断流、工具运行出错三种情况在日志中各有对应的证据。
+正常工具轮的顺序是 `turn.started` → `context.checked` → `model.started` → `model.finished` → `tool.started` → `tool.finished` → `turn.finished`。上下文超限时仍能看到 `context.checked` 和这一轮的时间，生成时间是 0。这让单次请求没能发出、请求已发但断流、工具运行出错三种情况在日志中各有对应的证据。
 
 | 函数 | 输入、输出与关键判断 |
 |---|---|
@@ -84,7 +89,7 @@ flowchart LR
 | `events.EventLog.__exit__` | 关闭文件并释放句柄，异常照常向调用方传播。 |
 | `events.EventLog.append` | 接收事件名和数据，补上格式版本、会话 ID、序号和 UTC 时间。每条记录写一行，flush 后再递增序号。 |
 
-[事件日志实现](../wippen/events.py)
+[事件日志实现](../wippen/events.py) · [v1 字段与样例](session-format.md)
 
 ## 上下文管理
 

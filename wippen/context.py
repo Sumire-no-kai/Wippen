@@ -4,6 +4,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
+from .messages import Conversation
+
 Reply = TypeVar("Reply")
 DEFAULT_OUTPUT_TOKENS = 4096
 
@@ -41,7 +43,7 @@ class PreparedTurn(Generic[Reply]):
     """Bind counting and generation to the same prepared protocol payload."""
 
     output_tokens: int
-    count_input: Callable[[], InputCount]
+    count_input: Callable[[], InputCount] | None
     send: Callable[[Callable[[], None], Callable[[str], None]], Reply]
     compact: Callable[[], "CompactedTurn[Reply]"] | None = None
 
@@ -51,7 +53,7 @@ class CompactedTurn(Generic[Reply]):
     """A provider-approved replacement plus the data needed to audit its cost."""
 
     prepared: PreparedTurn[Reply]
-    replacement: list[dict]
+    conversation: Conversation
     usage: dict[str, object] | None
     tokens: int
     stop_reason: str

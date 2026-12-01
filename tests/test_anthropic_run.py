@@ -12,7 +12,7 @@ import httpx2
 
 from wippen import cli
 from wippen.anthropic_messages import CLEAR_BETA, COMPACTION_BETA, AnthropicSession
-from wippen.loop import ToolResult
+from wippen.messages import Conversation, ToolMessage, ToolResult
 
 
 def stream(block, stop_reason, *, finished=True, path="scores.csv", partial_json=None):
@@ -204,18 +204,23 @@ class AnthropicRunTests(unittest.TestCase):
             api_key="test-key", max_retries=0,
             http_client=httpx2.Client(transport=httpx2.MockTransport(handle)),
         ) as client:
-            session = AnthropicSession(client, cli.DEFAULT_MODEL, "Stable", "The task",
+            session = AnthropicSession(client, cli.DEFAULT_MODEL, "Stable",
                                        output_tokens=800, clear_old_at=100, prompt_cache=True)
-            session.prepare([], allow_tools=True).send(lambda: None, self.fail)
-            prepared = session.prepare([ToolResult("call_read", "latest result")], allow_tools=True)
+            conversation = Conversation.start("The task")
+            first = session.prepare(conversation, allow_tools=True).send(lambda: None, self.fail)
+            conversation = conversation.append(first.message).append(ToolMessage((ToolResult("call_read", "latest result"),)))
+            prepared = session.prepare(conversation, allow_tools=True)
             self.assertEqual(prepared.count_input().before_edits, 340)
             compacted = prepared.compact()
             self.assertEqual((compacted.tokens, compacted.retained_tool_batch), (100, True))
             self.assertEqual(compacted.prepared.count_input().tokens, 160)
-            compacted.prepared.send(lambda: None, self.fail)
-            session.prepare([ToolResult("call_read", "a later result")], allow_tools=False).count_input()
+            session.prepare(compacted.conversation, allow_tools=True).count_input()
+            resumed = compacted.prepared.send(lambda: None, self.fail)
+            later = compacted.conversation.append(resumed.message).append(ToolMessage((ToolResult("call_read", "a later result"),)))
+            session.prepare(later, allow_tools=False).count_input()
 
-        initial, before, summary, recount, continued, later = requests
+        initial, before, summary, recount, reconstructed, continued, later = requests
+        self.assertEqual(reconstructed, recount)
         summary_request, summary_betas = summary
         self.assertEqual(summary_betas, {COMPACTION_BETA})
         self.assertEqual(summary_request["max_tokens"], 800)

@@ -12,11 +12,14 @@ from dotenv import load_dotenv
 from . import _fake_adapter
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
-from .loop import FINAL_TURN, run
+from .loop import run
+from .messages import FINAL_TURN
+from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .workspace import ReadError, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol"}
+PROVIDERS = (*DEFAULT_MODELS, "chat-completions")
 SYSTEM = "Work inside the selected directory. Use read_file when needed and answer concisely."
 
 
@@ -26,7 +29,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("task", help="Task for the agent")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fake", action="store_true", help="Run the offline smoke test")
-    mode.add_argument("--provider", choices=DEFAULT_MODELS, help="Model protocol to use")
+    mode.add_argument("--provider", choices=PROVIDERS, help="Model protocol to use")
+    mode.add_argument("--preset", choices=CHAT_PRESETS, help="Chat Completions platform preset")
     parser.add_argument("--model", help="Model ID. Defaults to the selected provider's learning model.")
     parser.add_argument("--base-url", help="Model API base URL, including a local proxy if selected")
     parser.add_argument("--workdir", type=Path, default=Path.cwd())
@@ -41,8 +45,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--clear-old-at", type=int, help="Clear old Anthropic tool results above this input count")
     parser.add_argument("--anthropic-prompt-cache", action="store_true", help="Enable Anthropic automatic prompt caching")
     args = parser.parse_args(argv)
+    if args.preset:
+        args.provider = "chat-completions"
     if not args.fake and args.provider is None:
-        parser.error("Select --provider anthropic or --provider openai. Use --fake for an offline smoke test.")
+        parser.error("Select --provider or --preset. Use --fake for an offline smoke test.")
     if args.max_turns < 0 or args.token_budget < 0:
         parser.error("--max-turns and --token-budget must be nonnegative.")
     if args.max_output_tokens < 1 or (args.context_window is not None and args.context_window < 1):
@@ -55,6 +61,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--compact-after-turn must leave a subsequent generation turn.")
     if args.provider != "anthropic" and (args.clear_old_at is not None or args.anthropic_prompt_cache):
         parser.error("--clear-old-at and --anthropic-prompt-cache require --provider anthropic.")
+    if args.provider == "chat-completions":
+        if args.compact_at is not None or args.compact_after_turn is not None:
+            parser.error("Native compaction requires --provider anthropic or --provider openai.")
+        if not args.model or args.context_window is None:
+            parser.error("Chat Completions requires --model and --context-window.")
+        if not args.preset and not args.base_url:
+            parser.error("Use --base-url with --provider chat-completions, or select a --preset.")
 
     # A wheel install uses the process environment. An editable install can load the checkout's .env.
     project_root = Path(__file__).resolve().parents[1]
@@ -69,11 +82,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     """Configure one provider, run the core, and serialize the final result."""
-    key_name = f"{args.provider.upper()}_API_KEY"
+    preset = CHAT_PRESETS.get(args.preset)
+    chat = args.provider == "chat-completions"
+    model = args.model or DEFAULT_MODELS[args.provider]
+    if chat:
+        key_name = preset.key_env if preset else CUSTOM_CHAT_KEY
+        limits = ContextLimits(args.context_window)
+    else:
+        key_name = f"{args.provider.upper()}_API_KEY"
+        limits = _resolve_limits(model, args.context_window)
     if not os.getenv(key_name):
         parser.error(f"--provider {args.provider} requires {key_name}.")
-    model = args.model or DEFAULT_MODELS[args.provider]
-    limits = _resolve_limits(model, args.context_window)
     if limits is None:
         parser.error("Use --context-window for a model whose context limit is unknown.")
     if limits.allowed_input(args.max_output_tokens) < 1:
@@ -86,10 +105,16 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         from .anthropic_messages import READ_FILE, REQUEST_OPTIONS, AnthropicSession as Session
 
         session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": args.anthropic_prompt_cache}
-    else:
+    elif args.provider == "openai":
         from openai import OpenAI as Client
 
         from .openai_responses import READ_FILE, REQUEST_OPTIONS, ResponsesSession as Session
+
+        session_options = {}
+    else:
+        from openai import OpenAI as Client
+
+        from .chat_completions import READ_FILE, REQUEST_OPTIONS, ChatCompletionsSession as Session
 
         session_options = {}
 
@@ -115,13 +140,15 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         displayed = True
 
     try:
-        with Client(base_url=args.base_url, max_retries=0, timeout=60) as client, EventLog(directory) as log:
+        base_url = args.base_url or (preset.base_url if preset else None)
+        client_options = {"api_key": os.environ[key_name]} if chat else {}
+        with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
             log.append(
                 "session.started", task=args.task, workdir=str(workdir), provider=args.provider,
-                model=model, system=system, tools=[READ_FILE], final_turn_prompt=FINAL_TURN,
+                model=model, system=system, tools=[READ_FILE], final_turn_prompt=FINAL_TURN, preset=args.preset,
                 request_options={
                     **REQUEST_OPTIONS,
-                    ("max_tokens" if args.provider == "anthropic" else "max_output_tokens"): args.max_output_tokens,
+                    ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
                 },
                 context_window_tokens=limits.window_tokens, max_input_tokens=limits.max_input_tokens,
                 max_turns=args.max_turns, token_budget=args.token_budget,
@@ -129,8 +156,8 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
                 **session_options,
             )
             result = run(
-                Session(client, model, system, args.task, args.max_output_tokens, **session_options),
-                log, workdir, context_limits=limits, max_turns=args.max_turns,
+                Session(client, model, system, args.max_output_tokens, **session_options),
+                log, workdir, task=args.task, context_limits=limits, max_turns=args.max_turns,
                 token_budget=args.token_budget, on_text=display,
                 context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
             )
@@ -151,8 +178,8 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     if result.stop_reason == "error":
         print(f"wippen: model call failed. See {log.path} for details.", file=sys.stderr)
         return 1
-    if result.stop_reason in {"context_limit", "context_count_error", "compaction_error"}:
-        print(f"wippen: {result.stop_reason}. See {log.path} for token-check details.", file=sys.stderr)
+    if result.stop_reason in {"context_limit", "context_count_error", "compaction_error", "usage_unavailable"}:
+        print(f"wippen: {result.stop_reason}. See {log.path} for details.", file=sys.stderr)
         return 1
     return 0
 

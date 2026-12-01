@@ -1,6 +1,5 @@
-"""Run one task using an adapter that owns its protocol's conversation."""
+"""Own one conversation, authorize model turns, and dispatch completed calls."""
 
-import json
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -9,57 +8,11 @@ from typing import Protocol
 
 from .context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from .events import EventLog
+from .messages import (
+    CompactionError, ContextWindowError, Conversation, ModelError, ModelReply,
+    ToolCall, ToolMessage, ToolResult, message_record,
+)
 from .workspace import READ_FILE_NAME, ReadError, read_text
-
-FINAL_TURN = "This is the last turn. Use the information you have, and say what is still missing."
-
-
-@dataclass(frozen=True)
-class ToolCall:
-    """The validated protocol ID and the arguments requested by the model."""
-
-    id: str
-    name: str
-    arguments: object
-
-
-@dataclass(frozen=True)
-class ToolResult:
-    """The outcome paired with a call ID, including recoverable tool errors."""
-
-    call_id: str
-    text: str
-    is_error: bool = False
-
-
-@dataclass(frozen=True)
-class ModelReply:
-    """Runtime decisions and provider data that must stay intact in the log."""
-
-    text: str
-    stop_reason: str
-    provider_stop_reason: str
-    usage: dict[str, object] | None
-    tokens: int
-    calls: tuple[ToolCall, ...]
-    continuation: object
-    provider_detail: str | None = None
-    context_edits: dict[str, object] | None = None
-
-
-class ModelError(Exception):
-    """A model call could not produce a complete usable response."""
-
-
-class CompactionError(ModelError):
-    """A completed compaction call supplied billing data but no usable summary."""
-
-    def __init__(self, stop_reason: str, usage: dict, tokens: int):
-        """Keep provider status and billed tokens available to the run loop."""
-        super().__init__(f"Compaction did not return a usable summary ({stop_reason}).")
-        self.stop_reason = stop_reason
-        self.usage = usage
-        self.tokens = tokens
 
 
 @dataclass
@@ -71,15 +24,15 @@ class _ContextTiming:
 
 
 class ModelSession(Protocol):
-    """A protocol adapter owns construction and continuation of its requests."""
+    """An adapter encodes a snapshot supplied by the loop."""
 
     def prepare(
         self,
-        results: Sequence[ToolResult],
+        conversation: Conversation,
         *,
         allow_tools: bool,
     ) -> PreparedTurn[ModelReply]:
-        """Build one request from committed history plus this turn's new input."""
+        """Bind provider operations to the active conversation and turn settings."""
         ...
 
 
@@ -97,6 +50,7 @@ def run(
     log: EventLog,
     workdir: Path,
     *,
+    task: str,
     context_limits: ContextLimits,
     max_turns: int,
     token_budget: int,
@@ -106,7 +60,7 @@ def run(
     """Run admitted model turns and record model, tool, and control outcomes."""
     tokens = 0
     result = RunResult("", "max_turns" if token_budget else "token_budget", tokens)
-    results: list[ToolResult] = []
+    conversation = Conversation.start(task)
 
     turn_limit = max_turns if token_budget else 0
     for turn in range(1, turn_limit + 1):
@@ -114,8 +68,8 @@ def run(
         last_turn = turn == max_turns
         log.append("turn.started", turn=turn, allow_tools=not last_turn)
         context_timing = _ContextTiming()
-        prepared, context_stop, compaction_tokens = _prepare_turn(
-            session, log, turn, results, not last_turn, context_limits, context_policy, context_timing,
+        prepared, conversation, context_stop, compaction_tokens = _prepare_turn(
+            session, log, turn, conversation, not last_turn, context_limits, context_policy, context_timing,
         )
         tokens += compaction_tokens
         if prepared is None or tokens >= token_budget:
@@ -128,6 +82,7 @@ def run(
         first_text_ns = None
         display_ns = 0
         tool_ns = 0
+        displayed_text: list[str] = []
 
         def mark_output() -> None:
             """Record the first observable output, even on a tool-only turn."""
@@ -140,6 +95,7 @@ def run(
             nonlocal first_text_ns, display_ns
             if not text:
                 return
+            displayed_text.append(text)
             mark_output()
             started = monotonic_ns()
             if first_text_ns is None:
@@ -149,20 +105,32 @@ def run(
             finally:
                 display_ns += monotonic_ns() - started
 
+        log.append("model.started", turn=turn)
         model_started = monotonic_ns()
         try:
             reply = prepared.send(mark_output, show)
         except (KeyboardInterrupt, ModelError) as exc:
             model_ns = monotonic_ns() - model_started - display_ns
-            stop = "cancelled" if isinstance(exc, KeyboardInterrupt) else "error"
+            if isinstance(exc, KeyboardInterrupt):
+                stop = "cancelled"
+            elif isinstance(exc, ContextWindowError):
+                stop = "context_limit"
+            else:
+                stop = "error"
             log.append(
-                "model.finished", turn=turn, stop_reason=stop, usage=None, error=str(exc),
+                "model.finished", turn=turn, stop_reason=None, normalized_stop_reason=stop,
+                message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
                 elapsed_ns=model_ns, first_output_ns=first_output_ns, first_text_ns=first_text_ns,
             )
             result = RunResult(result.answer, stop, tokens)
         else:
             model_ns = monotonic_ns() - model_started - display_ns
-            tokens += reply.tokens
+            reported_tokens = reply.tokens
+            if type(reported_tokens) is not int or reported_tokens < 0:
+                reported_tokens = None
+            else:
+                tokens += reported_tokens
+            message = reply.message
             # The model's stop reason and the harness's eventual stop reason
             # can differ, such as when the last requested turn ends normally.
             log.append(
@@ -172,21 +140,25 @@ def run(
                 normalized_stop_reason=reply.stop_reason,
                 provider_detail=reply.provider_detail,
                 usage=reply.usage,
-                text=reply.text,
-                calls=[asdict(call) for call in reply.calls],
-                continuation=reply.continuation,
+                tokens=reported_tokens,
+                message=message_record(message),
                 context_edits=reply.context_edits,
                 elapsed_ns=model_ns,
                 first_output_ns=first_output_ns,
                 first_text_ns=first_text_ns,
             )
-            answer = reply.text or result.answer
+            answer = message.text or result.answer
             stop = reply.stop_reason
-            results = []
+            # Providers can report a complete call without reporting what the
+            # request cost. A tool continuation must have a known budget.
+            if stop == "tool_use" and reported_tokens is None:
+                stop = "usage_unavailable"
+            conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
             if stop == "tool_use" and not last_turn and tokens < token_budget:
-                for index, call in enumerate(reply.calls):
-                    log.append("tool.started", turn=turn, call_id=call.id, name=call.name)
+                results = []
+                for index, call in enumerate(message.calls):
+                    log.append("tool.started", turn=turn, call_id=call.id, name=call.name, arguments=call.arguments)
                     started = monotonic_ns()
                     try:
                         tool_result = _execute(call, workdir)
@@ -197,17 +169,21 @@ def run(
                             "tool.finished", turn=turn, call_id=call.id, status="interrupted",
                             elapsed_ns=elapsed_ns, text="Run cancelled during tool execution.", is_error=True,
                         )
-                        _record_skipped(log, turn, reply.calls[index + 1:], "Run cancelled before execution.")
+                        _record_skipped(log, turn, message.calls[index + 1:], "Run cancelled before execution.")
                         stop = "cancelled"
                         break
                     elapsed_ns = monotonic_ns() - started
                     tool_ns += elapsed_ns
-                    log.append("tool.finished", turn=turn, elapsed_ns=elapsed_ns, **asdict(tool_result))
+                    log.append(
+                        "tool.finished", turn=turn, status="completed", elapsed_ns=elapsed_ns, **asdict(tool_result),
+                    )
                     results.append(tool_result)
-            elif reply.calls:
+                if stop == "tool_use":
+                    conversation = conversation.append(ToolMessage(tuple(results)))
+            elif message.calls:
                 if stop == "tool_use":
                     stop = "max_turns" if last_turn else "token_budget"
-                _record_skipped(log, turn, reply.calls, f"Tool skipped: {stop}.")
+                _record_skipped(log, turn, message.calls, f"Tool skipped: {stop}.")
             if last_turn and stop == "end_turn":
                 stop = "max_turns"
             result = RunResult(answer, stop, tokens)
@@ -227,18 +203,26 @@ def _prepare_turn(
     session: ModelSession,
     log: EventLog,
     turn: int,
-    results: Sequence[ToolResult],
+    conversation: Conversation,
     allow_tools: bool,
     limits: ContextLimits,
     policy: ContextPolicy,
     timing: _ContextTiming,
-) -> tuple[PreparedTurn[ModelReply] | None, str, int]:
+) -> tuple[PreparedTurn[ModelReply] | None, Conversation, str, int]:
     """Count, optionally compact complete history, then admit the exact next request."""
     started = monotonic_ns()
     spent = 0
     try:
-        prepared = session.prepare(results, allow_tools=allow_tools)
+        prepared = session.prepare(conversation, allow_tools=allow_tools)
         allowed = limits.allowed_input(prepared.output_tokens)
+        if prepared.count_input is None:
+            log.append(
+                "context.checked", turn=turn, status="unavailable", source=None, input_tokens=None,
+                input_tokens_before_edits=None, allowed_input_tokens=allowed,
+                reserved_output_tokens=prepared.output_tokens, context_window_tokens=limits.window_tokens,
+                elapsed_ns=monotonic_ns() - started,
+            )
+            return prepared, conversation, "ok", 0
         count = _checked_count(prepared, timing)
         reason = policy.reason(turn, count.tokens, allowed, allow_tools=allow_tools)
         # A provider's generation edits may shrink its effective input. The
@@ -247,7 +231,11 @@ def _prepare_turn(
         can_compact = raw_count <= limits.hard_input_limit()
         # The loop reaches a later turn only after every result from the
         # previous model call is paired. Never compact a partial tool batch.
-        if reason is not None and can_compact and results and prepared.compact is not None:
+        if (
+            reason is not None and can_compact and conversation.messages
+            and isinstance(conversation.messages[-1], ToolMessage)
+            and prepared.compact is not None
+        ):
             compact_started = monotonic_ns()
             try:
                 try:
@@ -266,7 +254,7 @@ def _prepare_turn(
                     tokens=exc.tokens if billed else None,
                     stop_reason=exc.stop_reason if billed else None, error=str(exc),
                 )
-                return None, stop, exc.tokens if billed else 0
+                return None, conversation, stop, exc.tokens if billed else 0
             spent = compacted.tokens
             prepared = compacted.prepared
             after = None
@@ -281,28 +269,35 @@ def _prepare_turn(
                     input_tokens_before=count.tokens,
                     input_tokens_after=after.tokens if after is not None else None,
                     elapsed_ns=timing.compact_ns, usage=compacted.usage, tokens=spent,
-                    stop_reason=compacted.stop_reason, replacement=compacted.replacement,
+                    stop_reason=compacted.stop_reason,
+                    window={
+                        "checkpoint": asdict(compacted.conversation.checkpoint) if compacted.conversation.checkpoint else None,
+                        "messages": [message_record(message) for message in compacted.conversation.messages],
+                    },
                 )
             count = after
+            conversation = compacted.conversation
     except (KeyboardInterrupt, ModelError) as exc:
         elapsed = monotonic_ns() - started
         stop = "cancelled" if isinstance(exc, KeyboardInterrupt) else "context_count_error"
         log.append("context.checked", turn=turn, status=stop, elapsed_ns=elapsed, error=str(exc))
-        return None, stop, spent
+        return None, conversation, stop, spent
 
     elapsed = monotonic_ns() - started
     stop = "ok" if count.tokens <= allowed else "context_limit"
     log.append(
-        "context.checked", turn=turn, status=stop, input_tokens=count.tokens,
+        "context.checked", turn=turn, status=stop, source="provider", input_tokens=count.tokens,
         input_tokens_before_edits=count.before_edits,
         allowed_input_tokens=allowed, reserved_output_tokens=prepared.output_tokens,
         context_window_tokens=limits.window_tokens, elapsed_ns=elapsed,
     )
-    return (prepared if stop == "ok" else None), stop, spent
+    return (prepared if stop == "ok" else None), conversation, stop, spent
 
 
 def _checked_count(prepared: PreparedTurn[ModelReply], timing: _ContextTiming) -> InputCount:
     """Reject incomplete token counts rather than admitting an unmeasured request."""
+    if prepared.count_input is None:
+        raise ModelError("A compacted request requires a provider token counter.")
     started = monotonic_ns()
     try:
         count = prepared.count_input()
@@ -363,11 +358,3 @@ def _record_skipped(log: EventLog, turn: int, calls: Sequence[ToolCall], reason:
     """Record one paired result for each completed call that was not executed."""
     for call in calls:
         log.append("tool.finished", turn=turn, call_id=call.id, status="skipped", text=reason, is_error=True)
-
-
-def validate_tool_arguments(arguments: object) -> dict:
-    """Require a JSON object that can round-trip without non-finite values."""
-    if not isinstance(arguments, dict):
-        raise ValueError("Tool arguments must be a JSON object.")
-    json.dumps(arguments, allow_nan=False)
-    return arguments

@@ -25,9 +25,9 @@
 
 Wippen is an open-source Python harness for running a coding agent locally from the terminal. It sends the task and available tool definitions to a language model, runs the tools the model requests, and feeds their results back into the conversation. The project aims to make each step inspectable, so you can see what the agent tried, resume a session, replay a run, and measure what happened.
 
-The core will use an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It will connect to model providers through separate adapters for Anthropic Messages, OpenAI Responses, and OpenAI Chat Completions. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
+The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, and compatible Chat Completions endpoints. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
 
-**In development · Stage 1.** The `wippen` package runs read-only tasks through Anthropic Messages or OpenAI Responses. It checks the input budget, supports native compaction, and logs each turn. [Development plan (中文)](docs/plan.md#路线与里程碑)
+**In development · Stage 2.** The `wippen` package runs read-only tasks through the three protocols and stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan (中文)](docs/plan.md#路线与里程碑)
 
 ## The name
 
@@ -58,12 +58,12 @@ Set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in the environment or in the checkou
 
 The CLI streams text to stderr and writes one final JSON object to stdout.
 The result includes the stop reason and log path. Use `--log-dir` to select
-where the provisional JSONL records are saved. They include the prompt and text
+where the JSONL records are saved. They include the prompt and text
 read from files. Use `--base-url`, `ANTHROPIC_BASE_URL`, or `OPENAI_BASE_URL` to select an endpoint
 and `--max-turns` or `--token-budget` to bound the run. The token budget is
 checked after each response, so the last call can exceed it.
 
-Before generation, Wippen asks the provider to count the prepared input.
+Before generation with Anthropic Messages or OpenAI Responses, Wippen asks the provider to count the prepared input.
 `--max-output-tokens` reserves space for the response. `--context-window`
 can lower a known model's window or specify it for a custom model. The
 `context.checked` event records the decision and timing. Proxies need to
@@ -78,6 +78,26 @@ supports `--clear-old-at 50000` for server-side tool-result clearing and
 `--anthropic-prompt-cache` for automatic prefix caching. OpenAI uses its
 automatic cache and its native compaction window to retire older history.
 
+### Chat Completions endpoints
+
+Set `DEEPSEEK_API_KEY` for `--preset deepseek` or `MOONSHOT_API_KEY` for
+`--preset kimi`. For another compatible endpoint, use
+`--provider chat-completions --base-url URL` with `WIPPEN_CHAT_API_KEY`.
+Pass the model ID and context window for the selected endpoint. For example,
+set `DEEPSEEK_MODEL` and `DEEPSEEK_CONTEXT_WINDOW` in your shell and run:
+
+```bash
+.venv/bin/wippen --preset deepseek --model "$DEEPSEEK_MODEL" \
+  --context-window "$DEEPSEEK_CONTEXT_WINDOW" --workdir prototype/workspace \
+  "Read scores.csv with read_file and report the average score."
+```
+
+This adapter uses the provider's context enforcement and reports preflight
+counting as unavailable. Compatible endpoints need streaming function calls,
+streamed token usage, and `tool_choice: "none"`. Wippen stops before dispatching
+tools if the response cannot be accounted against the token budget. Native
+compaction is supported on the Anthropic Messages and OpenAI Responses adapters.
+
 The log breaks down each turn into model, tool, context API, and local harness time.
 Context API time includes counting, recounting, and standalone compaction.
 Model time is elapsed time at the client excluding terminal writes. Time to first output
@@ -89,7 +109,8 @@ The model IDs and streaming behavior were checked against the official docs on 2
 [OpenAI model](https://developers.openai.com/api/docs/models/gpt-6.2-sol) ·
 [OpenAI Responses reasoning](https://developers.openai.com/api/docs/guides/reasoning)
 
-[Core code walkthrough and context measurements (中文)](docs/core-walkthrough.md)
+[Core code walkthrough and context measurements (中文)](docs/core-walkthrough.md) ·
+[Unified messages and JSONL v1 (中文)](docs/session-format.md)
 
 ## Running the prototype
 

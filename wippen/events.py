@@ -1,4 +1,4 @@
-"""Append-only JSONL for one run. The first prototype format is provisional."""
+"""Versioned append-only JSONL written by one run."""
 
 import json
 import os
@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TextIO
 from uuid import uuid4
+
+LOG_VERSION = 1
 
 
 class EventLog:
@@ -36,7 +38,7 @@ class EventLog:
         if self._file is None:
             raise RuntimeError("Event log is not open")
         record = {
-            "version": 0,
+            "version": LOG_VERSION,
             "session_id": self.session_id,
             "sequence": self._sequence + 1,
             "event": event,
