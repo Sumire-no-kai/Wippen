@@ -126,6 +126,7 @@ class Repl:
         window.dont_extend_height = to_filter(True)
         window.height = self._input_height
         self._log: EventLog | None = None
+        self._quit = False
 
     def add_command(self, command: Command) -> None:
         """Register a slash command; names are unique."""
@@ -155,6 +156,8 @@ class Repl:
                     self.run_command(text)
                 else:
                     self.send(text)
+                if self._quit:
+                    break
         finally:
             self._close_session()
         return 0
@@ -201,6 +204,10 @@ class Repl:
             return
         command.run(self, args.strip())
 
+    def quit(self) -> None:
+        """Leave after the current command; the log is closed as with ctrl+d."""
+        self._quit = True
+
     def new_session(self) -> None:
         """Close the current log and start an empty conversation with a new one."""
         self._close_session()
@@ -226,10 +233,10 @@ class Repl:
             self.display.notice("allowed for this session")
             return Approval(ApprovalChoice.ALLOW_SESSION)
         reason = PromptSession(input=self._input, output=self._output).prompt(
-            FormattedText([("class:dim", "      reason for the model (enter to skip): ")]), style=STYLE,
+            FormattedText([("", "      reason for the model (enter to skip): ")]), style=STYLE,
             include_default_pygments_style=False,
         ).strip()
-        self.display.line([("", "    "), ("class:bad", "✗ "), ("class:dim", "denied")])
+        self.display.line([("", "    "), ("class:bad", "✗ "), ("", "denied")])
         return Approval(ApprovalChoice.DENY, reason or None)
 
     def _approve_tool(self, call: ToolCall) -> ToolApproval:
@@ -337,7 +344,11 @@ class Repl:
         right = "/help "
         left = _fit(" " + " · ".join(parts), columns - len(right) - 1)
         gap = max(1, columns - len(left) - len(right))
-        return FormattedText([("class:dim", "─" * columns + "\n" + left + " " * gap + right)])
+        fragments = [("class:dim", "─" * columns + "\n")]
+        for index, part in enumerate(left.split(" · ")):
+            fragments += [("class:dim", " · ")] if index else []
+            fragments.append(("", part))
+        return FormattedText([*fragments, ("", " " * gap), ("class:dim", right)])
 
 
 def _describe_call(arguments: object) -> str:
@@ -359,9 +370,13 @@ def _home(path: Path) -> str:
 
 def _help(repl: Repl, args: str) -> None:
     for name, command in sorted(repl.commands.items()):
-        repl.display.line([("", f"    /{name:<12}"), ("class:dim", command.summary)])
-    repl.display.notice("enter sends · esc enter or ctrl+j adds a line · ctrl+c stops a turn · ctrl+d quits")
+        repl.display.line([("", f"    /{name:<12}{command.summary}")])
+    repl.display.hint("enter sends · esc enter or ctrl+j adds a line · ctrl+c stops a turn · /exit or ctrl+d quits")
     repl.display.line()
+
+
+def _exit(repl: Repl, args: str) -> None:
+    repl.quit()
 
 
 def _new(repl: Repl, args: str) -> None:
@@ -391,6 +406,7 @@ def _todo(repl: Repl, args: str) -> None:
 
 
 BUILTIN_COMMANDS = (
+    Command("exit", "quit Wippen", _exit),
     Command("help", "list commands and keys", _help),
     Command("new", "start a new session with an empty conversation", _new),
     Command("usage", "tokens, context and the last reply's timings", _usage),
