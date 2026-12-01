@@ -10,6 +10,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from . import _fake_adapter
+from .builtins import builtin_registry
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
@@ -166,7 +167,6 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
     except ReadError as exc:
         parser.error(f"Invalid --workdir or --add-dir: {exc}")
     workdir = workspace.primary
-    registry = ToolRegistry((read_file_tool(workspace),))
     state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     directory = (args.log_dir or state_home / "wippen").resolve()
 
@@ -210,6 +210,8 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
     if args.task is None:
         from .repl import Repl, ReplSettings
 
+        registry = ToolRegistry((read_file_tool(workspace),))
+
         try:
             with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client:
                 def new_session():
@@ -237,6 +239,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
 
     try:
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
+            registry, todos = builtin_registry(workspace, log)
             session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
             log.append("session.started", task=args.task, tools=list(session.tools), **started)
             result = run(
@@ -258,7 +261,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
 
     print(json.dumps({
         "answer": result.answer, "stop_reason": result.stop_reason, "tokens": result.tokens,
-        "session_id": log.session_id, "event_log": str(log.path),
+        "session_id": log.session_id, "event_log": str(log.path), "todos": todos.items,
     }))
     if result.stop_reason == "cancelled":
         return 130
