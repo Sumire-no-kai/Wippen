@@ -200,13 +200,13 @@ An excerpt from `tool.finished.data` shows how a tool returns a preview.
 
 ### Capability checks and tool fallbacks
 
-The adapters look up input capabilities by exact endpoint and model. Messages and Responses declare inline PDF and image routes for the official default models. Chat uses the declarations in `presets.py`, including separate image support for the tool role on DeepSeek Flash. An unverified endpoint or model returns `None`. In that case Wippen uses the standard protocol encoding for user input. Generic Chat tool outputs use text.
+The adapters look up input capabilities by exact endpoint and model. Messages, Responses and Gemini Interactions declare inline PDF and image routes for their official default models. Gemini limits inline tool media to verified endpoint/model combinations. Chat uses the declarations in `presets.py`, including separate image support for the tool role on DeepSeek Flash. An unverified endpoint or model returns `None`. In that case Wippen uses the standard protocol encoding for user input. Generic Chat tool outputs use text.
 
 Check capabilities when the user adds an attachment. For a known text-only model such as `deepseek-v4-pro`, reject an image immediately and explain how to remove it or switch models. When a PDF has no supported direct input path, reject it the same way and suggest a model that reads PDFs. Wippen does not extract PDF text locally for now (author's decision, 2026-12-01); remote DeepSeek uploads and Kimi file extraction are deferred as well. For an unknown Chat endpoint, send the standard user image or file part. If the endpoint refuses it, explain how to remove the attachment and retry. If an adapter encounters committed media incompatible with its protocol or the model's known capabilities, it raises `ModelError` before sending.
 
 Before writing `tool.finished` or appending the result to the conversation, replace each unsupported tool media block in place with a text block containing `[Attachment omitted: <media_type> is unsupported in tool results on this endpoint.]`, substituting the actual MIME type. Set `is_error` to true and retain the call ID, original text and supported media. If no media remains, commit the text projection as a string. The log and the conversation receive the same result. Generic Chat tool messages take text. A verified endpoint extension may also accept tool images.
 
-DeepSeek Flash enforces an 8192-pixel maximum edge for fewer than 15 images, and 4096 for 15 or more. Wippen checks the dimensions before sending and includes earlier user and tool images when selecting the bound. Archived images stay byte-identical. Automatic resizing at the attachment entry point belongs to task 11. [DeepSeek vision limits](https://api-docs.deepseek.com/guides/vision/#limits)
+DeepSeek Flash enforces an 8192-pixel maximum edge for fewer than 15 images, and 4096 for 15 or more. Wippen checks the dimensions before sending and includes earlier user and tool images when selecting the bound. When a tool image would invalidate an earlier image or a result already recorded in the same batch, the adapter can omit that new image with a paired error result and a size-limit explanation. Archived images stay byte-identical. Automatic resizing at the attachment entry point belongs to task 11. [DeepSeek vision limits](https://api-docs.deepseek.com/guides/vision/#limits)
 
 ### Withdrawing a provider-refused input
 
@@ -256,6 +256,6 @@ Attachment metadata contains references to the bytes. Native signatures, encrypt
 ### Acceptance criteria for the implementation
 
 - Verify the text-only v1 format, first media at session start or later, continued v2 writes after resume and rejection of mixed-version logs by an old reader. Check missing, size-mismatched and tampered blobs in interrupted inputs and compacted history.
-- For all three adapters, test mixed input, request N+1 preserving the previous prefix, and agreement between the logged and sent result after fallback. Cover unnamed PDFs, unknown Chat endpoints, and attach-time rejection of images and PDFs on known text-only models.
+- For all four adapters, test mixed input, request N+1 preserving the previous prefix, and agreement between the logged and sent result after fallback. Cover unnamed PDFs, unknown Chat endpoints, and attach-time rejection of images and PDFs on known text-only models.
 - Simulate success, failure and a native compaction response that retains media. Check placeholder locations, archive retention and exact replay of signed summaries or checkpoints. Live media verification requires the author's approval.
 - Check owner-only permissions and verify that a parent still resumes with its own media after the child session is deleted.

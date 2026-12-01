@@ -193,6 +193,23 @@ class MediaAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ModelError, "could not be read"):
             session.validate_input(UserMessage.from_blocks((ImageBlock(b"broken", "image/png"),)))
 
+    def test_tool_images_do_not_invalidate_history_or_already_logged_siblings(self):
+        session = self.session("chat-completions", self.fail, url="https://api.deepseek.com", model="deepseek-flash")
+        earlier = ToolResult.from_blocks("one", (IMAGE,))
+        incoming = ToolResult.from_blocks("two", (TextBlock("thumbnail"), IMAGE, TextBlock("done")))
+        window = Conversation.start(UserMessage.from_blocks((image_block(5000),) + (IMAGE,) * 12))
+        self.assertIs(session.normalize_tool_result_in_window(earlier, window, ()), earlier)
+        normalized = session.normalize_tool_result_in_window(incoming, window, (earlier,))
+        self.assertTrue(normalized.is_error)
+        self.assertEqual(normalized.call_id, "two")
+        self.assertEqual(normalized.content_blocks, ())
+        self.assertTrue(normalized.text.startswith("thumbnail[Attachment omitted:"))
+        self.assertIn("4096", normalized.text)
+        self.assertTrue(normalized.text.endswith("]done"))
+        session.validate_media_window(window.append(ToolMessage((earlier, normalized))))
+        self.assertEqual(len(window.messages[0].content_blocks), 13)
+        self.assertEqual(earlier.content_blocks, (IMAGE,))
+
     def test_error_from_the_installed_sdk_identifies_only_the_offending_part(self):
         for protocol in SESSIONS:
             for status in (400, 503):

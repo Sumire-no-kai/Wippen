@@ -1,4 +1,4 @@
-"""Stateless Gemini Interactions adapter for text and client-side tools.
+"""Stateless Gemini Interactions adapter for ordered media, text and client-side tools.
 
 Wire formats checked on 2026-12-01 against https://aistudio.google.com/docs/streaming
 and https://aistudio.google.com/api-reference/interactions-api.
@@ -7,6 +7,7 @@ and https://aistudio.google.com/api-reference/interactions-api.
 import json
 import logging
 import re
+from base64 import b64encode
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -14,7 +15,10 @@ from functools import partial
 
 import httpx2
 
+from .attachments import ContentBlock, ImageBlock, TextBlock
 from .context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
+from .media import SessionMedia, WireMedia
+from .presets import InputCapabilities
 from .messages import (
     FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError, ModelReply,
     NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
@@ -26,13 +30,36 @@ REQUEST_OPTIONS = {"store": False, "stream": True}
 _LOG = logging.getLogger(__name__)
 
 
-class GeminiSession:
+# Checked 2026-12-01. The function-result route has a narrower image MIME list.
+# https://aistudio.google.com/docs/image-understanding#supported-formats
+# https://aistudio.google.com/docs/function-calling#multimodal
+_TOOL_IMAGES = frozenset({"image/png", "image/jpeg", "image/webp"})
+_FLASH_INPUTS = InputCapabilities(
+    image_media_types=_TOOL_IMAGES | {"image/heic", "image/heif"}, pdf_mode="inline",
+    tool_image_media_types=_TOOL_IMAGES, tool_pdf=True,
+)
+
+
+class GeminiSession(SessionMedia):
     """Prepare each request from the active window, including all prior native steps."""
+
+    native_tool_errors = True
+
+    def encode_part(self, block: ContentBlock) -> dict:
+        if isinstance(block, TextBlock):
+            return {"type": "text", "text": block.text}
+        return {
+            "type": "image" if isinstance(block, ImageBlock) else "document",
+            "mime_type": block.media_type, "data": b64encode(block.data).decode("ascii"),
+        }
 
     def __init__(
         self, client: httpx2.Client, model: str, system: str, output_tokens: int = DEFAULT_OUTPUT_TOKENS,
         *, tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
     ):
+        endpoint = str(client.base_url).rstrip("/")
+        official_flash = endpoint == "https://generativelanguage.googleapis.com/v1beta" and model == "gemini-3.8-flash"
+        super().__init__(_FLASH_INPUTS if official_flash else None)
         self._client = client
         self._model = model
         self._system = system
@@ -49,9 +76,10 @@ class GeminiSession:
             raise ModelError("Gemini cannot replay a compaction checkpoint.")
         steps = []
         call_names: dict[str, str] = {}
-        for message in conversation.messages:
+        media = WireMedia(self)
+        for index, message in enumerate(conversation.messages):
             if isinstance(message, UserMessage):
-                steps.append(_user_input(message.text))
+                steps.append(_user_input(media.user(message, index)))
                 call_names.clear()
             elif isinstance(message, ToolMessage):
                 if message.loaded_tools:
@@ -64,7 +92,7 @@ class GeminiSession:
                         raise ModelError("Gemini tool result has no matching function call.")
                     steps.append({
                         "type": "function_result", "call_id": result.call_id, "name": name,
-                        "result": result.text, "is_error": result.is_error,
+                        "result": media.tool(result, index), "is_error": result.is_error,
                     })
             else:
                 if message.native is None:
@@ -145,8 +173,10 @@ class GeminiSession:
         raise ModelError("Gemini stream ended before the completion event.")
 
 
-def _user_input(text: str) -> dict:
-    return {"type": "user_input", "content": [{"type": "text", "text": text}]}
+def _user_input(content: str | list[dict]) -> dict:
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    return {"type": "user_input", "content": content}
 
 
 @dataclass
