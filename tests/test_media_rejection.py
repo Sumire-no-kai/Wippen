@@ -38,6 +38,9 @@ class MediaRejectionTests(unittest.TestCase):
         request = {"messages": [{"role": "user", "content": [chat_image]}]}
         detail = {"type": "invalid_request_error", "code": "invalid_value",
                   "param": "messages[0].content[0].image_url.url", "message": "Unsupported image format."}
+        # A generic code is not attributed, even when the message names an image.
+        self.assertIsNone(classify_media_rejection(http_error(openai, 422, detail), request, {id(chat_image): (0, 0, None)}))
+        detail["code"] = "invalid_image_format"
         error = classify_media_rejection(http_error(openai, 422, detail), request, {id(chat_image): (0, 0, None)})
         self.assertEqual((error.message_index, error.block_index, error.call_id), (0, 0, None))
 

@@ -8,7 +8,6 @@ from functools import partial
 from io import BytesIO
 
 import openai
-from PIL import Image
 
 from .attachments import ContentBlock, ImageBlock, TextBlock
 from .context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
@@ -290,6 +289,10 @@ def _window_images(conversation: Conversation) -> list[ImageBlock]:
 def _image_edge(block: ImageBlock) -> int:
     # Inspect headers without decoding the pixels. DeepSeek checks the actual
     # format, so restrict the parsers and check the declared MIME as well.
+    # Pillow loads only when an image needs measuring, so text-only Chat
+    # sessions do not import it.
+    from PIL import Image
+
     try:
         with Image.open(BytesIO(block.data), formats=("PNG", "JPEG", "GIF", "WEBP")) as image:
             if Image.MIME[image.format] != block.media_type:
