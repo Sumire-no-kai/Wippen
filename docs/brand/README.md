@@ -1,82 +1,79 @@
-# Wippen 品牌规范
+# Wippen brand guide
 
-这是 Wippen 视觉设计的唯一正本。官网、命令行界面、README、文档和社交媒体图片都照这里来；要改，先改这里，并在 [docs/plan.md](../plan.md) 的决策记录里记一笔。
+This is the single source of truth for Wippen's visual design. The website, the command-line interface, the README, the documentation and social media images all follow it. Any change must be made here first and recorded in the decision record in [docs/plan.md](../plan.md).
 
-## 标志
+## Logo
 
-标志是**五根琴键排成的 W**，中间按下的那根是黄铜色。
+The logo is a **W made of five piano keys**. The middle key is pressed and is Brass.
 
-| 文件 | 用在哪里 |
+| File | Where to use it |
 |---|---|
-| [`wippen-mark-dark.svg`](wippen-mark-dark.svg) | 深色背景：象牙色琴键，黄铜色 #E0A93B |
-| [`wippen-mark-light.svg`](wippen-mark-light.svg) | 浅色背景：乌木色琴键，深黄铜 #A8741A |
-| [`wippen-icon.svg`](wippen-icon.svg) | App 图标、社交头像：乌木方块里放深色版，四周留 2 格 |
+| [`wippen-mark-dark.svg`](wippen-mark-dark.svg) | Dark backgrounds: Ivory keys, Brass #E0A93B |
+| [`wippen-mark-light.svg`](wippen-mark-light.svg) | Light backgrounds: Ebony keys, Dark brass #A8741A |
+| [`wippen-icon.svg`](wippen-icon.svg) | App icon, social media avatar: the dark version on an Ebony square, with 2 cells of margin on every side |
 
-来历：wippen 是钢琴击弦机里的联动杠杆，把琴键的动作传给弦槌。中间那根被按下的琴键，就是「一个动作正在被执行」。
+Background: the wippen is a lever in the piano action that passes the motion of the key to the hammer. The pressed middle key stands for "an action being executed".
 
-用法：
+Usage:
 
-- 画在 16 × 16 的像素网格上，**只按整数倍放大**：16、32、64、128、256 px。不按整数倍缩放会糊。
-- 不加渐变、阴影、描边和圆角；图标的圆角交给操作系统。
-- 不改琴键的长短和间距；中间那根永远用强调色，其余四根永远用正文色。
-- 周围至少留 2 格空白（按当前放大倍数算）。
+- It is drawn on a 16 × 16 pixel grid and **must be scaled only by whole multiples**: 16, 32, 64, 128, 256 px. Other scale factors blur it.
+- Do not add gradients, shadows, outlines or rounded corners. Leave the icon's rounded corners to the operating system.
+- Do not change the length or spacing of the keys. The middle key always uses the accent colour, and the other four always use the text colour.
+- Leave at least 2 cells of clear space around it (at the current scale).
 
-字标：`wippen`，全小写，用 Silkscreen 字体。需要提醒读音时，两个 p 可以用强调色。
+Wordmark: `wippen`, all lowercase, set in Silkscreen. When the pronunciation needs a hint, the two p's may use the accent colour.
 
-一句话介绍：
+One-sentence description: A terminal coding agent you can replay and evaluate, step by step.
 
-- 中文：每一步都能回放、能评测的终端编程助手。
-- English: A terminal coding agent you can replay and evaluate, step by step.
+Pronunciation: WIP-en. When introducing it out loud, add "two p's".
 
-读音：WIP-en。口头介绍时补一句「两个 p」。
+## Colours
 
-## 颜色
+The colours come from the piano: Ebony and Ivory are the keys, Brass is the metal hardware inside the piano, and Felt red is the felt on the hammers.
 
-颜色取自钢琴：乌木和象牙是琴键，黄铜是琴内的金属件，毡红是弦槌上的毛毡。
-
-| 名字 | 色值 | 用途 | 命令行对应 |
+| Name | Value | Use | CLI equivalent |
 |---|---|---|---|
-| 乌木 | `#121110` | 深色底 | 终端默认背景 |
-| 象牙 | `#F3EEE2` | 深色底上的正文；浅色底 | 终端默认前景 |
-| 黄铜 | `#E0A93B` | 强调：光标、需要你注意或确认的事 | ANSI 黄 |
-| 深黄铜 | `#A8741A` | 浅色底上的强调 | ANSI 黄 |
-| 灰 | `#8A857B` | 次要文字、提示 | ANSI 亮黑 |
-| 分隔线 | `#2A2824` | 深色底上的线和边框 | 不用颜色，用字符 |
-| 绿 | `#6FB07F` | 成功，只用在状态上 | ANSI 绿 |
-| 毡红 | `#D2563E` | 失败、拒绝，只用在状态上 | ANSI 红 |
+| Ebony | `#121110` | Dark background | Terminal default background |
+| Ivory | `#F3EEE2` | Text on dark backgrounds; light background | Terminal default foreground |
+| Brass | `#E0A93B` | Accent: the cursor, things that need your attention or confirmation | ANSI yellow |
+| Dark brass | `#A8741A` | Accent on light backgrounds | ANSI yellow |
+| Grey | `#8A857B` | Secondary text, hints | ANSI bright black |
+| Divider | `#2A2824` | Lines and borders on dark backgrounds | No colour; use characters |
+| Green | `#6FB07F` | Success, for status only | ANSI green |
+| Felt red | `#D2563E` | Failure, denial, for status only | ANSI red |
 
-规则：
+Rules:
 
-- **强调色在一个画面里只出现一处**，黄铜色要留给真正需要注意的地方。
-- 红和绿只表示成败，不拿来装饰；它们的明暗也不同，色弱用户也分得开。
-- 命令行里只用标准 ANSI 色，不写死 RGB，这样用户换了终端配色也不会乱。
-- 命令行里，要读的信息（模型、路径、数字、工具结果、命令说明）用默认前景色。亮黑只用在横线、按键提示、占位文字、分隔点和步号上：它的实际颜色由用户的终端主题决定，在不少主题里离背景很近，上面算的对比度只对乌木底成立。第三方组件（例如补全菜单）自带的固定灰色背景也要换成终端的默认色。
-- 对比度（2026-11-29 按 WCAG 公式算）：深色底上，象牙、黄铜、灰、绿都高于正文要求的 4.5:1，毡红约 4.6:1，刚好过线，所以毡红文字不要再调暗；浅色底上，深黄铜约 3.5:1，只适合图形和大字，不用于小字正文。
+- **The accent colour must appear in only one place on a screen.** Keep Brass for what really needs attention.
+- Red and green mean only success and failure, never decoration. They also differ in lightness, so users with colour vision deficiency can tell them apart.
+- The CLI must use only standard ANSI colours and never hard-code RGB, so it stays coherent when the user changes the terminal colour scheme.
+- In the CLI, information the user needs to read (model, paths, numbers, tool results, command descriptions) uses the default foreground colour. Bright black is only for horizontal rules, key hints, placeholder text, separator dots and step numbers. Its actual colour depends on the user's terminal theme and is close to the background in many themes; the contrast ratios given here hold only on an Ebony background. Fixed grey backgrounds built into third-party components (such as the completion menu) must also be replaced with the terminal's default colour.
+- Contrast (computed with the WCAG formula on 2026-11-29): on dark backgrounds, Ivory, Brass, Grey and Green all exceed the 4.5:1 required for body text. Felt red is about 4.6:1, just above the threshold, so Felt red text must not be made any darker. On light backgrounds, Dark brass is about 3.5:1, which suits only graphics and large text, not small body text.
 
-## 字体
+## Fonts
 
-| 字体 | 用在哪里 |
+| Font | Where to use it |
 |---|---|
-| [Silkscreen](https://fonts.google.com/specimen/Silkscreen) | 像素字体：标志字标、大标题、启动画面。不用于正文 |
-| [JetBrains Mono](https://fonts.google.com/specimen/JetBrains+Mono) | 等宽字体：正文、代码、官网正文 |
-| 系统字体 | 中文 |
+| [Silkscreen](https://fonts.google.com/specimen/Silkscreen) | Pixel font: the logo wordmark, large headings, the splash screen. Not for body text |
+| [JetBrains Mono](https://fonts.google.com/specimen/JetBrains+Mono) | Monospace font: body text, code, website body text |
+| System font | CJK text |
 
-两种字体都在 Google Fonts 上免费提供。
+Both fonts are available free on Google Fonts.
 
-## 命令行
+## Command line
 
-符号：
+Symbols:
 
-| 符号 | 颜色 | 意思 |
+| Symbol | Colour | Meaning |
 |---|---|---|
-| `●` | 默认前景 | 调用工具 |
-| `✓` | 绿 | 完成 |
-| `✗` | 红 | 失败或被拒绝 |
-| `?` | 黄 | 等你确认 |
-| `▌` | 黄 | 输入光标 |
-| `↺` | 亮黑 | 可以从这一步回放 |
+| `●` | Default foreground | Tool call |
+| `✓` | Green | Done |
+| `✗` | Red | Failed or denied |
+| `?` | Yellow | Waiting for your confirmation |
+| `▌` | Yellow | Input cursor |
+| `↺` | Bright black | Can replay from this step |
 
-启动画面：只用方块字符拼标志，中间那根用 ANSI 黄，任何终端都能显示，不需要图片：
+Splash screen: the logo is built from block characters only, with the middle key in ANSI yellow. It displays in any terminal and needs no image:
 
 ```text
 ██ ██ ██ ██ ██
@@ -86,8 +83,8 @@
    ██    ██
 ```
 
-（第三列，也就是中间那根，用 ANSI 黄。）
+(The third column, which is the middle key, uses ANSI yellow.)
 
-## 来源
+## Origin
 
-这套设计是 2026-11-29 在一块设计画布上比较了六个像素风方向后定的：击弦机、提示符、琴键 W、跷跷板、一根琴键、带支点的 w，最后选了琴键 W。画布是私人链接，这份文件才是正本。
+This design was chosen on 2026-11-29 after comparing six pixel-art directions on a design canvas: the piano action, the prompt, the piano-key W, a seesaw, a single key, and a w with a pivot. The piano-key W was chosen. The canvas is a private link; this file is the source of truth.

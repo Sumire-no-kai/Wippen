@@ -1,389 +1,393 @@
-# 阶段 2 的开发清单
-
-写于 2026-12-01，依据当时的[项目计划](plan.md)（阶段 2「工具与扩展机制」）和[架构设计](architecture.md)。阶段 1 已完成；阶段 2 开头的统一内核消息格式、v1 事件日志和 Chat Completions 适配层已在 PR #9 合并。交互界面（逐行 REPL）由另一个开发会话负责，不在这份清单里。下面是阶段 2 其余的全部开发任务，由开发 agent 按顺序实现。
-
-这份清单只规定**做什么**和**做到什么程度算完成**。具体代码怎么写由实现者决定，但必须遵守 [`AGENTS.md`](../AGENTS.md) 和下面的「通用规则」。清单和计划冲突时，以计划为准，并在 PR 里指出冲突。
-
-## 通用规则
-
-**每个任务的流程**
-
-1. 开工前读 `AGENTS.md`、`docs/plan.md`、`docs/architecture.md`、`docs/session-format.md`，以及要改的代码和测试。
-2. 开一个英文 issue（动机、范围、验收条件），从最新的 `master` 拉分支。
-3. 实现，补测试。测试用 `.venv/bin/python -m unittest discover -s tests`，全部通过才算完成。
-4. **提 PR 之前先自己 review 一遍**，见下面「自我 review」。
-5. 开英文 PR，链接 issue，写清问题、做法、验证、剩下的风险。PR 由作者审阅、合并，开发 agent 不自己合并。
-6. 一个 PR 只做一个任务。任务太大可以拆成几个依次合并的 PR，但不要把无关的改动塞进去。
-
-**自我 review（每个 PR 都必须做）**
-
-- 从头读一遍完整的 diff，对照本任务的验收条件逐条检查，并检查下面这些问题：
-  - 有没有正确性问题和回归；
-  - 有没有违反 `AGENTS.md` 的地方，尤其是「只追加、不修改」、事件日志、`max_turns` 和安全这几条；
-  - 有没有多余的抽象、重复代码、死代码和无关改动。
-- 有条件的话，再用一个不带本次实现上下文的新会话，或者所用工具自带的 review 命令，单独 review 一遍。
-- 发现的问题先修掉，再提 PR。PR 描述里加一节 `Self-review`，写明查了什么、发现并修了什么、哪些没能验证以及原因。没有跑过的检查不要写成跑过。
+# Stage 2 task list
+
+Written on 2026-12-01, based on the [project plan](plan.md) (stage 2, "Tools and extension mechanisms") and the [architecture](architecture.md) as they stood then, and translated from Chinese into English the same day. Stage 1 is done; the unified core message format, the v1 event log and the Chat Completions adapter from the start of stage 2 were merged in PR #9. The interactive interface (a line-based REPL) is the responsibility of another development session and is not in this list. Below are all the other development tasks of stage 2, for the development agent to implement in order.
+
+This list only states **what to do** and **what counts as done**. How to write the code is up to the implementer, but it must follow [`AGENTS.md`](../AGENTS.md) and the "General rules" below. Where this list and the plan conflict, the plan wins, and the PR points out the conflict.
+
+## General rules
+
+**Workflow for each task**
+
+1. Before starting, read `AGENTS.md`, `docs/plan.md`, `docs/architecture.md` and `docs/session-format.md`, plus the code and tests you are going to change.
+2. Open an English issue (motivation, scope, acceptance criteria) and branch from the latest `master`.
+3. Implement and add tests. Tests run with `.venv/bin/python -m unittest discover -s tests`, and the task is done only when they all pass.
+4. **Review your own work before opening the PR**; see "Self-review" below.
+5. Open an English PR, link the issue, and describe the problem, the approach, the validation and the remaining risks. The author reviews and merges PRs; the development agent does not merge its own.
+6. One PR does one task. A task that is too large can be split into several PRs merged in sequence, but do not put unrelated changes into them.
+
+**Language**
+
+Everything of Wippen on GitHub is in English (the author's decision on 2026-12-01, see the plan's decision record): documentation, code comments, commit messages, issues and pull requests. Open PRs that still contain Chinese documentation, such as #21, which changes `docs/session-format.md`, are rebased onto the latest `master`, where that file is in English, and continue in English.
+
+**Self-review (required for every PR)**
+
+- Read the complete diff from start to finish, check it against this task's acceptance criteria one by one, and look for these problems:
+  - correctness problems and regressions;
+  - anything that breaks `AGENTS.md`, especially the rules on append-only content, the event log, `max_turns` and safety;
+  - unnecessary abstractions, duplicated code, dead code and unrelated changes.
+- If possible, review it again separately in a fresh session without this implementation's context, or with the review command of the tool you use.
+- Fix the problems you find before opening the PR. Add a `Self-review` section to the PR description saying what you checked, what you found and fixed, and what could not be verified and why. Do not describe checks you did not run as having been run.
 
-**不能违反的约束**
+**Constraints that must not be broken**
 
-- **发给模型的内容只追加、不修改。** 顶层 system、工具列表和之前的消息，在整个对话里逐字节不变。会话中途新增的东西都作为新消息追加，包括加目录、载入 skill、加工具、换权限。中途增减工具、清理图片这类操作，只能用提供方文档里不改前缀的做法。某个协议没有这种做法时，就退回到会话开始时一次性给齐，并在 PR 里写明。
-- **每个工具调用都有结果**，包括被拒绝、被跳过、超时的调用。
-- **事件日志**仍是 `version: 1`。新增事件或字段要先更新 `docs/session-format.md`。改动已有字段的含义，必须先由作者确认，见任务 2。
-- **不猜 API。** 用到的协议行为、SDK 参数、MCP 规范和模型能力，都要查官方文档或安装好的源码，在代码注释或文档里写明出处和查阅日期。
-- **不写没测过的数字。**
-- **依赖只在现有依赖解决不了时才加。** 加依赖要在 PR 里说明理由，并固定版本。
-- **安全：** 阶段 2 还没有沙箱和权限系统（那是阶段 3），所以有副作用的工具必须遵守架构文档里的规定：
-  - 非交互模式默认拒绝，把「未获批准，没有执行」作为错误结果交回模型，只有显式加了 `--yes` 才执行；
-  - 交互模式逐次询问用户。询问界面由交互界面提供，见「和交互界面的分工」。
-- **不碰密钥。** 不提交、不打印 `.env`；API key 不写进日志和上下文。
-- **保持 Tapedeck 依赖的接口：** base URL 可配置；非交互模式在 stdout 输出一个最终 JSON；transcript 是纯 JSON。
-- **真实模型调用由作者决定。** 默认用模拟测试。需要真实调用时，在 PR 里列出命令，由作者运行或明确同意后再运行。
-- 提交信息、PR 和代码里不加任何 AI 署名或 `Co-authored-by` 之类的行。
-- 不改 `docs/plan.md` 里的决定。需要改计划时，在 PR 里写出建议，由作者决定。`docs/architecture.md` 要随代码同步更新。
-
-**作者亲手写的部分**
+- **What is sent to the model is only appended to, never modified.** The top-level system prompt, the tool list and earlier messages stay byte-for-byte the same for the whole conversation. Everything added mid-session is appended as a new message, including adding a directory, loading a skill, adding tools and changing permissions. Operations such as adding or removing tools or clearing images mid-session may only use the provider's documented ways that do not edit the prefix. Where a protocol has no such way, fall back to providing everything at once at the start of the session, and say so in the PR.
+- **Every tool call has a result**, including calls that were refused, skipped or timed out.
+- **The event log** stays at `version: 1`. New events or fields are added to `docs/session-format.md` first. Changing the meaning of an existing field must be confirmed by the author first; see task 2.
+- **Do not guess APIs.** For protocol behaviour, SDK parameters, the MCP specification and model capabilities, check the official documentation or the installed source, and give the source and the date checked in a code comment or the documentation.
+- **Do not state numbers that were not measured.**
+- **Add a dependency only when the existing ones cannot do the job.** Explain the reason in the PR and pin the version.
+- **Safety:** stage 2 has no sandbox or permission system yet (that is stage 3), so side-effecting tools must follow the rules in the architecture document:
+  - in non-interactive mode they are refused by default, returning "not approved, not executed" to the model as an error result, and run only when `--yes` is given explicitly;
+  - in interactive mode the user is asked each time. The interactive interface provides the prompt; see "Division of work with the interactive interface".
+- **Do not touch secrets.** Do not commit or print `.env`; API keys are not written into the log or the context.
+- **Keep the interfaces Tapedeck relies on:** a configurable base URL; non-interactive mode writes one final JSON to stdout; transcripts are plain JSON.
+- **The author decides on real model calls.** Mocked tests are the default. When a real call is needed, list the commands in the PR; the author runs them, or they are run only after the author explicitly agrees.
+- Do not add any AI attribution or `Co-authored-by` style lines to commit messages, PRs or code.
+- Do not change the decisions in `docs/plan.md`. When the plan needs changing, write the suggestion in the PR and let the author decide. `docs/architecture.md` is kept in step with the code.
 
-按作者的分工，几个核心决策由作者自己写。这些地方，开发 agent 交付的是骨架：
+**Parts the author writes by hand**
 
-- 带清楚输入输出类型的函数签名和说明，函数体留 `TODO`，在作者写完之前抛 `NotImplementedError`；
-- 一组把期望行为钉死的测试；
-- 所有调用这个函数的周边代码。
-
-在作者写完之前，周边代码用下面各项写明的保守行为，不能让功能整个跑不起来。属于这类的有：
+By the author's division of work, a few core decisions are written by the author. In these places the development agent delivers a skeleton:
 
-- 任务 3 的工具调度决策；
-- 任务 11 的旧图片清理决策；
-- 任务 15 的 `/compact` 边界决策。
+- a function signature with clear input and output types and a docstring, with the body left as `TODO`, raising `NotImplementedError` until the author has written it;
+- a set of tests that pin down the expected behaviour;
+- all the surrounding code that calls this function.
 
-## 和交互界面的分工
+Until the author has written it, the surrounding code uses the conservative behaviour stated in each item below, so that the feature still runs. These are:
 
-阶段 2 的交互界面是逐行 REPL，不做全屏界面。负责它的开发会话做界面本身：
+- the tool scheduling decision in task 3;
+- the old-image clearing decision in task 11;
+- the `/compact` boundary decision in task 15.
 
-- 不带任务参数启动时进入多轮会话；
-- 输入框、流式显示，按 Ctrl+C 中断当前这一轮；
-- 斜杠命令的分发框架，以及 `/help`、`/new`、`/usage`、`/todo`、`/exit` 这几条最基本的命令。`/compact` 这次没做，见任务 15；
-- 有副作用的工具执行前的询问界面；
-- 输入时的补全弹窗；
-- 底部一行状态，显示上下文用量、累计 token、每轮四项耗时和待办清单。费用要等有核对过的价格表再显示。
-- 会话恢复（2026-12-01 从阶段 4 提前）：`wippen --continue`、`wippen --resume` 和 `/resume`，按 v1 事件日志原样重建对话，只能用原来的协议和模型继续。由交互界面这边实现，已在 #42 合并，开发 agent 不做；改事件日志或会话结构的任务要注意别破坏恢复。
+## Division of work with the interactive interface
 
-本清单里需要界面的地方（`@` 补全、粘贴图片、`/add-dir`、`/screenshot`、自定义斜杠命令、待办清单的显示），只写内核和命令一侧的逻辑，通过交互界面提供的接口接进去。开工前先读交互界面已合并的代码，确认这些接口在不在：
+Stage 2's interactive interface is a line-based REPL, not a full-screen interface. The development session responsible for it builds the interface itself:
 
-- 在的话，直接用；
-- 还没合并的话，先做不依赖界面的部分；
-- 需要的接口交互界面没有提供的话，在 issue 里写清缺什么，由作者协调。
+- starting without a task argument enters a multi-turn session;
+- the input box and streaming display, with Ctrl+C interrupting the current turn;
+- the slash command dispatch framework, plus the most basic commands `/help`, `/new`, `/usage`, `/todo` and `/exit`. `/compact` was not done this time; see task 15;
+- the prompt shown before a side-effecting tool runs;
+- the completion pop-up while typing;
+- one status line at the bottom showing context usage, cumulative tokens, each turn's four-part timing and the todo list. Cost is shown once there is a checked price table.
+- Session resume (moved forward from stage 4 on 2026-12-01): `wippen --continue`, `wippen --resume` and `/resume` rebuild the conversation exactly from the v1 event log, and a session can only continue with its original protocol and model. It is implemented on the interactive interface side and was merged in #42; the development agent does not build it. Tasks that change the event log or the session structure must take care not to break resume.
 
-不要另写一套界面。
+Where this list needs the interface (`@` completion, pasting images, `/add-dir`, `/screenshot`, custom slash commands, displaying the todo list), write only the core and command-side logic and connect it through the hooks the interactive interface provides. Before starting, read the interactive interface's merged code and check whether these hooks exist:
 
-### 交互界面的接口
+- if they do, use them directly;
+- if they are not merged yet, do the parts that do not depend on the interface first;
+- if the interactive interface does not provide a hook you need, write in the issue what is missing, and the author coordinates.
 
-逐行 REPL 在 [PR #33](https://github.com/Sumire-no-kai/Wippen/pull/33) 里实现，2026-12-01 已合并（master `65cf756`）。接口以 `wippen/interaction.py` 里的定义和 `docs/architecture.md`「交互界面」一节为准。
+Do not write a second interface.
 
-- **斜杠命令**：`repl.add_command(Command(name, summary, run))`。
-  - 处理函数的签名是 `run(repl, args)`；
-  - 名字重复会报错；
-  - 内置的有 `/help`、`/new`、`/usage`、`/todo`、`/exit`；
-  - `/add-dir`、`/screenshot` 和自定义斜杠命令都通过它接入。
-- **补全来源**：`repl.completion_sources.append(source)`。
-  - `source` 实现 `suggest(before_cursor) -> Iterable[Suggestion]`；
-  - `Suggestion(text, replace, display, meta)` 的意思是：用 `text` 替换光标前的 `replace` 个字符；
-  - 任务 11 的 `@` 文件补全接在这里。
-- **审批**：`repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval`。
-  - 返回的 `ApprovalChoice` 是三种之一：
-    - `ALLOW_ONCE`：只放行这一次；
-    - `ALLOW_SESSION`：同一个工具、同一个 `subject`，本会话里不再问；
-    - `DENY`：拒绝，可以带上用户给的理由；
-  - 用户按 Esc 或 Ctrl+C 时抛出 `KeyboardInterrupt`，按中断处理这一轮；
-  - 已经接通：交互会话把 `repl.approve` 接到了工具注册表的 `approve_tool` 回调上，加 `--yes` 时不询问；
-  - **还缺一处**：注册表的 `ToolApproval` 没有理由字段，用户拒绝时给的理由现在只在界面上显示，不交给模型。要补的话改注册表一侧，让理由进入交回模型的错误结果，并记进日志。
-- **待办**：`repl.todos = source`。
-  - `source` 返回 `TodoItem(text, status)` 的列表；
-  - `status` 是 `pending`、`in_progress`、`completed` 之一；
-  - 任务 5 的待办清单通过它显示。
-- **粘贴图片**：要等任务 2 定下附件格式再接。
-- **另外三个扩展点**，在 [PR #45](https://github.com/Sumire-no-kai/Wippen/pull/45) 里加入，写这条时（2026-12-01）还没合并，以合并后 `docs/architecture.md` 的「交互界面」一节为准：
-  - `repl.add_message(message)`：命令往对话里加一条消息，还没有输入时先排到第一条输入前面。例如 `/add-dir` 用它告诉模型新目录；
-  - `repl.session_hooks.append(hook)`：会话打开后调用 `hook(repl, restored)`，`restored` 是恢复的会话，新会话时是 `None`。进程里的状态（待办、加入的目录）用它跟上当前会话，恢复会话时不能丢；
-  - `ReplSettings.prepare_input`：把用户的输入变成实际发送的内容，例如展开 `@` 引用。
+### Interactive interface hooks
 
-PR #45 把阶段 2 已合并的功能都接进了交互 REPL（issue #43）：内置工具、子会话、skills、MCP、`@` 引用和补全、`/add-dir`、自定义斜杠命令。之后的任务如果新增需要在 REPL 里用的功能，要在同一个 PR 里接好，不再留给交互界面那边补。
+The line-based REPL was implemented in [PR #33](https://github.com/Sumire-no-kai/Wippen/pull/33) and merged on 2026-12-01 (master `65cf756`). The definitions in `wippen/interaction.py` and the interactive interface section of `docs/architecture.md` are authoritative.
 
-**全项目统一的两处做法**
+- **Slash commands**: `repl.add_command(Command(name, summary, run))`.
+  - The handler's signature is `run(repl, args)`;
+  - a duplicate name raises an error;
+  - the built-in ones are `/help`, `/new`, `/usage`, `/todo` and `/exit`;
+  - `/add-dir`, `/screenshot` and custom slash commands all connect through it.
+- **Completion sources**: `repl.completion_sources.append(source)`.
+  - `source` implements `suggest(before_cursor) -> Iterable[Suggestion]`;
+  - `Suggestion(text, replace, display, meta)` means: replace the `replace` characters before the cursor with `text`;
+  - task 11's `@` file completion connects here.
+- **Approval**: `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval`.
+  - The returned `ApprovalChoice` is one of three:
+    - `ALLOW_ONCE`: allow this time only;
+    - `ALLOW_SESSION`: do not ask again in this session for the same tool and the same `subject`;
+    - `DENY`: refuse, optionally with a reason given by the user;
+  - when the user presses Esc or Ctrl+C it raises `KeyboardInterrupt`, and the turn is handled as interrupted;
+  - already connected: the interactive session wires `repl.approve` to the tool registry's `approve_tool` callback, and does not ask when `--yes` is given;
+  - **one gap remains**: the registry's `ToolApproval` has no reason field, so the reason the user gives when refusing is only shown in the interface and not passed to the model. To add it, change the registry side so the reason goes into the error result returned to the model and into the log.
+- **Todo list**: `repl.todos = source`.
+  - `source` returns a list of `TodoItem(text, status)`;
+  - `status` is one of `pending`, `in_progress` and `completed`;
+  - task 5's todo list is displayed through it.
+- **Pasting images**: connected once task 2 settles the attachment format.
+- **Three more extension points**, added in [PR #45](https://github.com/Sumire-no-kai/Wippen/pull/45), which was not yet merged when this was written (2026-12-01); the interactive interface section of `docs/architecture.md` after the merge is authoritative:
+  - `repl.add_message(message)`: a command adds a message to the conversation; when there is no input yet, it is queued before the first input. For example, `/add-dir` uses it to tell the model about the new directory;
+  - `repl.session_hooks.append(hook)`: after a session opens, `hook(repl, restored)` is called, where `restored` is the resumed session, or `None` for a new session. In-process state (the todo list, added directories) uses it to follow the current session, and must not be lost when a session is resumed;
+  - `ReplSettings.prepare_input`: turns the user's input into what is actually sent, for example expanding `@` references.
 
-- `loop.run()` 的参数从 `task` 改成了 `conversation` 加 `first_turn`。`RunResult` 多了 `conversation` 和 `last_turn` 两个字段。`session.finished` 改由命令行在运行结束后写。
-- 一批工具被中断时，所有调用的结果（完成、中断、跳过）都会写进对话；分批执行器本来就为每个调用返回结果。改工具执行层时必须保留这一点。
+PR #45 connects every merged stage 2 feature to the interactive REPL (issue #43): built-in tools, child sessions, skills, MCP, `@` references and completion, `/add-dir` and custom slash commands. From now on, a task that adds a feature needed in the REPL connects it in the same PR instead of leaving it for the interactive interface side.
 
-后面所有任务都照这两处来：调用 `loop.run()` 一律传 `conversation=Conversation.start(task)` 和 `first_turn`；工具执行层任何一条没有真正执行完的调用，都要在对话里留下错误结果。
+**Two project-wide conventions**
 
-**还开着的 PR 要基于新的 master 重新整理。** 2026-12-01 合并了 #23（工具注册表）、#27（工具分批执行）和 #33（逐行 REPL）。在这之前开的 PR，凡是调用 `run(task=...)` 或改了 `cli.py` 的，都要同步 master、按上面的做法改过来再交审阅，冲突一律按 master 的版本解决。当时还开着的是 #19、#25、#30、#31、#34–#38。
+- `loop.run()` now takes `conversation` plus `first_turn` instead of `task`. `RunResult` gains two fields, `conversation` and `last_turn`. `session.finished` is now written by the command line after the run ends.
+- When a batch of tools is interrupted, the results of all its calls (completed, interrupted, skipped) are written into the conversation; the batch executor already returns a result for every call. Changes to the tool execution layer must keep this.
+
+All later tasks follow these two: always call `loop.run()` with `conversation=Conversation.start(task)` and `first_turn`; every call the tool execution layer did not actually finish leaves an error result in the conversation.
+
+**Open PRs have to be reworked onto the new master.** On 2026-12-01, #23 (tool registry), #27 (tool batch execution) and #33 (line-based REPL) were merged. Any PR opened before that which calls `run(task=...)` or changes `cli.py` has to sync with master and be updated to the conventions above before review, resolving every conflict in favour of master. At the time, the open ones were #19, #25, #30, #31 and #34–#38.
+
+## Tasks
 
-## 任务
+Dependencies are stated in each task. Tasks without dependencies between them can be reordered.
+
+### Task 1: Capability registry and tool execution layer
 
-依赖关系写在每个任务里。没有依赖关系的任务可以调换顺序。
+Replace `_execute` in `loop.py`, which only knows `read_file`, with a registry and an execution layer. The later built-in tools, MCP, skills and subagents all connect here.
 
-### 任务 1　能力注册表和工具执行层
+- Each capability registers: a name, a description for the model, a JSON Schema for its parameters, its source (built-in, MCP, skill, subagent), and whether it is read-only or side-effecting.
+- The execution layer validates the actual arguments against the schema. When validation fails, the reason is returned to the model as an error result.
+- Unknown tools, bad arguments and exceptions during execution all become error results carrying the call ID, without crashing the process.
+- The results of a batch of tool calls are returned in the order the model requested them.
+- Side-effecting tools go through an "approval" step:
+  - in non-interactive mode they are refused by default and allowed only with `--yes`;
+  - in interactive mode the interactive interface's prompt hook is called.
+- Each approval outcome (approved or refused, and who decided: `--yes` or the user) is recorded in `tool.finished`, or in a new event described in `session-format.md`.
+- Tool definitions have a fixed order, so the same set of tools always encodes to the same request.
+
+**Acceptance**
+- The existing `read_file` behaviour and tests are unchanged.
+- New tests cover: an unknown tool, arguments that do not match the schema, an exception during execution, a side-effecting tool refused in non-interactive mode, allowing it with `--yes`, and result order.
 
-把 `loop.py` 里只认 `read_file` 的 `_execute` 换成一个注册表和执行层，后面的内置工具、MCP、skills 和 subagent 都接在这里。
+### Task 2: Extend the unified message format with attachments and content blocks (propose first, implement after the author confirms)
 
-- 每个能力登记：名字、给模型看的说明、参数的 JSON Schema、来源（内置、MCP、skill、subagent），以及它是只读的还是有副作用的。
-- 执行层按 schema 校验实际参数。校验失败时，把出错原因作为错误结果交回模型。
-- 未知工具、参数错误、执行异常，都变成带调用 ID 的错误结果，不让进程崩溃。
-- 一批工具调用的结果，按模型请求的原顺序交回。
-- 有副作用的工具走「审批」这一步：
-  - 非交互模式默认拒绝，加 `--yes` 才放行；
-  - 交互模式调用交互界面的询问接口。
-- 每次审批的结果（批准、拒绝，以及是谁批的：`--yes` 还是用户）记进 `tool.finished`，或者新增一个事件，在 `session-format.md` 里写明。
-- 工具定义的顺序固定，同一组工具每次编码出的请求都一样。
+Attachments (task 11) need `UserMessage` to carry images and PDFs, and the results of subagents (task 9) and MCP (task 6) may carry images too. This changes the message format the author approved, so it is done in two steps:
 
-**验收**
-- 现有的 `read_file` 行为和测试不变。
-- 新增测试覆盖：未知工具、参数不合 schema、执行抛异常、有副作用的工具在非交互模式被拒、`--yes` 放行、结果顺序。
+1. **First open a separate PR that changes only `docs/session-format.md`**, proposing a design that states:
+   - how `UserMessage` and tool results represent several content blocks (text, image, PDF);
+   - where the raw bytes of attachments are stored. The event log must be able to rebuild the original request during replay, so it cannot store only a path whose content may have changed. One option is to store them next to the log by content hash, with the log recording only the hash, type and size;
+   - how it stays compatible with existing v1 logs: only new optional fields, or a move to `version: 2`;
+   - how each of the three adapters encodes it, with links to the official documentation and the dates checked.
+2. Once the author confirms the design, implement the message types, log reading and writing, and the encoding in all three adapters.
 
-### 任务 2　扩展统一消息格式：附件和内容块（先提方案，作者确认后再实现）
+**Acceptance**
+- The proposal PR is merged only after the author confirms it.
+- In the implementation PR, all three adapters have tests checking that requests with images are encoded correctly and that the start of request N+1 matches request N.
 
-附件（任务 11）要让 `UserMessage` 能带图片和 PDF，subagent（任务 9）和 MCP（任务 6）的结果也可能带图片。这会改动作者审定过的消息格式，所以分两步走：
+### Task 3: Tool scheduling: read-only in parallel, side-effecting serially
 
-1. **先单独开一个 PR，只改 `docs/session-format.md`**，提出方案，写明以下几点：
-   - `UserMessage` 和工具结果怎样表示多个内容块（文本、图片、PDF）；
-   - 附件的原始字节存在哪里。事件日志要能在回放时重建当时的请求，所以不能只存一个可能已经变了的路径。可以考虑按内容哈希存在日志旁边，日志里只记哈希、类型和大小；
-   - 和现有 v1 日志怎么兼容：只是新增可选字段，还是要升到 `version: 2`；
-   - 三个适配层各自怎么编码，附上官方文档链接和查阅日期。
-2. 作者确认方案后，再实现消息类型、日志读写和三个适配层的编码。
+The architecture requires:
 
-**验收**
-- 方案 PR 由作者确认后才合并。
-- 实现 PR 里，三个适配层都有测试，检查带图片的请求编码正确，并且第 N+1 次请求的开头和第 N 次一致。
+- consecutive read-only calls may run in parallel;
+- a write waits for the earlier reads to finish before starting; reads after a write wait for the write to finish;
+- results are returned in the original order.
 
-### 任务 3　工具调度：只读的并行，有副作用的串行
+**The author writes** the scheduling decision by hand. The function takes this batch of calls and whether each one is read-only, and returns an execution plan divided into groups. The development agent is responsible for:
 
-架构规定：
+- the function skeleton and tests, covering at least all reads, all writes, interleaved reads and writes, a single call, and an empty batch;
+- the execution layer running the plan concurrently, using threads, without introducing a new concurrency framework;
+- timing in parallel: tool time is the union of the intervals, as described in the architecture document's section on measuring a turn's time;
+- a single log writer: concurrent tools write the log through the session, never on their own;
+- on Ctrl+C, calls already started are recorded as `interrupted` and calls not yet started as `skipped`.
 
-- 连续的只读调用可以并行；
-- 写操作开始前，等前面的读完成；写操作后面的读，等写完成；
-- 结果按原顺序交回。
+Until the author has written it, the execution layer runs calls one at a time, which is the current behaviour.
 
-**作者亲手写**调度决策。函数的输入是这一批调用，以及每个调用是否只读；输出是分好组的执行计划。开发 agent 负责：
+**Progress:** the execution layer was merged in #27. Known problem, [issue #44](https://github.com/Sumire-no-kai/Wippen/issues/44): in interactive mode, time spent waiting for the user's approval is counted as tool time, so the "tools" part of the four-part timing is too large; the batch executor has to take the approval wait out. The scheduling decision is still a placeholder and its 5 contract tests are skipped, until the author completes it in [issue #39](https://github.com/Sumire-no-kai/Wippen/issues/39).
 
-- 函数骨架和测试，测试至少覆盖全读、全写、读写交错、单个调用、空批次；
-- 执行层按计划并发执行，用线程即可，不引入新的并发框架；
-- 并行时的计时：工具耗时取各区间的并集，见架构文档的「怎样量一轮耗时」；
-- 日志单写入者：并发的工具通过会话写日志，不能各自写；
-- 按 Ctrl+C 时，已开始的调用记为 `interrupted`，没开始的记为 `skipped`。
+**Depends on**: task 1.
 
-作者写完之前，执行层逐个串行执行，也就是现在的行为。
+### Task 4: Multiple working directories
 
-**进度：** 执行层已在 #27 合并。已知问题 [issue #44](https://github.com/Sumire-no-kai/Wippen/issues/44)：交互模式里等用户批准的时间被算进了工具耗时，四项耗时里的「工具」会偏大，要在分批执行器里把等待审批的时间扣出来。调度决策还是占位实现，5 个契约测试处于跳过状态，由作者在 [issue #39](https://github.com/Sumire-no-kai/Wippen/issues/39) 里完成。
+- Added at start-up with `--add-dir <path>`, which can be given several times. Mid-session they are added with `/add-dir`, whose command side is implemented here and whose interface side connects to the interactive interface.
+- All file and search tools work from the directory list:
+  - path resolution, out-of-bounds checks and `.env` protection apply to every directory;
+  - after resolving symbolic links, the target must still fall inside one of the listed directories.
+- Added directories get file access only by default, without loading their `AGENTS.md`, skills and configuration. They are loaded only with an explicit `--load-dir-config` (the name is open for discussion; propose it in the PR).
+- When a directory is added mid-session, append a message telling the model the new directory's path and permissions, without changing the system prompt or tool definitions. The log records the addition.
+- "Each added directory can be set read-only on its own" and "adding a directory triggers a hook" belong to stage 3 and are not done here, but the data structures leave room for a read-only flag.
 
-**依赖**：任务 1。
+**Depends on**: task 1.
 
-### 任务 4　多工作目录
+### Task 5: Built-in tools and the todo list
 
-- 启动时用 `--add-dir <路径>` 添加，可以写多个。会话中途用 `/add-dir`，命令一侧在这里实现，界面一侧接交互界面。
-- 所有文件工具和搜索工具都按目录列表工作：
-  - 路径解析、越界检查和 `.env` 保护对每个目录都生效；
-  - 符号链接解析后仍要落在列表里的某个目录内。
-- 附加目录默认只给文件访问，不加载其中的 `AGENTS.md`、skills 和配置。显式加 `--load-dir-config`（名字可以再议，在 PR 里提出）才加载。
-- 会话中途加目录时，追加一条消息告诉模型新目录的路径和权限，不修改 system 和工具定义。日志记下加目录这件事。
-- 「每个附加目录可以单独设成只读」和「加目录时触发 hook」属于阶段 3，这里不做，但数据结构要留出只读标记的位置。
+Every tool gives the model a clear description and, on error, returns information the model can act on to correct itself.
 
-**依赖**：任务 1。
+- **Read file**: building on the existing `read_file`:
+  - supports multiple directories;
+  - supports reading a range of lines;
+  - PDF reading is connected in task 11.
+- **Edit file**: exact replacement.
+  - The text to be replaced must appear exactly once in the file; zero or several occurrences return an error explaining which;
+  - following Claude Code: the file must have been read earlier in this session; if it was changed externally after being read, the edit is refused and the model is told to read it again.
+  - It is a side-effecting tool.
+- **Write file**: create a new file or overwrite one entirely.
+  - Writes are atomic: write a temporary file, then rename it;
+  - it is a side-effecting tool.
+- **Search**: by file name (glob) and by content (regular expression).
+  - Files in `.gitignore` are skipped by default, and so is the `.git` directory;
+  - results have a count limit; beyond it, say how many more there are and how to narrow the search;
+  - it is a read-only tool.
+- **Run command**: run one shell command in the working directory.
+  - It has a timeout; oversized output is truncated, saying which part was left out; the exit code is returned;
+  - every provider's API key variable is removed from the child process's environment;
+  - it is a side-effecting tool. Stage 2 has no sandbox, and the README must say so.
+- **Todo list**: the model uses it to write down and update the plan and progress of a multi-step task.
+  - The list is stored in the session, and every update is recorded in the log;
+  - it is displayed in the interactive interface's status line and by `/todo`; in non-interactive mode the final JSON includes the last list (a new field, without changing existing ones).
 
-### 任务 5　内置工具和待办清单
+Every tool with large output truncates it before it is first sent to the model, saying how to read on.
+
+**Acceptance**
+- Every tool has tests covering both normal use and errors.
+- With `--fake` or a mocked adapter, the chain "search → read → edit → run the tests" runs end to end.
+- The README is updated with how to run it.
 
-每个工具都给模型看清楚的说明，出错时返回模型能据此纠正的信息。
+**Depends on**: tasks 1 and 4.
+
+### Task 6: Layered configuration
+
+- Configuration has three layers: user level (in the user's home directory), project level (in the project), and command-line arguments. Precedence is command line > project > user > defaults.
+- Propose the file format and exact locations in the PR, saying which harnesses you looked at and why you chose this. Note: the project requires Python ≥ 3.10, and the standard library's `tomllib` only exists from 3.11.
+- What can be configured: the default protocol, preset and model, base URL, budgets and turn limits, context management parameters, MCP servers, and the directories for skills and slash commands.
+- **Secrets cannot be written into configuration files**; they are read only from environment variables and `.env`.
+- Project-level configuration may come from someone else's repository, so:
+  - MCP servers defined in project-level configuration need the user's consent before they first start: asked in interactive mode, and allowed only with an explicit argument in non-interactive mode;
+  - when project-level configuration changes the base URL, say so clearly on stderr at start-up.
+- The log's `session.started` records the effective configuration, excluding secrets.
 
-- **读文件**：在现有 `read_file` 的基础上：
-  - 支持多目录；
-  - 支持按行范围读取；
-  - PDF 读取在任务 11 接入。
-- **编辑文件**：精确替换。
-  - 要被替换的原文必须在文件里恰好出现一次，出现 0 次或多次都返回错误，并说明情况；
-  - 参考 Claude Code：要求本会话之前读过这个文件；读过以后文件被外部改过，就拒绝编辑，让模型重新读。
-  - 属于有副作用的工具。
-- **写文件**：新建文件或整体覆盖。
-  - 写入要原子，先写临时文件再重命名；
-  - 属于有副作用的工具。
-- **搜索**：按文件名（glob）和按内容（正则）两种。
-  - 默认跳过 `.gitignore` 里的文件，也跳过 `.git` 目录；
-  - 结果有条数上限，超出时说明还有多少、怎样缩小范围；
-  - 属于只读工具。
-- **执行命令**：在工作目录里运行一条 shell 命令。
-  - 有超时；输出过大时截断，写明省略了哪一段；返回退出码；
-  - 子进程的环境里去掉各家的 API key 变量；
-  - 属于有副作用的工具。阶段 2 没有沙箱，README 里要写明这一点。
-- **待办清单**：模型用它写下、更新多步任务的计划和进度。
-  - 清单存在会话里，每次更新记进日志；
-  - 显示交给交互界面的状态行和 `/todo`；非交互模式的最终 JSON 里带上最后的清单（新增字段，不改已有字段）。
+**Depends on**: nothing; it can run in parallel with task 1.
 
-所有输出大的工具，第一次发给模型前就截断，写明怎样继续读。
+### Task 7: Deferred loading of tool definitions
 
-**验收**
-- 每个工具都有测试，覆盖正常和出错两种情况。
-- 用 `--fake` 或模拟适配层，跑通「搜索 → 读 → 编辑 → 运行测试」这条链路。
-- README 更新运行方式。
+When there are many capabilities, give the model only the names and one-line descriptions at start-up, and load the full definitions when they are used.
 
-**依赖**：任务 1、4。
+- First check the official documentation of the three protocols for a way to add tool definitions mid-session without editing the prefix, and write the conclusions and links into `docs/architecture.md`.
+- For protocols that have such a way, implement it as documented. For those that do not, fall back to providing all definitions at once at the start of the session. Never modify a tool list that has already been sent for the sake of deferred loading.
+- There are few built-in tools, so they can always be loaded in full; deferred loading is mainly for MCP tools.
 
-### 任务 6　配置分层
+**Acceptance**
+- Tests check that the start of request N+1 matches request N before and after new tool definitions are loaded.
 
-- 配置分三层：用户级（放在用户主目录下）、项目级（放在项目里）、命令行参数。优先级是命令行 > 项目级 > 用户级 > 默认值。
-- 文件格式和具体位置在 PR 里提出，写明参考了哪几家、为什么这样选。注意：项目要求 Python ≥ 3.10，而标准库的 `tomllib` 从 3.11 才有。
-- 可以配置的内容：默认协议、预设和模型，base URL，预算和轮数，上下文管理参数，MCP 服务器，skills 和斜杠命令的目录。
-- **密钥不能写进配置文件**，只从环境变量和 `.env` 读。
-- 项目级配置可能来自别人的仓库，所以：
-  - 项目级配置定义的 MCP 服务器，第一次启动前要经用户同意，交互模式里询问，非交互模式里需要显式参数放行；
-  - 项目级配置改了 base URL 时，启动时在 stderr 明确提示。
-- 日志的 `session.started` 记下最终生效的配置，不包括密钥。
+**Depends on**: tasks 1 and 8.
 
-**依赖**：无，可以和任务 1 并行。
+### Task 8: MCP client
 
-### 任务 7　工具定义延迟加载
+- Supports both the stdio and the Streamable HTTP transports.
+- First evaluate whether to use the official MCP Python SDK, explain the reason in the PR and pin the version; implement against the MCP specification version current at the time, stating the version and the date checked.
+- MCP tools enter the same registry, with names prefixed by the server to avoid collisions. Hints such as "read-only" declared by a server cannot be relied on for safety: MCP tools are always treated as side-effecting, go through approval, and do not run in parallel.
+- Server start-up, timeouts, crashes and exits all produce clear error messages and are recorded in the log. One server failing does not affect other servers or the session itself.
+- When an MCP tool returns an image, it is passed to the model in task 2's format.
+- Servers are read from configuration (task 6), and project-level servers follow task 6's consent rule.
 
-能力很多时，启动时只给模型名字和一句话说明，用到时再载入完整定义。
+**Acceptance**
+- A tiny stdio test server in the repository and a local HTTP test server each complete one tool call.
+- Two failures are also covered: a server crash and a call timeout.
 
-- 先查三种协议的官方文档，确认各自有没有不改前缀就能在会话中途增加工具定义的做法，把结论和链接写进 `docs/architecture.md`。
-- 有这种做法的协议，就按文档实现。没有的，就退回到会话开始时一次性给齐全部定义。不能为了延迟加载去修改已经发出的工具列表。
-- 内置工具数量少，可以始终完整加载；延迟加载主要用于 MCP 的工具。
+**Depends on**: tasks 1 and 6. Image results depend on task 2.
 
-**验收**
-- 测试检查：载入新工具定义前后，第 N+1 次请求的开头和第 N 次一致。
+### Task 9: Read-only subagents
 
-**依赖**：任务 1、8。
+- The main agent sends out a subagent with one tool call, giving it a task description.
+- The subagent is an independent session with its own event log:
+  - its log records the parent session ID and the ID of the call that sent it out;
+  - the parent session's log also records the child session ID.
+- The subagent has only read-only tools (read file, search); it cannot run commands, write files, call MCP, or send out further subagents.
+- The subagent uses the same protocol and model as the main agent, has its own turn and token limits, and counts towards the main session's total cost.
+- Several can be sent out at once, with a limit on how many run at the same time. The PR states that this default is provisional; the final value is decided in stage 3 as the plan says.
+- The subagent's final answer is returned to the main agent as a tool result. When the subagent fails, times out or is cancelled, an error result explaining why is returned.
+- When Ctrl+C is pressed in the main session, running subagents are cancelled with it.
 
-### 任务 8　MCP 客户端
+**Depends on**: tasks 1 and 3.
 
-- 支持 stdio 和 Streamable HTTP 两种传输。
-- 先评估要不要用官方的 MCP Python SDK，在 PR 里说明理由，并固定版本；按当时 MCP 规范的版本实现，写明版本和查阅日期。
-- MCP 的工具进入同一个注册表，名字加上服务器前缀，避免重名。服务器声明的「只读」之类的提示，不能作为安全依据：MCP 工具一律当作有副作用的工具处理，走审批，也不参与并行。
-- 服务器的启动、超时、崩溃和退出，都要有清楚的错误信息，并记进日志。一个服务器失败，不影响其他服务器和会话本身。
-- MCP 工具返回图片时，按任务 2 的格式交给模型。
-- 服务器从配置读取（任务 6），项目级的服务器遵守任务 6 的同意规则。
-
-**验收**
-- 用一个仓库内的极小 stdio 测试服务器和一个本地 HTTP 测试服务器，各跑通一次工具调用。
-- 再覆盖两种失败：服务器崩溃、调用超时。
-
-**依赖**：任务 1、6。图片结果依赖任务 2。
-
-### 任务 9　只读的 subagent
-
-- 主 agent 通过一个工具调用派出子 agent，交给它一段任务描述。
-- 子 agent 是一个独立的会话，有自己的事件日志：
-  - 日志里记下父会话 ID 和派出它的调用 ID；
-  - 父会话的日志也记下子会话 ID。
-- 子 agent 只有只读的工具（读文件、搜索），不能执行命令、写文件、调 MCP，也不能再派子 agent。
-- 子 agent 用和主 agent 相同的协议和模型，有自己的轮数和 token 上限，计入主会话的总花费。
-- 可以同时派出多个，同时运行的个数设一个上限。这个默认值在 PR 里写明是临时的，正式数值按计划在阶段 3 定。
-- 子 agent 的最终答复作为工具结果交回主 agent。子 agent 失败、超时或被取消时，交回一条说明原因的错误结果。
-- 主会话按 Ctrl+C 时，正在运行的子 agent 一起取消。
-
-**依赖**：任务 1、3。
-
-### 任务 10　skills 和自定义斜杠命令
-
-**skills**
-- 格式沿用公开的 Agent Skills 规范：一个目录里一个 `SKILL.md`，开头是带 `name` 和 `description` 的 frontmatter。先查规范原文，写明出处和查阅日期。
-- 按需三级加载：
-  1. 启动时只把每个 skill 的名字和说明告诉模型；
-  2. 模型决定使用某个 skill 时，再载入 `SKILL.md` 的正文；
-  3. 正文引用的其他文件，由模型用读文件工具按需读取。
-- 载入正文的方式是追加消息或工具结果，不修改 system。
-- skills 的目录分用户级和项目级，位置在 PR 里提出，和任务 6 一致。附加目录里的 skills 默认不加载（见任务 4）。
-
-**自定义斜杠命令**
-- 用户级和项目级目录里的 Markdown 文件，每个文件就是一条命令。参数用 `$ARGUMENTS` 替换，参考 Claude Code。
-- 命令一侧在这里实现，界面一侧接交互界面。
-
-**依赖**：任务 1、6。
-
-### 任务 11　`@` 引用、附件、截图
-
-按计划「附件与文件引用」一节实现，原则是「别反人类」。
-
-**`@` 引用**
-- 模糊搜索文件的函数给交互界面用，默认跳过 `.gitignore` 里的文件。
-- 文本文件不超过 256KB 时，直接带进对话，前面标上文件路径；超过时只带路径。
-- 引用目录时，只带一层文件列表。
-- 支持 `@path#20-45` 只引用几行。
-- 非交互模式的任务文本里也解析 `@`。
-
-**附件**
-- 支持的类型：PNG、JPEG、GIF、WebP 和 PDF。
-- 添加方式：粘贴、拖入文件或粘贴路径（界面一侧接交互界面）、`@` 引用、非交互模式的 `--image`（可以写多个）。
-- 单个附件上限 20MB。
-- 图片太大时自动缩小、重新压缩。尺寸上限按各家模型的官方文档写在适配层或预设里，不写死在内核里。
-- 每个适配层和预设都声明模型能接收哪些输入。**添加附件的那一刻就检查**，不支持时用人话提示，例如「当前模型不支持图片，可以换用某某模型，或者去掉这张图」。
-- 用户自己填的模型，能力未知时先照常发送；被拒绝时把错误翻译成人话。
-- PDF 要发给不支持 PDF 的模型时，先问用户要不要提取其中的文字再发送。
-- 页数多的 PDF 不整份放进去，由读文件工具按页读取：超过 10 页时，每次最多读 20 页。
-
-**截图**
-- `/screenshot`，先做 macOS：调用系统的截图命令，截完自动附进下一条消息。
-- 没有屏幕录制权限，或者用户取消截图时，给出人话提示。
-
-**旧图片清理（作者亲手写决策）**
-- 请求太大时，先把旧图片换成一句占位说明，再考虑压缩文字。替换不能原地修改已经发出的消息，只能在压缩生成新窗口时做，或者用提供方文档里允许的做法。
-- 决定清理哪些图片的函数由作者写，输入是当前窗口里的图片及其大小、位置和阈值，输出是要换掉的图片。开发 agent 给出骨架和测试。
-- 作者写完之前，图片超出上限时明确报告上下文超限，不偷偷删图。
-
-**依赖**：任务 2；`@` 引用依赖任务 4、5；PDF 读取依赖任务 5。
-
-### 任务 12　平台预设补齐
-
-- 给 DeepSeek 和 Kimi 的预设补上输入能力声明，供任务 11 使用。数据取自官方文档，写明日期。
-- Kimi 的 `tool_choice: "none"` 和两家的真实调用，等作者配好 key 后，由作者运行或明确同意后运行，把结果写进 `docs/session-format.md`。
-
-### 任务 13　Gemini 的接入方式（只调研，不实现）
-
-- 查 Gemini 官方文档，回答下面几个问题：
-  - Gemini 的 OpenAI 兼容接口对 Chat Completions 支持到什么程度：能不能工具调用、流式工具调用、流式用量，支不支持 `tool_choice: "none"`，思考内容怎样续接；
-  - 不走兼容接口的话，原生接口需要单独做一个适配层吗；
-  - 各自的代价是什么。
-- 结论写成一段建议，附链接和查阅日期，交给作者决定。计划里「Gemini 走哪种格式」由作者定，这个任务不改计划、不写适配层。
-
-### 任务 14　M2 验收和第一次差距盘点
-
-- **M2**：作者在自己的仓库里用 Wippen 真的改代码，开始日常试用。开发 agent 准备一份试用说明，写明怎样安装、配置，以及常用命令。日常试用由作者本人进行。
-- **差距盘点**：按计划的要求，拿 Codex、OpenCode、Gemini CLI、Qwen Code、DeepSeek Harness、Aider 的源码和 Claude Code 的文档，列一张「功能 × 各家」的大表，逐项标出 Wippen 有没有。
-  - 各家的功能都要现查，写明出处和日期，不凭印象；
-  - 补哪些、不补哪些，由作者逐个决定。
-
-**依赖**：前面的任务都完成以后再做，包括排在后面的任务 15。
-
-### 任务 15　交互界面里的 `/compact`：在两次用户输入之间压缩
-
-2026-12-01 加入。逐行 REPL 没做 `/compact`，因为现在的压缩只认一种情况：对话最后一条是一批完整的工具结果。具体来说：
-
-- `loop._prepare_turn` 只在最后一条消息是 `ToolMessage` 时才压缩；
-- Anthropic 适配层原样保留最后一对「模型调用 + 工具结果」，再追加一条按「原始任务」继续的提醒，原始任务就是会话的第一条输入。
-
-用户在 REPL 里输入 `/compact` 时，对话停在模型的最终回答上，后面没有工具结果。多轮对话里，用户当前要做的事也常常在后面的输入里，不在第一条。所以这里要重新决定两件事。
-
-**作者亲手写决策**
-- 函数的输入是当前窗口里的消息。
-- 输出两样东西：压缩后原样保留哪几条消息（摘要之后接哪一段），以及压缩后追加给模型的提醒写什么。
-- 开发 agent 给出骨架和测试，测试至少覆盖：
-  - 停在最终回答上；
-  - 只有一条用户输入；
-  - 多次用户输入，并且中间有过工具调用；
-  - 已经压缩过一次的窗口再压缩。
-- 作者写完之前，`/compact` 提示「还不支持在这里压缩」，不发任何请求。
-
-**开发 agent 负责**
-- 用分发框架注册 `/compact`。
-- 先查两家原生压缩的官方文档，写明链接和查阅日期，确认在这种边界上怎么调用：
-  - Anthropic 按需压缩，对请求的消息结尾有什么要求；
-  - OpenAI 独立的压缩接口。
-- 按作者函数的输出构造新窗口，并保证：
-  - 带签名的 thinking 和加密 reasoning 不失效；
-  - 不修改已经发出的内容，新窗口只用提供方文档里允许的做法生成。
-- Chat Completions 没有原生压缩接口，`/compact` 在这个协议上明确提示不支持，不偷偷删历史。
-- 日志写 `context.compacted`，`trigger` 记为用户手动；压缩用量计入累计 token。
-- 压缩后，状态行里的上下文用量要更新。
-
-**验收**
-- 两家各有测试：在最终回答之后压缩，再输入一条新消息，请求能正确编码。
-- 新窗口里，签名摘要或压缩项的位置和协议文档的要求一致。
-- 真实 API 验证按「通用规则」由作者决定。
-
-**依赖**：交互界面（已合并）。在任务 14 之前做。
+### Task 10: Skills and custom slash commands
+
+**Skills**
+- The format follows the public Agent Skills specification: one `SKILL.md` per directory, starting with frontmatter that has `name` and `description`. First check the specification itself, stating the source and the date checked.
+- Three-level loading on demand:
+  1. at start-up, the model is told only each skill's name and description;
+  2. when the model decides to use a skill, the body of its `SKILL.md` is loaded;
+  3. other files the body refers to are read by the model with the read-file tool as needed.
+- The body is loaded by appending a message or a tool result, without modifying the system prompt.
+- Skills directories exist at user level and project level, with locations proposed in the PR and consistent with task 6. Skills in added directories are not loaded by default (see task 4).
+
+**Custom slash commands**
+- Each Markdown file in the user-level and project-level directories is one command. Arguments replace `$ARGUMENTS`, following Claude Code.
+- The command side is implemented here; the interface side connects to the interactive interface.
+
+**Depends on**: tasks 1 and 6.
+
+### Task 11: `@` references, attachments, screenshots
+
+Implemented as in the plan's "Attachments and file references" section, with the principle of not fighting the user.
+
+**`@` references**
+- A fuzzy file search function for the interactive interface to use, skipping files in `.gitignore` by default.
+- A text file of at most 256 KB goes straight into the conversation, preceded by its path; a larger one is included only by path.
+- A referenced directory includes only a one-level file list.
+- `@path#20-45` references only some lines.
+- `@` is also resolved in the task text in non-interactive mode.
+
+**Attachments**
+- Supported types: PNG, JPEG, GIF, WebP and PDF.
+- Ways to add one: pasting, dragging in a file or pasting a path (the interface side connects to the interactive interface), `@` references, and `--image` in non-interactive mode (can be given several times).
+- Each attachment is limited to 20 MB.
+- Images that are too large are shrunk and recompressed automatically. Size limits follow each provider's official documentation and live in the adapter or preset, not hard-coded in the core.
+- Each adapter and preset declares which inputs its models accept. **Check at the moment the attachment is added**, and when it is not supported, say so in plain words, for example "The current model does not support images. You can switch to model X, or remove this image."
+- For a model the user filled in themselves, whose capabilities are unknown, send as usual first; if refused, translate the error into plain words.
+- When a PDF is about to go to a model that does not support PDFs, first ask the user whether to extract its text and send that.
+- A PDF with many pages is not put in whole; the read-file tool reads it page by page: for PDFs over 10 pages, at most 20 pages at a time.
+
+**Screenshots**
+- `/screenshot`, macOS first: call the system's screenshot command and attach the result to the next message automatically.
+- If screen recording permission is missing, or the user cancels the screenshot, explain in plain words.
+
+**Clearing old images (the author writes the decision by hand)**
+- When a request is too large, first replace old images with a one-line placeholder, then consider compacting text. The replacement cannot modify messages already sent in place; it can only happen when compaction produces a new window, or through a method the provider's documentation allows.
+- The author writes the function that decides which images to clear: its input is the images in the current window with their sizes and positions, plus the threshold, and its output is the images to replace. The development agent provides the skeleton and tests.
+- Until the author has written it, when images exceed the limit, report clearly that the context is over its limit instead of silently dropping images.
+
+**Depends on**: task 2; `@` references depend on tasks 4 and 5; PDF reading depends on task 5.
+
+### Task 12: Complete the platform presets
+
+- Add input capability declarations to the DeepSeek and Kimi presets, for task 11 to use. The data comes from the official documentation, with dates.
+- Kimi's `tool_choice: "none"` and real calls to both platforms wait until the author has set up the keys; the author runs them, or they are run after the author explicitly agrees, and the results are written into `docs/session-format.md`.
+
+### Task 13: How to connect Gemini (research only, no implementation)
+
+- Check Gemini's official documentation and answer these questions:
+  - How far does Gemini's OpenAI-compatible interface support Chat Completions: tool calls, streamed tool calls, streamed usage, whether `tool_choice: "none"` is supported, and how thinking content is carried forward;
+  - without the compatible interface, does the native interface need an adapter of its own;
+  - what each option costs.
+- Write the conclusion as a short recommendation, with links and dates checked, for the author to decide. "Which format Gemini uses" in the plan is the author's decision; this task does not change the plan or write an adapter.
+
+### Task 14: M2 acceptance and the first gap inventory
+
+- **M2**: the author really changes code in their own repositories with Wippen and starts using it daily. The development agent prepares a short guide to trying it out, covering installation, configuration and common commands. The daily use is done by the author.
+- **Gap inventory**: as the plan requires, take the source code of Codex, OpenCode, Gemini CLI, Qwen Code, DeepSeek Harness and Aider and the documentation of Claude Code, make one large "feature × harness" table, and mark item by item whether Wippen has it.
+  - Every harness's features are checked at the time, with sources and dates, not from memory;
+  - the author decides item by item what to add and what not to.
+
+**Depends on**: do it after all the earlier tasks are done, including task 15, which is listed after it.
+
+### Task 15: `/compact` in the interactive interface: compacting between two user inputs
+
+Added on 2026-12-01. The line-based REPL did not include `/compact` because the current compaction recognises only one situation: the conversation ends with a complete batch of tool results. Specifically:
+
+- `loop._prepare_turn` compacts only when the last message is a `ToolMessage`;
+- the Anthropic adapter keeps the last "model call + tool result" pair verbatim and then appends a reminder to continue the "original task", which is the session's first input.
+
+When the user types `/compact` in the REPL, the conversation ends with the model's final answer and no tool results follow. In a multi-turn conversation, what the user is working on now is also often in a later input rather than the first. So two things need deciding anew here.
+
+**The author writes the decision by hand**
+- The function's input is the messages in the current window.
+- It outputs two things: which messages stay verbatim after compaction (which part follows the summary), and what reminder is appended for the model after compaction.
+- The development agent provides the skeleton and tests, covering at least:
+  - ending on a final answer;
+  - only one user input;
+  - several user inputs with tool calls in between;
+  - compacting a window that has already been compacted once.
+- Until the author has written it, `/compact` says "compaction is not supported here yet" and sends no request.
+
+**The development agent is responsible for**
+- Registering `/compact` with the dispatch framework.
+- First checking both providers' official documentation on native compaction, with links and dates checked, to confirm how to call it at this kind of boundary:
+  - Anthropic's on-demand compaction, and what it requires of the end of the request's messages;
+  - OpenAI's standalone compaction endpoint.
+- Building the new window from the author's function's output, while making sure that:
+  - signed thinking and encrypted reasoning stay valid;
+  - nothing already sent is modified, and the new window is produced only by the methods the provider's documentation allows.
+- Chat Completions has no native compaction endpoint, so on that protocol `/compact` says clearly that it is not supported, without silently deleting history.
+- The log records `context.compacted` with `trigger` set to manual by the user; compaction usage counts towards the cumulative tokens.
+- After compaction, the context usage in the status line is updated.
+
+**Acceptance**
+- Each of the two providers has tests: compact after a final answer, then enter a new message, and the request is encoded correctly.
+- In the new window, the position of the signed summary or compaction item matches what the protocol's documentation requires.
+- Verification with the real APIs is decided by the author as in the "General rules".
+
+**Depends on**: the interactive interface (merged). Do it before task 14.

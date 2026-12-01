@@ -1,171 +1,171 @@
-# Wippen 核心代码导读
+# Wippen core code walkthrough
 
-拿「算出 `scores.csv` 的平均分」走一遍。第一轮，模型请求 `read_file`。Wippen 校验参数、读取文件，把结果和调用 ID 对上。第二轮，模型看到文件内容，给出 **78.75**。在 Anthropic Messages 和 OpenAI Responses 的两轮发送前，Wippen 都先对准备好的请求做 token 计数，确认输入与预留的输出能放进模型窗口。以下按当前 `wippen` 包的实际行为讲解，并记录上下文转换与缓存实验。[样例文件](../prototype/workspace/scores.csv) · [当前架构](architecture.md)
+Take "compute the average score in `scores.csv`" as an example. In the first turn, the model requests `read_file`. Wippen validates the arguments, reads the file and matches the result to the call ID. In the second turn, the model sees the file content and gives **78.75**. Before it sends each of the two turns on Anthropic Messages and OpenAI Responses, Wippen first counts the tokens of the prepared request to confirm that the input and the reserved output fit in the model's window. What follows explains the actual behavior of the current `wippen` package and records the context transformation and caching experiments. [Sample file](../prototype/workspace/scores.csv) · [Current architecture](architecture.md)
 
 ## Agent loop
 
 ```mermaid
 flowchart LR
-    CLI["CLI 选模型和工作目录"] --> Entry["内核开始一轮"]
-    Entry --> Prepare["适配层组装请求"]
-    Prepare --> Count["计数并检查上下文"]
-    Count -->|放得下或提供方负责窗口| Send["流式调用模型"]
-    Count -->|超限或计数失败| Stop["记日志并结束"]
-    Send -->|完整工具调用且可继续| Tool["校验并执行工具"]
-    Tool -->|结果匹配调用 ID| Entry
-    Send -->|答案或停止条件| Stop
+    CLI["CLI picks model and working directory"] --> Entry["Core starts a turn"]
+    Entry --> Prepare["Adapter builds request"]
+    Prepare --> Count["Count and check context"]
+    Count -->|fits, or provider manages the window| Send["Stream model call"]
+    Count -->|over limit or count failed| Stop["Log and finish"]
+    Send -->|complete tool calls and can continue| Tool["Validate and run tools"]
+    Tool -->|results match call IDs| Entry
+    Send -->|answer or stop condition| Stop
 ```
 
-### 谁持有状态
+### Who holds the state
 
-| 位置 | 持有的东西 | 谁使用 |
+| Location | What it holds | Who uses it |
 |---|---|---|
-| CLI | 用户任务、工作目录、选择的模型、预算和日志目录 | CLI 在开始时把配置交给内核与适配层 |
-| `loop.run` | 轮次、累计用量、最近的可用回答和统一的当前会话 | 内核按这些信息决定叫模型、派工具还是结束 |
-| 适配层 | 稳定的系统指令、模型配置和协议编码规则 | 用来构建下一次可续接的请求 |
-| `EventLog` | 会话 ID、递增序号和本次运行的记录 | 事后查看工具结果、用量、停止原因和耗时 |
+| CLI | The user task, the working directory, the selected model, the budget and the log directory | The CLI passes the configuration to the core and the adapter at the start |
+| `loop.run` | The turns, the cumulative usage, the latest usable answer and the unified current conversation | The core uses these to decide whether to call the model, dispatch tools or finish |
+| Adapter | Stable system instructions, the model configuration and the protocol encoding rules | Used to build the next request that can continue the conversation |
+| `EventLog` | The session ID, increasing sequence numbers and the records of this run | Used afterwards to inspect tool results, usage, stop reasons and timings |
 
-`ToolCall` 带调用 ID、工具名和原请求参数。`ToolResult` 带同一个 ID、结果文本和错误标记。`ModelReply` 带用户可见内容、循环可判读的停止原因、提供方原始状态及完整用量，还带原协议的续接内容供日志记录。`RunResult` 是 CLI 最后输出的答案、停止原因和累计 token。比如最后一轮提供方可以返回 `end_turn`，但 Wippen 把自己的收尾原因记成 `max_turns`，日志保留两者。[循环实现](../wippen/loop.py)
+`ToolCall` carries the call ID, the tool name and the arguments as requested. `ToolResult` carries the same ID, the result text and an error flag. `ModelReply` carries the user-visible content, a stop reason the loop can interpret, the provider's raw status and the full usage, and also the original protocol's continuation content for the log. `RunResult` is the answer, the stop reason and the cumulative tokens that the CLI outputs at the end. For example, on the last turn the provider may return `end_turn`, but Wippen records its own wrap-up reason as `max_turns`, and the log keeps both. [Loop implementation](../wippen/loop.py)
 
-### 从命令行读到循环
+### From the command line to the loop
 
-| 函数 | 输入、输出与关键判断 |
+| Function | Input, output and key decisions |
 |---|---|
-| `cli.main` | 接收命令行参数。先检查模式和参数范围，再加载开发仓库的 `.env`，已有环境变量优先。假模式直接输出固定答复，真实模式交给 `_run_provider`。 |
-| `cli._run_provider` | 根据参数选择 SDK、模型和工作目录，读取根目录的 `AGENTS.md` 并拼入系统指令。打开本次日志，记下实际使用的工具、窗口和请求选项，再调用循环。运行结果转成 stdout 的一条 JSON。 |
-| `cli._run_provider.display` | 接收一段模型文本，直接写 stderr。它同时通知外层本次是否真的显示过文本，以便在结束时换行。 |
-| `cli._resolve_limits` | 通过模型 ID 找窗口配置。已知模型的窗口允许调小，并继续使用其输入和输出上限。自定义模型通过参数声明窗口。 |
-| `_fake_adapter.complete` | 接收任务参数，返回固定文本。这个入口用来验证包、CLI 和 JSON 输出可以离线运行。 |
-| `loop.ModelSession.prepare` | 内核依赖的协议接口。输入只读的会话快照和本轮工具许可，输出绑定了适用操作的 `PreparedTurn`。 |
-| `loop.run` | 每轮先检查上下文，再计模型和工具时间。收到完整模型响应后先记 `model.finished`，只有工具可用、累计预算未耗尽且还有下一轮时才执行工具。返回 `RunResult`。 |
-| `loop.run.mark_output` | 在第一条可观测输出到达时记一次时间。工具调用或推理输出也可能先于正文。 |
-| `loop.run.show` | 处理非空文本片段，记录第一次正文到达，并累计实际写终端的时间。 |
-| `loop._prepare_turn` | 先计数，再根据策略判断是否压缩。压缩只在完整工具批次后发生，返回的新窗口会再计一次。记录 `context.checked` 与 `context.compacted`，并把压缩用量交给循环累计。 |
-| `loop._checked_count` | 验证提供方返回的输入计数是非负整数，再允许它参与窗口判定。 |
-| `loop._record_timing` | 记录整轮时间、模型时间、工具时间和剩余的 harness 时间。把 `count_ns`（含重计数）和 `compact_ns` 加总为 `context_ns`。本地 `harness_ns` 扣除生成、工具与上下文 API，终端写入仍计在本地。 |
-| `tools.ToolRegistry.execute` | 查找工具、校验参数、记录副作用审批，执行后返回带调用 ID 的 `ToolResult`。 |
-| `tools.read_file_tool` | 把读取处理函数绑定到工作目录。省略或传 `null` 的 `offset` 从文件开头读。 |
-| `tool_batches.record_skipped` | 给已经收到但未执行的工具请求逐个写结果，保留调用 ID 和原因。 |
-| `tool_batches.execute_tool_batch` | 验证调度分组并按序执行，工具耗时取执行区间的并集。会话线程负责写日志和收集取消时的结果。 |
+| `cli.main` | Receives the command-line arguments. First checks the mode and the argument ranges, then loads the development repository's `.env`, with existing environment variables taking precedence. Fake mode outputs a fixed answer directly. Real mode goes to `_run_provider`. |
+| `cli._run_provider` | Selects the SDK, the model and the working directory from the arguments, reads the root `AGENTS.md` and joins it into the system instructions. Opens this run's log, records the tools, window and request options actually used, then calls the loop. Converts the run result into one JSON on stdout. |
+| `cli._run_provider.display` | Receives a piece of model text and writes it straight to stderr. It also tells the outer function whether this run actually showed any text, so that it can add a newline at the end. |
+| `cli._resolve_limits` | Finds the window configuration by model ID. A known model's window may be made smaller, and the model keeps its input and output limits. A custom model declares its window through arguments. |
+| `_fake_adapter.complete` | Receives the task argument and returns fixed text. This entry point verifies that the package, the CLI and the JSON output can run offline. |
+| `loop.ModelSession.prepare` | The protocol interface the core depends on. Its input is a read-only conversation snapshot and this turn's tool permission. Its output is a `PreparedTurn` bound to the applicable operations. |
+| `loop.run` | In each turn, first checks the context, then times the model and the tools. After a complete model response arrives, it first records `model.finished`, and runs tools only when tools are available, the cumulative budget is not exhausted and there is a next turn. Returns `RunResult`. |
+| `loop.run.mark_output` | Records the time once when the first observable output arrives. Tool calls or reasoning output may also come before the text. |
+| `loop.run.show` | Handles non-empty text fragments, records when the first text arrives, and accumulates the time actually spent writing to the terminal. |
+| `loop._prepare_turn` | Counts first, then decides by policy whether to compact. Compaction happens only after a complete tool batch, and the new window it returns is counted again. Records `context.checked` and `context.compacted`, and hands the compaction usage to the loop to accumulate. |
+| `loop._checked_count` | Verifies that the input count the provider returns is a non-negative integer before allowing it in the window decision. |
+| `loop._record_timing` | Records the whole-turn time, the model time, the tool time and the remaining harness time. Adds `count_ns` (including recounts) and `compact_ns` into `context_ns`. The local `harness_ns` excludes generation, tools and the context API. Terminal writes still count as local. |
+| `tools.ToolRegistry.execute` | Finds the tool, validates the arguments, records the side-effect approval, and after running returns a `ToolResult` with the call ID. |
+| `tools.read_file_tool` | Binds the read handler to the working directory. An `offset` that is omitted or `null` reads from the start of the file. |
+| `tool_batches.record_skipped` | Writes a result for each tool request that was received but not run, keeping the call ID and the reason. |
+| `tool_batches.execute_tool_batch` | Verifies the scheduling groups and runs them in order. Tool time is the union of the execution intervals. The session thread writes the log and collects the results on cancellation. |
 
-[CLI 实现](../wippen/cli.py) · [循环实现](../wippen/loop.py) · [假适配层](../wippen/_fake_adapter.py)
+[CLI implementation](../wippen/cli.py) · [Loop implementation](../wippen/loop.py) · [Fake adapter](../wippen/_fake_adapter.py)
 
-### 三种协议各自怎么接
+### How each of the three protocols connects
 
-在 Anthropic Messages 中，调用对应 `tool_use`，结果放进紧跟其后的用户消息，匹配字段是 `tool_use_id`。在 OpenAI Responses 中，调用和结果在输入数组里各占一个项，匹配字段是 `call_id`。Chat Completions 的结果是带 `tool_call_id` 的 tool 消息。内核读取通用调用及结果，适配层按协议回传保存在消息上的 thinking 或 reasoning 项。
+In Anthropic Messages, a call is a `tool_use`, the result goes in the user message that immediately follows it, and the matching field is `tool_use_id`. In OpenAI Responses, the call and the result each take one item in the input array, and the matching field is `call_id`. In Chat Completions, the result is a tool message with `tool_call_id`. The core reads generic calls and results. The adapter sends back, in its protocol's form, the thinking or reasoning items stored on the messages.
 
-| 函数 | 输入、输出与关键判断 |
+| Function | Input, output and key decisions |
 |---|---|
-| `anthropic_messages.AnthropicSession.__init__` | 保存客户端、模型、固定系统指令和输出上限。 |
-| `anthropic_messages.AnthropicSession.prepare` | 从内核快照编码用户消息、原生助手块和整批 `tool_result`。最后一轮还追加一条 system 收尾提示，并用 `tool_choice` 禁用工具。计数与发送都绑定这些字段。 |
-| `anthropic_messages.AnthropicSession._prepared` | 将计数、发送和压缩绑定到同一份有序 Messages 请求。 |
-| `anthropic_messages.AnthropicSession._messages_api` | 按本轮是否携带 beta header，选择标准或 beta Messages 资源。 |
-| `anthropic_messages.AnthropicSession._count_input` | 向 API 请求输入计数。启用旧结果清理时，也保留服务返回的原始计数，用有效计数做准入。 |
-| `anthropic_messages.AnthropicSession._compact` | 在完成批次后只摘要较早的前缀，将签名摘要和未经修改的最后一对调用及结果依次放回。续接后仍能开启服务端清理。摘要使用本轮的输出上限，用量按 `usage.iterations` 累计，失败也保留已报告的用量。 |
-| `anthropic_messages.AnthropicSession._send` | 读取事件直至 `message_stop`，按内容块索引收集参数片段。工具轮只接受完整且可解析的参数，校验调用 ID。保留原始 assistant 块，包括签过名的 thinking，累计输入、输出和缓存读写 token。 |
-| `anthropic_messages._encode_messages` | 编码签名摘要、原生助手块和普通输入，保留原生项的顺序与内容。 |
-| `anthropic_messages._usage_tokens` | 对一次 Anthropic 用量记录加总普通输入、缓存读写和输出。 |
-| `openai_responses.ResponsesSession.__init__` | 保存客户端、模型与稳定配置。 |
-| `openai_responses.ResponsesSession.prepare` | 由内核快照生成原生输入数组。工具失败时输出带错误标记的 JSON 文本。最后一轮追加 developer 收尾提示。 |
-| `openai_responses.ResponsesSession._prepared` | 将计数、发送和压缩绑定到同一个 Responses 输入数组。 |
-| `openai_responses.ResponsesSession._count_input` | 把同一份输入、instructions、工具、推理设置和工具选择送到 Responses 计数接口。请求显式使用 `truncation="disabled"`。 |
-| `openai_responses.ResponsesSession._compact` | 调用独立压缩接口，从原生 JSON 完整采用返回的窗口。这样保留的用户输入项不会被 SDK 的输出类型转换。核对窗口含加密压缩项，再追加本轮控制消息。 |
-| `openai_responses.ResponsesSession._send` | 通过 `store: false` 流式调用，等待终止事件。把协议状态规范化为循环能用的结果。`response.completed` 内还会检查函数项状态与 ID，完整有效的返回项才进入续接历史。累计量取 API 的 `total_tokens`。 |
-| `openai_responses._encode_input` | 将 checkpoint、原生助手项和由内核提供的新输入依序写入无状态请求。 |
-| `chat_completions.ChatCompletionsSession.prepare` | 从内核快照构造 system、user、assistant 和 tool 消息，使用流式请求和独立的用量记录。 |
-| `chat_completions.ChatCompletionsSession._send` | 按调用索引拼接并验证参数片段，收到结束原因后继续读取用量。内核用已知总用量判定工具轮是否有预算。 |
-| `chat_completions._CallFragments.add` / `.finish` | 验证 ID 稳定并收集片段。完成时生成通用调用，同时保留原始参数字符串供后续请求发送。 |
-| `chat_completions._encode_messages` | 保留 assistant 的原始消息及 reasoning 字段，用 `tool_call_id` 配对结果。 |
-| `messages.validate_tool_arguments` | 三个适配层先解码，再检查值是可序列化的 JSON 对象。非法参数会被拒绝。 |
+| `anthropic_messages.AnthropicSession.__init__` | Stores the client, the model, the fixed system instructions and the output limit. |
+| `anthropic_messages.AnthropicSession.prepare` | Encodes user messages, native assistant blocks and the whole batch of `tool_result` from the core snapshot. On the last turn it also appends a system wrap-up prompt and disables tools with `tool_choice`. Counting and sending are both bound to these fields. |
+| `anthropic_messages.AnthropicSession._prepared` | Binds counting, sending and compaction to the same ordered Messages request. |
+| `anthropic_messages.AnthropicSession._messages_api` | Chooses the standard or the beta Messages resource, depending on whether this turn carries a beta header. |
+| `anthropic_messages.AnthropicSession._count_input` | Asks the API for an input count. When old-result clearing is on, it also keeps the original count the service returns, and uses the effective count for admission. |
+| `anthropic_messages.AnthropicSession._compact` | After a finished batch, summarizes only the earlier prefix, then puts back the signed summary followed by the unmodified last pair of call and result. Server-side clearing can still be turned on after the continuation. The summary uses this turn's output limit, usage is accumulated over `usage.iterations`, and usage already reported is kept even on failure. |
+| `anthropic_messages.AnthropicSession._send` | Reads events until `message_stop` and collects argument fragments by content block index. A tool turn accepts only complete arguments that parse, and validates the call IDs. Keeps the raw assistant blocks, including signed thinking, and accumulates input, output, and cache read and write tokens. |
+| `anthropic_messages._encode_messages` | Encodes the signed summary, native assistant blocks and ordinary input, and keeps the order and content of native items. |
+| `anthropic_messages._usage_tokens` | Sums ordinary input, cache reads and writes, and output for one Anthropic usage record. |
+| `openai_responses.ResponsesSession.__init__` | Stores the client, the model and the stable configuration. |
+| `openai_responses.ResponsesSession.prepare` | Generates the native input array from the core snapshot. A failed tool outputs JSON text with an error flag. On the last turn it appends a developer wrap-up prompt. |
+| `openai_responses.ResponsesSession._prepared` | Binds counting, sending and compaction to the same Responses input array. |
+| `openai_responses.ResponsesSession._count_input` | Sends the same input, instructions, tools, reasoning settings and tool choice to the Responses counting endpoint. The request uses `truncation="disabled"` explicitly. |
+| `openai_responses.ResponsesSession._compact` | Calls the standalone compaction endpoint and adopts the returned window in full from the native JSON. This way the kept user input items are not converted by the SDK's output types. Checks that the window contains an encrypted compaction item, then appends this turn's control message. |
+| `openai_responses.ResponsesSession._send` | Makes a streaming call with `store: false` and waits for a terminal event. Normalizes the protocol status into a result the loop can use. Within `response.completed` it also checks the status and IDs of function items. Only complete, valid returned items enter the continuation history. The cumulative amount uses the API's `total_tokens`. |
+| `openai_responses._encode_input` | Writes the checkpoint, the native assistant items and the new input the core provides, in order, into a stateless request. |
+| `chat_completions.ChatCompletionsSession.prepare` | Builds system, user, assistant and tool messages from the core snapshot, with streaming requests and a separate usage record. |
+| `chat_completions.ChatCompletionsSession._send` | Joins and validates argument fragments by call index, and keeps reading usage after the finish reason arrives. The core uses the known total usage to decide whether a tool turn has budget. |
+| `chat_completions._CallFragments.add` / `.finish` | Verifies that IDs are stable and collects fragments. On finish it produces a generic call, and keeps the raw argument string for later requests to send. |
+| `chat_completions._encode_messages` | Keeps the assistant's raw message and reasoning fields, and pairs results by `tool_call_id`. |
+| `messages.validate_tool_arguments` | All three adapters decode first, then check that the value is a JSON object that can be serialized. Invalid arguments are rejected. |
 
-最后一轮关闭工具时，各协议仍发送原工具定义。区分模型流和工具派发也很重要。比如已显示了「我先读文件」，且已经收到了部分调用参数，此时断流，适配层会报模型调用失败，执行层收不到可运行的调用。完整的 OpenAI 回复里如果某个工具项仍被标为未完成，内核也会收到错误结果及原生诊断数据。[Anthropic 适配层](../wippen/anthropic_messages.py) · [OpenAI 适配层](../wippen/openai_responses.py)
+When tools are disabled on the last turn, each protocol still sends the original tool definitions. Keeping the model stream separate from tool dispatch also matters. For example, if "I'll read the file first" has been shown and part of a call's arguments has arrived when the stream breaks, the adapter reports a failed model call, and the execution layer receives no runnable call. If a tool item in a complete OpenAI reply is still marked incomplete, the core also receives an error result with the native diagnostic data. [Anthropic adapter](../wippen/anthropic_messages.py) · [OpenAI adapter](../wippen/openai_responses.py)
 
-### 日志怎样解释这次运行
+### How the log explains the run
 
-正常工具轮的顺序是 `turn.started` → `context.checked` → `model.started` → `model.finished` → `tool.started` → `tool.finished` → `turn.finished`。上下文超限时仍能看到 `context.checked` 和这一轮的时间，生成时间是 0。这让单次请求没能发出、请求已发但断流、工具运行出错三种情况在日志中各有对应的证据。
+A normal tool turn goes `turn.started` → `context.checked` → `model.started` → `model.finished` → `tool.started` → `tool.finished` → `turn.finished`. When the context is over the limit, `context.checked` and the timings of this turn are still there, with a generation time of 0. This gives each of three cases its own evidence in the log: a single request that could not be sent, a request that was sent but cut off mid-stream, and a tool that failed while running.
 
-| 函数 | 输入、输出与关键判断 |
+| Function | Input, output and key decisions |
 |---|---|
-| `events.EventLog.__init__` | 接收日志目录，给本次运行创建随机会话 ID 和独立的文件路径。 |
-| `events.EventLog.__enter__` | 创建目录并独占创建日志文件，设置新文件只允许当前用户读写，返回日志对象。 |
-| `events.EventLog.__exit__` | 关闭文件并释放句柄，异常照常向调用方传播。 |
-| `events.EventLog.append` | 接收事件名和数据，补上格式版本、会话 ID、序号和 UTC 时间。每条记录写一行，flush 后再递增序号。 |
+| `events.EventLog.__init__` | Receives the log directory and creates a random session ID and a separate file path for this run. |
+| `events.EventLog.__enter__` | Creates the directory and creates the log file exclusively, sets the new file to be readable and writable only by the current user, and returns the log object. |
+| `events.EventLog.__exit__` | Closes the file and releases the handle. Exceptions propagate to the caller as usual. |
+| `events.EventLog.append` | Receives the event name and data, and adds the format version, the session ID, the sequence number and the UTC time. Each record is written as one line, and the sequence number increases after the flush. |
 
-[事件日志实现](../wippen/events.py) · [v1 字段与样例](session-format.md)
+[Event log implementation](../wippen/events.py) · [v1 fields and samples](session-format.md)
 
-## 上下文管理
+## Context management
 
-### 同一个任务里有几种预算
+### The budgets within one task
 
-1. **窗口预算**限制一轮。先为模型输出预留空间，输入的上限取 `min(窗口大小 - 输出预留, 模型独立的输入上限)`。没有独立输入上限的模型只取前一项。比如实验里把窗口设为 512、输出预留设为 500，输入最多能用 12 个 token。两家计数接口都判定样例超过这个输入上限，生成请求数为 0。
-2. **累计 token 预算**限制一个任务的多轮消耗。当前以模型响应返回的用量累计。超过预算时就不再为下一轮派工具。一次已发出去的生成仍可能把累计量推过阈值。
-3. **单次文件结果的字符上限**限制工具塞进上下文的文本。现在一页最多 10,000 个解码后的字符，页尾提示另外追加。字符数和两套协议的 token 数有自己的计量单位。
+1. **The window budget** limits one turn. Space is first reserved for model output, and the input limit is `min(window size - output reserve, model's separate input limit)`. For a model without a separate input limit, only the first term applies. For example, in the experiment the window was set to 512 and the output reserve to 500, so the input could use at most 12 tokens. The counting endpoints of both providers judged the sample to exceed this input limit, and the number of generation requests was 0.
+2. **The cumulative token budget** limits what one task consumes across turns. It currently accumulates the usage returned in model responses. Once the budget is exceeded, no tools are dispatched for the next turn. A generation that has already been sent can still push the cumulative amount past the threshold.
+3. **The character limit per file result** limits the text a tool puts into the context. A page currently holds at most 10,000 decoded characters, and the end-of-page hint is appended separately. Characters and the tokens of the two protocols each have their own unit of measure.
 
-窗口里实际计数的是本轮准备好的协议请求。它包括系统指令、任务、之前的对话、工具定义、刚拿到的工具结果，以及最后一轮可能追加的提示。绑定这份已准备请求的 `PreparedTurn` 同时提供 `count_input` 和 `send`，所以计数结束后没有第二套代码重新组装历史。
+What the window actually counts is this turn's prepared protocol request. It includes the system instructions, the task, the earlier conversation, the tool definitions, the tool results just received, and the prompt that may be appended on the last turn. The `PreparedTurn` bound to this prepared request provides both `count_input` and `send`, so after counting there is no second code path that rebuilds the history.
 
-| 函数或对象 | 在上下文路径里的责任 |
+| Function or object | Responsibility on the context path |
 |---|---|
-| `context.ContextLimits.allowed_input` | 只做预算算术。给它输出预留量，就能计算本轮允许的输入 token 数。它无需知道工具、历史、命令行或 SDK。 |
-| `context.ContextPolicy.reason` | 先判断手动触发。末轮放得下时，无需自动压缩就能收尾。其他轮按有效输入和阈值决定。每个已完成工具批次至多发一次压缩请求。 |
-| `context.PreparedTurn` | 保存输出预留量，并绑定当前请求的操作。调用 `count_input()` 得到提供方的输入计数，`send(on_output, on_text)` 发起生成，`compact()` 返回新的待发请求。 |
-| `context.InputCount`、`context.CompactedTurn` | 前者区分服务实际计数和可选的清理前计数。后者把新请求、原生续接数据、停止原因与压缩本身的用量一起交回内核。 |
-| `workspace._read_page` | 解析工作目录和目标路径，检查范围、环境文件名和文件类型。读取一页并额外读一个字符来识别是否还有内容。 |
-| `workspace.read_text` | 用有界读取返回一个页，必要时追加字符偏移供工具回读。 |
-| `workspace.read_instructions` | 读取完整的 `AGENTS.md`。超过字符上限时明确报错，避免将截断的规则和工具分页提示写进系统指令。 |
+| `context.ContextLimits.allowed_input` | Does only budget arithmetic. Given the output reserve, it computes the input tokens allowed for this turn. It needs no knowledge of tools, history, the command line or the SDK. |
+| `context.ContextPolicy.reason` | Checks for a manual trigger first. When the last turn fits, it can wrap up without automatic compaction. Other turns decide by the effective input and the threshold. At most one compaction request is sent per completed tool batch. |
+| `context.PreparedTurn` | Stores the output reserve and binds the operations of the current request. Calling `count_input()` returns the provider's input count, `send(on_output, on_text)` starts generation, and `compact()` returns a new request ready to send. |
+| `context.InputCount`, `context.CompactedTurn` | The former distinguishes the count the service actually made from the optional count before clearing. The latter hands the new request, the native continuation data, the stop reason and the usage of the compaction itself back to the core together. |
+| `workspace._read_page` | Resolves the working directory and the target path, and checks the scope, environment file names and the file type. Reads one page plus one extra character to detect whether more content follows. |
+| `workspace.read_text` | Returns one page with a bounded read, and appends a character offset when needed so that the tool can read on from it. |
+| `workspace.read_instructions` | Reads the complete `AGENTS.md`. Raises a clear error when it exceeds the character limit, so that truncated rules and tool paging hints never get into the system instructions. |
 
-两家 SDK 的计数响应与生成用量分别记录。Anthropic 官方把前置计数描述为估计值，后续还是以生成响应报告的原始 `usage` 为准。计数请求有自己的网络往返，因此 `context_ns` 单列于本地耗时之外，生成计时从真正发起生成时开始。[预算实现](../wippen/context.py) · [文件读取](../wippen/workspace.py) · [Anthropic 计数](https://platform.claude.com/docs/en/build-with-claude/token-counting) · [OpenAI 计数](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count)
+The count responses and the generation usage of the two SDKs are recorded separately. Anthropic's documentation describes the up-front count as an estimate, and the raw `usage` that the generation response reports remains authoritative. The count request has its own network round trip, so `context_ns` is listed apart from local time, and generation timing starts when generation is actually requested. [Budget implementation](../wippen/context.py) · [File reading](../wippen/workspace.py) · [Anthropic token counting](https://platform.claude.com/docs/en/build-with-claude/token-counting) · [OpenAI token counting](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count)
 
-### 压缩、清理和缓存实测
+### Measured compaction, clearing and caching
 
-2026-11-30 在本机通过非交互 CLI 连接 Haiku 5.5 和 GPT-6.2 Sol。下表来自复查修正前的版本，压缩当时尚未保留 Anthropic 最新工具批次。合成任务先读入口文件，再按文件给出的路径读尾部标记。要求同时保留第一轮给出的输出约束。每组是一次运行，暖缓存组重复了前一组的输入。两边都答出标记 `314159` 并保留 `ORCHID`。耗时为三轮总和，包含计数与可能的压缩。
+On 2026-11-30, Haiku 5.5 and GPT-6.2 Sol were called on the local machine through the non-interactive CLI. The table below comes from the version before the review fixes. At that time, compaction did not yet keep Anthropic's latest tool batch. The synthetic task first reads an entry file, then reads the tail marker at the path that file gives. It also requires keeping the output constraint given in the first turn. Each group is one run, and the warm-cache group repeated the previous group's input. Both sides answered with the marker `314159` and kept `ORCHID`. Durations are the sum of three turns, including counting and any compaction.
 
-| 协议和运行方式 | 第三轮输入 token | 第三轮缓存读 / 写 | 任务累计 token | 总耗时 |
+| Protocol and run | Turn 3 input tokens | Turn 3 cache read / write | Task cumulative tokens | Total duration |
 |---|---:|---:|---:|---:|
-| Anthropic 首次运行 | 13,570 | 11,400 / 2,168 | 34,665 | 4.510 s |
-| Anthropic 重复运行 | 13,570 | 13,568 / 0 | 34,559 | 4.153 s |
-| Anthropic 清理旧结果 | 11,610 | 9,370 / 2,238 | 32,860 | 5.399 s |
-| Anthropic 手动压缩 | 9,694 | 0 / 9,692 | 44,570 | 6.233 s |
-| OpenAI 首次运行 | 4,081 | 1,501 / 1,341 | 8,135 | 7.245 s |
-| OpenAI 重复运行 | 4,081 | 2,842 / 0 | 8,135 | 4.672 s |
-| OpenAI 手动压缩 | 1,419 | 0 / 0 | 9,574 | 9.614 s |
+| Anthropic first run | 13,570 | 11,400 / 2,168 | 34,665 | 4.510 s |
+| Anthropic repeat run | 13,570 | 13,568 / 0 | 34,559 | 4.153 s |
+| Anthropic old-result clearing | 11,610 | 9,370 / 2,238 | 32,860 | 5.399 s |
+| Anthropic manual compaction | 9,694 | 0 / 9,692 | 44,570 | 6.233 s |
+| OpenAI first run | 4,081 | 1,501 / 1,341 | 8,135 | 7.245 s |
+| OpenAI repeat run | 4,081 | 2,842 / 0 | 8,135 | 4.672 s |
+| OpenAI manual compaction | 1,419 | 0 / 0 | 9,574 | 9.614 s |
 
-Anthropic 清理组的计数在同轮从 13,570 降至 11,610。生成端也确实报告清理了一项旧工具结果。OpenAI 使用按协议返回的原生窗口清理历史。手动和自动压缩还各在两套协议上用单次文件读取验证过，自动组以 850 个输入 token 为阈值，确认实际出现 `trigger=automatic` 的日志并完成续接。数据反映这些样例中的行为。两家压缩均让下一次输入变小。这次仅剩一轮，压缩结束后的任务累计用量更大。现在末轮输入放得下时会跳过自动压缩。
+In the Anthropic clearing group, the count dropped from 13,570 to 11,610 within the same turn. The generation side also reported that it cleared one old tool result. OpenAI cleans up history with the native window that the protocol returns. Manual and automatic compaction were also each verified on both protocols with a single file read. The automatic group used a threshold of 850 input tokens, and confirmed that a `trigger=automatic` log entry actually appeared and that the continuation completed. The data reflects the behavior in these samples. On both providers, compaction made the next input smaller. Because only one turn was left this time, the task's cumulative usage was larger after compaction. Automatic compaction is now skipped when the last turn's input fits.
 
-要复现表中的任务结构，可以让 `first.txt` 指向 `tail.txt`，在尾文件顶部放标记。每个文件附加数千字符的普通文本，工作区的固定 `AGENTS.md` 保持足够长。两组都运行 `--max-turns 3`。Anthropic 添加 `--anthropic-prompt-cache`，清理组再添加 `--clear-old-at 1000`，压缩组添加 `--compact-after-turn 2`。从 `context.checked`、`context.compacted` 和 `model.finished` 读取用量与服务实际应用的编辑。
+To reproduce the task structure in the table, have `first.txt` point to `tail.txt`, and put the marker at the top of the tail file. Add a few thousand characters of ordinary text to each file, and keep the workspace's fixed `AGENTS.md` long enough. Both groups run with `--max-turns 3`. Anthropic adds `--anthropic-prompt-cache`, the clearing group also adds `--clear-old-at 1000`, and the compaction group adds `--compact-after-turn 2`. Read the usage and the edits the service actually applied from `context.checked`, `context.compacted` and `model.finished`.
 
-协议依据查阅于 2026-11-30。[Anthropic 按需压缩](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) · [Anthropic 结果清理](https://platform.claude.com/docs/en/build-with-claude/context-editing) · [Anthropic 缓存](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) · [OpenAI 压缩](https://developers.openai.com/api/docs/guides/compaction) · [OpenAI 缓存](https://developers.openai.com/api/docs/guides/prompt-caching)
+Protocol sources checked on 2026-11-30. [Anthropic on-demand compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) · [Anthropic result clearing](https://platform.claude.com/docs/en/build-with-claude/context-editing) · [Anthropic caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) · [OpenAI compaction](https://developers.openai.com/api/docs/guides/compaction) · [OpenAI caching](https://developers.openai.com/api/docs/guides/prompt-caching)
 
-同日在修正版本复跑，两家都在官方 API 上完成压缩续接，回报了任务要求的标记，四项耗时也与整轮相加一致。Anthropic 先压缩较早的历史，再读取下一份文件。续接后的生成日志显示清理了一个旧工具结果，确认签名摘要与清理规则可以同轮使用。另一次让模型在末轮复述三个文件的细节，它报告有一项已随更旧的结果被清理。这批结果仍留在 JSONL，模型要取回原文需要在还有工具轮时回读。原生压缩额外保留最新一批的方式见官方文档。[Anthropic 保留近期轮次](https://platform.claude.com/docs/en/build-with-claude/compaction-keep-recent-turns)
+On the same day the fixed version was rerun. Both providers completed compaction and continuation on the official APIs and reported the marker the task required, and the four timings added up to the whole turn. Anthropic first compacted the earlier history, then read the next file. The generation log after the continuation shows one old tool result cleared, which confirms that the signed summary and the clearing rules can be used in the same turn. In another run, the model was asked on the last turn to restate details from three files, and it reported that one item had been cleared along with older results. These results are still in the JSONL. To get the original text back, the model has to read it again while tool turns remain. How native compaction additionally keeps the latest batch is described in the official documentation. [Anthropic: keeping recent turns](https://platform.claude.com/docs/en/build-with-claude/compaction-keep-recent-turns)
 
-### 双协议编程验收
+### Coding acceptance on both protocols
 
-用相同的合成 `scores.py` 与 `contract.txt` 测修复任务。原函数 `fetch_score(name)` 直接调用 `score_source(name)`，用户要求只修改前者并保持签名。约定是连接错误最多重试一次，第二次错误继续抛出，其他异常立即传播，缺失值继续返回 `None`。通过 `--compact-after-turn 1` 在读完文件后压缩，再由模型给出修复。
+The same synthetic `scores.py` and `contract.txt` were used to test a fix task. The original function `fetch_score(name)` calls `score_source(name)` directly, and the user asks to change only the former and keep its signature. The contract is: retry a connection error at most once, raise the second error again, propagate other exceptions immediately, and keep returning `None` for missing values. `--compact-after-turn 1` compacts after the files are read, and then the model gives the fix.
 
-两家都生成了只修改 `fetch_score` 的同一份代码。将各自的输出放进隔离的临时目录核对，函数签名与五个行为用例均通过。两边的事件日志各 15 条。另使用本地模拟服务，在工具响应只收到一部分时给 CLI 发送真实 SIGINT，得到退出码 130、可解析的 JSON 和 JSONL，以及零次工具派发。
+Both providers generated the same code, which changes only `fetch_score`. Each output was checked in an isolated temporary directory, and the function signature and five behavior cases all passed. The event logs of the two sides had 15 entries each. Separately, with a local mock service, a real SIGINT was sent to the CLI when only part of the tool response had arrived. This gave exit code 130, JSON and JSONL that parse, and zero tool dispatches.
 
-| 协议 | 生成 | 工具 | 旧版 Harness（含上下文） | 旧版上下文准备 |
+| Protocol | Generation | Tools | Old harness (incl. context) | Old context preparation |
 |---|---:|---:|---:|---:|
 | Anthropic Messages | 2,051.445 ms | 0.542 ms | 3,489.937 ms | 3,488.986 ms |
 | OpenAI Responses | 3,666.759 ms | 0.688 ms | 4,954.462 ms | 4,953.157 ms |
 
-旧版把上下文准备计入 harness。扣掉表中这项，剩余约 0.951 ms 和 1.305 ms。旧版准备时间也包含少量本地工作，因此这个差值只用于理解旧口径。新日志以 `count_ns + compact_ns` 单列上下文 API 耗时，本地 harness 包括准备、记录和展示。启动另测。2026-11-30 在本机分别启动五个进程取中位数，CLI 帮助 39.3 ms，Anthropic SDK 导入并创建客户端 377.5 ms，OpenAI SDK 导入并创建客户端 217.7 ms。这两次样例的主要耗时来自生成与上下文 API，启动样例也低于路线图的一秒阈值，当前继续用 Python。[语言选择条件](plan.md#决策记录)
+The old version counted context preparation as harness time. Subtracting that column leaves about 0.951 ms and 1.305 ms. The old preparation time also included a little local work, so this difference only helps to understand the old accounting. New logs list context API time separately as `count_ns + compact_ns`, and the local harness covers preparation, recording and display. Startup is measured separately. On 2026-11-30, five processes of each kind were started on the local machine and the median was taken: CLI help 39.3 ms, importing the Anthropic SDK and creating a client 377.5 ms, importing the OpenAI SDK and creating a client 217.7 ms. Most of the time in these two samples came from generation and the context API, and the startup samples are below the roadmap's one-second threshold, so Wippen stays on Python for now. [Conditions for the language choice](plan.md#decision-record)
 
-### 大文件怎样读到第二页
+### How a large file is read to its second page
 
-实测用的合成文件前 10,000 个字符是填充文本，尾部放了 `Marker: 314159`。第一轮模型从偏移 0 开始读，结果附带 `offset=10000`。第二轮模型用这个偏移调用同一个工具，读到标记。第三轮模型回报 **314159**。两种协议都通过了这条路径。
+In the synthetic test file, the first 10,000 characters are filler text, and `Marker: 314159` sits at the end. In the first turn, the model reads from offset 0, and the result comes with `offset=10000`. In the second turn, the model calls the same tool with this offset and reads the marker. In the third turn, the model reports **314159**. Both protocols passed this path.
 
-这里选择字符偏移，是为了处理一行特别长或者一行包含中文、emoji 的文件。读取时跳过已经解码的字符，保证接着上一页继续。向前多读一个字符可以区分「正好一页，到此结束」和「正好一页，还有下一页」。现有实现从文件开头分块跳到偏移，内存只和页大小有关。越往后读，遍历前面字符的开销会增长。分页期间文件内容变化也会改变偏移的含义。[分页与预算测试](../tests/test_context.py)
+Character offsets were chosen to handle files with very long lines, or with lines that contain Chinese or emoji. A read skips the characters already decoded, so it continues exactly where the previous page ended. Reading one character ahead distinguishes "exactly one page, and that is the end" from "exactly one page, and a next page follows". The current implementation skips to the offset in chunks from the start of the file, so memory depends only on the page size. The further in it reads, the more it costs to walk over the earlier characters. If the file content changes during paging, the meaning of the offset changes too. [Paging and budget tests](../tests/test_context.py)
 
-### 设计取舍
+### Design trade-offs
 
-上下文检查放在适配层组装请求之后、模型生成之前。这样计数用的是真正会发送的系统指令、历史和工具定义。每轮先留出回答空间，超限直接停止并记出原因。大文件按字符分页，模型可以根据实际需要继续读。协议特有的思考块和加密推理项保留在原协议历史里。这条链路用一个小文件、一个必须读第二页的大文件和一个人为压低的窗口，在两家 API 上验证过。
+The context check sits after the adapter builds the request and before the model generates. This way the count uses the system instructions, history and tool definitions that will really be sent. Each turn first reserves room for the answer, and stops with a recorded reason when over the limit. Large files are paged by characters, so the model can read on as far as it actually needs. Protocol-specific thinking blocks and encrypted reasoning items stay in the original protocol's history. This path was verified on the APIs of both providers with a small file, a large file that requires reading the second page, and an artificially reduced window.
 
-三个值得追问的地方：
+Three points worth questioning:
 
-- **为什么多一次 API 往返？** 取舍是前置计数增加延迟，但能用提供方的计数规则检查完整请求。日志把这部分耗时单列出来，后面可以用数据决定是否值得减少计数频率。
-- **预算检查过了，为什么累计量仍可能超？** 窗口检查管理一轮能否容纳，累计预算基于实际返回的用量。当前实现把累计阈值执行在调用之间，发送后产生的 token 无法撤回。
-- **历史越来越大怎么处理？** 已完成的工具批次才进入压缩。先用支持清理的协议减少旧原文，再按有效输入判断是否压缩。Wippen 保留原日志和原生续接数据。输入缩短之后还要看整次任务的用量，实测中曾出现压缩后单轮更短、整次任务用量更高。[上下文设计](architecture.md#上下文的两条约束)
+- **Why an extra API round trip?** The trade-off is that the up-front count adds latency, but it checks the complete request with the provider's own counting rules. The log lists this time separately, so data can later decide whether it is worth counting less often.
+- **The budget check passed, so why can the cumulative amount still go over?** The window check decides whether one turn fits, while the cumulative budget is based on the usage actually returned. The current implementation enforces the cumulative threshold between calls, and tokens produced after sending cannot be taken back.
+- **What happens as the history keeps growing?** Only completed tool batches go into compaction. Protocols that support clearing first reduce the old original text, and compaction is then decided by the effective input. Wippen keeps the original log and the native continuation data. After the input shrinks, the usage of the whole task still needs checking. In measurements, compaction once made a single turn shorter but the whole task's usage higher. [Context design](architecture.md#two-constraints-on-context)
 
-## 与学习原型的对应
+## Mapping to the learning prototype
 
-原型的 `main`、`agent_loop`、`execute` 对应现在的 `cli.main`、`loop.run`、`loop._execute`。`require_str` 的参数检查并进执行层，`truncate` 与 `read_file` 的读取职责归入 `workspace.read_text`。原型的 `run_tools` 负责批次调度，正式包当前的只读调用按原顺序逐个执行。`run_python` 属于原型的实验能力，正式包本阶段对模型只开放 `read_file`。学习原型也能用来回看从一次 Anthropic 调用到协议无关内核的变化。[原型源码](../prototype/agent.py)
+The prototype's `main`, `agent_loop` and `execute` correspond to today's `cli.main`, `loop.run` and `loop._execute`. The argument checks of `require_str` moved into the execution layer, and the reading duties of `truncate` and `read_file` moved into `workspace.read_text`. The prototype's `run_tools` handles batch scheduling. In the main package today, read-only calls run one by one in their original order. `run_python` is an experimental capability of the prototype. In this stage the main package exposes only `read_file` to the model. The learning prototype also shows how the code changed from a single Anthropic call to a protocol-neutral core. [Prototype source](../prototype/agent.py)

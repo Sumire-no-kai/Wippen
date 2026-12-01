@@ -1,254 +1,254 @@
-# Wippen 的架构设计
+# Wippen architecture
 
-Wippen 在本机运行。用户给它一个任务，模型提出工具调用，Wippen 决定能否执行、把结果交回模型，并留下足以解释这次运行的记录。比如问「`scores.csv` 里的平均分是多少」，事后应能查到模型读了哪个文件、实际看到了哪些内容，以及它据此给出了什么答案。
+Wippen runs on the local machine. A user gives it a task, the model proposes tool calls, and Wippen decides whether they may run, returns the results to the model, and leaves a record that is enough to explain the run. For example, after the question "What is the average score in `scores.csv`?", it should be possible to find out afterwards which file the model read, what content it actually saw, and what answer it gave based on that.
 
-这是阶段 1 开工时的设计草案，依据 2026-11-30 的计划（`1b538bf`）。正式的 `wippen` 包已有三种协议的只读任务入口。功能范围、阶段和已确定的决策见[项目计划](plan.md)。[运行方式](../README.md#running-a-read-only-task) · [核心代码导读](core-walkthrough.md)
+This is the design draft from the start of stage 1, based on the plan of 2026-11-30 (`1b538bf`). The main `wippen` package already has read-only task entry points for three protocols. The feature scope, the stages and the settled decisions are in the [project plan](plan.md). [How to run](../README.md#running-a-read-only-task) · [Core code walkthrough](core-walkthrough.md)
 
-文中写成「规定」的地方是实现必须遵守的约束。内核的消息格式和事件日志的字段由作者审定，具体结构见[消息与事件日志](session-format.md)，本文只列出它们必须满足的要求。
+Statements marked "Rule" are constraints the implementation must follow. The author reviews and approves the core's message format and the event log fields. Their exact structure is in [Messages and event log](session-format.md); this document lists only the requirements they must meet.
 
-## 模块之间怎么协作
+## How the modules work together
 
-一个 CLI 进程运行一个 Python 内核。会话可以容纳多次用户输入。本文把一次模型请求及其引出的工具批次称为一轮，轮数上限按模型请求计。阶段 1 先走通中间的单会话循环，后面的工具和多 agent 共用这个内核。
+One CLI process runs one Python core. A session can hold several user inputs. In this document, a turn is one model request and the tool batch it leads to, and the turn limit counts model requests. Stage 1 first gets the single-session loop in the middle of the diagram working end to end. Later tools and multiple agents share this core.
 
 ```mermaid
 flowchart TD
-    Eval["评测脚本"] -->|启动进程| CLI["命令行"]
-    CLI -->|任务、配置、取消信号| Loop["会话与 agent loop"]
-    Loop -->|准备本轮输入| Context["上下文管理"]
-    Context -->|取得已启用的能力| Registry["能力注册表"]
-    Loop -->|请求模型| Adapter["协议适配层"]
-    Adapter -->|可配置的 base URL| API["模型 API 或 Tapedeck 代理"]
-    Loop -->|完整的工具调用| Exec["工具执行层"]
-    Exec -->|查定义和实现| Registry
-    Exec -->|检查后执行| Tools["内置工具、MCP、子会话"]
-    Loop -->|按序追加| Log["每个会话一份 JSONL"]
-    Log --> Views["transcript、恢复、分叉、耗时统计"]
-    Loop -->|最终结果与进度| CLI
+    Eval["Evaluation script"] -->|starts process| CLI["Command line"]
+    CLI -->|task, configuration, cancel signal| Loop["Session and agent loop"]
+    Loop -->|prepares this turn's input| Context["Context management"]
+    Context -->|gets enabled capabilities| Registry["Capability registry"]
+    Loop -->|requests model| Adapter["Protocol adapter"]
+    Adapter -->|configurable base URL| API["Model API or Tapedeck proxy"]
+    Loop -->|complete tool calls| Exec["Tool execution layer"]
+    Exec -->|looks up definition and implementation| Registry
+    Exec -->|runs after checks| Tools["Built-in tools, MCP, child sessions"]
+    Loop -->|appends in order| Log["One JSONL per session"]
+    Log --> Views["Transcript, resume, fork, timing statistics"]
+    Loop -->|final result and progress| CLI
 ```
 
-| 边界 | 谁负责 | 交给下一层什么 |
+| Boundary | Who is responsible | What it hands to the next layer |
 |---|---|---|
-| 命令行 → 内核 | CLI 解析任务、主工作目录、模型配置和预算，将 Ctrl+C 转为取消信号。阶段 2 的交互界面复用同一入口 | 一次运行的输入。非交互模式在 stdout 写一个最终 JSON，进度和诊断走 stderr |
-| 会话 → 上下文管理 | 内核跟踪当前轮次、预算和要交回的工具结果。CLI 加载主目录的 `AGENTS.md`，内核持有统一的会话快照与原生续接数据，上下文策略检查空间和压缩条件 | 有序的模型输入、稳定的工具定义、本轮是否允许调用工具 |
-| 内核 ↔ 协议适配层 | 内核决定继续或停止。适配层处理认证、协议编码、流式响应和原生续接数据 | 流式文本供显示。完整响应提供正文、按序的工具调用、结束状态和用量，以及下次请求需要原样带回的内容 |
-| 内核 ↔ 工具执行层 | 注册表按名字找到能力及参数定义。执行层校验实际参数、工作目录和权限，调度工具并收集结果 | 每个调用对应一个带调用 ID 的结果，能区分成功、拒绝和执行错误。预期的工具错误可以交给模型纠正 |
-| 会话 → 事件日志 | 会话是自己日志的唯一写入者。适配层和工具执行层把发生的事报告给会话，并发工具也遵守这个边界 | 有顺序的事实。transcript 和统计由日志生成，回放时可以读取当时记录的工具结果 |
+| Command line → core | The CLI parses the task, the primary working directory, the model configuration and the budget, and turns Ctrl+C into a cancel signal. The stage 2 interactive interface reuses the same entry point | The input for one run. Non-interactive mode writes one final JSON to stdout. Progress and diagnostics go to stderr |
+| Session → context management | The core tracks the current turn, the budget and the tool results to return. The CLI loads `AGENTS.md` from the primary directory. The core holds the unified conversation snapshot and the native continuation data, and the context policy checks the space and the compaction conditions | Ordered model input, stable tool definitions, and whether this turn may call tools |
+| Core ↔ protocol adapter | The core decides whether to continue or stop. The adapter handles authentication, protocol encoding, streamed responses and native continuation data | Streamed text for display. The complete response provides the text, the ordered tool calls, the end state and usage, and the content the next request must send back unchanged |
+| Core ↔ tool execution layer | The registry finds a capability and its parameter definition by name. The execution layer validates the actual arguments, the working directory and the permissions, dispatches tools and collects results | One result with a call ID for each call, which distinguishes success, denial and execution error. Expected tool errors can go to the model to correct |
+| Session → event log | The session is the only writer of its own log. The adapter and the tool execution layer report what happened to the session. Concurrent tools respect this boundary too | Ordered facts. Transcripts and statistics are generated from the log, and replay can read the tool results recorded at the time |
 
-## 一次任务从输入到结束
+## A task from input to finish
 
-以仓库里的四行分数为例。下面是设计走查，预期平均分按样例计算得 **78.75**。[示例数据](../prototype/workspace/scores.csv)
+Take the four rows of scores in the repository as an example. Below is a design walkthrough. Computed from the sample, the expected average is **78.75**. [Sample data](../prototype/workspace/scores.csv)
 
-1. CLI 把问题和工作目录交给内核。会话建立日志，记录任务和生效配置。上下文管理读取项目指令，为本轮提供 `read_file` 的定义。
-2. 内核调用所选适配层。假设模型要求读取 `scores.csv`，适配层收齐响应，交回调用 ID、工具名、参数和本次用量。内核先记录模型调用，再判断还有没有机会把工具结果交回模型。
-3. 执行层校验路径和访问范围。校验通过后，会话先记下调用开始，执行层再读文件并交回结果。会话记下完成，把实际交给模型的文本同原调用 ID 对上。内核决定开始下一轮，由适配层编码并发送工具结果。
-4. 模型返回答案。内核记录第二次模型调用及会话停止原因，CLI 输出结果。评测脚本可以独立计算平均分，并从日志验证模型确实读到了样例。
+1. The CLI passes the question and the working directory to the core. The session creates the log and records the task and the effective configuration. Context management reads the project instructions and provides the definition of `read_file` for this turn.
+2. The core calls the selected adapter. Suppose the model asks to read `scores.csv`. The adapter collects the whole response and returns the call ID, the tool name, the arguments and the usage of this call. The core first records the model call, then judges whether there is still a chance to return the tool result to the model.
+3. The execution layer validates the path and the access scope. Once validation passes, the session first records that the call started, and then the execution layer reads the file and returns the result. The session records completion and matches the text actually given to the model with the original call ID. The core decides to start the next turn, and the adapter encodes and sends the tool result.
+4. The model returns the answer. The core records the second model call and the session's stop reason, and the CLI prints the result. The evaluation script can compute the average independently and verify from the log that the model really read the sample.
 
-**文件不存在。** 执行层把路径和出错原因作为工具结果交回。只要还有预算和轮次，模型可以修正路径，也可以向用户说明缺少文件。日志中保留第一次失败，即使后来成功也能查到原因。
+**File not found.** The execution layer returns the path and the cause of the error as the tool result. As long as budget and turns remain, the model can correct the path or tell the user the file is missing. The log keeps the first failure, so its cause can be found even if a later attempt succeeds.
 
-**需要审批的工具。** 阶段 3 才有权限系统，而非交互模式下没有人可以问。规定：阶段 1 的非交互模式默认拒绝有副作用的工具（例如原型里的 `run_python`），把「未获批准，没有执行」作为错误结果交回模型；只有命令行显式放行（类似原型的 `--yes`）才执行。交互模式沿用原型的逐次询问。
+**Tools that need approval.** The permission system arrives only in stage 3, and in non-interactive mode there is nobody to ask. Rule: in stage 1, non-interactive mode must deny tools with side effects by default (for example `run_python` in the prototype) and return "Not approved, not run" to the model as an error result. Such a tool must run only when the command line explicitly allows it (like the prototype's `--yes`). Interactive mode keeps the prototype's behavior of asking for each call.
 
-**到最后一轮。** 内核在发请求前就决定收尾：追加一条总结提示，保留原有工具定义，让适配层用该协议的方式禁用工具（三套适配层都用相应的 `none`）。正常拿到阶段性答复时，会话记 `max_turns`，模型自己的停止原因另存。若遇到拒答、输出截断或中断，则记录实际情况。轮次为零时直接结束。[循环规则](../AGENTS.md)
+**Reaching the last turn.** The core decides to wrap up before it sends the request. It appends a summary prompt, keeps the existing tool definitions, and lets the adapter disable tools in that protocol's own way (all three adapters use the corresponding `none`). When a partial answer arrives normally, the session records `max_turns` and stores the model's own stop reason separately. On a refusal, truncated output or an interruption, it records what actually happened. With zero turns, the run ends immediately. [Loop rules](../AGENTS.md)
 
-- 总结提示在 Anthropic Messages 里是追加的 `role: "system"` 消息，笔记第 1 篇已经实测过。OpenAI Responses 追加 developer 输入项，Chat Completions 追加 user 消息，保持原有 system 前缀。
-- 这一轮的代价要写进耗时和费用报告。按 Anthropic 的缓存文档（笔记第 1 篇 2026-11-30 查阅，没有实测），切换 `tool_choice` 会让 `messages` 部分的 prompt cache 失效，`system` 和 `tools` 部分不受影响。OpenAI 一侧写适配层时再查。
+- In Anthropic Messages, the summary prompt is an appended `role: "system"` message, which study note 1 already tested. OpenAI Responses appends a developer input item, and Chat Completions appends a user message, keeping the existing system prefix.
+- The cost of this turn needs to go into the timing and cost reports. According to Anthropic's caching documentation (read for study note 1 on 2026-11-30, not tested), switching `tool_choice` invalidates the prompt cache for the `messages` part, while the `system` and `tools` parts are unaffected. The OpenAI side will be checked when its adapter is written.
 
-**每个工具调用都要有结果。** 三种协议都要求模型提出的工具调用，在下一次续接中都有对应的结果：Anthropic 是紧跟其后的 `tool_result`，Responses 是带同一个 `call_id` 的 `function_call_output`，Chat Completions 用带 `tool_call_id` 的 tool 消息。据我们对 API 的了解，缺了会被拒绝；写适配层时用真实 API 实测确认。规定：凡是没有拿到真实结果的调用，下一次请求前都由内核补一条错误结果，写明原因。没有执行的，原因可能是用户取消、预算用完或未获批准，写成例如「用户取消，没有执行」。恢复会话时只找到开始记录的，写成「结果未知，可能已经执行」。补上的结果和真实结果一样记进事件日志。
+**Every tool call needs a result.** All three protocols require that every tool call the model proposes has a matching result in the next continuation. In Anthropic it is a `tool_result` that follows immediately, in Responses a `function_call_output` with the same `call_id`, and in Chat Completions a tool message with `tool_call_id`. From what we know of the APIs, a request that lacks one is rejected. We will confirm this against the real APIs when we write the adapters. Rule: for every call that did not get a real result, the core must add an error result that states the reason before the next request. For a call that did not run, the reason can be a user cancel, an exhausted budget or a missing approval, written for example as "Cancelled by the user, not run". When resuming a session finds only a start record, the result reads "Result unknown, may have run". Added results are recorded in the event log just like real ones.
 
-**流中断或用户按 Ctrl+C。** 可以显示已收到的文本片段。只有完整响应里可配对、参数完整的工具调用才能进入执行层。取消后停止派发新调用，收尾当前模型流和已启动的工具，保留已知结果，没执行的调用按上一条补结果。有副作用的调用如果只留下开始记录，其结果标为未知，恢复时先核对工作区。预算耗尽时同样先停止派发工具，不产生模型永远看不到的结果。
+**Stream interruption or Ctrl+C.** Text fragments already received may be shown. Only tool calls from a complete response, paired and with complete arguments, may enter the execution layer. After a cancel, the core stops dispatching new calls, wraps up the current model stream and the tools already started, keeps the known results, and adds results for calls that did not run, as in the previous rule. If a call with side effects left only a start record, its result is marked unknown, and resume first checks the workspace. When the budget runs out, the core likewise stops dispatching tools first, so it produces no results that the model will never see.
 
-## 三种协议，共用一个循环
+## Three protocols, one loop
 
-| 适配层 | 纳入阶段 | 在 Wippen 里的用途 |
+| Adapter | Stage added | Use in Wippen |
 |---|---|---|
-| Anthropic Messages | 1 | 用 `claude-haiku-5-5` 跑通 M1。适配层编码内核配好的工具请求与结果，并原样回传 assistant 内容块 |
-| OpenAI Responses | 1 | 用 `gpt-6.2-sol` 跑同一个任务。用 `call_id` 配对函数调用和输出。规定一律用无状态请求（见下文），保存续接所需的输出项，包括返回的加密 reasoning 项 |
-| OpenAI Chat Completions | 2 | 支持通用兼容端点及 DeepSeek、Kimi 连接预设。以完成的流式调用和实际用量驱动工具续接 |
+| Anthropic Messages | 1 | Gets M1 working with `claude-haiku-5-5`. The adapter encodes the tool requests and results the core prepared, and sends assistant content blocks back unchanged |
+| OpenAI Responses | 1 | Runs the same task with `gpt-6.2-sol`. Uses `call_id` to pair function calls with their outputs. Rule: it must always use stateless requests (see below) and save the output items needed for continuation, including the encrypted reasoning items returned |
+| OpenAI Chat Completions | 2 | Supports generic compatible endpoints and connection presets for DeepSeek and Kimi. Drives tool continuation from completed streamed calls and actual usage |
 
-**Responses 一律用无状态请求。** 每次请求显式传 `store: false`，并把之前的输出项原样按顺序重发，不用 `previous_response_id`。原因有三条：
-- 迁移指南写着 Responses 默认保存在服务器上，不显式关掉就会有一份不在我们日志里的状态。
-- 恢复、分叉和回放都要能只靠 Wippen 自己的事件日志完成；Tapedeck 回放时也不能依赖 OpenAI 服务器上的状态。
-- 用 `previous_response_id` 也省不了钱，迁移指南写明之前的输入仍然全额计费。
+**Responses always uses stateless requests.** Every request explicitly passes `store: false` and resends earlier output items unchanged and in order, without `previous_response_id`. There are three reasons:
+- The migration guide says Responses are stored on the server by default. Unless this is turned off explicitly, there is state that is not in our log.
+- Resume, fork and replay must work from Wippen's own event log alone. Tapedeck replay also cannot depend on state on OpenAI's servers.
+- `previous_response_id` does not save money either. The migration guide states that earlier input is still billed in full.
 
-无状态请求返回的 reasoning 项默认带 `encrypted_content`，要和函数调用的结果一起交回。文档还提醒，改动 reasoning 项之前的历史，可能让这段 reasoning 被丢掉，这和「只追加、不修改」是同一条规则。协议依据查阅于 2026-11-30：[Anthropic preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) · [Responses reasoning](https://developers.openai.com/api/docs/guides/reasoning) · [Responses 函数调用](https://developers.openai.com/api/docs/guides/function-calling) · [迁移到 Responses](https://developers.openai.com/api/docs/guides/migrate-to-responses)
+Reasoning items returned for stateless requests carry `encrypted_content` by default and must be sent back together with the function call results. The documentation also warns that changing the history before a reasoning item may cause that reasoning to be dropped. This is the same rule as "append only, never modify". Protocol sources checked on 2026-11-30: [Anthropic preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) · [Responses reasoning](https://developers.openai.com/api/docs/guides/reasoning) · [Responses function calling](https://developers.openai.com/api/docs/guides/function-calling) · [Migrating to Responses](https://developers.openai.com/api/docs/guides/migrate-to-responses)
 
-阶段 1 用两个官方 Python SDK。导入与协议转换留在各自的适配入口，客户端的 `max_retries` 都设为 0。失败会留下模型调用的结果日志，重试策略按阶段 4 实现。以后如果发现 SDK 拖慢启动，或者挡住了需要的协议细节，再把对应的适配层换成直接发 HTTP，见 [#7](https://github.com/Sumire-no-kai/Wippen/issues/7)。
+Stage 1 uses the two official Python SDKs. Imports and protocol conversion stay in each adapter's entry point, and each client's `max_retries` is set to 0. A failure leaves the model call's result in the log, and the retry policy is implemented in stage 4. If we later find that an SDK slows startup or hides protocol details we need, that adapter will switch to sending HTTP directly. See [#7](https://github.com/Sumire-no-kai/Wippen/issues/7).
 
-### 内核会话与适配层编码
+### Core conversation and adapter encoding
 
-阶段 2 的内核持有 `Conversation`。适配层将快照编码为本轮原生请求，并通过 `PreparedTurn` 绑定适用的计数、压缩和生成操作。内核提交完整助手消息和已执行的工具批次。跳过或中断的调用留在日志里，恢复阶段按调用 ID 处理。
+In stage 2 the core holds the `Conversation`. The adapter encodes the snapshot into this turn's native request and, through `PreparedTurn`, binds the applicable counting, compaction and generation operations. The core commits the complete assistant message and the tool batch that ran. Skipped or interrupted calls stay in the log, and resume handles them by call ID.
 
-三个适配层使用同一种内核消息格式。压缩会生成带原生 checkpoint 的新活跃窗口。阶段 4 的恢复与分叉使用这些消息和事件，字段与实际样例见[消息与事件日志](session-format.md)。这个格式必须做到：
+All three adapters use the same core message format. Compaction produces a new active window with a native checkpoint. Stage 4 resume and fork use these messages and events. For the fields and real samples, see [Messages and event log](session-format.md). The format must meet these requirements:
 
-1. **内核存一份和提供方无关的对话。** 内核只靠消息的角色、正文、工具名、参数和调用 ID 就能决定下一步，不读任何一家协议特有的字段。
-2. **协议自己的材料原样保存。** 下一次请求还需要协议特有的内容，例如 Anthropic 带签名的 thinking 块、Responses 的加密 reasoning 项。适配层把它们作为原生数据挂在对应的 assistant 消息上，内核只保存、不解析、不修改，续接时交回原适配层。
-3. **编码是确定的。** 同一份对话交给同一个适配层，每次编码出的请求都一样：字段顺序、工具定义的顺序、主目录指令的位置都固定。这条要用测试钉住：第 N+1 次请求的开头，必须正好是第 N 次请求加上它的响应。
-4. **每个工具调用都有一个结果**，见上文「每个工具调用都要有结果」。
-5. **不支持会话中途换协议或换模型家族。** 原生数据带着所属协议，交给别的适配层时在发请求前报错。按 OpenAI 的文档，换模型家族后之前的 reasoning 项会被移除；Anthropic 的 thinking 块也绑定在原来的对话前缀上。需要换的时候开一个新会话。
+1. **The core stores one provider-neutral conversation.** The core decides the next step from the message role, text, tool name, arguments and call ID alone, and reads no field specific to any one protocol.
+2. **Protocol-specific material is stored unchanged.** The next request still needs protocol-specific content, such as Anthropic's signed thinking blocks and the encrypted reasoning items of Responses. The adapter attaches them as native data to the corresponding assistant message. The core only stores them, without parsing or modifying them, and hands them back to the original adapter for continuation.
+3. **Encoding is deterministic.** Given the same conversation, the same adapter encodes the same request every time: the field order, the order of tool definitions and the position of the primary directory's instructions are fixed. Tests must pin this down: the start of request N+1 must be exactly request N plus its response.
+4. **Every tool call has one result.** See "Every tool call needs a result" above.
+5. **Switching protocols or model families mid-session is not supported.** Native data records the protocol it belongs to, and handing it to another adapter raises an error before the request is sent. According to OpenAI's documentation, earlier reasoning items are removed after a switch of model family. Anthropic's thinking blocks are also bound to the original conversation prefix. To switch, start a new session.
 
-模型的 base URL 可以指向 Tapedeck。API key 只用来发请求，不写进日志，也不进上下文。
+The model base URL can point to Tapedeck. The API key is used only to send requests. It is never written to the log and never enters the context.
 
-### MCP 工具定义的延迟加载
+### Deferred loading of MCP tool definitions
 
-注册表在会话启动时就固定 MCP 工具的名字、完整参数 schema 和权限。支持追加定义的适配层会在初始 `tools` 里放入完整的内置工具和 `load_tool`。目录随 `load_tool` 的说明发送，每个 MCP 工具在目录中只有名字和一行摘要。其他工具照常在启动时完整声明。
+The registry fixes the names, complete parameter schemas and permissions of MCP tools when the session starts. Adapters that support appending definitions put the complete built-in tools and `load_tool` in the initial `tools`. The catalog is sent with the description of `load_tool`, and each MCP tool has only its name and a one-line summary in the catalog. Other tools are declared in full at startup as usual.
 
-模型先调用 `load_tool` 并给出目录里的准确名字。内核从注册表的快照取定义，等本批所有调用结果都配对后再追加。相同名字只追加一次。同批提前调用仍会收到错误，因为它发出调用时还没看到 schema。下一轮正常调用 MCP 时，注册表仍检查参数和执行权限。
+The model first calls `load_tool` with an exact name from the catalog. The core takes the definition from the registry's snapshot and appends it only after all call results in the batch are paired. The same name is appended only once. An early call in the same batch still gets an error, because the model made that call before it saw the schema. When the model calls the MCP tool normally in the next turn, the registry still checks the arguments and the execution permission.
 
-以下协议行为于 2026-12-01 查阅官方文档。首次请求根据端点和确切模型 ID 选择策略。当前支持名单以 Wippen 已采用的模型为起点，代理端点和其他模型使用启动时完整声明的路径。
+The following protocol behavior was checked against the official documentation on 2026-12-01. The first request chooses a strategy based on the endpoint and the exact model ID. The current support list starts from the models Wippen already uses. Proxy endpoints and other models use the path that declares everything in full at startup.
 
-| 端点和模型 | 请求里如何追加 |
+| Endpoint and model | How the request appends definitions |
 |---|---|
-| 原生 Anthropic Messages 的 `claude-haiku-5-5` | 从首条请求携带 `inline-tools-2026-09-15`。完整工具定义放进 `role: system` 消息的 `tool_addition`，紧接完整的 `tool_result` 用户消息。[Anthropic 中途添加工具](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
-| 原生 OpenAI Responses 的 `gpt-6.2-sol` | 将 developer `additional_tools` 输入项追加在所有 `function_call_output` 之后。可复用的指令放在 `input` 的首个 developer 项，保证它们先于后续输入。[OpenAI 临时增加工具](https://developers.openai.com/api/docs/guides/tools-tool-search#add-tools-at-a-specific-point-in-the-input) · [GPT-6.2 使用指南](https://developers.openai.com/api/docs/guides/latest-model) |
-| Kimi Chat Completions 的 `kimi-k3.1-pro`、`kimi-k3` | 追加只包含 `role: system` 和 `tools` 的消息。后续原样重发。其他模型使用完整目录。[Kimi 动态加载](https://platform.kimi.ai/docs/guide/use-dynamic-tool-loading) |
-| DeepSeek Chat Completions 与通用 Chat 端点 | 第一轮发完整定义，同一会话保持列表不变。DeepSeek 官方仅在它自己的其他协议入口提供延迟加载。[DeepSeek 工具调用](https://api-docs.deepseek.com/guides/tool_calls/#deferred-tool-loading) |
+| `claude-haiku-5-5` on native Anthropic Messages | Sends `inline-tools-2026-09-15` from the first request. Complete tool definitions go in the `tool_addition` of a `role: system` message, right after the complete `tool_result` user message. [Anthropic: adding tools mid-conversation](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
+| `gpt-6.2-sol` on native OpenAI Responses | Appends a developer `additional_tools` input item after all `function_call_output` items. Reusable instructions go in the first developer item of `input`, so they come before later input. [OpenAI: adding tools at a point in the input](https://developers.openai.com/api/docs/guides/tools-tool-search#add-tools-at-a-specific-point-in-the-input) · [GPT-6.2 usage guide](https://developers.openai.com/api/docs/guides/latest-model) |
+| `kimi-k3.1-pro` and `kimi-k3` on Kimi Chat Completions | Appends a message that contains only `role: system` and `tools`, and resends it unchanged afterwards. Other models use the complete catalog. [Kimi dynamic loading](https://platform.kimi.ai/docs/guide/use-dynamic-tool-loading) |
+| DeepSeek Chat Completions and generic Chat endpoints | Sends complete definitions in the first turn and keeps the list unchanged for the session. DeepSeek officially offers deferred loading only through its own other protocol entry points. [DeepSeek tool calls](https://api-docs.deepseek.com/guides/tool_calls/#deferred-tool-loading) |
 
-普通续接时，初始工具定义和已发出的输入项保持固定。从工具批次到追加定义的边界由内核记录，适配层负责 wire 格式。Anthropic 原样保留签名摘要中的 `tool_changes`，并保留未被压缩的最后一个工具批次及其追加定义。Responses 的独立压缩接口会丢失早期追加声明的生效状态，因此在返回的 checkpoint 窗口后重新追加已加载定义，初始工具列表继续固定。离线测试可检查 SDK 发出的请求前缀。供应商实际缓存命中和节省的 token 需要真实 API 测量。[Anthropic Beta Messages](https://platform.claude.com/docs/en/api/beta/messages) · [Responses 压缩](https://developers.openai.com/api/docs/guides/compaction)
+In a normal continuation, the initial tool definitions and the input items already sent stay fixed. The core records the boundary from the tool batch to the appended definitions, and the adapter is responsible for the wire format. Anthropic keeps the `tool_changes` in the signed summary unchanged, and keeps the last tool batch that was not compacted together with its appended definitions. The standalone compaction endpoint of Responses loses the effect of declarations appended earlier, so the loaded definitions are appended again after the returned checkpoint window, and the initial tool list stays fixed. Offline tests can check the request prefix the SDK sends. The provider's actual cache hits and token savings need to be measured with the real API. [Anthropic Beta Messages](https://platform.claude.com/docs/en/api/beta/messages) · [Responses compaction](https://developers.openai.com/api/docs/guides/compaction)
 
-### 上下文的两条约束
+### Two constraints on context
 
-1. **已经发出的内容保持不变。**
-   - 顶层 system、工具清单和之前的消息整个对话不变；主目录指令和工具定义按固定的顺序构造，prompt cache 才能持续命中。
-   - 新的提醒、权限变化和工具结果都往后追加。
-   - 大块的工具输出在第一次发送前就截断，写明省略了哪一段、怎样继续读。截断只能在发送前做，发出去以后就不能再改。
-2. **完整历史留在事件日志里。**
-   - 清理旧结果、压缩历史，或者换到看不了旧图片的模型时，由上下文管理决定保留什么，由适配层按该协议文档里不改前缀的方式构造后续请求。
-   - 日志记下从哪一步开始用摘要或占位说明代替原文。
-   - 每种转换写之前先查文档、实测协议是否支持；不支持就明确报告上下文超限，不偷偷改前缀。
-   - 摘要应保留任务和未完成事项。Anthropic 把最新一批工具调用及结果原样放到签名摘要后面，原文随后仍可能被旧结果清理。Responses 使用服务返回的完整窗口，原文保留范围由 API 决定。每批原始记录仍可在日志里回看。[设计原则](plan.md#设计原则)
+1. **Content already sent stays unchanged.**
+   - The top-level system prompt, the tool list and earlier messages stay unchanged for the whole conversation. The primary directory's instructions and the tool definitions are built in a fixed order, so the prompt cache keeps hitting.
+   - New reminders, permission changes and tool results are all appended at the end.
+   - Large tool outputs are truncated before they are first sent, with a note on which part was omitted and how to read on. Truncation can happen only before sending. Once sent, the output can no longer be changed.
+2. **The full history stays in the event log.**
+   - When clearing old results, compacting history, or switching to a model that cannot see old images, context management decides what to keep, and the adapter builds the following requests in the way the protocol's documentation describes for leaving the prefix unchanged.
+   - The log records from which step a summary or a placeholder replaces the original text.
+   - Before writing each kind of transformation, check the documentation and test whether the protocol supports it. If it does not, report the context overflow explicitly instead of silently changing the prefix.
+   - Summaries should keep the task and the unfinished items. Anthropic places the latest batch of tool calls and their results unchanged after the signed summary, and old-result clearing may still remove that original text later. Responses uses the complete window the service returns, and the API decides how much original text is kept. The raw records of each batch can still be reviewed in the log. [Design principles](plan.md#design-principles)
 
-当前代码在完整工具批次之后支持手动或自动触发原生压缩。末轮能容纳输入与预留输出时直接收尾，显式指定的手动压缩仍受硬输入上限约束。Anthropic 服务端旧结果清理的有效输入计数先参与阈值判断，后续生成可以同时携带签名摘要和清理规则。压缩后重新计数、记录用量与续接数据，并用剩余任务预算决定是否继续。缓存读写直接取 API 返回的用量。[实现与实测](core-walkthrough.md#上下文管理)
+The current code supports manually or automatically triggered native compaction after a complete tool batch. When the last turn can fit the input and the reserved output, it wraps up directly. An explicitly requested manual compaction is still subject to the hard input limit. The effective input count after Anthropic's server-side clearing of old results is used first in the threshold check, and later generations can carry both the signed summary and the clearing rules. After compaction, the core counts again, records usage and continuation data, and uses the remaining task budget to decide whether to continue. Cache reads and writes are taken directly from the usage the API returns. [Implementation and measurements](core-walkthrough.md#context-management)
 
-## 事件日志怎样支撑回放和评测
+## How the event log supports replay and evaluation
 
-阶段 2 的日志使用 `version: 1`，消息与协议续接数据一起落盘。阶段 1 的 `version: 0` 日志保留作历史记录。字段和样例见[消息与事件日志](session-format.md#v1-事件)。格式必须满足：
-- 每条记录都能确定它属于哪个会话、在日志里排第几、是什么事、何时发生；与轮次或工具调用有关时，能对应到那一轮和那个调用 ID。
-- 格式以后会变，旧日志要能认出自己是哪个版本。
-- 每个会话只有一个地方追加记录，CLI 可以边运行边展示进度。
+Stage 2 logs use `version: 1`, and messages are written to disk together with the protocol continuation data. Stage 1 `version: 0` logs are kept as historical records. For fields and samples, see [Messages and event log](session-format.md#v1-events). The format must meet these requirements:
+- Each record identifies which session it belongs to, its position in the log, what happened and when. When it relates to a turn or a tool call, it can be matched to that turn and that call ID.
+- The format will change later, so old logs must be able to identify their own version.
+- Each session appends records from only one place, and the CLI can show progress while it runs.
 
-下表列出日志必须能回答的问题，也就是每类事情发生后要留下哪些事实。
+The table below lists the questions the log must be able to answer, that is, which facts each kind of event must leave behind.
 
-| 发生的事 | 需要留下的事实 |
+| What happened | Facts to keep |
 |---|---|
-| 会话开始、输入追加 | 任务、工作目录、协议与模型、生效的指令和工具定义，以及后续新输入。只记录复原请求所需的配置，凭据和认证头排除在外 |
-| 一轮开始、模型调用结束 | 开始时间和输入对应的日志位置。每次模型调用落一条结果，包含 `stop_reason`、完整原生 `usage`、正文、工具请求、原生续接数据和耗时。重试时每一次尝试都单独算一次模型调用，和 Tapedeck 看到的请求一一对应。适配层保留协议原始状态及细节，并据此给出内核可判读的结束原因。失败或取消同样记结果，缺失的用量标为未知 |
-| 工具开始、工具结束、文件改动 | 调用 ID、名称、实际参数、工作目录、批准或拒绝、耗时、错误及交回模型的结果。记录可确认的文件改动。状态未知的操作保留待核对标记 |
-| 上下文压缩、会话停止 | 压缩时保存摘要覆盖范围和后续使用的内容。会话停止时保存最终停止原因、最后一条已提交事件和可用的答复。记录结束前若进程崩溃，最后一条完整事件就是已知边界 |
+| Session start, input appended | The task, the working directory, the protocol and model, the effective instructions and tool definitions, and later new input. Only the configuration needed to rebuild requests is recorded. Credentials and authentication headers are excluded |
+| Turn start, model call end | The start time and the log position the input corresponds to. Each model call writes one result, with `stop_reason`, the complete native `usage`, the text, the tool requests, the native continuation data and the duration. On a retry, each attempt counts as a separate model call and matches one of the requests Tapedeck sees. The adapter keeps the protocol's raw state and details, and derives from them an end reason the core can interpret. Failures and cancellations also record a result, with missing usage marked unknown |
+| Tool start, tool end, file change | The call ID, name, actual arguments, working directory, approval or denial, duration, error, and the result returned to the model. File changes that can be confirmed are recorded. Operations whose state is unknown keep a to-be-checked marker |
+| Context compaction, session stop | On compaction, store the range the summary covers and the content used afterwards. On session stop, store the final stop reason, the last committed event and any usable answer. If the process crashes before the record is finished, the last complete event is the known boundary |
 
-可能改变工作区的工具要等开始记录成功写入后才执行。日志写入失败时，内核停止派发后续工具，并向 CLI 报错。重启读到半行或只有开始记录时，只采信完整记录，向调用方指出未完成的位置。**回放**直接读取旧结果。**恢复**从已核实的边界继续。**分叉**开新会话并引用父会话和序号。还原已改动的文件需要阶段 4 的工作区检查点。纯 JSON 的 transcript 从日志导出，Tapedeck 的录制保留在网络代理一侧。
+Tools that may change the workspace run only after their start record has been written successfully. If a log write fails, the core stops dispatching further tools and reports the error to the CLI. When a restart reads a half line or only a start record, it trusts only complete records and points the caller to where the work stopped. **Replay** reads the old results directly. **Resume** continues from the verified boundary. **Fork** opens a new session that references the parent session and a sequence number. Restoring changed files needs the workspace checkpoints of stage 4. Plain JSON transcripts are exported from the log, and Tapedeck's recordings stay on the network proxy side.
 
-**怎样量一轮耗时。** 用单调时钟记录：
-- 本轮总耗时；
-- 模型请求开始、客户端收到第一个可观测输出、流结束。输出可以来自文本、推理或工具事件。另记第一个可显示文本到达的时间。请求未收到输出时，相应字段记为空。
-- 工具：执行工具的区间，并行读多个文件时取区间的并集；
-- 上下文 API：累计计数及重新计数的客户端耗时，单独计原生压缩耗时；
-- 显示：边读流边往终端写的时间单独累计。否则它会被算进模型时间，harness 自身的开销就被低估了。
+**How to measure the duration of a turn.** Record with a monotonic clock:
+- the total duration of the turn;
+- when the model request starts, when the client receives the first observable output, and when the stream ends. The output can come from text, reasoning or tool events. Also record when the first displayable text arrives. If the request received no output, the corresponding fields are left empty.
+- tools: the interval during which tools run. When several files are read in parallel, take the union of the intervals;
+- context API: the cumulative client-side time of counting and recounting, with native compaction time counted separately;
+- display: the time spent writing to the terminal while reading the stream is accumulated separately. Otherwise it would count as model time, and the harness's own overhead would be underestimated.
 
-模型时间采用客户端计时，包含网络与适配层处理，扣掉终端写入。阶段 1 的操作依次发生，harness 自身耗时等于总耗时减去生成、工具和上下文 API 耗时，终端写入计入 harness。冷启动单独测。按模型调用和原生压缩事件累计用量，使用对应模型和日期的价格计算费用。遇到缺失的用量或价格，要让报告显示缺口。M1 的两次真实运行各自保留日志和四项耗时，再按计划评估 Python 的开销。[M1 验收条件与语言选择](plan.md#路线与里程碑)
+Model time uses client-side timing, which includes the network and adapter processing, minus terminal writes. In stage 1 the operations happen one after another, so the harness's own time equals the total time minus generation, tool and context API time. Terminal writes count toward the harness. Cold start is measured separately. Usage is accumulated per model call and per native compaction event, and cost is calculated with the price for the corresponding model and date. When usage or a price is missing, the report must show the gap. The two real M1 runs each keep their log and the four timings, and Python's overhead is then evaluated as the plan describes. [M1 acceptance criteria and language choice](plan.md#stages-and-milestones)
 
-## 交互界面
+## Interactive interface
 
-阶段 2 的交互界面是逐行 REPL（2026-12-01 的决定，见[项目计划](plan.md)）：输出直接印进终端自己的滚动记录，只有输入行和它下面一行状态会重画。不带任务启动 `wippen` 就进入交互会话，启动时先显示标志、模型、工作目录和加载的指令。
+The stage 2 interactive interface is a line-by-line REPL (decided on 2026-12-01, see the [project plan](plan.md)). Output prints straight into the terminal's own scrollback, and only the input line and the status line below it are redrawn. Starting `wippen` without a task enters an interactive session, which first shows the logo, the model, the working directory and the loaded instructions.
 
-- **显示层只读事件。** `TerminalDisplay` 只靠事件日志写出的事件（`EventLog` 的 `listeners`）和流式文本来显示，不读循环内部的状态。以后要加别的显示方式，再写一个读同样事件的显示层即可。
-- **一个会话一个日志。** 每条消息在同一份对话上开始一次运行；`/new` 关闭当前日志，开始新的会话。续接时对话必须满足的条件见[消息与事件日志](session-format.md#交互会话怎样续接)。
-- **恢复会话。** `--continue` 接着这个目录里最近的会话，`--resume` 和 `/resume` 从列表里选。对话从日志重建，接着写原来的日志；配置不同、日志不完整或会话正被别的进程打开时拒绝。规则见[恢复会话](session-format.md#恢复会话)。
-- **Ctrl+C。** 运行中按 Ctrl+C，循环把它记成 `cancelled`，会话继续等下一条消息；输入时按 Ctrl+C 清空输入，Ctrl+D 退出。
-- **颜色。** 只用标准 ANSI 色，按[品牌规范](brand/README.md)映射：黄色只用在开机标志中间那根琴键和等待确认的 `?`，绿和红只表示成败，次要文字用亮黑。
+- **The display layer reads only events.** `TerminalDisplay` displays only from the events the event log writes (the `listeners` of `EventLog`) and from streamed text, and does not read the loop's internal state. To add another kind of display later, write another display layer that reads the same events.
+- **One log per session.** Each message starts a run on the same conversation. `/new` closes the current log and starts a new session. The conditions the conversation must meet to continue are in [Messages and event log](session-format.md#how-an-interactive-session-continues).
+- **Resuming a session.** `--continue` continues the most recent session in this directory, and `--resume` and `/resume` choose from a list. The conversation is rebuilt from the log, and writing continues in the original log. Resume is refused when the configuration differs, the log is incomplete or the session is open in another process. The rules are in [Resuming a session](session-format.md#resuming-a-session).
+- **Ctrl+C.** Pressing Ctrl+C during a run makes the loop record it as `cancelled`, and the session keeps waiting for the next message. Ctrl+C while typing clears the input, and Ctrl+D exits.
+- **Colors.** Only standard ANSI colors are used, mapped by the [brand guide](brand/README.md). Yellow appears only on the middle key of the startup logo and on the `?` that awaits confirmation. Green and red mean only success and failure. Secondary text uses bright black.
 
-交互会话和一次性运行用同一套工具：读、搜索、编辑、写文件、运行命令、待办清单、只读子会话、skills 和允许的 MCP 服务器，在进程启动时建一次。这些工具通过 `CurrentLog` 把事件写进当前打开的会话。有副作用的调用在执行前询问。输入里的 `@` 引用在发送前展开，`/add-dir` 加入的目录在 `/new` 和 `/resume` 后会告诉新的对话，自定义命令注册成同名的斜杠命令。接线在 `wippen/repl_features.py`。
+Interactive sessions and one-off runs use the same set of tools: reading, searching, editing and writing files, running commands, a todo list, read-only child sessions, skills and allowed MCP servers. They are built once when the process starts. These tools write events to the currently open session through `CurrentLog`. Calls with side effects ask before they run. `@` references in the input are expanded before sending. Directories added with `/add-dir` are announced to the new conversation after `/new` and `/resume`. Custom commands are registered as slash commands with the same name. The wiring is in `wippen/repl_features.py`.
 
-其他功能通过 `wippen/interaction.py` 里的类型接进来，不直接使用 prompt_toolkit：
+Other features plug in through the types in `wippen/interaction.py` and do not use prompt_toolkit directly:
 
-| 接口 | 用法 |
+| Interface | Usage |
 |---|---|
-| `repl.add_command(Command(name, summary, run))` | 注册斜杠命令。`run(repl, args)` 拿到会话和命令名后面的文字，名字重复会报错。内置 `/help`、`/new`、`/usage`、`/todo` |
-| `repl.completion_sources.append(source)` | 补全来源，实现 `suggest(before_cursor) -> Iterable[Suggestion]`。`Suggestion(text, replace, display, meta)` 用 `text` 替换光标前的 `replace` 个字符。`@` 文件补全接在这里 |
-| `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | 有副作用的工具执行前询问。返回 `ALLOW_ONCE`、`ALLOW_SESSION`（同一工具、同一 `subject` 在本会话里不再询问）或 `DENY`（可带用户给的理由）。用户按 esc 或 Ctrl+C 时抛出 `KeyboardInterrupt`，按中断处理这一轮。交互会话把它接到工具注册表的审批回调上，`--yes` 时不询问；注册表的审批结果还没有理由字段，所以拒绝的理由现在只显示，不交给模型 |
-| `repl.todos = source` | 待办清单来源，返回 `TodoItem(text, status)` 的列表。状态行显示完成数，`/todo` 列出全部 |
-| `repl.add_message(message)` | 命令往对话里加一条消息；还没有输入时，先排到第一条输入前面 |
-| `repl.session_hooks.append(hook)` | 会话打开后调用 `hook(repl, restored)`，`restored` 是恢复的会话或 `None`。用来让进程里的状态（待办、加入的目录）跟上当前会话 |
-| `ReplSettings.prepare_input` | 把输入变成实际发送的内容，例如展开 `@` 引用 |
+| `repl.add_command(Command(name, summary, run))` | Registers a slash command. `run(repl, args)` gets the session and the text after the command name. A duplicate name raises an error. Built in: `/help`, `/new`, `/usage`, `/todo` |
+| `repl.completion_sources.append(source)` | A completion source that implements `suggest(before_cursor) -> Iterable[Suggestion]`. `Suggestion(text, replace, display, meta)` replaces the `replace` characters before the cursor with `text`. `@` file completion plugs in here |
+| `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | Asks before a tool with side effects runs. Returns `ALLOW_ONCE`, `ALLOW_SESSION` (no more asking for the same tool and the same `subject` in this session) or `DENY` (optionally with a reason from the user). When the user presses esc or Ctrl+C, it raises `KeyboardInterrupt`, and the turn is handled as an interruption. Interactive sessions connect it to the approval callback of the tool registry, and `--yes` skips asking. The registry's approval result has no reason field yet, so a denial's reason is currently only displayed and not given to the model |
+| `repl.todos = source` | The todo list source, which returns a list of `TodoItem(text, status)`. The status line shows how many are done, and `/todo` lists them all |
+| `repl.add_message(message)` | A command adds a message to the conversation. If there is no input yet, the message is queued before the first input |
+| `repl.session_hooks.append(hook)` | Calls `hook(repl, restored)` after a session opens. `restored` is the resumed session or `None`. Used to keep in-process state (todos, added directories) in step with the current session |
+| `ReplSettings.prepare_input` | Turns the input into the content actually sent, for example by expanding `@` references |
 
-`/compact` 在两次输入之间压缩（任务 15）。压缩后原样保留哪几条消息、追加什么提醒，由作者写的 `manual_compaction.plan_manual_compaction` 决定；作者写完之前，它只提示还不支持，不发请求。`check_plan` 在发请求前拒绝协议不接受的切法：至少要摘要一条消息，工具调用和它的结果不能分到切点两边。两家的做法按 2026-12-01 查的文档：
+`/compact` compacts between two inputs (task 15). Which messages are kept unchanged after compaction, and what reminder is appended, is decided by `manual_compaction.plan_manual_compaction`, which the author writes. Until the author writes it, the command only says it is not supported yet and sends no request. `check_plan` rejects, before sending the request, cuts the protocol does not accept: at least one message must be summarized, and a tool call and its result cannot fall on opposite sides of the cut. The two providers' approaches, according to the documentation checked on 2026-12-01:
 
-- Anthropic 按需压缩允许被摘要的消息以模型的回答结尾；签名摘要放在下一次请求的最前面，保留的消息原样跟在后面，中间不插入也不跳过消息，所以它们的 thinking 仍然有效。[按需压缩](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) · [保留最近几轮](https://platform.claude.com/docs/en/build-with-claude/compaction-keep-recent-turns)
-- OpenAI 的独立压缩接口返回的窗口要原样作为下一次请求的开头，文档只说可以在后面追加新输入，没有说能不能把没送去压缩的旧消息接在后面。所以这里把整个窗口送去压缩，保留什么由接口决定，作者决策里的保留条数不生效，提醒仍然加在返回的窗口后面。[压缩指南](https://developers.openai.com/api/docs/guides/compaction)
-- Chat Completions 没有原生压缩，`/compact` 直接说明不可用，不删历史。
+- Anthropic's on-demand compaction allows the summarized messages to end with a model answer. The signed summary goes at the very start of the next request, and the kept messages follow unchanged, with no messages inserted or skipped in between, so their thinking stays valid. [On-demand compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) · [Keeping recent turns](https://platform.claude.com/docs/en/build-with-claude/compaction-keep-recent-turns)
+- The window that OpenAI's standalone compaction endpoint returns must be used unchanged as the start of the next request. The documentation only says new input can be appended after it, and does not say whether old messages that were not sent for compaction can follow it. So here the whole window is sent for compaction, the endpoint decides what is kept, the number of kept messages in the author's decision does not apply, and the reminder is still appended after the returned window. [Compaction guide](https://developers.openai.com/api/docs/guides/compaction)
+- Chat Completions has no native compaction. `/compact` says directly that it is unavailable and does not delete history.
 
-压缩用量计入会话的累计 token，`context.compacted` 的 `trigger` 记为 `user`。
+Compaction usage counts toward the session's cumulative tokens, and the `trigger` of `context.compacted` is recorded as `user`.
 
-还没有做的：粘贴图片要等任务 2 定下附件的消息格式；状态行不显示费用，要先有按模型和日期核对过的价格表；等待用户批准的时间现在算在工具耗时里。
+Not done yet: pasting images waits for task 2 to settle the message format for attachments. The status line does not show cost, which first needs a price table checked by model and date. Time spent waiting for user approval is currently counted as tool time.
 
-## 工具、安全和多 agent 在哪里接进来
+## Where tools, safety and multiple agents plug in
 
-会话启动时，`ToolRegistry` 对能力按名字排序并保存参数 schema。适配层分别编码这份声明供模型使用。工具层先校验参数，再检查副作用审批，最后执行处理函数。非交互模式的显式授权通过 `--yes` 传入，交互入口接同一个审批回调。审批在处理函数前落日志，预期失败返回带调用 ID 的结果。JSON Schema 用固定版本的 `jsonschema` 校验，空的引用注册表允许本地片段引用，避免工具 schema 引发外部读取。查阅于 2026-12-01。[JSON Schema 引用配置](https://python-jsonschema.readthedocs.io/en/stable/referencing/)
+When a session starts, `ToolRegistry` sorts capabilities by name and saves their parameter schemas. Each adapter encodes this declaration for the model. The tool layer first validates the arguments, then checks approval for side effects, and finally runs the handler. Explicit authorization in non-interactive mode is passed with `--yes`, and the interactive entry point connects the same approval callback. The approval is logged before the handler runs, and expected failures return a result with the call ID. JSON Schema is validated with a pinned version of `jsonschema`. An empty reference registry allows local fragment references and keeps tool schemas from triggering external reads. Checked on 2026-12-01. [JSON Schema referencing configuration](https://python-jsonschema.readthedocs.io/en/stable/referencing/)
 
-`tool_batches.plan_tool_groups` 是作者写的调度决策。输入为原请求批次和允许进线程的只读标记，输出为连续有序的下标分组：相邻的只读、可并行调用放在同一组并行执行，其余每个调用单独成组，成为前后读取之间的屏障，所以「读、写、读」的顺序不会乱。分组函数没有实现时，执行器退回到每个调用单独成组、依次执行。执行器会先验证每个调用只出现一次，副作用或需要单线程的调用单独成组。单组的工具区间取并集，各组依次运行。并行工作线程只返回结果和执行区间，会话线程合并记录和处理取消。
+`tool_batches.plan_tool_groups` is the scheduling decision the author writes. Its input is the requested batch and the read-only flags that say which calls may run in a thread. Its output is contiguous, ordered groups of indices. Adjacent read-only calls that can run in parallel go into one group and run in parallel. Every other call forms its own group and becomes a barrier between the reads before and after it, so the order of "read, write, read" is kept. Until the grouping function is implemented, the executor falls back to one group per call, run one after another. The executor first verifies that each call appears exactly once, and that calls with side effects or calls that need a single thread form their own groups. The tool time of one group is the union of its intervals, and groups run one after another. Parallel worker threads return only results and execution intervals. The session thread merges the records and handles cancellation.
 
-只读子会话由 `run_readonly_subagent` 创建。每个子会话独立创建模型客户端、原生历史、事件日志和读文件、搜索处理函数。创建子日志前先登记父子关联，父会话累计已报告的子用量。阶段 2 的临时上限是每个父会话并发 2 个、每个子会话 4 轮、10,000 token 和 120 秒。每个子会话从父会话的剩余预算先预留、用后结算，同批并发不能重复占用预算。单次模型请求的用量仍在收到响应时确认。取消会传给请求准备和流式回调。线程在阻塞 I/O 时要等下一次可检查的边界，提供方客户端仍有请求超时。作者补上调度函数前，默认串行派出子会话。
+Read-only child sessions are created by `run_readonly_subagent`. Each child session creates its own model client, native history, event log, and file-reading and search handlers. The parent-child link is registered before the child log is created, and the parent session accumulates the child usage that has been reported. The temporary limits in stage 2 are 2 concurrent child sessions per parent session, and 4 turns, 10,000 tokens and 120 seconds per child session. Each child session first reserves from the parent's remaining budget and settles after use, so concurrent children in the same batch cannot claim the same budget twice. The usage of a single model request is still confirmed when its response arrives. Cancellation is passed to request preparation and to the streaming callbacks. A thread blocked in I/O has to wait for the next boundary where it can check, and the provider clients still have request timeouts. Until the author adds the scheduling function, child sessions are dispatched one at a time by default.
 
-| 阶段 | 接进哪个模块 | 需要保持的约束 |
+| Stage | Which module it plugs into | Constraints to keep |
 |---|---|---|
-| 2 · 工具与输入 | 文件读写、搜索、shell、待办、MCP（stdio / Streamable HTTP）和 skills 进入同一能力注册表。先发现名称和用途，再按需加载定义或指令。CLI 合并用户级和项目级配置，处理斜杠命令、`@` 引用、图片、PDF 和截图，上下文管理依据模型能力组装输入 | 工具共用一份标有读写范围的目录清单，附加目录可单独设为只读。附加目录默认只提供文件访问，加载其中的指令或 skills 需显式开启。读写混合时，连续的只读调用可并行，写操作开始前等前面的读完成，后面的读等写完成。结果按原请求顺序交回 |
-| 2–3 · 子 agent | 主会话通过一次工具调用创建独立子会话，限制工具集、轮次、预算、并发数和嵌套深度，子会话用自己的日志，最后把结果作为工具结果交回 | 阶段 2 只读。阶段 3 先完成权限和沙箱，再允许单个写入者或写入互不重叠的目录。子权限只能收窄，审批回到主会话。无人审批就向父会话返回失败 |
-| 3 · 执行安全 | 执行层统一处理前后 hooks、allow / deny / ask、审批和审计。文件工具检查实际目标路径，执行子进程时使用 macOS Seatbelt 或 Linux bubblewrap，落实目录读写范围、网络白名单和凭据隔离 | 执行前以最终参数判定权限。网页或邮件等外部内容进入上下文后保留来源标记，压缩、转交子会话及接收子会话结果时一并保留。此后执行外发工具需人工放行，批准只能来自主会话的人类用户 |
-| 4 · 状态与协作 | 恢复、分叉、错误恢复和文件检查点接入会话与日志。跨会话记忆通过上下文管理载入。团队由带头 agent 派活和汇总，各成员拥有可恢复的会话和持久信箱，共享任务清单支持加锁认领和依赖 | 成员各写各的日志，成员故障通知带头者。等工作区具备隔离、检查点与回滚能力后，再放开并行写入。模型请求重试与有副作用的工具重做分别处理 |
-| 5–6 · 评测与扩展 | 评测器在进程外启动 `wippen`、读取 JSON 并独立判分。Tapedeck 经 base URL 录制、回放和注入故障，计划覆盖三种协议。浏览器工具、随后是桌面工具，按相同的注册和执行边界接入 | 20 个任务各跑 5 次，一份比较报告统一用 Haiku 5.5 或 Sonnet 5.5。记录 pass@1、pass^5、token、成本与故障表现，保留独立的故障配置和随机种子 |
+| 2 · Tools and input | File reading and writing, search, shell, todos, MCP (stdio / Streamable HTTP) and skills join the same capability registry. Names and purposes are discovered first, and definitions or instructions are loaded on demand. The CLI merges user-level and project-level configuration and handles slash commands, `@` references, images, PDFs and screenshots. Context management assembles the input based on the model's capabilities | Tools share one directory list marked with read and write scopes, and each additional directory can be set read-only. Additional directories provide only file access by default. Loading their instructions or skills must be enabled explicitly. With mixed reads and writes, consecutive read-only calls may run in parallel, a write waits for the earlier reads to finish, and later reads wait for the write to finish. Results are returned in the original request order |
+| 2–3 · Subagents | The main session creates an independent child session through one tool call, with limits on its tool set, turns, budget, concurrency and nesting depth. The child session uses its own log and finally returns its result as a tool result | Read-only in stage 2. Stage 3 first completes permissions and the sandbox, then allows a single writer or writes to directories that do not overlap. Child permissions can only narrow, and approvals go back to the main session. If no one can approve, a failure is returned to the parent session |
+| 3 · Execution safety | The execution layer handles pre and post hooks, allow / deny / ask, approval and audit in one place. File tools check the actual target path. Subprocesses run under macOS Seatbelt or Linux bubblewrap to enforce directory read and write scopes, a network allowlist and credential isolation | Permissions are decided on the final arguments before execution. External content such as web pages or email keeps a source marker after it enters the context, and the marker is kept through compaction, handoff to child sessions and receipt of child session results. After that, running tools that send data out needs manual approval, and approval can only come from the human user of the main session |
+| 4 · State and collaboration | Resume, fork, error recovery and file checkpoints plug into the session and the log. Cross-session memory is loaded through context management. A team is run by a lead agent that assigns and collects work. Each member has a resumable session and a persistent mailbox, and a shared task list supports claiming with locks and dependencies | Each member writes its own log, and member failures notify the lead. Parallel writes are allowed only once the workspace supports isolation, checkpoints and rollback. Model request retries and redoing tools with side effects are handled separately |
+| 5–6 · Evaluation and extension | The evaluator starts `wippen` as a separate process, reads the JSON and scores it independently. Tapedeck records, replays and injects faults through the base URL, and the plan covers all three protocols. Browser tools, and then desktop tools, plug in through the same registration and execution boundaries | 20 tasks, 5 runs each. One comparison report uses either Haiku 5.5 or Sonnet 5.5 throughout. Record pass@1, pass^5, tokens, cost and behavior under faults, and keep separate fault configurations and random seeds |
 
-### 多工作目录
+### Multiple working directories
 
-多目录会话由主目录和按输入顺序添加的目录组成。相对路径从主目录解析，附加目录中的文件可用绝对路径引用。工具先解析符号链接，再检查目标是否仍在允许的目录内，环境文件限制在所有目录里生效。启动时可用 `--load-dir-config` 显式允许加载附加目录的 `AGENTS.md`、`.wippen/config.json`、skills 和命令。会话中途添加目录时，命令层追加一条对话消息并记录事件，工具清单和 system 前缀沿用原值。
+A multi-directory session consists of the primary directory and the directories added in input order. Relative paths resolve from the primary directory, and files in additional directories can be referenced by absolute path. Tools first resolve symbolic links, then check that the target is still inside an allowed directory. The restrictions on environment files apply in all directories. At startup, `--load-dir-config` explicitly allows loading the `AGENTS.md`, `.wippen/config.json`, skills and commands of additional directories. When a directory is added mid-session, the command layer appends a conversation message and records an event. The tool list and the system prefix keep their original values.
 
-### 内置工具与会话待办
+### Built-in tools and session todos
 
-内置文件工具通过同一个目录解析器读取和写入。精确编辑要求本会话读过当前文件版本，并在替换前检查外部变更。写入先在目标旁写临时文件并原子替换。搜索按目录应用嵌套的 Git ignore 规则并限制返回条数。Python 标准库没有 Git ignore 语义，所以固定 PathSpec 0.12.1，规则与接口于 2026-12-01 对照了 [gitignore(5)](https://git-scm.com/docs/gitignore) 和 [PathSpec](https://pypi.org/project/pathspec/0.12.1/)。
+The built-in file tools read and write through the same directory resolver. An exact edit requires that this session has read the current version of the file, and it checks for external changes before replacing. A write first writes a temporary file next to the target and then replaces the target atomically. Search applies nested Git ignore rules per directory and limits the number of results returned. The Python standard library has no Git ignore semantics, so PathSpec 0.12.1 is pinned. The rules and the interface were compared against [gitignore(5)](https://git-scm.com/docs/gitignore) and [PathSpec](https://pypi.org/project/pathspec/0.12.1/) on 2026-12-01.
 
-shell 命令在执行层批准后启动，设置超时并限制返回的输出，模型服务的 API key 环境变量不会继承给子进程。阶段 2 的 shell 仍使用当前用户的系统权限。待办清单保存在当前会话中，在会话写入者上串行更新并追加日志。命令行最终 JSON 返回该清单，交互界面可读取相同的会话状态。
+Shell commands start after the execution layer approves them, with a timeout and a limit on the returned output. The environment variables that hold model service API keys are not inherited by the child process. In stage 2 the shell still runs with the current user's system permissions. The todo list is stored in the current session, updated serially by the session writer and appended to the log. The command line's final JSON returns the list, and the interactive interface can read the same session state.
 
-### 文本引用
+### Text references
 
-非交互入口先展开自定义命令，再处理 `@` 文本引用，最后提交初始用户消息。短文本带路径和正文，行范围按 1 起计，目录只列一层，大文件和媒体保留路径。路径通过同一个工作区边界检查。界面补全可调用 `reference_candidates`，它复用搜索的 Git ignore 规则。展开后的文本与 `session.started.task` 记录相同，供回放重建当时的输入。
+The non-interactive entry point first expands custom commands, then handles `@` text references, and finally submits the initial user message. Short text comes with its path and content, line ranges count from 1, directories list one level only, and large files and media are kept as paths. Paths go through the same workspace boundary check. Interface completion can call `reference_candidates`, which reuses the Git ignore rules of search. The expanded text is the same as what `session.started.task` records, so replay can rebuild the input as it was.
 
-### 运行配置与信任来源
+### Run configuration and trusted sources
 
-CLI 启动时解析一次配置，交互和非交互入口共用结果。从低到高依次为内置默认、用户的 `$XDG_CONFIG_HOME/wippen/config.json`（默认 `~/.config/wippen/config.json`）、显式开启的附加目录配置、主目录的 `.wippen/config.json` 和命令行。附加目录按参数传入顺序覆盖。各层的协议选择由 `provider` 或 `preset` 之一表达。MCP 按名称合并，同名项的定义和来源一起替换。项目定义由显式的 `--allow-project-mcp NAME` 授权，启动时的交互批准由 MCP 客户端接线。
+The CLI resolves the configuration once at startup, and the interactive and non-interactive entry points share the result. From lowest to highest priority: the built-in defaults, the user's `$XDG_CONFIG_HOME/wippen/config.json` (default `~/.config/wippen/config.json`), the configuration of explicitly enabled additional directories, the primary directory's `.wippen/config.json`, and the command line. Additional directories override in the order their arguments are passed. Each layer expresses its protocol choice with either `provider` or `preset`. MCP is merged by name, and for entries with the same name the definition and the source are replaced together. Project definitions are authorized with an explicit `--allow-project-mcp NAME`, and interactive approval at startup is wired up by the MCP client.
 
-项目配置文件及其声明的扩展目录解析后必须位于选定的工作目录内。项目提供生效的 API base URL 时，CLI 在发送模型请求前提示其 origin。若不同于可信 origin，需显式使用 `--allow-project-base-url`，也可以用 `--base-url` 选择地址。用户级 URL 的信任范围跟随配置里的协议或平台预设，用户也可以在命令行明确选择协议，使用未指定协议的用户级 URL。凭据由环境和开发仓库的 `.env` 提供。`session.started` 会记录生效配置及来源，端点只记 origin，MCP 只记启动资格和传输信息。[事件字段](session-format.md#v1-事件)
+Project configuration files, and the extension directories they declare, must be inside the selected working directory once resolved. When a project provides the effective API base URL, the CLI shows its origin before it sends model requests. If the origin differs from the trusted origin, `--allow-project-base-url` must be passed explicitly, or `--base-url` can choose the address. The trust scope of a user-level URL follows the protocol or platform preset in the configuration. The user can also choose the protocol explicitly on the command line to use a user-level URL that does not specify one. Credentials come from the environment and the development repository's `.env`. `session.started` records the effective configuration and its sources. For endpoints it records only the origin, and for MCP only the start eligibility and the transport information. [Event fields](session-format.md#v1-events)
 
-配置位置参考 OpenCode 的用户目录和项目 JSON，覆盖顺序参考 Claude Code 的用户、项目及命令行分层。用标准库 JSON，使 Python 3.10 无需引入 TOML 解析依赖。资料查阅于 2026-12-01。[OpenCode 配置](https://opencode.ai/docs/config/) · [Claude Code 设置](https://code.claude.com/docs/en/settings) · [XDG Base Directory](https://specifications.freedesktop.org/basedir/latest/) · [Python tomllib](https://docs.python.org/3/library/tomllib.html)
+The configuration locations follow OpenCode's user directory and project JSON, and the override order follows Claude Code's user, project and command-line layers. The standard library's JSON is used, so Python 3.10 needs no TOML parsing dependency. Sources checked on 2026-12-01. [OpenCode configuration](https://opencode.ai/docs/config/) · [Claude Code settings](https://code.claude.com/docs/en/settings) · [XDG Base Directory](https://specifications.freedesktop.org/basedir/latest/) · [Python tomllib](https://docs.python.org/3/library/tomllib.html)
 
-### MCP 会话与工具
+### MCP sessions and tools
 
-Python SDK 固定在 `mcp==2.3.0`。SDK 处理 stdio、Streamable HTTP、消息分帧和版本协商，客户端按公开规范 2026-07-28 及协商出的兼容版本工作。Wippen 在内核会话的首个模型请求前完成一次发现，把工具定义冻结为本会话的能力列表。服务器名进入工具名称；不适合模型接口字符或长度约束的名称带稳定后缀。每个 MCP 调用都走任务 1 的有副作用审批。一个服务器异常时，其余服务器和内置工具继续可用。资料核对于 2026-12-01。[MCP 规范](https://modelcontextprotocol.io/specification/2026-07-28) · [SDK 2.3.0](https://pypi.org/project/mcp/2.3.0/)
+The Python SDK is pinned at `mcp==2.3.0`. The SDK handles stdio, Streamable HTTP, message framing and version negotiation. The client works to the public specification 2026-07-28 and the compatible version that was negotiated. Wippen runs discovery once before the core session's first model request and freezes the tool definitions as this session's capability list. The server name becomes part of the tool name. Names that do not fit the character or length constraints of the model interface get a stable suffix. Every MCP call goes through the side-effect approval from task 1. When one server fails, the other servers and the built-in tools remain available. Sources checked on 2026-12-01. [MCP specification](https://modelcontextprotocol.io/specification/2026-07-28) · [SDK 2.3.0](https://pypi.org/project/mcp/2.3.0/)
 
-CLI 保持事件单写入者。SDK 在专用异步运行空间处理传输，事件追加和工具调用审批仍由主会话完成。stdio 使用 SDK 的环境变量白名单。服务端工具的文本结果在进入模型请求前截断，图片等内容块待消息格式方案确认。[事件字段](session-format.md#v1-事件)
+The CLI keeps a single writer for events. The SDK handles transports in a dedicated async runtime, while event appends and tool call approvals still happen in the main session. stdio uses the SDK's environment variable allowlist. Text results from server tools are truncated before they enter the model request. Images and other content blocks wait for the message format proposal to be confirmed. [Event fields](session-format.md#v1-events)
 
-### Skills 与自定义斜杠命令
+### Skills and custom slash commands
 
-`SkillCatalog` 在会话开始时读取每个 `SKILL.md` 的 YAML `name` 和 `description`，生成固定的 `use_skill` 工具声明。模型调用 `use_skill` 时，正文作为普通工具结果进入历史，system 和工具声明保持稳定。正文和引用文件沿用 `read_file` 的字符分页。正文下发后，模型可用 `skill:<name>/<path>` 读取该技能目录内的资源。扩展发现依次搜索用户、显式开启的附加目录、主项目，同名项以后发现的为准。显式命令行目录替换该类扩展的整份发现列表。项目配置和所属的目录解析后仍须位于各自的工作目录内。
+At session start, `SkillCatalog` reads the YAML `name` and `description` of every `SKILL.md` and generates a fixed `use_skill` tool declaration. When the model calls `use_skill`, the body enters the history as an ordinary tool result, and the system prompt and tool declarations stay stable. The body and the referenced files use the same character paging as `read_file`. After the body is delivered, the model can read resources in that skill's directory with `skill:<name>/<path>`. Extension discovery searches the user, the explicitly enabled additional directories and the main project, in that order. For items with the same name, the one discovered later wins. A directory given explicitly on the command line replaces the whole discovery list for that kind of extension. Project configuration and the directories it owns must still be inside their own working directories once resolved.
 
-`CommandCatalog` 从同样分层的 `commands` 目录发现 Markdown 命令。非交互入口先展开识别出的 `/name`，把 `$ARGUMENTS` 原样替换成其后文本，再把展开结果作为第一条用户任务记录和发送。交互入口可以使用同一个命令表。查阅于 2026-12-01。[Agent Skills 规范](https://agentskills.io/specification) · [Claude Code 参数替换](https://code.claude.com/docs/en/skills)
+`CommandCatalog` discovers Markdown commands from `commands` directories in the same layers. The non-interactive entry point first expands a recognized `/name`, replaces `$ARGUMENTS` verbatim with the text after it, and then records and sends the expanded result as the first user task. The interactive entry point can use the same command table. Checked on 2026-12-01. [Agent Skills specification](https://agentskills.io/specification) · [Claude Code argument substitution](https://code.claude.com/docs/en/skills)
 
-## 从已有 harness 借鉴了什么
+## What we borrowed from existing harnesses
 
-下面是 2026-11-30 对照官方资料后，针对 Wippen 提出的设计取舍。效果在对应阶段验证。
+Below are the design trade-offs proposed for Wippen after a comparison with official sources on 2026-11-30. Their effects are verified in the corresponding stages.
 
-| 参考设计 | Wippen 的调整 | 如何验证 |
+| Reference design | Wippen's adjustment | How to verify |
 |---|---|---|
-| Codex 的共享内核负责模型和工具之间的循环，多次模型调用可以共同完成一次用户请求 | Wippen 把用户任务、模型调用和工具调用分别记录，预算与耗时按模型调用计算。阶段 2 新增交互界面时，继续沿用同一套停止条件 | 让一个任务先读文件、再输出答案，检查它产生两条模型调用结果，轮数上限也按两次计算。[Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) |
-| Codex 的非交互命令可将进度与最终答案分开，也提供 JSONL 事件流 | Wippen 的评测入口只需解析 stdout 上的一个 JSON。详细事件持久写到本次会话的 JSONL，流式进度走 stderr。这样既能给一条命令判分，也能事后还原中间步骤 | 把 stdout 重定向到文件，流式成功和中途断流各跑一次，检查结果可解析、会话 ID 能定位日志。[Codex 非交互模式](https://learn.chatgpt.com/docs/non-interactive-mode) |
-| Claude Code 在工具执行前、成功后和失败后分别触发 hook，前置 hook 可以调整参数 | Wippen 将审批绑定到**最后实际执行的参数和目标**。例如路径被 hook 改写，就按新路径重新检查目录和权限，同一调用 ID 串起判定与结果 | 在阶段 3 用临时目录走一次路径改写，确认越出授权目录的调用被拒，日志能解释原因。[Claude Code hooks](https://code.claude.com/docs/en/hooks) |
-| OpenCode 的上下文压缩会在摘要旁保留近期对话，可按模型选择压缩方式 | Wippen 把调用及其结果作为一组保留，在日志里记录摘要覆盖的范围。这样读取旧日志时能看到当时发给模型的文件内容，继续向模型提问时也能找到最近一次调用的结果 | 在读文件后触发压缩，检查提交给下一轮的请求里调用与结果仍然配对，并从旧日志复原压缩前的输入。[OpenCode compaction](https://opencode.ai/docs/compaction/) |
+| Codex's shared core runs the loop between the model and the tools, and several model calls can together complete one user request | Wippen records user tasks, model calls and tool calls separately, and computes budget and timing per model call. When stage 2 adds the interactive interface, it keeps the same stop conditions | Have a task first read a file and then output the answer. Check that it produces two model call results and that the turn limit also counts two. [Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) |
+| Codex's non-interactive command can separate progress from the final answer, and also offers a JSONL event stream | Wippen's evaluation entry point only needs to parse one JSON on stdout. Detailed events are persisted to this session's JSONL, and streamed progress goes to stderr. This allows scoring a single command and also reconstructing the intermediate steps afterwards | Redirect stdout to a file and run once with a successful stream and once with the stream broken midway. Check that the result parses and that the session ID locates the log. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode) |
+| Claude Code fires hooks before tool execution, after success and after failure, and a pre-execution hook can modify the arguments | Wippen binds approval to **the arguments and target that are finally executed**. For example, if a hook rewrites a path, the directory and permissions are checked again against the new path, and the same call ID links the decision and the result | In stage 3, run a path rewrite in a temporary directory. Confirm that a call that leaves the authorized directory is denied and that the log explains why. [Claude Code hooks](https://code.claude.com/docs/en/hooks) |
+| OpenCode's context compaction keeps recent conversation next to the summary and can choose the compaction method per model | Wippen keeps a call and its result together as one group and records in the log the range the summary covers. This way, reading an old log shows the file content that was sent to the model at the time, and further questions to the model can still find the result of the most recent call | Trigger compaction after reading a file. Check that calls and results are still paired in the request submitted for the next turn, and rebuild the input before compaction from the old log. [OpenCode compaction](https://opencode.ai/docs/compaction/) |
 
-## 阶段 1 怎样验收这份设计
+## Stage 1 acceptance of this design
 
-先在一个小型代码仓库里放一个有明确答案的任务，例如「读这个 Python 函数，给出修复边界条件的补丁」，由外部脚本在临时副本上应用补丁并运行测试。通过 CLI 分别选定计划中的两个模型，使用相同的任务、工具和预算。每次都要能从日志找出调用了什么、工具返回什么、为何停止、花了多少 token，以及生成、工具、上下文 API 与本地 harness 四项耗时。用假的适配层单独覆盖无文件、轮次上限、流中断和读写顺序。用真实模型验证第二轮是否接受协议续接数据。这样的任务也能在阶段 1 验证编码能力，正式的编辑工具仍按阶段 2 实现。
+First, put a task with a clear answer in a small code repository, for example "read this Python function and give a patch that fixes the boundary condition", and have an external script apply the patch on a temporary copy and run the tests. Select each of the two models in the plan through the CLI, with the same task, tools and budget. Each run must make it possible to find from the log what was called, what the tools returned, why the run stopped, how many tokens it used, and the four timings: generation, tools, context API and local harness. Fake adapters separately cover a missing file, the turn limit, a stream interruption and read/write ordering. Real models verify whether the second turn accepts the protocol continuation data. A task like this can also verify coding ability in stage 1, while the proper editing tools are still built in stage 2 as planned.
 
-## 待确认的细节
+## Details still to confirm
 
-| 何时决定 | 问题 | 初稿建议与取舍 |
+| When to decide | Question | First-draft suggestion and trade-offs |
 |---|---|---|
-| 固定 CLI 与日志格式前 | 最终 JSON 要给评测器哪些字段，部分完成对应什么退出码？哪些日志内容默认落盘？ | 建议结果至少给会话 ID、答复、停止原因。日志保留完整用量、发给模型的工具结果和必需的原生续接项，默认放在当前用户的本地状态目录。需确认敏感项目内容的保留期限，以及预算用尽、拒答、主动中断的退出约定 |
-| 首次双协议验收前 | M1 是否采用上面的只读代码任务，由外部脚本应用并验证补丁？ | 建议首轮只开放工作目录内的读取，先检验内核、适配层和日志。用计划指定的模型做真实验收，接入时通过模型列表核实本账号可用的 `gpt-6.2-sol` |
+| Before fixing the CLI and log format | Which fields should the final JSON give the evaluator, and which exit code means partial completion? Which log content is written to disk by default? | Suggestion: the result includes at least the session ID, the answer and the stop reason. The log keeps the full usage, the tool results sent to the model and the required native continuation items, stored by default in the current user's local state directory. Still to confirm: how long sensitive project content is kept, and the exit conventions for an exhausted budget, a refusal and a deliberate interruption |
+| Before the first two-protocol acceptance | Should M1 use the read-only coding task above, with an external script that applies and verifies the patch? | Suggestion: the first round opens only reads inside the working directory, to test the core, the adapters and the log first. Use the models the plan names for the real acceptance, and when connecting, check through the model list that `gpt-6.2-sol` is available to this account |
 
-压缩阈值和 Python 开销要看阶段 1 的实测数据。平台预设、Gemini 协议、审批规则格式、团队存储和写入隔离沿用各自阶段的决策时点。[各阶段的决策](plan.md#路线与里程碑)
+The compaction threshold and Python's overhead depend on measured data from stage 1. Platform presets, the Gemini protocol, the approval rule format, team storage and write isolation keep the decision points of their own stages. [Decisions by stage](plan.md#stages-and-milestones)
