@@ -31,6 +31,7 @@ class Tool:
 
     definition: ToolDefinition
     handler: Callable[[dict], str]
+    parallel_safe: bool = True
 
 
 @dataclass(frozen=True)

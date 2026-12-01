@@ -111,9 +111,11 @@ def _environment_path(path: Path) -> bool:
     return any(part.casefold() == ".env" or part.casefold().startswith(".env.") for part in path.parts)
 
 
-def read_text(workdir: Path | Workspace, path: str, offset: int = 0) -> str:
+def read_text(
+    workdir: Path | Workspace, path: str, offset: int = 0, *, preserve_newlines: bool = False,
+) -> str:
     """Read one bounded page and return its continuation offset when needed."""
-    text = _read_page(workdir, path, offset)
+    text = _read_page(workdir, path, offset, preserve_newlines=preserve_newlines)
     if len(text) > TEXT_LIMIT:
         next_offset = offset + TEXT_LIMIT
         return text[:TEXT_LIMIT] + f"\n[More text available. Continue with offset={next_offset} (next_offset).]"
@@ -128,7 +130,9 @@ def read_instructions(workdir: Path) -> str:
     return text
 
 
-def _read_page(workdir: Path | Workspace, path: str, offset: int) -> str:
+def _read_page(
+    workdir: Path | Workspace, path: str, offset: int, *, preserve_newlines: bool = False,
+) -> str:
     """Read at most one page plus a character to detect additional content."""
     if type(offset) is not int or offset < 0:
         raise ReadError("Offset must be a nonnegative integer.")
@@ -142,7 +146,7 @@ def _read_page(workdir: Path | Workspace, path: str, offset: int) -> str:
     try:
         if not target.is_file():
             raise ReadError("Path must name a regular file.")
-        with target.open(encoding="utf-8") as file:
+        with target.open(encoding="utf-8", newline="" if preserve_newlines else None) as file:
             # Skip decoded characters in bounded chunks. A byte seek can land
             # inside a UTF-8 character and is not a valid text cursor.
             remaining = offset

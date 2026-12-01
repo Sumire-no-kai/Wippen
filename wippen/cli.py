@@ -10,12 +10,13 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from . import _fake_adapter
+from .builtins import builtin_registry
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
 from .loop import run
 from .messages import FINAL_TURN
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
-from .tools import ToolApproval, ToolRegistry, read_file_tool
+from .tools import ToolApproval
 from .workspace import ReadError, Workspace, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
@@ -127,7 +128,6 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     except ReadError as exc:
         parser.error(f"Invalid --workdir or --add-dir: {exc}")
     workdir = workspace.primary
-    registry = ToolRegistry((read_file_tool(workspace),))
     state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     directory = (args.log_dir or state_home / "wippen").resolve()
 
@@ -160,6 +160,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         base_url = args.base_url or (preset.base_url if preset else None)
         client_options = {"api_key": os.environ[key_name]} if chat else {}
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
+            registry, todos = builtin_registry(workspace, log)
             session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
             log.append(
                 "session.started", task=args.task, workdir=str(workdir), provider=args.provider,
@@ -191,7 +192,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
 
     print(json.dumps({
         "answer": result.answer, "stop_reason": result.stop_reason, "tokens": result.tokens,
-        "session_id": log.session_id, "event_log": str(log.path),
+        "session_id": log.session_id, "event_log": str(log.path), "todos": todos.items,
     }))
     if result.stop_reason == "cancelled":
         return 130

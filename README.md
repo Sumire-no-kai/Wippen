@@ -27,7 +27,7 @@ Wippen is an open-source Python harness for running a coding agent locally from 
 
 The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, and compatible Chat Completions endpoints. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
 
-**In development · Stage 2.** The `wippen` package runs read-only tasks through the three protocols and stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan (中文)](docs/plan.md#路线与里程碑)
+**In development · Stage 2.** The `wippen` package runs tasks through three protocols, with optional approval for edits and shell commands. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan (中文)](docs/plan.md#路线与里程碑)
 
 ## The name
 
@@ -76,6 +76,22 @@ select files in an additional directory. Their `AGENTS.md` instructions are
 loaded only with `--load-dir-config`.
 Use `--yes` to explicitly authorize registered tools with side effects in a
 non-interactive run. Tool approvals are recorded in the event log.
+
+### Running a task with edits
+
+```bash
+.venv/bin/wippen --provider anthropic --workdir /path/to/project --yes \
+  "Find the tests for the selected module, make the requested edit, and run its tests."
+```
+
+The built-ins can search by glob or regular expression, read a file by line
+range, replace a unique match in a recently read file, and write a whole file
+atomically. Search follows nested `.gitignore` files and excludes Git metadata
+and private environment files. The final JSON includes the session's `todos`.
+
+An approved shell command runs with the current user's OS permissions. Stage 2
+has no process sandbox. Commands have a timeout and their output is bounded, and
+provider API key environment variables are removed from the child environment.
 
 Use `--compact-after-turn 1 --max-turns 3` to request compaction after the
 first completed tool batch, or `--compact-at 50000` to trigger it automatically
