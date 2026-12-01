@@ -4,6 +4,8 @@ import json
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
+from .attachments import AttachmentStore, ContentBlock, TextBlock, encode_blocks, text_projection
+
 if TYPE_CHECKING:
     from .tools import ToolDefinition
 
@@ -27,6 +29,14 @@ class ToolResult:
     call_id: str
     text: str
     is_error: bool = False
+    content_blocks: tuple[ContentBlock, ...] = ()
+
+    def __post_init__(self) -> None:
+        _check_content(self)
+
+    @classmethod
+    def from_blocks(cls, call_id: str, blocks: tuple[ContentBlock, ...], is_error: bool = False) -> "ToolResult":
+        return cls(call_id, text_projection(blocks), is_error, _without_empty_text(blocks))
 
     def as_text(self) -> str:
         """Carry error metadata through protocols whose tool output is only text."""
@@ -37,6 +47,16 @@ class ToolResult:
 
 class ModelError(Exception):
     """A model operation could not produce a usable response."""
+
+
+class MediaRejected(ModelError):
+    """A structured provider diagnostic identified a particular encoded media part."""
+
+    def __init__(self, message: str, *, message_index: int, block_index: int, call_id: str | None = None):
+        super().__init__(message)
+        self.message_index = message_index
+        self.block_index = block_index
+        self.call_id = call_id
 
 
 class ContextWindowError(ModelError):
@@ -79,6 +99,30 @@ class UserMessage:
 
     text: str
     kind: Literal["input", "compaction_resume", "final_turn"] = "input"
+    content_blocks: tuple[ContentBlock, ...] = ()
+
+    def __post_init__(self) -> None:
+        _check_content(self)
+
+    @classmethod
+    def from_blocks(cls, blocks: tuple[ContentBlock, ...]) -> "UserMessage":
+        return cls(text_projection(blocks), content_blocks=_without_empty_text(blocks))
+
+
+def _without_empty_text(blocks: tuple[ContentBlock, ...]) -> tuple[ContentBlock, ...]:
+    """Omit empty text parts on new submissions while preserving whitespace and archived input."""
+    return tuple(block for block in blocks if not isinstance(block, TextBlock) or block.text)
+
+
+def _check_content(message: UserMessage | ToolResult) -> None:
+    blocks = message.content_blocks
+    if blocks == ():
+        return
+    if text_projection(blocks) != message.text:
+        raise ValueError("The text projection must match its content blocks.")
+    if all(isinstance(block, TextBlock) for block in blocks):
+        # Keep the original string representation for text-only requests and v1 logs.
+        object.__setattr__(message, "content_blocks", ())
 
 
 @dataclass(frozen=True)
@@ -124,9 +168,10 @@ class Conversation:
         return self.restored_tools + appended
 
     @classmethod
-    def start(cls, task: str) -> "Conversation":
+    def start(cls, task: str | UserMessage) -> "Conversation":
         """Seed a new run with the same task later used by a compaction reminder."""
-        return cls(task, (UserMessage(task),))
+        message = task if isinstance(task, UserMessage) else UserMessage(task)
+        return cls(message.text, (message,))
 
     def append(self, message: Message) -> "Conversation":
         """Create a snapshot without mutating history bound to a prepared request."""
@@ -147,13 +192,26 @@ class ModelReply:
     service_tier: str | None = None
 
 
-def message_record(message: Message) -> dict:
-    """Discriminate message variants in the stable v1 event payload."""
+def content_fields(message: UserMessage | ToolResult, store: AttachmentStore | None, *, key: str = "content_blocks") -> dict:
+    """Serialize only mixed or media-only input, after publishing its final bytes."""
+    if not message.content_blocks:
+        return {}
+    if store is None:
+        raise ValueError("An attachment store is required to record media.")
+    return {key: encode_blocks(message.content_blocks, store)}
+
+
+def result_record(result: ToolResult, store: AttachmentStore | None = None) -> dict:
+    return {"call_id": result.call_id, "text": result.text, "is_error": result.is_error, **content_fields(result, store)}
+
+
+def message_record(message: Message, store: AttachmentStore | None = None) -> dict:
+    """Serialize core fields explicitly and keep provider-native items verbatim."""
     if isinstance(message, UserMessage):
-        return {"role": "user", "text": message.text, "kind": message.kind}
+        return {"role": "user", "text": message.text, "kind": message.kind, **content_fields(message, store)}
     if isinstance(message, AssistantMessage):
         return {"role": "assistant", **asdict(message)}
-    record = {"role": "tool", "results": [asdict(result) for result in message.results]}
+    record = {"role": "tool", "results": [result_record(result, store) for result in message.results]}
     if message.loaded_tools:
         record["loaded_tools"] = [asdict(definition) for definition in message.loaded_tools]
     return record

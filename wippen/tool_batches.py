@@ -2,13 +2,13 @@
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from threading import Event, Lock
 from time import monotonic_ns
 
 from .cost import SessionCost
 from .events import EventLog
-from .messages import ToolCall, ToolResult
+from .messages import ToolCall, ToolResult, result_record
 from .tools import ToolApproval, ToolBudget, ToolContext, ToolRegistry
 
 MAX_READ_WORKERS = 8
@@ -282,7 +282,7 @@ def _finished(
     waited = {"approval_ns": invocation.approval_ns} if invocation.approval_ns else {}
     log.append(
         "tool.finished", turn=turn, status=status,
-        elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **asdict(result),
+        elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **result_record(result),
     )
     return result, interval
 
@@ -291,7 +291,7 @@ def record_skipped(log: EventLog, turn: int, calls: Sequence[ToolCall], reason: 
     """Pair an error with each call that was never started."""
     results = tuple(ToolResult(call.id, reason, True) for call in calls)
     for result in results:
-        log.append("tool.finished", turn=turn, status="skipped", **asdict(result))
+        log.append("tool.finished", turn=turn, status="skipped", **result_record(result))
     return results
 
 
