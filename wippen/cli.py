@@ -16,6 +16,7 @@ from .events import EventLog
 from .loop import run
 from .messages import FINAL_TURN
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
+from .references import expand_references
 from .tools import ToolApproval
 from .workspace import ReadError, Workspace, read_instructions
 
@@ -147,6 +148,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
             system += f"\n\n{label}:\n" + read_instructions(root.path)
     except ReadError as exc:
         parser.error(f"Cannot load AGENTS.md: {exc}")
+    task = expand_references(workspace, args.task)
 
     displayed = False
 
@@ -163,7 +165,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
             registry, todos = builtin_registry(workspace, log)
             session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
             log.append(
-                "session.started", task=args.task, workdir=str(workdir), provider=args.provider,
+                "session.started", task=task, workdir=str(workdir), provider=args.provider,
                 model=model, system=system, tools=list(session.tools), final_turn_prompt=FINAL_TURN, preset=args.preset,
                 workspace_roots=[root.record() for root in workspace.roots],
                 request_options={
@@ -177,7 +179,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
             )
             result = run(
                 session,
-                log, workdir, task=args.task, context_limits=limits, max_turns=args.max_turns,
+                log, workdir, task=task, context_limits=limits, max_turns=args.max_turns,
                 token_budget=args.token_budget, on_text=display,
                 context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
                 registry=registry, approve_tool=(lambda _: ToolApproval(True, "--yes")) if args.yes else None,

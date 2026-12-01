@@ -53,7 +53,7 @@ def stream(block, stop_reason, *, finished=True, path="scores.csv", partial_json
 class AnthropicRunTests(unittest.TestCase):
     def run_cli(
         self, responses, *, file_exists=True, max_turns=2, token_budget=100_000,
-        context_window=1_000_000, counted_tokens=250, count_status=200, flags=(),
+        context_window=1_000_000, counted_tokens=250, count_status=200, flags=(), task="Read the score.",
     ):
         requests = []
         counts = []
@@ -96,7 +96,7 @@ class AnthropicRunTests(unittest.TestCase):
                     "--provider", "anthropic", "--base-url", "http://tapedeck.test",
                     "--workdir", str(workdir), "--log-dir", str(root / "logs"),
                     "--max-turns", str(max_turns), "--token-budget", str(token_budget),
-                    "--context-window", str(context_window), *flags, "Read the score.",
+                    "--context-window", str(context_window), *flags, task,
                 ])
             constructor.assert_called_once_with(
                 base_url="http://tapedeck.test", max_retries=0, timeout=60,
@@ -183,6 +183,16 @@ class AnthropicRunTests(unittest.TestCase):
         code, output, requests, events, _ = self.run_cli([self.tool_request(finished=False)])
         self.assertEqual((code, output["stop_reason"], len(requests)), (1, "error", 1))
         self.assertFalse(any(event["event"].startswith("tool.") for event in events))
+
+    def test_noninteractive_references_record_the_expanded_user_message(self):
+        code, output, requests, events, _ = self.run_cli([
+            stream({"type": "text", "text": ""}, "end_turn"),
+        ], task="Summarize @scores.csv#2-2.")
+        self.assertEqual((code, output["answer"]), (0, "78.75"))
+        submitted = requests[0]["messages"][0]["content"]
+        self.assertEqual(events[0]["data"]["task"], submitted)
+        self.assertIn('Referenced file "scores.csv" (lines 2-2):\na,78.75', submitted)
+        self.assertNotIn("name,score", submitted)
 
     def test_empty_tool_argument_delta_preserves_empty_object(self):
         block = {"type": "tool_use", "id": "call_read", "name": "read_file", "input": {}}
