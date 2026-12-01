@@ -8,6 +8,7 @@ from functools import partial
 import openai
 
 from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
+from .media import SessionMedia, WireMedia
 from .messages import (
     FINAL_TURN, AssistantMessage, Conversation, ModelError, ModelReply, NativeContent,
     ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
@@ -25,7 +26,7 @@ INLINE_TOOL_MODELS = {"gpt-6.2-sol"}
 TERMINAL_EVENTS = {"response.completed", "response.incomplete", "response.failed"}
 
 
-class ResponsesSession:
+class ResponsesSession(SessionMedia):
     """Encode the loop's active conversation for stateless Responses requests."""
 
     def __init__(
@@ -34,6 +35,7 @@ class ResponsesSession:
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
     ):
         """Save the client, model, stable instructions and output reservation."""
+        super().__init__("openai", str(getattr(client, "base_url", "")), model)
         self._client = client
         self._model = model
         self._system = system
@@ -51,7 +53,8 @@ class ResponsesSession:
         allow_tools: bool,
     ) -> PreparedTurn[ModelReply]:
         """Prepare one stateless input array for both counting and generation."""
-        items = _encode_input(conversation, inline_tools=self.tool_loading.active)
+        media = WireMedia(self)
+        items = _encode_input(conversation, media, inline_tools=self.tool_loading.active)
         if not allow_tools:
             items.append({"role": "developer", "content": FINAL_TURN})
 
@@ -65,26 +68,26 @@ class ResponsesSession:
             items.insert(0, {"role": "developer", "content": self._system})
         else:
             request["instructions"] = self._system
-        return self._prepared(request, conversation.task, conversation.loaded_tool_definitions())
+        return self._prepared(request, media, conversation.task, conversation.loaded_tool_definitions())
 
     def _prepared(
-        self, request: dict, task: str | None = None, loaded_tools: tuple[ToolDefinition, ...] = (),
+        self, request: dict, media: WireMedia, task: str | None = None, loaded_tools: tuple[ToolDefinition, ...] = (),
     ) -> PreparedTurn[ModelReply]:
         """Bind count, generation, and compaction to one Responses input array."""
         return PreparedTurn(
             self._output_tokens,
-            partial(self._count_input, request),
-            partial(self._send, request),
+            partial(self._count_input, request, media),
+            partial(self._send, request, media),
             partial(self._compact, request, task, loaded_tools) if task is not None else None,
         )
 
-    def _count_input(self, request: dict) -> InputCount:
+    def _count_input(self, request: dict, media: WireMedia) -> InputCount:
         """Count the prepared Responses input with server-side truncation disabled."""
         try:
             count = self._client.responses.input_tokens.count(truncation="disabled", **request)
             return InputCount(count.input_tokens)
         except openai.APIStatusError as exc:
-            raise ModelError(f"OpenAI token count returned HTTP {exc.status_code}.") from exc
+            raise media.http_error(exc, request, f"OpenAI token count returned HTTP {exc.status_code}.") from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI token count failed ({type(exc).__name__}).") from exc
 
@@ -117,7 +120,7 @@ class ResponsesSession:
         does not say that earlier items may be appended after the window, so
         the endpoint chooses what it retains and `keep` is not used here.
         """
-        items = _encode_input(conversation, inline_tools=self.tool_loading.active)
+        items = _encode_input(conversation, WireMedia(self), inline_tools=self.tool_loading.active)
         replacement, usage, tokens = self._compact_items(items)
         next_window = Conversation(
             conversation.task, (UserMessage(reminder, kind="compaction_resume"),) if reminder else (),
@@ -157,7 +160,7 @@ class ResponsesSession:
         return replacement, usage, tokens
 
     def _send(
-        self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
+        self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
     ) -> ModelReply:
         """Stream a terminal response and keep opaque output items for continuation."""
         try:
@@ -183,7 +186,7 @@ class ResponsesSession:
                 else:
                     raise ModelError("OpenAI stream ended before a terminal response event.")
         except openai.APIStatusError as exc:
-            raise ModelError(f"OpenAI returned HTTP {exc.status_code}.") from exc
+            raise media.http_error(exc, request, f"OpenAI returned HTTP {exc.status_code}.") from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI request failed ({type(exc).__name__}).") from exc
         except ValueError as exc:
@@ -262,7 +265,7 @@ def _additional_tools(definitions: Sequence[ToolDefinition]) -> dict:
     return {"type": "additional_tools", "role": "developer", "tools": [_encode_tool(tool) for tool in definitions]}
 
 
-def _encode_input(conversation: Conversation, *, inline_tools: bool = False) -> list[dict]:
+def _encode_input(conversation: Conversation, media: WireMedia, *, inline_tools: bool = False) -> list[dict]:
     """Replay native output items and encode new user input and tool results."""
     checkpoint = conversation.checkpoint
     items = list(checkpoint.for_protocol("openai")) if checkpoint is not None else []
@@ -270,14 +273,14 @@ def _encode_input(conversation: Conversation, *, inline_tools: bool = False) -> 
         if not inline_tools:
             raise ModelError("This Responses session cannot replay inline tool definitions.")
         items.append(_additional_tools(conversation.restored_tools))
-    for message in conversation.messages:
+    for index, message in enumerate(conversation.messages):
         if isinstance(message, AssistantMessage):
             if message.native is None:
                 raise ModelError("Responses assistant message is missing its native items.")
             items.extend(message.native.for_protocol("openai"))
         elif isinstance(message, ToolMessage):
             items.extend({
-                "type": "function_call_output", "call_id": result.call_id, "output": result.as_text(),
+                "type": "function_call_output", "call_id": result.call_id, "output": media.tool(result, index),
             } for result in message.results)
             if message.loaded_tools:
                 if not inline_tools:
@@ -287,5 +290,5 @@ def _encode_input(conversation: Conversation, *, inline_tools: bool = False) -> 
             # Same encoding as the note `prepare` appends to the last request.
             items.append({"role": "developer", "content": message.text})
         else:
-            items.append({"role": "user", "content": message.text})
+            items.append({"role": "user", "content": media.user(message, index)})
     return items

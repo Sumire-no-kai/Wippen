@@ -9,6 +9,7 @@ from functools import partial
 import openai
 
 from .context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
+from .media import SessionMedia, WireMedia
 from .messages import (
     FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, validate_tool_arguments,
@@ -63,7 +64,7 @@ class _CallFragments:
 KIMI_INLINE_MODELS = {"kimi-k3.1-pro", "kimi-k3"}
 
 
-class ChatCompletionsSession:
+class ChatCompletionsSession(SessionMedia):
     """Encode native chat messages without retaining an adapter-owned history."""
 
     def __init__(
@@ -72,6 +73,7 @@ class ChatCompletionsSession:
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
     ):
         """Keep the client, model, stable instructions and output reservation."""
+        super().__init__("chat-completions", str(getattr(client, "base_url", "")), model)
         self._client = client
         self._model = model
         self._system = system
@@ -86,7 +88,8 @@ class ChatCompletionsSession:
 
     def prepare(self, conversation: Conversation, *, allow_tools: bool) -> PreparedTurn[ModelReply]:
         """Bind one chat request, which has no portable token count or compaction endpoint."""
-        messages = _encode_messages(conversation, self._system, inline_tools=self.tool_loading.active)
+        media = WireMedia(self)
+        messages = _encode_messages(conversation, self._system, media, inline_tools=self.tool_loading.active)
         if not allow_tools:
             messages.append({"role": "user", "content": FINAL_TURN})
         request = {
@@ -94,10 +97,10 @@ class ChatCompletionsSession:
             "model": self._model, "max_tokens": self._output_tokens,
             "messages": messages, "tools": list(self.tools), "tool_choice": "auto" if allow_tools else "none",
         }
-        return PreparedTurn(self._output_tokens, None, partial(self._send, request))
+        return PreparedTurn(self._output_tokens, None, partial(self._send, request, media))
 
     def _send(
-        self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
+        self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
     ) -> ModelReply:
         """Read one terminal choice and its usage trailer before exposing tool calls."""
         content: list[str] = []
@@ -143,7 +146,7 @@ class ChatCompletionsSession:
         except openai.APIStatusError as exc:
             if exc.code == "context_length_exceeded":
                 raise ContextWindowError("Chat Completions rejected the input context length.") from exc
-            raise ModelError(f"Chat Completions returned HTTP {exc.status_code}.") from exc
+            raise media.http_error(exc, request, f"Chat Completions returned HTTP {exc.status_code}.") from exc
         except openai.APIError as exc:
             raise ModelError(f"Chat Completions request failed ({type(exc).__name__}).") from exc
         except (TypeError, ValueError) as exc:
@@ -198,24 +201,24 @@ def _encode_tool(tool: ToolDefinition) -> dict:
     }}
 
 
-def _encode_messages(conversation: Conversation, system: str, *, inline_tools: bool = False) -> list[dict]:
+def _encode_messages(conversation: Conversation, system: str, media: WireMedia, *, inline_tools: bool = False) -> list[dict]:
     """Replay the native assistant message and pair every tool result by call ID."""
     if conversation.checkpoint is not None:
         raise ModelError("Chat Completions cannot replay a native compaction checkpoint.")
     messages = [{"role": "system", "content": system}]
-    for message in conversation.messages:
+    for index, message in enumerate(conversation.messages):
         if isinstance(message, AssistantMessage):
             if message.native is None:
                 raise ModelError("Chat Completions assistant message is missing its native item.")
             messages.extend(message.native.for_protocol("chat-completions"))
         elif isinstance(message, ToolMessage):
             messages.extend({
-                "role": "tool", "tool_call_id": result.call_id, "content": result.as_text(),
+                "role": "tool", "tool_call_id": result.call_id, "content": media.tool(result, index),
             } for result in message.results)
             if message.loaded_tools:
                 if not inline_tools:
                     raise ModelError("This Chat Completions session cannot replay inline tool definitions.")
                 messages.append({"role": "system", "tools": [_encode_tool(tool) for tool in message.loaded_tools]})
         else:
-            messages.append({"role": "user", "content": message.text})
+            messages.append({"role": "user", "content": media.user(message, index)})
     return messages

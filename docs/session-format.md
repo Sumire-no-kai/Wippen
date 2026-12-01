@@ -173,7 +173,7 @@ An excerpt from `tool.finished.data` shows how a tool returns a preview.
 
 ### Capability checks and tool fallbacks
 
-The Anthropic Messages and OpenAI Responses adapters would each look up input capabilities by verified endpoint and exact model ID. Chat Completions uses the declarations in `presets.py`. Extend the shared `InputCapabilities` to distinguish user inputs from tool results and to record the applicable media types and limits for each. An unverified endpoint or model returns `None`.
+The adapters look up input capabilities by exact endpoint and model. Messages and Responses declare inline PDF and image routes for the official default models. Chat uses the declarations in `presets.py`, including separate image support for the tool role on DeepSeek Flash. An unverified endpoint or model returns `None`. In that case Wippen uses the standard protocol encoding for user input. Generic Chat tool outputs use text.
 
 Check capabilities when the user adds an attachment. For a known text-only model such as `deepseek-v4-pro`, reject an image immediately and explain how to remove it or switch models. When a PDF has no supported direct input path, ask for consent before extracting its text locally in Wippen and committing the result as plain text. If extraction fails, tell the user how to proceed. Remote DeepSeek uploads and Kimi file extraction are deferred. For an unknown Chat endpoint, send the standard user image or file part. If the endpoint refuses it, explain how to remove the attachment and retry. If an adapter encounters committed media incompatible with its protocol or the model's known capabilities, it raises `ModelError` before sending.
 

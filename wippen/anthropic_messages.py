@@ -9,6 +9,7 @@ from functools import partial
 import anthropic
 
 from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
+from .media import SessionMedia, WireMedia
 from .messages import (
     FINAL_TURN, AssistantMessage, CompactionError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
@@ -23,7 +24,7 @@ INLINE_TOOLS_BETA = "inline-tools-2026-09-15"
 INLINE_TOOL_MODELS = {"claude-haiku-5-5"}
 
 
-class AnthropicSession:
+class AnthropicSession(SessionMedia):
     """Encode Anthropic content blocks in their original order for replay."""
 
     def __init__(
@@ -33,6 +34,7 @@ class AnthropicSession:
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
     ):
         """Fix the client, model, system prompt and provider options for the run."""
+        super().__init__("anthropic", str(getattr(client, "base_url", "")), model)
         self._client = client
         self._model = model
         self._system = system
@@ -52,7 +54,8 @@ class AnthropicSession:
         allow_tools: bool,
     ) -> PreparedTurn[ModelReply]:
         """Encode the core's snapshot once, including any retained signed summary."""
-        messages = _encode_messages(conversation, inline_tools=self.tool_loading.active)
+        media = WireMedia(self)
+        messages = _encode_messages(conversation, media, inline_tools=self.tool_loading.active)
         tail = conversation.messages[-1] if conversation.messages else None
         latest_batch = tail
         if isinstance(tail, UserMessage) and tail.kind == "compaction_resume":
@@ -85,16 +88,16 @@ class AnthropicSession:
             request["betas"] = betas
         if self._prompt_cache:
             request["cache_control"] = {"type": "ephemeral"}
-        return self._prepared(request, conversation if isinstance(tail, ToolMessage) and results else None)
+        return self._prepared(request, media, conversation if isinstance(tail, ToolMessage) and results else None)
 
     def _prepared(
-        self, request: dict, source: Conversation | None = None,
+        self, request: dict, media: WireMedia, source: Conversation | None = None,
     ) -> PreparedTurn[ModelReply]:
         """Bind all context operations to the same ordered Messages payload."""
         return PreparedTurn(
             self._output_tokens,
-            partial(self._count_input, request),
-            partial(self._send, request),
+            partial(self._count_input, request, media),
+            partial(self._send, request, media),
             partial(self._compact, request, source) if source is not None else None,
         )
 
@@ -102,14 +105,14 @@ class AnthropicSession:
         """Select the beta Messages resource only when the request uses a beta."""
         return self._client.beta.messages if request.get("betas") else self._client.messages
 
-    def _count_input(self, request: dict) -> InputCount:
+    def _count_input(self, request: dict, media: WireMedia) -> InputCount:
         """Forecast the input with the official Messages token count endpoint."""
         try:
             count = self._messages_api(request).count_tokens(**request)
             edits = getattr(count, "context_management", None)
             return InputCount(count.input_tokens, getattr(edits, "original_input_tokens", None))
         except anthropic.APIStatusError as exc:
-            raise ModelError(f"Anthropic token count returned HTTP {exc.status_code}.") from exc
+            raise media.http_error(exc, request, f"Anthropic token count returned HTTP {exc.status_code}.") from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic token count failed ({type(exc).__name__}).") from exc
 
@@ -119,7 +122,7 @@ class AnthropicSession:
         closing = history[-1:] if request["tool_choice"]["type"] == "none" else []
         boundary = len(history) - len(closing)
         tail = Conversation(conversation.task, conversation.messages[-2:])
-        retained = _encode_messages(tail, inline_tools=self.tool_loading.active)
+        retained = _encode_messages(tail, WireMedia(self), inline_tools=self.tool_loading.active)
         source = history[:boundary - len(retained)]
         # On-demand compaction is a separate native request. The model's
         # latest tool call and its result stay together after the summary.
@@ -152,7 +155,7 @@ class AnthropicSession:
         """
         cut = len(conversation.messages) - keep
         head = replace(conversation, messages=conversation.messages[:cut])
-        source = _encode_messages(head, inline_tools=self.tool_loading.active)
+        source = _encode_messages(head, WireMedia(self), inline_tools=self.tool_loading.active)
         block, usage, tokens, stop_reason = self._summarize(source, list(self.tools))
         kept = conversation.messages[cut:]
         replacement = Conversation(
@@ -188,7 +191,7 @@ class AnthropicSession:
         return block, usage, tokens, reply.stop_reason
 
     def _send(
-        self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
+        self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
     ) -> ModelReply:
         """Read a terminal SDK response before committing any assistant blocks."""
         tool_input_fragments: dict[int, list[str]] = {}
@@ -211,7 +214,7 @@ class AnthropicSession:
                 else:
                     raise ModelError("Anthropic stream ended before message_stop.")
         except anthropic.APIStatusError as exc:
-            raise ModelError(f"Anthropic returned HTTP {exc.status_code}.") from exc
+            raise media.http_error(exc, request, f"Anthropic returned HTTP {exc.status_code}.") from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic request failed ({type(exc).__name__}).") from exc
         except (ValueError, IndexError) as exc:
@@ -275,13 +278,13 @@ def _encode_tool(tool: ToolDefinition) -> dict:
     return {"name": tool.name, "description": tool.description, "input_schema": deepcopy(tool.parameters)}
 
 
-def _encode_messages(conversation: Conversation, *, inline_tools: bool = False) -> list[dict]:
+def _encode_messages(conversation: Conversation, media: WireMedia, *, inline_tools: bool = False) -> list[dict]:
     """Encode each core message without rebuilding signed assistant blocks."""
     messages = []
     checkpoint = conversation.checkpoint
     if checkpoint is not None:
         messages.append({"role": "assistant", "content": list(checkpoint.for_protocol("anthropic"))})
-    for message in conversation.messages:
+    for index, message in enumerate(conversation.messages):
         if isinstance(message, AssistantMessage):
             if message.native is None:
                 raise ModelError("Anthropic assistant message is missing its native blocks.")
@@ -292,7 +295,7 @@ def _encode_messages(conversation: Conversation, *, inline_tools: bool = False) 
                 "content": [
                     {
                         "type": "tool_result", "tool_use_id": result.call_id,
-                        "content": result.text, "is_error": result.is_error,
+                        "content": media.tool(result, index), "is_error": result.is_error,
                     }
                     for result in message.results
                 ],
@@ -316,7 +319,7 @@ def _encode_messages(conversation: Conversation, *, inline_tools: bool = False) 
                 # group immediately before that loading message.
                 messages[-2]["content"].append({"type": "text", "text": message.text})
             else:
-                messages.append({"role": "user", "content": message.text})
+                messages.append({"role": "user", "content": media.user(message, index)})
     return messages
 
 

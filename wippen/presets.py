@@ -9,9 +9,11 @@ class InputCapabilities:
     """Documented input routes for a known model, which always accepts text."""
 
     image_media_types: frozenset[str] = frozenset()
-    pdf_mode: Literal["file_id", "text_extraction"] | None = None
+    pdf_mode: Literal["inline", "file_id", "text_extraction"] | None = None
     # Each pair is (minimum image count in a request, hard maximum pixels per edge).
     image_edge_limits: tuple[tuple[int, int], ...] = ()
+    tool_image_media_types: frozenset[str] = frozenset()
+    tool_pdf: bool = False
 
 
 @dataclass(frozen=True)
@@ -34,10 +36,12 @@ class ChatPreset:
 # https://api-docs.deepseek.com/api/list-models/
 # https://api-docs.deepseek.com/guides/vision/
 # https://api-docs.deepseek.com/guides/document_parsing/
+STANDARD_IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 _DEEPSEEK_FLASH = InputCapabilities(
-    image_media_types=frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"}),
+    image_media_types=STANDARD_IMAGE_TYPES,
     pdf_mode="file_id",
     image_edge_limits=((1, 8192), (15, 4096)),
+    tool_image_media_types=STANDARD_IMAGE_TYPES,
 )
 
 # https://platform.kimi.ai/docs/models
