@@ -11,7 +11,10 @@ import httpx2
 from openai import OpenAI
 
 from wippen import cli, file_tools
-from wippen.messages import FINAL_TURN, Conversation, ModelError, ToolMessage, ToolResult
+from wippen.context import ContextLimits
+from wippen.events import EventLog
+from wippen.loop import run
+from wippen.messages import FINAL_TURN, Conversation, ModelError, NativeContent, ToolMessage, ToolResult
 from wippen.openai_responses import ResponsesSession
 
 
@@ -131,6 +134,22 @@ class OpenAIResponsesTests(unittest.TestCase):
         }))
         with self.assertRaisesRegex(ModelError, "terminal response"):
             reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
+
+    def test_foreign_checkpoint_is_an_encoding_error_before_count_or_generation(self):
+        session, _, client = self.create_session()
+        conversation = Conversation("Continue.", (), NativeContent("anthropic", ()))
+        with TemporaryDirectory() as directory, patch.object(client, "request") as request:
+            root = Path(directory)
+            with EventLog(root) as log:
+                result = run(session, log, root, conversation=conversation, context_limits=ContextLimits(10_000),
+                             max_turns=1, token_budget=None, on_text=self.fail)
+            records = [json.loads(line) for line in log.path.read_text().splitlines()]
+            request.assert_not_called()
+        self.assertEqual((result.stop_reason, result.tokens, result.conversation), ("error", 0, conversation))
+        self.assertEqual([row["event"] for row in records], ["turn.started", "context.checked", "turn.finished"])
+        self.assertEqual(records[1]["data"]["status"], "error")
+        self.assertIn("different protocol", records[1]["data"]["error"])
+        self.assertEqual(records[2]["data"]["count_ns"], 0)
 
     def test_completed_response_cannot_dispatch_an_incomplete_function_call(self):
         session, _, _ = self.create_session(sse(terminal([{**CALL, "status": "incomplete"}])))
