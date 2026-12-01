@@ -1,6 +1,6 @@
 """Own one conversation, authorize model turns, and dispatch completed calls."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic_ns
@@ -10,8 +10,9 @@ from .context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from .events import EventLog
 from .messages import (
     CompactionError, ContextWindowError, Conversation, ModelError, ModelReply,
-    ToolCall, ToolMessage, ToolResult, message_record,
+    ToolCall, ToolMessage, message_record,
 )
+from .tool_batches import execute_tool_batch, record_skipped
 from .tools import ToolApproval, ToolRegistry, read_file_tool
 
 
@@ -160,39 +161,16 @@ def run(
             conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
             if stop == "tool_use" and not last_turn and tokens < token_budget:
-                results = []
-                for index, call in enumerate(message.calls):
-                    log.append("tool.started", turn=turn, call_id=call.id, name=call.name, arguments=call.arguments)
-                    started = monotonic_ns()
-                    try:
-                        tool_result = registry.execute(
-                            call, approve=approve_tool,
-                            on_approval=lambda decision: log.append(
-                                "tool.approval", turn=turn, call_id=call.id, **asdict(decision),
-                            ),
-                        )
-                    except KeyboardInterrupt:
-                        elapsed_ns = monotonic_ns() - started
-                        tool_ns += elapsed_ns
-                        log.append(
-                            "tool.finished", turn=turn, call_id=call.id, status="interrupted",
-                            elapsed_ns=elapsed_ns, text="Run cancelled during tool execution.", is_error=True,
-                        )
-                        _record_skipped(log, turn, message.calls[index + 1:], "Run cancelled before execution.")
-                        stop = "cancelled"
-                        break
-                    elapsed_ns = monotonic_ns() - started
-                    tool_ns += elapsed_ns
-                    log.append(
-                        "tool.finished", turn=turn, status="completed", elapsed_ns=elapsed_ns, **asdict(tool_result),
-                    )
-                    results.append(tool_result)
-                if stop == "tool_use":
-                    conversation = conversation.append(ToolMessage(tuple(results)))
+                batch = execute_tool_batch(message.calls, registry, log, turn, approve=approve_tool)
+                tool_ns = batch.elapsed_ns
+                if batch.cancelled:
+                    stop = "cancelled"
+                else:
+                    conversation = conversation.append(ToolMessage(batch.results))
             elif message.calls:
                 if stop == "tool_use":
                     stop = "max_turns" if last_turn else "token_budget"
-                _record_skipped(log, turn, message.calls, f"Tool skipped: {stop}.")
+                record_skipped(log, turn, message.calls, f"Tool skipped: {stop}.")
             if last_turn and stop == "end_turn":
                 stop = "max_turns"
             result = RunResult(answer, stop, tokens)
@@ -344,9 +322,3 @@ def _record_timing(
         after_first_output_ns=model_ns - first_output_ns if first_output_ns is not None else None,
         first_text_ns=first_text_ns, display_ns=display_ns,
     )
-
-
-def _record_skipped(log: EventLog, turn: int, calls: Sequence[ToolCall], reason: str) -> None:
-    """Record one paired result for each completed call that was not executed."""
-    for call in calls:
-        log.append("tool.finished", turn=turn, call_id=call.id, status="skipped", text=reason, is_error=True)
