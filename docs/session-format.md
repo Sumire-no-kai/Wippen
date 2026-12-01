@@ -60,3 +60,61 @@ v0 日志保留原文件和版本号。v0 的 `model.finished.data.text`、`call
 2026-12-01，用同一个 `scores.csv` 任务在 Anthropic 与 OpenAI 官方 API 各跑了普通续接和手动压缩续接。四次都调用了文件读取，得到带 `ORCHID` 约束的 **78.75**，并生成 v1 日志。两个压缩组都记录了本协议的 checkpoint。
 
 Chat Completions 用 OpenAI SDK 的模拟 HTTP 传输测试，覆盖完整读文件链路、分片参数、前缀和 reasoning 续接、用量、取消、异常输入和平台配置。另用本地 HTTP 服务启动实际非交互进程，完成了同一个 `scores.csv` 任务并核对两次模型调用和工具回传。DeepSeek 和 Kimi 的真实服务调用仍待配置各自凭据后验证。
+
+## 附件与内容块提案
+
+本节待作者确认。当前实现仍使用上面定义的 v1 格式。
+
+### 消息与事件
+
+`UserMessage` 和每条 `ToolResult` 都可以增加有序的 `content_blocks`。文本块含 `type: "text"` 和 `text`。图片和 PDF 块分别用 `type: "image"` 和 `type: "pdf"`，记录 `media_type`、字节数 `size_bytes` 和小写十六进制 `sha256`。可选的 `name` 只保留文件名，用于需要文件名的编码。适配层按列表顺序编码；工具结果仍保留原调用 ID 和错误标志。
+
+下面是同一段会话中一条用户消息和一条工具结束事件的消息部分，哈希和大小为示例。
+
+```json
+{
+  "role": "user",
+  "kind": "input",
+  "text": "对照截图检查报告",
+  "content_blocks": [
+    {"type": "text", "text": "对照截图检查报告"},
+    {"type": "image", "media_type": "image/png", "size_bytes": 1200, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    {"type": "pdf", "media_type": "application/pdf", "size_bytes": 3800, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "report.pdf"}
+  ]
+}
+```
+
+```json
+{
+  "call_id": "call_preview",
+  "status": "completed",
+  "text": "已生成第 2 页预览",
+  "is_error": false,
+  "content_blocks": [
+    {"type": "text", "text": "已生成第 2 页预览"},
+    {"type": "image", "media_type": "image/png", "size_bytes": 2400, "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+  ]
+}
+```
+
+建议保留 `version: 1`。当前 `text`、`task`、`call_id` 和 `is_error` 字段继续可读；`content_blocks` 中的文本按顺序拼接为同样的可见正文。首条用户消息的块在 `session.started.data.task_blocks` 存档，后续追加消息和压缩窗口使用同样的消息结构；`tool.finished.data.content_blocks` 只给实际产生内容的调用写入。两个可选字段缺失时使用原文本路径，纯文本会话继续输出既有 v1 形状。v1 的旧阅读器可继续展示文本。将来宣称精确回放的读取器必须识别内容块，遇到未知块类型、缺失文件或校验失败时在发请求前报错。
+
+### 附件存档与回放
+
+附件选定后读取一次。发送前若要缩小或转换，先完成转换，再保存最终发出的二进制字节。每份日志旁的 `<session_id>.attachments/sha256/<sha256>` 存一份这样的原始字节，同一会话内按内容去重。目录和文件只允许当前用户访问。写入临时文件后原子提交，再追加引用该文件的事件。回放从会话存档读取、核对长度和 SHA-256，确认后按 MIME 类型重新编码。把日志和附件目录一起保留或移动。用户文件后来被重命名、修改或删除，都不改变回放的数据。
+
+Wippen 增加的内容块只引用上述存档。由提供方生成的签名、加密 reasoning 和压缩 checkpoint 继续按既有规则原样保留。尤其是 Responses 的压缩窗口可能原样带回包含内联附件的输入，日志中的原生 checkpoint 因而可能重复携带这部分字节。不要为了减少日志体积重写原生项。
+
+### 适配层编码
+
+以下是请求格式依据，查阅于 2026-12-01。支持的 MIME 类型和大小以运行所选模型及端点的声明为准。
+
+| 协议 | 用户消息 | 工具结果 |
+|---|---|---|
+| Anthropic Messages | `text`、base64 `image` 和 PDF `document` 块按顺序放入 user content，`source` 带 MIME 和 base64 字符串 | 块留在带 `tool_use_id` 和 `is_error` 的 `tool_result.content` 中，工具结果先于同条 user 消息里的其他块。[图片](https://platform.claude.com/docs/en/build-with-claude/vision) · [PDF](https://platform.claude.com/docs/en/build-with-claude/pdf-support) · [工具结果](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls) |
+| OpenAI Responses | 用 `input_text`、内联 data URL 的 `input_image`、带文件名和 data URL 的 `input_file`，放入 user message 的 `content` | 保留 `call_id`。有媒体时，`function_call_output.output` 可放相同种类的输入块。纯文本和错误仍走现有字符串编码；带媒体的错误要明确在文本块保留错误标识。[图片](https://developers.openai.com/api/docs/guides/images-vision) · [文件](https://developers.openai.com/api/docs/guides/file-inputs) · [工具结果](https://developers.openai.com/api/docs/guides/function-calling#formatting-results) |
+| Chat Completions | 兼容格式的 user content 可用 `text` 和 `image_url`。通用规范有 PDF `file` 块，但兼容端点可另有要求。DeepSeek 的文档解析要先上传取得 `file_id`，Kimi 的 PDF 流程先提取文本 | 通用 `role: "tool"` 只支持文本。可为已核实的 DeepSeek 视觉模型使用其图片块扩展。其他端点返回带调用 ID 的错误结果，说明哪些媒体无法交给模型，并保留可用文字。工具产出的附件仍留作日志证据。[Chat Completions schema](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) · [DeepSeek chat](https://api-docs.deepseek.com/api/create-chat-completion/) · [DeepSeek 文档解析](https://api-docs.deepseek.com/guides/document_parsing/) · [Kimi chat](https://platform.kimi.ai/docs/api/chat) · [Kimi 文档提取](https://platform.kimi.ai/docs/guide/use-kimi-api-for-file-based-qa) |
+
+已知模型无法直接使用 PDF 时，遵守计划中的用户确认流程，得到同意后才把提取文本加入对话。供应商上传会产生独立的远端文件，提案的首个实现可先采用内联附件加已确认的文本提取。依赖上传的路径需要另行验证文件 ID 生命周期和回放策略，再启用。
+
+实现验收以模拟传输为主。给三个适配层各造一条文本加图片的输入，核对编码和第 N+1 次请求的完整旧前缀。另覆盖 v1 纯文本形状、用户文件变化后按存档回放、存档丢失或篡改后的显式错误，以及不支持媒体的工具结果仍能按调用 ID 闭合。
