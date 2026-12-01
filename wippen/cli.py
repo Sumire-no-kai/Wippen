@@ -248,6 +248,7 @@ def _run_provider(
                     "preset",
                 )
             } | session_options | {
+                "configuration": {"endpoint_origin": started["configuration"]["endpoint_origin"]},
                 "workspace_roots": [{**root.record(), "read_only": True} for root in workspace.roots],
             },
         )
@@ -364,7 +365,7 @@ def _run_provider(
 
     print(json.dumps({
         "answer": result.answer, "stop_reason": result.stop_reason, "tokens": result.tokens,
-        "session_id": log.session_id, "event_log": str(log.path), "todos": todos.items,
+        "session_id": log.session_id, "event_log": str(log.path), "todos": todos.items, "cost": log.cost.record(),
     }))
     if result.stop_reason == "cancelled":
         return 130

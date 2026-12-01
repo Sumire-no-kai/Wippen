@@ -8,6 +8,7 @@ from threading import BoundedSemaphore
 from time import monotonic
 
 from .context import ContextLimits
+from .cost import SessionCost
 from .events import EventLog
 from .loop import ModelSession, run
 from .messages import Conversation, ToolCall
@@ -109,7 +110,19 @@ class SubagentTool:
         with self._session_factory(registry.definitions) as session:
             if parent.cancelled():
                 raise ToolError("Child session was cancelled by its parent.")
-            log = EventLog(self._log_dir)
+
+            def report_cost(event: str, _data: dict) -> None:
+                if parent.report_child_cost is None:
+                    return
+                if event in ("model.started", "context.compaction_started", "session.finished"):
+                    # A started call already counts as unpriced until its usage arrives.
+                    parent.report_child_cost(log.cost)
+                elif event in ("model.finished", "context.compacted"):
+                    # The parent can stop waiting before the child publishes a final
+                    # total. Preserve the subtotal and flag the rest as unknown.
+                    parent.report_child_cost(log.cost.plus(SessionCost.from_record(None)))
+
+            log = EventLog(self._log_dir, listeners=[report_cost])
             # Register the ID with the session writer before creating a log.
             # Parallel cancellation can freeze the parent's linkage while
             # the client's startup is blocked.

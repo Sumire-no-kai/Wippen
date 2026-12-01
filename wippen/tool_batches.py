@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, replace
 from threading import Event, Lock
 from time import monotonic_ns
 
+from .cost import SessionCost
 from .events import EventLog
 from .messages import ToolCall, ToolResult
 from .tools import ToolApproval, ToolBudget, ToolContext, ToolRegistry
@@ -92,6 +93,7 @@ class _Invocation:
     result: ToolResult | None = None
     child_session_id: str | None = None
     child_tokens: int | None = None
+    child_cost: SessionCost | None = None
     # Time inside this invocation spent waiting for the user's approval.
     approval_ns: int = 0
 
@@ -100,6 +102,9 @@ class _Invocation:
         self.child_session_id = session_id
         self.child_tokens = tokens
         return True
+
+    def report_child_cost(self, cost: SessionCost) -> None:
+        self.child_cost = cost
 
 
 def execute_tool_batch(
@@ -135,7 +140,8 @@ def execute_tool_batch(
             call = calls[group[0]]
             _started(log, turn, call)
             invocation = _Invocation(call, monotonic_ns())
-            context = ToolContext(log.session_id, turn, lambda: False, invocation.report_child, budget)
+            context = ToolContext(log.session_id, turn, lambda: False, invocation.report_child, budget,
+                                  report_child_cost=invocation.report_child_cost)
 
             def timed_approve(proposed: ToolCall, invocation: _Invocation = invocation) -> ToolApproval:
                 # Approval only happens for a call that runs alone, on this
@@ -203,12 +209,18 @@ def _run_read_group(
                     return False
                 return invocation.report_child(child_id, tokens)
 
+        def report_child_cost(cost: SessionCost) -> None:
+            with lock:
+                if not stop.is_set():
+                    invocation.report_child_cost(cost)
+
         with lock:
             if stop.is_set():
                 return
             invocation.started_ns = monotonic_ns()
         try:
-            context = ToolContext(session_id, turn, stop.is_set, report_child, budget)
+            context = ToolContext(session_id, turn, stop.is_set, report_child, budget,
+                                  report_child_cost=report_child_cost)
             intercepted = resolve(invocation.call) if resolve is not None else None
             result = intercepted if intercepted is not None else registry.execute(invocation.call, context=context)
         except KeyboardInterrupt:
@@ -259,6 +271,7 @@ def _finished(
         log.append(
             "subagent.linked", turn=turn, call_id=invocation.call.id,
             child_session_id=invocation.child_session_id, tokens=invocation.child_tokens,
+            cost=(invocation.child_cost or SessionCost.from_record(None)).record(),
         )
     result = invocation.result
     status = "completed"
