@@ -22,7 +22,7 @@
 
 | 类型 | 结构与用途 |
 |---|---|
-| `UserMessage` | `text` 与 `kind`。初始任务是 `input`，压缩后生成的任务提醒是 `compaction_resume` |
+| `UserMessage` | `text` 与 `kind`。初始任务和交互会话里的后续消息是 `input`，压缩后生成的任务提醒是 `compaction_resume`，最后一轮的收尾提示是 `final_turn` |
 | `AssistantMessage` | 可见 `text`、零个或多个 `calls`、按原顺序的 `native` 项。内核只读取正文和调用；适配层检查 `native.protocol` 再续接 |
 | `ToolMessage` | 按调用顺序收集一整批 `results`。每项有调用 ID、正文和错误标志 |
 | `Conversation` | 初始任务、当前窗口的有序消息、可选的协议原生 `checkpoint`。成功压缩会返回新的窗口，旧事件仍在 JSONL |
@@ -37,29 +37,52 @@ Anthropic 的 checkpoint 包含签名摘要，当前窗口仍保留最新的完�
 
 | 事件 | 数据与含义 |
 |---|---|
-| `session.started` | `task`、工作目录、协议、平台预设、模型、稳定指令、工具和预算。初始 `UserMessage` 由 `task` 恢复。新增的 `configuration` 记录设置来源、API origin、扩展目录和各 MCP 服务器的名称、来源、传输与启动资格 |
+| `session.started` | `task`、工作目录、协议、平台预设、模型、稳定指令、工具和预算。初始 `UserMessage` 由 `task` 恢复。交互会话的 `task` 为 `null`，另记 `interactive: true`。`configuration` 记录设置来源、API origin、扩展目录和各 MCP 服务器的名称、来源、传输与启动资格。`workspace_roots` 按主目录和附加目录的顺序记录 `path`、`load_config` 与 `read_only` |
+| `user.message` | 只在交互会话里出现：`turn`（这条消息开始的轮次）和 `text`。每条消息开始一次运行 |
+| `workspace.directory_added` | 会话中途成功添加目录后记录 `root` 和追加到对话的 `message`。日志回放可以恢复新增路径和当时告诉模型的消息 |
 | `turn.started` | `turn`、`allow_tools`。只表示进入一轮 |
 | `context.checked` | 计数条件、来源、有效输入量、输出预留和准入结果。Chat Completions 在兼容接口上无通用前置计数，记录 `status: "unavailable"`、`input_tokens: null`。提供方本身执行窗口限制 |
 | `context.compacted` | 触发原因、摘要覆盖轮次、前后计数、用量和耗时。成功响应附 `window`，其中 `checkpoint` 带协议和原生项，`messages` 是剩下的统一消息。是否实际生成可结合之后的 `model.started` 判定 |
 | `model.started` | `turn`。在发起生成前已写入，进程中断时仍能定位这次尝试 |
 | `model.finished` | 原协议 `stop_reason`、内核 `normalized_stop_reason`、原始 `usage`、已知 token、耗时和 `message`。流未完成时 `message` 为 `null`，已收到的可见文字在 `partial_text` |
 | `tool.started` / `tool.finished` | ID、名称、参数；结束时写 `completed`、`interrupted` 或 `skipped`，并记录结果、错误和实际发生的耗时 |
+| `todo.updated` | 会话待办工具接受的新清单 `items`。每项含 `text` 和 `status`，日志追加记录完整清单，空清单表示清空 |
 | `mcp.server` | 服务器名、传输和状态。连接事件有 `starting`、`ready`、`failed`，请求失败用 `request_failed`，结束用 `exited` 或 `exit_failed` |
 | `tool.approval` | 副作用工具通过校验之后、执行之前写入。含 `turn`、`call_id`、`approved` 和 `by`，来源是 `--yes`、`user` 或默认拒绝的 `policy` |
 | `turn.finished` | `total_ns = model_ns + tool_ns + context_ns + harness_ns`，其中 `context_ns = count_ns + compact_ns` |
-| `session.finished` | 最终答复、停止原因和已知累计 token |
+| `reply.finished` | 只在交互会话里出现：一条消息运行结束时的答复、停止原因和这次的 token。中断落在循环处理范围之外时，`answer` 和 `tokens` 为 `null`，这条消息不进入对话 |
+| `session.finished` | 最终答复、停止原因和已知累计 token。由命令行写在会话末尾：非交互模式只有一次运行；交互会话的停止原因是 `exit`，token 是整个会话的累计 |
 
 正常完成的 `scores.csv` 会话有两条 `model.started`、两条 `model.finished`，以及一组成对的工具记录。若在模型流中取消，当前一轮会保留已显示的文本、空的完整消息和 `cancelled`，本轮未完成的调用不会派发。若在一批工具中取消，已开始的调用写为 `interrupted`，后续写为 `skipped`。
 
 `configuration` 是 v1 的可选新增字段。API origin 只保留协议、主机和端口。MCP 定义的命令、参数和完整 URL 留在本地配置中，日志的 `eligible` 表示配置通过启动审批门槛。有效模型、预算和请求选项仍使用原有字段。
 
-`mcp.server` 是可选的 v1 事件，连接时态在 `session.started` 后写入，`ready` 还带协商后的协议版本和发现的工具数量。失败时只记录分类后的 `reason`。每个 MCP 工具请求仍有独立的工具审批和结果事件。模型会话结束后可能再写入 MCP 清理事件。
+`mcp.server` 是可选的 v1 事件，连接时态在 `session.started` 后写入，`ready` 还带协商后的协议版本和发现的工具数量。失败时只记录分类后的 `reason`。每个 MCP 工具请求仍有独立的工具审批和结果事件。MCP 清理事件在模型运行结束后、`session.finished` 之前写入。
 
 v0 日志保留原文件和版本号。v0 的 `model.finished.data.text`、`calls` 和 `continuation` 在 v1 合为 `message`。非交互命令的最终 JSON 保持原接口。读取历史日志时按记录版本选择字段；会话恢复和分叉的读取器计划在阶段 4 接入。
 
+## 交互会话怎样续接
+
+交互会话里，每条消息都在同一份 `Conversation` 上开始一次运行，轮次编号接着上一次往下数，所以同一个日志里 `turn` 不重复。`max_turns` 和 `token_budget` 按每条消息计算。
+
+下一次请求的开头必须正好是上一次请求加上它的响应，所以续接前对话要满足两条：
+
+- **最后一轮的收尾提示留在对话里。** 到轮次上限时，适配层在请求末尾追加收尾提示。拿到响应后，内核把这条提示作为 `UserMessage(kind="final_turn")` 放在响应前面，三个适配层按发出时的角色编码它（Anthropic 是 `system`，Responses 是 `developer`，Chat Completions 是 `user`）。
+- **每个工具调用都有结果。** 一批工具里被中断的调用记为 `Run cancelled during tool execution.`，没轮到执行的记为 `Run cancelled before execution.`；因为预算或轮次上限没执行的调用，记为 `Tool skipped: <停止原因>.`。这些结果都作为错误结果放进对话，协议才接受下一条消息。
+
 ## Chat Completions 的兼容范围
 
-首批预设为 DeepSeek 和 Kimi。预设只确定官方地址及独立的凭据变量，调用方显式给出支持流式工具调用的模型 ID 和窗口大小。运行中的每次工具续接必须有本轮实际用量；如果服务未报总量，记 `usage_unavailable`，停止派发待执行调用。已知 token 仍计入任务总量。兼容端点需要支持 `tool_choice: "none"`，最后一轮因此仍能带上原工具定义。Z.ai Chat Completions 的公开文档只列 `auto`，也没有写 `stream_options` 和流式用量出现在哪里，所以本批只加入满足当前接口的两个预设，GLM 等它补上文档再加。两家报用量的位置不同：DeepSeek 把 `usage` 放在带结束原因的最后一个内容块上，不另发用量块；Kimi 另发一个 `choices` 为空的用量块。适配层两种都接受，各有测试。Kimi 的 `tool_choice: "none"` 在核对时没有找到原文，要等真实调用确认。协议文档核对于 2026-12-01。[DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/) · [DeepSeek 思考模式续接](https://api-docs.deepseek.com/guides/thinking_mode/) · [Kimi Chat Completions](https://platform.kimi.ai/docs/api/chat) · [Z.ai Chat Completions](https://docs.z.ai/api-reference/llm/chat-completion)
+首批预设为 DeepSeek 和 Kimi。预设提供官方地址、独立的凭据变量和已核实模型的输入能力。调用方显式给出支持流式工具调用的模型 ID 和窗口大小。运行中的每次工具续接必须有本轮实际用量；如果服务未报总量，记 `usage_unavailable`，停止派发待执行调用。已知 token 仍计入任务总量。兼容端点需要支持 `tool_choice: "none"`，最后一轮因此仍能带上原工具定义。Z.ai Chat Completions 的公开文档只列 `auto`，也没有写 `stream_options` 和流式用量出现在哪里，所以本批只加入满足当前接口的两个预设，GLM 等它补上文档再加。两家报用量的位置不同：DeepSeek 把 `usage` 放在带结束原因的最后一个内容块上，不另发用量块；Kimi 另发一个 `choices` 为空的用量块。适配层两种都接受，各有测试。Kimi 的 Chat Completions 参数参考明确列出 `tool_choice: "none"`；带工具定义的最后一轮仍待真实调用核实。协议文档核对于 2026-12-01。[DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/) · [DeepSeek 思考模式续接](https://api-docs.deepseek.com/guides/thinking_mode/) · [Kimi Chat Completions](https://platform.kimi.ai/docs/api/chat) · [Z.ai Chat Completions](https://docs.z.ai/api-reference/llm/chat-completion)
+
+输入能力按准确的模型 ID 声明。自定义端点和未列出的模型保持未知，由实际端点判定。下表描述供应商 API 的输入路径，附件读取和上传仍由附件任务实现。
+
+| 预设 | 模型 | 图片 | PDF |
+|---|---|---|---|
+| DeepSeek | `deepseek-flash` | JPEG、PNG、GIF、WebP。每边最多 8192 像素，同一请求含至少 15 张图片时为 4096 像素 | 先解析上传，再以 `file_id` 引用 |
+| DeepSeek | `deepseek-v4-pro` | 端点文档列为纯文本模型 | 无模型文件输入 |
+| Kimi | `kimi-k3.1-pro`、`kimi-k3.1-pro-highspeed`、`kimi-k3` | 支持内联图片。视觉文档建议分辨率不超过 4096×2160，未把它列为硬上限 | 用 `file-extract` 获取提取的文本，再作为文本随请求发送 |
+
+2026-12-01 查阅。[DeepSeek 模型列表](https://api-docs.deepseek.com/api/list-models/) · [DeepSeek 视觉](https://api-docs.deepseek.com/guides/vision/) · [DeepSeek 文档解析](https://api-docs.deepseek.com/guides/document_parsing/) · [Kimi 模型列表](https://platform.kimi.ai/docs/models) · [Kimi 视觉](https://platform.kimi.ai/docs/guide/use-kimi-vision-model) · [Kimi 文档提取](https://platform.kimi.ai/docs/guide/use-kimi-api-for-file-based-qa)
 
 ## 验证
 
