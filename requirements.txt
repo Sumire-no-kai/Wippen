@@ -7,3 +7,5 @@ referencing==0.37.0
 pathspec==0.12.1
 mcp==2.3.0
 PyYAML==6.0.3
+Pillow==12.3.0; python_version < '3.11'
+Pillow==13.0.0; python_version >= '3.11'

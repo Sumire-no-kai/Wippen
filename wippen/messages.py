@@ -4,7 +4,7 @@ import json
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
-from .attachments import AttachmentStore, ContentBlock, TextBlock, encode_blocks, text_projection
+from .attachments import AttachmentStore, ContentBlock, ImageBlock, MediaBlock, PdfBlock, TextBlock, encode_blocks, text_projection
 
 if TYPE_CHECKING:
     from .tools import ToolDefinition
@@ -43,6 +43,19 @@ class ToolResult:
         if self.is_error:
             return json.dumps({"is_error": True, "message": self.text})
         return self.text
+
+
+def omitted_tool_media(block: MediaBlock) -> TextBlock:
+    return TextBlock(f"[Attachment omitted: {block.media_type} is unsupported in tool results on this endpoint.]")
+
+
+def replace_tool_media(result: ToolResult, block_index: int) -> ToolResult:
+    """Keep sibling parts and the call ID when one rejected attachment has to be omitted."""
+    blocks = list(result.content_blocks)
+    if not 0 <= block_index < len(blocks) or not isinstance(blocks[block_index], (ImageBlock, PdfBlock)):
+        raise ModelError("The refused part does not identify an attachment in this tool result.")
+    blocks[block_index] = omitted_tool_media(blocks[block_index])
+    return ToolResult.from_blocks(result.call_id, tuple(blocks), is_error=True)
 
 
 class ModelError(Exception):

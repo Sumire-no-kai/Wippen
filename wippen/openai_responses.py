@@ -7,8 +7,10 @@ from functools import partial
 
 import openai
 
+from .attachments import ContentBlock, ImageBlock, TextBlock
 from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
-from .media import SessionMedia, WireMedia
+from .media import INLINE_INPUTS, SessionMedia, WireMedia, inline_url, pdf_name
+from .media_rejection import classify_media_rejection
 from .messages import (
     FINAL_TURN, AssistantMessage, Conversation, ModelError, ModelReply, NativeContent,
     ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
@@ -29,13 +31,24 @@ TERMINAL_EVENTS = {"response.completed", "response.incomplete", "response.failed
 class ResponsesSession(SessionMedia):
     """Encode the loop's active conversation for stateless Responses requests."""
 
+    allow_unknown_tool_media = True
+
+    def encode_part(self, block: ContentBlock) -> dict:
+        if isinstance(block, TextBlock):
+            return {"type": "input_text", "text": block.text}
+        if isinstance(block, ImageBlock):
+            # Responses documents auto as the default. The pinned SDK requires an explicit detail.
+            return {"type": "input_image", "image_url": inline_url(block), "detail": "auto"}
+        return {"type": "input_file", "file_data": inline_url(block), "filename": pdf_name(block)}
+
     def __init__(
         self, client: openai.OpenAI, model: str, system: str,
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
     ):
         """Save the client, model, stable instructions and output reservation."""
-        super().__init__("openai", str(getattr(client, "base_url", "")), model)
+        endpoint = str(getattr(client, "base_url", "")).rstrip("/")
+        super().__init__(INLINE_INPUTS if endpoint == "https://api.openai.com/v1" and model == "gpt-6.2-sol" else None)
         self._client = client
         self._model = model
         self._system = system
@@ -87,7 +100,7 @@ class ResponsesSession(SessionMedia):
             count = self._client.responses.input_tokens.count(truncation="disabled", **request)
             return InputCount(count.input_tokens)
         except openai.APIStatusError as exc:
-            raise media.http_error(exc, request, f"OpenAI token count returned HTTP {exc.status_code}.") from exc
+            raise (classify_media_rejection(exc, request, media.locations) or ModelError(f"OpenAI token count returned HTTP {exc.status_code}.")) from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI token count failed ({type(exc).__name__}).") from exc
 
@@ -186,7 +199,7 @@ class ResponsesSession(SessionMedia):
                 else:
                     raise ModelError("OpenAI stream ended before a terminal response event.")
         except openai.APIStatusError as exc:
-            raise media.http_error(exc, request, f"OpenAI returned HTTP {exc.status_code}.") from exc
+            raise (classify_media_rejection(exc, request, media.locations) or ModelError(f"OpenAI returned HTTP {exc.status_code}.")) from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI request failed ({type(exc).__name__}).") from exc
         except ValueError as exc:

@@ -1,5 +1,6 @@
 """Inspect the JSON that the installed SDKs send across a two-request tool exchange."""
 
+import io
 import json
 import unittest
 from base64 import b64encode
@@ -8,6 +9,7 @@ from hashlib import sha256
 import anthropic
 import httpx2
 from openai import OpenAI
+from PIL import Image
 
 import test_chat_completions as chat
 import test_openai_responses as responses
@@ -15,11 +17,19 @@ from test_repl_features import sse as messages_sse
 from wippen.anthropic_messages import AnthropicSession
 from wippen.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.chat_completions import ChatCompletionsSession
-from wippen.media import PdfExtractionRequired, replace_tool_media
+from wippen.media import PdfExtractionRequired
+from wippen.messages import replace_tool_media
 from wippen.messages import Conversation, MediaRejected, ModelError, ToolMessage, ToolResult, UserMessage
 from wippen.openai_responses import ResponsesSession
 
-IMAGE = ImageBlock(b"fixture image", "image/png")
+def image_block(edge=1, fmt="PNG"):
+    raw = io.BytesIO()
+    with Image.new("RGB", (edge, 1)) as image:
+        image.save(raw, format=fmt)
+    return ImageBlock(raw.getvalue(), Image.MIME[fmt])
+
+
+IMAGE = image_block()
 PDF = PdfBlock(b"fixture pdf")
 DOCUMENT_NAME = "attachment-" + sha256(PDF.data).hexdigest() + ".pdf"
 IMAGE_DATA = b64encode(IMAGE.data).decode()
@@ -92,7 +102,8 @@ class MediaAdapterTests(unittest.TestCase):
                                      (content, True, assistant.calls[0].id))
                 elif protocol == "openai":
                     self.assertEqual([b["type"] for b in content], ["input_text", "input_image", "input_file", "input_text"])
-                    self.assertEqual(content[1]["image_url"], "data:image/png;base64," + IMAGE_DATA)
+                    self.assertEqual(content[1], {"type": "input_image", "detail": "auto",
+                                                  "image_url": "data:image/png;base64," + IMAGE_DATA})
                     self.assertEqual((content[2]["file_data"], content[2]["filename"]), (PDF_URL, DOCUMENT_NAME))
                     self.assertEqual(next_wire[-2]["output"], [{"type": "input_text", "text": result.as_text()}, *content[1:3]])
                 else:
@@ -118,7 +129,7 @@ class MediaAdapterTests(unittest.TestCase):
         item = bodies[0]["input"][-1]
         self.assertEqual(item["call_id"], "call_read")
         self.assertEqual(item["output"], [
-            {"type": "input_image", "image_url": "data:image/png;base64," + IMAGE_DATA},
+            {"type": "input_image", "detail": "auto", "image_url": "data:image/png;base64," + IMAGE_DATA},
             {"type": "input_text", "text": "caption"},
             {"type": "input_file", "filename": "report.pdf", "file_data": PDF_URL},
         ])
@@ -161,6 +172,28 @@ class MediaAdapterTests(unittest.TestCase):
                                           {"type": "image_url", "image_url": {"url": "data:image/png;base64," + IMAGE_DATA}}])
         self.assertEqual(replace_tool_media(normalized, 2).content_blocks, ())
 
+    def test_deepseek_edges_cover_the_whole_request_and_the_intake_boundary(self):
+        session = self.session("chat-completions", self.fail, url="https://api.deepseek.com/v1", model="deepseek-flash")
+        at_limit, too_wide = image_block(8192), image_block(8193)
+        session.validate_input(UserMessage.from_blocks((at_limit,)))
+        with self.assertRaisesRegex(ModelError, "8192"):
+            session.validate_input(UserMessage.from_blocks((too_wide,)))
+        for fmt in ("PNG", "GIF", "WEBP", "JPEG"):
+            with self.subTest(fmt=fmt):
+                session.validate_input(UserMessage.from_blocks((image_block(4096, fmt),) * 15))
+        with self.assertRaisesRegex(ModelError, "4096"):
+            session.validate_input(UserMessage.from_blocks((at_limit,) + (IMAGE,) * 14))
+        window = Conversation.start(UserMessage.from_blocks((at_limit,) + (IMAGE,) * 13))
+        session.validate_media_window(window)
+        with self.assertRaisesRegex(ModelError, "4096"):
+            session.prepare(window.append(ToolMessage((ToolResult.from_blocks("image", (IMAGE,)),))), allow_tools=True)
+        normalized = session.normalize_tool_result(ToolResult.from_blocks("image", (too_wide, IMAGE)))
+        self.assertTrue(normalized.is_error)
+        self.assertIn("8192", normalized.text)
+        self.assertEqual(normalized.content_blocks[-1], IMAGE)
+        with self.assertRaisesRegex(ModelError, "could not be read"):
+            session.validate_input(UserMessage.from_blocks((ImageBlock(b"broken", "image/png"),)))
+
     def test_error_from_the_installed_sdk_identifies_only_the_offending_part(self):
         for protocol in SESSIONS:
             for status in (400, 503):
@@ -180,7 +213,7 @@ class MediaAdapterTests(unittest.TestCase):
                     for operation in operations:
                         with self.assertRaises(ModelError) as raised:
                             operation()
-                        if status == 400:
+                        if status == 400 and protocol != "anthropic":
                             rejection = raised.exception
                             self.assertIsInstance(rejection, MediaRejected)
                             self.assertEqual((rejection.message_index, rejection.block_index, rejection.call_id), (0, 1, None))

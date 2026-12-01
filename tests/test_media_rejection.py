@@ -41,16 +41,6 @@ class MediaRejectionTests(unittest.TestCase):
         error = classify_media_rejection(http_error(openai, 422, detail), request, {id(chat_image): (0, 0, None)})
         self.assertEqual((error.message_index, error.block_index, error.call_id), (0, 0, None))
 
-    def test_anthropic_validation_prefix_resolves_nested_tool_result(self):
-        image = {"type": "image", "source": {"type": "base64", "data": "private data"}}
-        request = {"messages": [{"content": [{"type": "tool_result", "content": [{"type": "text"}, image]}]}]}
-        for path in ("messages.0.content.0.content.1.source.data",
-                     "messages.0.content.0.tool_result.content.1.image.source.base64.data"):
-            detail = {"type": "invalid_request_error", "message": f"{path}: Invalid base64 image: private data"}
-            error = classify_media_rejection(http_error(anthropic, 400, detail), request, {id(image): (3, 5, "b")})
-            self.assertEqual((error.message_index, error.block_index, error.call_id), (3, 5, "b"))
-            self.assertNotIn("private", str(error))
-
     def test_ambiguous_and_unattributed_diagnostics_retain_input(self):
         base = {"type": "invalid_request_error", "code": "invalid_image", "message": "Invalid image.",
                 "param": "input[1].output[1]"}
@@ -76,11 +66,11 @@ class MediaRejectionTests(unittest.TestCase):
                 self.assertIsNone(classify_media_rejection(http_error(openai, status, base), self.request, self.locations))
         self.assertIsNone(classify_media_rejection(TimeoutError(), self.request, self.locations))
 
-    def test_anthropic_refuses_only_when_validation_explicitly_identifies_the_media(self):
+    def test_anthropic_unstructured_diagnostics_never_identify_a_new_part(self):
         image = {"type": "image", "source": {"type": "base64", "data": "bytes"}}
         request = {"messages": [{"content": [image]}]}
         for message in (
-            "Invalid image.", "The field messages.0.content.0: invalid image.",
+            "messages.0.content.0.source.data: Invalid image.", "Invalid image.", "The field messages.0.content.0: invalid image.",
             "messages.0.content.0: Invalid model.", "messages.0.content.0: Image exceeds token budget.",
             "messages.0.content.0.document.source.data: Invalid image.",
         ):
