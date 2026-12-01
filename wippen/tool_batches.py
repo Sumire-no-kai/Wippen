@@ -8,7 +8,7 @@ from time import monotonic_ns
 
 from .events import EventLog
 from .messages import ToolCall, ToolResult
-from .tools import ToolApproval, ToolRegistry
+from .tools import ToolApproval, ToolBudget, ToolContext, ToolRegistry
 
 MAX_READ_WORKERS = 8
 ToolSchedule = tuple[tuple[int, ...], ...]
@@ -29,6 +29,7 @@ class ToolBatchResult:
     results: tuple[ToolResult, ...]
     elapsed_ns: int
     cancelled: bool
+    child_tokens: int = 0
 
 
 @dataclass
@@ -39,6 +40,14 @@ class _Invocation:
     started_ns: int | None = None
     finished_ns: int | None = None
     result: ToolResult | None = None
+    child_session_id: str | None = None
+    child_tokens: int | None = None
+
+    def report_child(self, session_id: str, tokens: int | None) -> bool:
+        """Store child linkage and usage for the parent log writer."""
+        self.child_session_id = session_id
+        self.child_tokens = tokens
+        return True
 
 
 def execute_tool_batch(
@@ -46,6 +55,7 @@ def execute_tool_batch(
     approve: Callable[[ToolCall], ToolApproval] | None = None,
     planner: Planner = plan_tool_groups,
     resolve: Callable[[ToolCall], ToolResult | None] | None = None,
+    available_tokens: int | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
     eligible = tuple(registry.can_run_concurrently(call.name) for call in calls)
@@ -62,27 +72,36 @@ def execute_tool_batch(
 
     outcomes = []
     intervals = []
+    child_tokens = 0
+    budget = ToolBudget(available_tokens) if available_tokens is not None else None
     for group in groups:
+        if budget is not None and budget.exhausted():
+            outcomes.extend(record_skipped(log, turn, calls[group[0]:], "Tool skipped: token_budget."))
+            break
         if len(group) == 1:
             call = calls[group[0]]
             _started(log, turn, call)
-            started = monotonic_ns()
+            invocation = _Invocation(call, monotonic_ns())
+            context = ToolContext(log.session_id, turn, lambda: False, invocation.report_child, budget)
             try:
                 intercepted = resolve(call) if resolve is not None else None
-                result = intercepted if intercepted is not None else registry.execute(
+                invocation.result = intercepted if intercepted is not None else registry.execute(
                     call, approve=approve,
                     on_approval=lambda decision: log.append(
                         "tool.approval", turn=turn, call_id=call.id, **asdict(decision),
                     ),
+                    context=context,
                 )
             except KeyboardInterrupt:
-                invocations = [_Invocation(call, started, monotonic_ns())]
                 cancelled = True
             else:
-                invocations = [_Invocation(call, started, monotonic_ns(), result)]
                 cancelled = False
+            invocation.finished_ns = monotonic_ns()
+            invocations = [invocation]
         else:
-            invocations, cancelled = _run_read_group([calls[index] for index in group], registry, resolve)
+            invocations, cancelled = _run_read_group(
+                [calls[index] for index in group], registry, log.session_id, turn, budget, resolve,
+            )
             # Workers can only perform eligible reads and never write the log.
             for invocation in sorted(invocations, key=lambda item: item.started_ns or 0):
                 if invocation.started_ns is not None:
@@ -93,14 +112,16 @@ def execute_tool_batch(
             outcomes.append(result)
             if interval is not None:
                 intervals.append(interval)
+            child_tokens += invocation.child_tokens or 0
         if cancelled:
             outcomes.extend(record_skipped(log, turn, calls[group[-1] + 1:], "Run cancelled before execution."))
-            return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals), True)
-    return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals), False)
+            return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals), True, child_tokens)
+    return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals), False, child_tokens)
 
 
 def _run_read_group(
-    calls: Sequence[ToolCall], registry: ToolRegistry, resolve: Callable[[ToolCall], ToolResult | None] | None,
+    calls: Sequence[ToolCall], registry: ToolRegistry, session_id: str, turn: int,
+    budget: ToolBudget | None, resolve: Callable[[ToolCall], ToolResult | None] | None,
 ) -> tuple[list[_Invocation], bool]:
     """Collect read outcomes and freeze the exact started set when interrupted."""
     stop = Event()
@@ -108,13 +129,20 @@ def _run_read_group(
     invocations = [_Invocation(call) for call in calls]
 
     def read(invocation: _Invocation) -> None:
+        def report_child(child_id: str, tokens: int | None) -> bool:
+            with lock:
+                if stop.is_set():
+                    return False
+                return invocation.report_child(child_id, tokens)
+
         with lock:
             if stop.is_set():
                 return
             invocation.started_ns = monotonic_ns()
         try:
+            context = ToolContext(session_id, turn, stop.is_set, report_child, budget)
             intercepted = resolve(invocation.call) if resolve is not None else None
-            result = intercepted if intercepted is not None else registry.execute(invocation.call)
+            result = intercepted if intercepted is not None else registry.execute(invocation.call, context=context)
         except KeyboardInterrupt:
             stop.set()
             raise
@@ -159,6 +187,11 @@ def _finished(
         return result, None
     assert invocation.finished_ns is not None
     interval = invocation.started_ns, invocation.finished_ns
+    if invocation.child_session_id is not None:
+        log.append(
+            "subagent.linked", turn=turn, call_id=invocation.call.id,
+            child_session_id=invocation.child_session_id, tokens=invocation.child_tokens,
+        )
     result = invocation.result
     status = "completed"
     if result is None:

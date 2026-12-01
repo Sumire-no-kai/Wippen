@@ -5,19 +5,20 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from . import _fake_adapter
-from .builtins import builtin_registry
+from .builtins import builtin_registry, workspace_read_tools
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
 from .loop import run
 from .messages import FINAL_TURN, Conversation
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
+from .subagents import SubagentTool
 from .tools import ToolApproval, ToolRegistry, read_file_tool
 from .workspace import ReadError, Workspace, read_instructions
 
@@ -238,8 +239,26 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
         print(text, end="", file=sys.stderr, flush=True)
         displayed = True
 
+    @contextmanager
+    def child_session(definitions):
+        """Give each child an independent client with the parent's provider settings."""
+        with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as child_client:
+            yield Session(child_client, model, system, args.max_output_tokens, tools=definitions, **session_options)
+
     try:
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
+            child_tool = SubagentTool(
+                child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
+                model=model, provider=args.provider, system=system, context_limits=limits,
+                log_configuration={
+                    key: started[key] for key in (
+                        "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
+                        "preset",
+                    )
+                } | session_options | {
+                    "workspace_roots": [{**root.record(), "read_only": True} for root in workspace.roots],
+                },
+            )
             starting = True
             startup_events: list[dict] = []
 
@@ -261,7 +280,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
 
                 extensions = open_mcp_tools(servers, workdir, record_mcp)
             with extensions as tools:
-                registry, todos = builtin_registry(workspace, log, extra_tools=tools)
+                registry, todos = builtin_registry(workspace, log, extra_tools=(child_tool, *tools))
                 session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
                 tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}
                 log.append("session.started", task=args.task, tools=list(session.tools), **started, **tool_options)

@@ -1,6 +1,6 @@
 """Own one conversation, authorize model turns, and dispatch completed calls."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic_ns
@@ -26,6 +26,8 @@ class _ContextTiming:
 
 class ModelSession(Protocol):
     """An adapter encodes a snapshot supplied by the loop."""
+
+    tools: Sequence[dict]
 
     def prepare(
         self,
@@ -66,6 +68,8 @@ def run(
     context_policy: ContextPolicy = ContextPolicy(),
     registry: ToolRegistry | None = None,
     approve_tool: Callable[[ToolCall], ToolApproval] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    on_usage: Callable[[int], None] | None = None,
 ) -> RunResult:
     """Run admitted model turns and record model, tool, and control outcomes.
 
@@ -81,7 +85,11 @@ def run(
     tool_loading = getattr(session, "tool_loading", None)
 
     turn_limit = max_turns if token_budget else 0
-    for turn in range(first_turn, first_turn + turn_limit):
+    for next_turn in range(first_turn, first_turn + turn_limit):
+        if should_cancel is not None and should_cancel():
+            stop_reason = "cancelled"
+            break
+        turn = next_turn
         turn_started = monotonic_ns()
         last_turn = turn == first_turn + max_turns - 1
         log.append("turn.started", turn=turn, allow_tools=not last_turn)
@@ -90,8 +98,11 @@ def run(
             session, log, turn, conversation, not last_turn, context_limits, context_policy, context_timing,
         )
         tokens += compaction_tokens
-        if prepared is None or tokens >= token_budget:
-            stop_reason = context_stop if prepared is None else "token_budget"
+        if compaction_tokens and on_usage is not None:
+            on_usage(tokens)
+        cancel_requested = should_cancel is not None and should_cancel()
+        if prepared is None or tokens >= token_budget or cancel_requested:
+            stop_reason = "cancelled" if cancel_requested else context_stop if prepared is None else "token_budget"
             _record_timing(log, turn, turn_started, context_timing)
             break
 
@@ -104,6 +115,8 @@ def run(
         def mark_output() -> None:
             """Record the first observable output, even on a tool-only turn."""
             nonlocal first_output_ns
+            if should_cancel is not None and should_cancel():
+                raise KeyboardInterrupt
             if first_output_ns is None:
                 first_output_ns = monotonic_ns() - model_started
 
@@ -147,6 +160,8 @@ def run(
                 reported_tokens = None
             else:
                 tokens += reported_tokens
+                if on_usage is not None:
+                    on_usage(tokens)
             message = reply.message
             # The model's stop reason and the harness's eventual stop reason
             # can differ, such as when the last requested turn ends normally.
@@ -170,6 +185,8 @@ def run(
             # request cost. A tool continuation must have a known budget.
             if stop == "tool_use" and reported_tokens is None:
                 stop = "usage_unavailable"
+            if should_cancel is not None and should_cancel():
+                stop = "cancelled"
             if last_turn:
                 # The note preceded this reply in the request. Keep it in the
                 # conversation so a later request repeats the same prefix.
@@ -185,10 +202,18 @@ def run(
                 def resolve(call: ToolCall) -> ToolResult | None:
                     return intercepted.get(call.id, (None, None))[0]
 
-                batch = execute_tool_batch(message.calls, registry, log, turn, approve=approve_tool, resolve=resolve)
+                batch = execute_tool_batch(
+                    message.calls, registry, log, turn, approve=approve_tool, resolve=resolve,
+                    available_tokens=token_budget - tokens,
+                )
                 tool_ns = batch.elapsed_ns
+                tokens += batch.child_tokens
+                if batch.child_tokens and on_usage is not None:
+                    on_usage(tokens)
                 if batch.cancelled:
                     stop = "cancelled"
+                elif tokens >= token_budget:
+                    stop = "token_budget"
                 # Results include interrupted and skipped calls even when a
                 # later user message resumes the conversation after cancellation.
                 definitions = {}
