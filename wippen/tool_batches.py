@@ -69,12 +69,17 @@ def plan_tool_groups(calls: Sequence[ToolCall], read_only: Sequence[bool]) -> To
 
 @dataclass(frozen=True)
 class ToolBatchResult:
-    """Ordered results, time spent executing tools, and the interruption state."""
+    """Ordered results, time spent executing tools, and the interruption state.
+
+    `elapsed_ns` excludes `approval_ns`, the time spent waiting for the user to
+    answer approval prompts, so tool time measures the tools themselves.
+    """
 
     results: tuple[ToolResult, ...]
     elapsed_ns: int
     cancelled: bool
     child_tokens: int = 0
+    approval_ns: int = 0
 
 
 @dataclass
@@ -87,6 +92,8 @@ class _Invocation:
     result: ToolResult | None = None
     child_session_id: str | None = None
     child_tokens: int | None = None
+    # Time inside this invocation spent waiting for the user's approval.
+    approval_ns: int = 0
 
     def report_child(self, session_id: str, tokens: int | None) -> bool:
         """Store child linkage and usage for the parent log writer."""
@@ -118,6 +125,7 @@ def execute_tool_batch(
     outcomes = []
     intervals = []
     child_tokens = 0
+    approval_ns = 0
     budget = ToolBudget(available_tokens) if available_tokens is not None else None
     for group in groups:
         if budget is not None and budget.exhausted():
@@ -128,10 +136,21 @@ def execute_tool_batch(
             _started(log, turn, call)
             invocation = _Invocation(call, monotonic_ns())
             context = ToolContext(log.session_id, turn, lambda: False, invocation.report_child, budget)
+
+            def timed_approve(proposed: ToolCall, invocation: _Invocation = invocation) -> ToolApproval:
+                # Approval only happens for a call that runs alone, on this
+                # thread, so its wait lies inside this call's interval and
+                # overlaps no other tool.
+                started = monotonic_ns()
+                try:
+                    return approve(proposed)
+                finally:
+                    invocation.approval_ns += monotonic_ns() - started
+
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
-                    call, approve=approve,
+                    call, approve=timed_approve if approve is not None else None,
                     on_approval=lambda decision: log.append(
                         "tool.approval", turn=turn, call_id=call.id, **asdict(decision),
                     ),
@@ -158,10 +177,13 @@ def execute_tool_batch(
             if interval is not None:
                 intervals.append(interval)
             child_tokens += invocation.child_tokens or 0
+            approval_ns += invocation.approval_ns
         if cancelled:
             outcomes.extend(record_skipped(log, turn, calls[group[-1] + 1:], "Run cancelled before execution."))
-            return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals), True, child_tokens)
-    return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals), False, child_tokens)
+            return ToolBatchResult(
+                tuple(outcomes), _interval_union_ns(intervals) - approval_ns, True, child_tokens, approval_ns,
+            )
+    return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns, False, child_tokens, approval_ns)
 
 
 def _run_read_group(
@@ -242,7 +264,11 @@ def _finished(
     if result is None:
         result = ToolResult(invocation.call.id, "Run cancelled during tool execution.", True)
         status = "interrupted"
-    log.append("tool.finished", turn=turn, status=status, elapsed_ns=interval[1] - interval[0], **asdict(result))
+    waited = {"approval_ns": invocation.approval_ns} if invocation.approval_ns else {}
+    log.append(
+        "tool.finished", turn=turn, status=status,
+        elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **asdict(result),
+    )
     return result, interval
 
 
