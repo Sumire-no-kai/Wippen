@@ -140,15 +140,15 @@ On 2026-12-01, the same `scores.csv` task ran against the official Anthropic and
 
 Chat Completions is tested with a mock HTTP transport for the OpenAI SDK, covering the full file-read path, chunked arguments, prefix and reasoning continuation, usage, cancellation, malformed input and platform configuration. In addition, the real non-interactive process was started against a local HTTP server. It completed the same `scores.csv` task, and both model calls and the tool result round trip were checked. Real calls to the DeepSeek and Kimi services still await verification once their credentials are configured.
 
-## Proposal: attachments and content blocks
+## Attachments and content blocks
 
-This section proposes the format for task 2, pending the author's approval. The current writer and reader use v1.
+The attachment contract was approved in #21. The writer stores media in a private sidecar and the reader validates both v1 and v2. Text-only sessions retain their original v1 representation.
 
 ### Log versions and resume
 
 A text-only session uses `version: 1`. The **first committed record that references media** uses `version: 2`, as does every subsequent record, including after compaction or resume. For a non-interactive task with an initial attachment, that record is `session.started`. An interactive session can start on v1 and switch at a later `user.message` or `tool.finished`. The session ID and sequence continue across the transition. An attachment rejected before commit, or a tool result reduced entirely to text before commit, does not trigger the switch.
 
-The proposed reader accepts an all-v1 log or one that uses v2 from the first media reference onward. It reopens the log at the version of the last record. A version change back to v1, an unknown version, or a media reference in a v1 record raises `ResumeError`. The current v1 reader checks the version of every record before rebuilding the conversation, so it rejects a media session even when the session started on v1. [Session reader](../wippen/sessions.py)
+The reader accepts an all-v1 log or one that uses v2 from the first media reference onward. It reopens the log at the version of the last record. A version change back to v1, an unknown version, or a media reference in a v1 record raises `ResumeError`. The earlier v1-only reader checks the version of every record before rebuilding the conversation, so it rejects a media session even when the session started on v1. [Session reader](../wippen/sessions.py)
 
 Before reopening the log or sending a model request, validate **every recorded attachment reference**, including those in interrupted inputs and history covered by compaction. Each must resolve to a regular file in the session's attachment store with the recorded byte length and SHA-256 digest. For an unknown block type, invalid path, missing file, or size or digest mismatch, raise `ResumeError` with the source event's sequence number. Once validation succeeds, rebuild the in-memory blocks from those bytes and apply the existing rules for unfinished inputs and compaction windows.
 

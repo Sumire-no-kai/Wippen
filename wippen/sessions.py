@@ -1,4 +1,4 @@
-"""Find earlier sessions and rebuild their conversations from the v1 event log.
+"""Find earlier sessions and rebuild their conversations from the versioned event log.
 
 The rebuilt conversation must equal the one the loop held, so the next
 request starts with what was sent before. Each step below mirrors where the
@@ -11,8 +11,9 @@ from datetime import datetime
 from pathlib import Path
 from types import NoneType
 
+from .attachments import AttachmentStore, decode_blocks
 from .cost import CostLedger, SessionCost
-from .events import LOG_VERSION, log_in_use
+from .events import LOG_VERSION, block_locations, log_in_use
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
 )
@@ -58,6 +59,7 @@ class RestoredSession:
     # Messages recorded before the first input, such as an added directory.
     pending: tuple[UserMessage, ...] = ()
     cost: SessionCost = SessionCost()
+    version: int = LOG_VERSION
 
 
 def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -> list[SessionSummary]:
@@ -146,7 +148,7 @@ def _resume_mismatch(field: str, saved: dict, current: dict) -> str:
 def restore(path: Path, started: dict) -> RestoredSession:
     """Rebuild a session's conversation and check that it can continue with `started`."""
     raw = path.read_bytes()
-    records = _records(raw)
+    records = _records(raw, AttachmentStore(path))
     if not records or records[0]["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
     first = records[0]["data"]
@@ -155,7 +157,9 @@ def restore(path: Path, started: dict) -> RestoredSession:
             raise ResumeError(_resume_mismatch(field, first, started))
 
     task = first.get("task")
-    conversation = Conversation.start(task) if task is not None else None
+    conversation = None
+    if task is not None:
+        conversation = Conversation.start(UserMessage(task, content_blocks=first.get("task_blocks", ())))
     pending: list[Message] = []
     before: tuple[Conversation | None, list[Message]] = (None, [])
     todos: list[dict] = []
@@ -177,11 +181,12 @@ def restore(path: Path, started: dict) -> RestoredSession:
             if event == "user.message":
                 before = (conversation, list(pending))
                 text = data["text"]
+                user = UserMessage(text, content_blocks=data.get("content_blocks", ()))
                 if conversation is None:
-                    conversation = Conversation(text, (*pending, UserMessage(text)))
+                    conversation = Conversation(text, (*pending, user))
                     pending = []
                 else:
-                    conversation = conversation.append(UserMessage(text))
+                    conversation = conversation.append(user)
                 exchanges.append([_field(data, "typed", str, default=text), ""])
                 open_input = True
             elif event == "workspace.directory_added":
@@ -233,6 +238,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
             elif event == "tool.finished":
                 result = ToolResult(
                     _field(data, "call_id", str), _field(data, "text", str), _field(data, "is_error", bool),
+                    data.get("content_blocks", ()),
                 )
                 results[result.call_id] = result
             elif event == "tool.loaded":
@@ -274,16 +280,18 @@ def restore(path: Path, started: dict) -> RestoredSession:
     return RestoredSession(
         path, records[0]["session_id"], first, conversation, last_turn, tokens, answer,
         tuple((user, reply) for user, reply in exchanges), records[-1]["sequence"], len(raw),
-        tuple(todos), tuple(roots), tuple(pending), costs.cost,
+        tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=records[-1]["version"],
     )
 
 
-def _records(raw: bytes) -> list[dict]:
-    """Complete, consecutive v1 records of one session, or an error saying what is wrong."""
+def _records(raw: bytes, store: AttachmentStore | None = None) -> list[dict]:
+    """Read one version progression and validate references before applying any recovery policy."""
     if raw and not raw.endswith(b"\n"):
         sequence = raw.count(b"\n") + 1
         raise ResumeError(f"The log ends with an incomplete record {sequence}.")
     records = []
+    # A log stays on v1 until the first record that references media, then stays on v2.
+    version = LOG_VERSION
     for index, line in enumerate(raw.splitlines(), 1):
         try:
             record = json.loads(line.decode("utf-8"))
@@ -291,10 +299,6 @@ def _records(raw: bytes) -> list[dict]:
             raise ResumeError(f"Cannot decode record {index}: invalid JSON.") from exc
         if not isinstance(record, dict):
             raise ResumeError(f"Cannot decode record {index}: expected a JSON object.")
-        version = record.get("version")
-        if type(version) is not int or version != LOG_VERSION:
-            label = f" {version}" if type(version) is int else ""
-            raise ResumeError(f"The log uses an unsupported format version{label} at record {index}.")
         if (type(record.get("sequence")) is not int or record["sequence"] != index
                 or not isinstance(record.get("session_id"), str)
                 or (records and record["session_id"] != records[0]["session_id"])):
@@ -302,6 +306,24 @@ def _records(raw: bytes) -> list[dict]:
         data = record.get("data")
         if not isinstance(data, dict) or not isinstance(record.get("event"), str):
             raise ResumeError(f"Cannot decode record {index}: invalid event or data.")
+        try:
+            locations = tuple(block_locations(record["event"], data))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ResumeError(f"Cannot decode record {index}: {exc}") from exc
+        if locations:
+            version = 2
+        recorded = record.get("version")
+        if type(recorded) is not int or recorded != version:
+            label = f" {recorded}" if type(recorded) is int else ""
+            raise ResumeError(f"The log uses an unexpected format version{label} at record {index}.")
+        if store is not None:
+            try:
+                if version == 2 and record["session_id"] != store.log_path.stem:
+                    raise ValueError("The media archive does not match the logged session ID.")
+                for owner, field, projection in locations:
+                    owner[field] = decode_blocks(owner[field], owner[projection], store)
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                raise ResumeError(f"Cannot decode record {index}: {exc}") from exc
         # Listing sessions reads these fields before the selected log is replayed.
         if record["event"] == "user.message" and not isinstance(data.get("text"), str):
             raise ResumeError(f"Cannot decode record {index}: missing or invalid user message text.")
@@ -358,7 +380,7 @@ def _message(record: object) -> Message:
     """Invert the known fields of messages.message_record."""
     role = _field(record, "role", str)
     if role == "user":
-        return UserMessage(_field(record, "text", str), _field(record, "kind", str))
+        return UserMessage(_field(record, "text", str), _field(record, "kind", str), record.get("content_blocks", ()))
     if role == "assistant":
         calls = tuple(
             ToolCall(_field(call, "id", str), _field(call, "name", str), _field(call, "arguments"))
@@ -368,7 +390,10 @@ def _message(record: object) -> Message:
     if role == "tool":
         return ToolMessage(
             tuple(
-                ToolResult(_field(item, "call_id", str), _field(item, "text", str), _field(item, "is_error", bool, default=False))
+                ToolResult(
+                    _field(item, "call_id", str), _field(item, "text", str), _field(item, "is_error", bool, default=False),
+                    item.get("content_blocks", ()),
+                )
                 for item in _field(record, "results", list)
             ),
             tuple(_definition(item) for item in _field(record, "loaded_tools", list, default=[])),

@@ -279,10 +279,16 @@ def _finished(
     if result is None:
         result = ToolResult(invocation.call.id, "Run cancelled during tool execution.", True)
         status = "interrupted"
+    try:
+        record = result_record(result, log.attachments)
+    except OSError:
+        # The tool already ran. Record and return the same error without repeating it.
+        result = ToolResult(invocation.call.id, "Could not archive the tool result's attachment.", True)
+        record = result_record(result)
     waited = {"approval_ns": invocation.approval_ns} if invocation.approval_ns else {}
     log.append(
         "tool.finished", turn=turn, status=status,
-        elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **result_record(result),
+        elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **record,
     )
     return result, interval
 

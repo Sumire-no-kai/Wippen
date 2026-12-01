@@ -202,6 +202,8 @@ Servers from the user file and from `--mcp-server NAME=JSON` start without a fla
 
 Each session writes one JSONL file, named after its session ID, to `$XDG_STATE_HOME/wippen/` (by default `~/.local/state/wippen/`) or to `--log-dir`. All projects share this directory, and child sessions write their own files there. Each file is created readable only by you.
 
+A session that archives media also owns a sibling `<session_id>.attachments/` directory. For retention scripts, call `delete_session(path)` with the closed JSONL path. It takes the writer lock, removes the log, then removes only that session's archive. [Session deletion helper](../wippen/events.py)
+
 A log holds the system prompt with `AGENTS.md`, every message as sent (including the full text of `@` references), tool arguments and results (file contents and command output), and the model's replies, with usage and timings. Wippen does not write API keys to it. Treat a log like the repository it came from. `/usage` prints the current log's path, and a one-shot run returns it as `event_log` in its JSON.
 
 The status line and `/usage` show the estimated session cost in USD, including native compaction and child sessions. The one-shot JSON includes `cost.total_usd`. When a rate or usage is missing, this is `null`, and `cost.known_usd` gives the priced subtotal. The status line shows “cost unknown” or a subtotal followed by “+ unknown”.
