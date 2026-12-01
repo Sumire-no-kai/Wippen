@@ -5,19 +5,24 @@ import json
 import os
 import sys
 from collections.abc import Sequence
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from . import _fake_adapter
+from .builtins import builtin_registry, workspace_read_tools
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
+from .extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .loop import run
 from .messages import FINAL_TURN, Conversation
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
+from .references import expand_references
+from .subagents import SubagentTool
 from .tools import ToolApproval, ToolRegistry, read_file_tool
-from .workspace import ReadError, read_instructions
+from .workspace import ReadError, Workspace, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol"}
@@ -39,6 +44,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--model", help="Model ID. Defaults to the selected provider's learning model.")
     parser.add_argument("--base-url", help="Model API base URL, including a local proxy if selected")
     parser.add_argument("--workdir", type=Path, default=Path.cwd())
+    parser.add_argument("--add-dir", type=Path, action="append", default=[], help="Add a workspace directory")
+    parser.add_argument("--load-dir-config", action="store_true", help="Allow configuration from added directories")
     parser.add_argument("--log-dir", type=Path, help="Directory for session JSONL files")
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
     parser.add_argument("--max-turns", type=int, help="Stop after this many turns (default: 10)")
@@ -64,9 +71,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.fake:
         try:
-            config = load_config(args.workdir.resolve(), cli_overrides(vars(args), args.mcp_server))
-        except (OSError, RuntimeError, ConfigError) as exc:
-            parser.error(str(exc) if isinstance(exc, ConfigError) else "Cannot resolve the working directory.")
+            workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config)
+        except ReadError as exc:
+            parser.error(f"Invalid --workdir or --add-dir: {exc}")
+        try:
+            config = load_config(
+                workspace.primary, cli_overrides(vars(args), args.mcp_server),
+                additional_roots=tuple(root.path for root in workspace.roots[1:] if root.load_config),
+            )
+        except ConfigError as exc:
+            parser.error(str(exc))
+        except (OSError, RuntimeError):
+            parser.error("Cannot resolve the configuration paths.")
         for key, value in config.options.items():
             setattr(args, key, value)
     if args.preset:
@@ -108,10 +124,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.fake:
         print(json.dumps({"answer": _fake_adapter.complete(args.task)}))
         return 0
-    return _run_provider(args, parser, config)
+    return _run_provider(args, parser, config, workspace)
 
 
-def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, config: RuntimeConfig) -> int:
+def _run_provider(
+    args: argparse.Namespace, parser: argparse.ArgumentParser, config: RuntimeConfig, workspace: Workspace,
+) -> int:
     """Configure one provider, run the core, and serialize the final result."""
     preset = CHAT_PRESETS.get(args.preset)
     chat = args.provider == "chat-completions"
@@ -159,20 +177,28 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
 
         session_options = {}
 
-    workdir = args.workdir.resolve()
-    if not workdir.is_dir():
-        parser.error("--workdir must be a directory.")
-    registry = ToolRegistry((read_file_tool(workdir),))
+    workdir = workspace.primary
     state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     directory = (args.log_dir or state_home / "wippen").resolve()
 
     system = SYSTEM
     instructions = "no AGENTS.md in this directory"
+    additional = workspace.roots[1:]
+    if additional:
+        paths = json.dumps([str(root.path) for root in additional], ensure_ascii=False)
+        system += f"\n\nAdditional workspace directories for file access: {paths}"
     try:
-        if (workdir / "AGENTS.md").exists():
-            agents = read_instructions(workdir)
-            system += "\n\nWorkspace instructions (AGENTS.md):\n" + agents
-            instructions = f"AGENTS.md · {len(agents):,} characters"
+        for root in workspace.roots:
+            if not root.load_config or not (root.path / "AGENTS.md").exists():
+                continue
+            label = (
+                "Workspace instructions (AGENTS.md)" if root.path == workdir
+                else f"Instructions from {root.path / 'AGENTS.md'}"
+            )
+            agents = read_instructions(root.path)
+            system += f"\n\n{label}:\n" + agents
+            if root.path == workdir:
+                instructions = f"AGENTS.md · {len(agents):,} characters"
     except ReadError as exc:
         parser.error(f"Cannot load AGENTS.md: {exc}")
 
@@ -187,12 +213,15 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
         "max_turns": args.max_turns, "token_budget": args.token_budget,
         "compact_after_turn": args.compact_after_turn, "compact_at": args.compact_at,
         "configuration": config.log_data(endpoint, args.allow_project_mcp),
+        "workspace_roots": [root.record() for root in workspace.roots],
         **session_options,
     }
     client_options = {"api_key": os.environ[key_name]} if chat else {}
     approve_yes = (lambda _: ToolApproval(True, "--yes")) if args.yes else None
     if args.task is None:
         from .repl import Repl, ReplSettings
+
+        registry = ToolRegistry((read_file_tool(workspace),))
 
         try:
             with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client:
@@ -211,6 +240,15 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
             print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
             return 1
 
+    try:
+        expanded = CommandCatalog(config.command_dirs).expand(args.task)
+    except ExtensionError as exc:
+        parser.error(str(exc))
+    task = expand_references(workspace, args.task if expanded is None else expanded)
+    skills = SkillCatalog(config.skill_dirs)
+    for diagnostic in skills.diagnostics:
+        print(f"wippen: {diagnostic}", file=sys.stderr)
+
     displayed = False
 
     def display(text: str) -> None:
@@ -219,16 +257,62 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
         print(text, end="", file=sys.stderr, flush=True)
         displayed = True
 
+    @contextmanager
+    def child_session(definitions):
+        """Give each child an independent client with the parent's provider settings."""
+        with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as child_client:
+            yield Session(child_client, model, system, args.max_output_tokens, tools=definitions, **session_options)
+
     try:
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
-            session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
-            log.append("session.started", task=args.task, tools=list(session.tools), **started)
-            result = run(
-                session, log, workdir, conversation=Conversation.start(args.task), first_turn=1, context_limits=limits,
-                max_turns=args.max_turns, token_budget=args.token_budget, on_text=display,
-                context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
-                registry=registry, approve_tool=approve_yes,
+            child_tool = SubagentTool(
+                child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
+                model=model, provider=args.provider, system=system, context_limits=limits,
+                log_configuration={
+                    key: started[key] for key in (
+                        "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
+                        "preset",
+                    )
+                } | session_options | {
+                    "workspace_roots": [{**root.record(), "read_only": True} for root in workspace.roots],
+                },
             )
+            starting = True
+            startup_events: list[dict] = []
+
+            def record_mcp(event: dict) -> None:
+                if starting:
+                    startup_events.append(event)
+                else:
+                    log.append("mcp.server", **event)
+                if event["status"] in {"failed", "exit_failed"}:
+                    print(
+                        f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).",
+                        file=sys.stderr,
+                    )
+
+            servers = config.allowed_mcp_servers(args.allow_project_mcp)
+            extensions = nullcontext(())
+            if servers:
+                from .mcp_tools import open_mcp_tools
+
+                extensions = open_mcp_tools(servers, workdir, record_mcp)
+            with extensions as tools:
+                registry, todos = builtin_registry(
+                    workspace, log, extra_tools=(child_tool, *tools), wrap_read_tool=skills.wrap_tools,
+                )
+                session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
+                tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}
+                log.append("session.started", task=task, tools=list(session.tools), **started, **tool_options)
+                for event in startup_events:
+                    log.append("mcp.server", **event)
+                starting = False
+                result = run(
+                    session, log, workdir, conversation=Conversation.start(task), first_turn=1,
+                    context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
+                    on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
+                    registry=registry, approve_tool=approve_yes,
+                )
             log.append(
                 "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
             )
@@ -242,7 +326,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
 
     print(json.dumps({
         "answer": result.answer, "stop_reason": result.stop_reason, "tokens": result.tokens,
-        "session_id": log.session_id, "event_log": str(log.path),
+        "session_id": log.session_id, "event_log": str(log.path), "todos": todos.items,
     }))
     if result.stop_reason == "cancelled":
         return 130

@@ -61,7 +61,7 @@
 
 - 不带任务参数启动时进入多轮会话；
 - 输入框、流式显示，按 Ctrl+C 中断当前这一轮；
-- 斜杠命令的分发框架，以及 `/help`、`/new`、`/usage`、`/todo` 这几条最基本的命令。`/compact` 这次没做：它要在两条用户消息之间做原生压缩，而现在的压缩只发生在一批工具结果之后，留作以后；
+- 斜杠命令的分发框架，以及 `/help`、`/new`、`/usage`、`/todo`、`/exit` 这几条最基本的命令。`/compact` 这次没做，见任务 15；
 - 有副作用的工具执行前的询问界面；
 - 输入时的补全弹窗；
 - 底部一行状态，显示上下文用量、累计 token、每轮四项耗时和待办清单。费用要等有核对过的价格表再显示。
@@ -81,7 +81,7 @@
 - **斜杠命令**：`repl.add_command(Command(name, summary, run))`。
   - 处理函数的签名是 `run(repl, args)`；
   - 名字重复会报错；
-  - 内置的有 `/help`、`/new`、`/usage`、`/todo`；
+  - 内置的有 `/help`、`/new`、`/usage`、`/todo`、`/exit`；
   - `/add-dir`、`/screenshot` 和自定义斜杠命令都通过它接入。
 - **补全来源**：`repl.completion_sources.append(source)`。
   - `source` 实现 `suggest(before_cursor) -> Iterable[Suggestion]`；

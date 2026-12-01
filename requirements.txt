@@ -4,3 +4,6 @@ prompt_toolkit==3.0.53
 python-dotenv==1.2.4
 jsonschema==4.26.0
 referencing==0.37.0
+pathspec==0.12.1
+mcp==2.3.0
+PyYAML==6.0.3

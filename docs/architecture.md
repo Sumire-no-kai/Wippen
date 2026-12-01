@@ -87,6 +87,23 @@ flowchart TD
 
 模型的 base URL 可以指向 Tapedeck。API key 只用来发请求，不写进日志，也不进上下文。
 
+### MCP 工具定义的延迟加载
+
+注册表在会话启动时就固定 MCP 工具的名字、完整参数 schema 和权限。支持追加定义的适配层会在初始 `tools` 里放入完整的内置工具和 `load_tool`。目录随 `load_tool` 的说明发送，每个 MCP 工具在目录中只有名字和一行摘要。其他工具照常在启动时完整声明。
+
+模型先调用 `load_tool` 并给出目录里的准确名字。内核从注册表的快照取定义，等本批所有调用结果都配对后再追加。相同名字只追加一次。同批提前调用仍会收到错误，因为它发出调用时还没看到 schema。下一轮正常调用 MCP 时，注册表仍检查参数和执行权限。
+
+以下协议行为于 2026-12-01 查阅官方文档。首次请求根据端点和确切模型 ID 选择策略。当前支持名单以 Wippen 已采用的模型为起点，代理端点和其他模型使用启动时完整声明的路径。
+
+| 端点和模型 | 请求里如何追加 |
+|---|---|
+| 原生 Anthropic Messages 的 `claude-haiku-5-5` | 从首条请求携带 `inline-tools-2026-09-15`。完整工具定义放进 `role: system` 消息的 `tool_addition`，紧接完整的 `tool_result` 用户消息。[Anthropic 中途添加工具](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) |
+| 原生 OpenAI Responses 的 `gpt-6.2-sol` | 将 developer `additional_tools` 输入项追加在所有 `function_call_output` 之后。可复用的指令放在 `input` 的首个 developer 项，保证它们先于后续输入。[OpenAI 临时增加工具](https://developers.openai.com/api/docs/guides/tools-tool-search#add-tools-at-a-specific-point-in-the-input) · [GPT-6.2 使用指南](https://developers.openai.com/api/docs/guides/latest-model) |
+| Kimi Chat Completions 的 `kimi-k3.1-pro`、`kimi-k3` | 追加只包含 `role: system` 和 `tools` 的消息。后续原样重发。其他模型使用完整目录。[Kimi 动态加载](https://platform.kimi.ai/docs/guide/use-dynamic-tool-loading) |
+| DeepSeek Chat Completions 与通用 Chat 端点 | 第一轮发完整定义，同一会话保持列表不变。DeepSeek 官方仅在它自己的其他协议入口提供延迟加载。[DeepSeek 工具调用](https://api-docs.deepseek.com/guides/tool_calls/#deferred-tool-loading) |
+
+普通续接时，初始工具定义和已发出的输入项保持固定。从工具批次到追加定义的边界由内核记录，适配层负责 wire 格式。Anthropic 原样保留签名摘要中的 `tool_changes`，并保留未被压缩的最后一个工具批次及其追加定义。Responses 的独立压缩接口会丢失早期追加声明的生效状态，因此在返回的 checkpoint 窗口后重新追加已加载定义，初始工具列表继续固定。离线测试可检查 SDK 发出的请求前缀。供应商实际缓存命中和节省的 token 需要真实 API 测量。[Anthropic Beta Messages](https://platform.claude.com/docs/en/api/beta/messages) · [Responses 压缩](https://developers.openai.com/api/docs/guides/compaction)
+
 ### 上下文的两条约束
 
 1. **已经发出的内容保持不变。**
@@ -154,6 +171,8 @@ flowchart TD
 
 `tool_batches.plan_tool_groups` 是作者要补的调度决策。输入为原请求批次和允许进线程的只读标记，输出为连续有序的下标分组。暂时按单调用分组串行执行。执行器会先验证每个调用只出现一次，副作用或需要单线程的调用单独成组。单组的工具区间取并集，各组依次运行。并行工作线程只返回结果和执行区间，会话线程合并记录和处理取消。
 
+只读子会话由 `run_readonly_subagent` 创建。每个子会话独立创建模型客户端、原生历史、事件日志和读文件、搜索处理函数。创建子日志前先登记父子关联，父会话累计已报告的子用量。阶段 2 的临时上限是每个父会话并发 2 个、每个子会话 4 轮、10,000 token 和 120 秒。每个子会话从父会话的剩余预算先预留、用后结算，同批并发不能重复占用预算。单次模型请求的用量仍在收到响应时确认。取消会传给请求准备和流式回调。线程在阻塞 I/O 时要等下一次可检查的边界，提供方客户端仍有请求超时。作者补上调度函数前，默认串行派出子会话。
+
 | 阶段 | 接进哪个模块 | 需要保持的约束 |
 |---|---|---|
 | 2 · 工具与输入 | 文件读写、搜索、shell、待办、MCP（stdio / Streamable HTTP）和 skills 进入同一能力注册表。先发现名称和用途，再按需加载定义或指令。CLI 合并用户级和项目级配置，处理斜杠命令、`@` 引用、图片、PDF 和截图，上下文管理依据模型能力组装输入 | 工具共用一份标有读写范围的目录清单，附加目录可单独设为只读。附加目录默认只提供文件访问，加载其中的指令或 skills 需显式开启。读写混合时，连续的只读调用可并行，写操作开始前等前面的读完成，后面的读等写完成。结果按原请求顺序交回 |
@@ -162,13 +181,39 @@ flowchart TD
 | 4 · 状态与协作 | 恢复、分叉、错误恢复和文件检查点接入会话与日志。跨会话记忆通过上下文管理载入。团队由带头 agent 派活和汇总，各成员拥有可恢复的会话和持久信箱，共享任务清单支持加锁认领和依赖 | 成员各写各的日志，成员故障通知带头者。等工作区具备隔离、检查点与回滚能力后，再放开并行写入。模型请求重试与有副作用的工具重做分别处理 |
 | 5–6 · 评测与扩展 | 评测器在进程外启动 `wippen`、读取 JSON 并独立判分。Tapedeck 经 base URL 录制、回放和注入故障，计划覆盖三种协议。浏览器工具、随后是桌面工具，按相同的注册和执行边界接入 | 20 个任务各跑 5 次，一份比较报告统一用 Haiku 5.5 或 Sonnet 5.5。记录 pass@1、pass^5、token、成本与故障表现，保留独立的故障配置和随机种子 |
 
+### 多工作目录
+
+多目录会话由主目录和按输入顺序添加的目录组成。相对路径从主目录解析，附加目录中的文件可用绝对路径引用。工具先解析符号链接，再检查目标是否仍在允许的目录内，环境文件限制在所有目录里生效。启动时可用 `--load-dir-config` 显式允许加载附加目录的 `AGENTS.md`、`.wippen/config.json`、skills 和命令。会话中途添加目录时，命令层追加一条对话消息并记录事件，工具清单和 system 前缀沿用原值。
+
+### 内置工具与会话待办
+
+内置文件工具通过同一个目录解析器读取和写入。精确编辑要求本会话读过当前文件版本，并在替换前检查外部变更。写入先在目标旁写临时文件并原子替换。搜索按目录应用嵌套的 Git ignore 规则并限制返回条数。Python 标准库没有 Git ignore 语义，所以固定 PathSpec 0.12.1，规则与接口于 2026-12-01 对照了 [gitignore(5)](https://git-scm.com/docs/gitignore) 和 [PathSpec](https://pypi.org/project/pathspec/0.12.1/)。
+
+shell 命令在执行层批准后启动，设置超时并限制返回的输出，模型服务的 API key 环境变量不会继承给子进程。阶段 2 的 shell 仍使用当前用户的系统权限。待办清单保存在当前会话中，在会话写入者上串行更新并追加日志。命令行最终 JSON 返回该清单，交互界面可读取相同的会话状态。
+
+### 文本引用
+
+非交互入口先展开自定义命令，再处理 `@` 文本引用，最后提交初始用户消息。短文本带路径和正文，行范围按 1 起计，目录只列一层，大文件和媒体保留路径。路径通过同一个工作区边界检查。界面补全可调用 `reference_candidates`，它复用搜索的 Git ignore 规则。展开后的文本与 `session.started.task` 记录相同，供回放重建当时的输入。
+
 ### 运行配置与信任来源
 
-CLI 启动时解析一次配置，交互和非交互入口共用结果。命令行、主工作目录的 `.wippen/config.json`、用户的 `$XDG_CONFIG_HOME/wippen/config.json`（默认 `~/.config/wippen/config.json`）依次覆盖，最低层为内置默认。各层的协议选择由 `provider` 或 `preset` 之一表达。MCP 按名称合并，同名项的定义和来源一起替换。项目定义由显式的 `--allow-project-mcp NAME` 授权，启动时的交互批准由 MCP 客户端接线。
+CLI 启动时解析一次配置，交互和非交互入口共用结果。从低到高依次为内置默认、用户的 `$XDG_CONFIG_HOME/wippen/config.json`（默认 `~/.config/wippen/config.json`）、显式开启的附加目录配置、主目录的 `.wippen/config.json` 和命令行。附加目录按参数传入顺序覆盖。各层的协议选择由 `provider` 或 `preset` 之一表达。MCP 按名称合并，同名项的定义和来源一起替换。项目定义由显式的 `--allow-project-mcp NAME` 授权，启动时的交互批准由 MCP 客户端接线。
 
 项目配置文件及其声明的扩展目录解析后必须位于选定的工作目录内。项目提供生效的 API base URL 时，CLI 在发送模型请求前提示其 origin。若不同于可信 origin，需显式使用 `--allow-project-base-url`，也可以用 `--base-url` 选择地址。用户级 URL 的信任范围跟随配置里的协议或平台预设，用户也可以在命令行明确选择协议，使用未指定协议的用户级 URL。凭据由环境和开发仓库的 `.env` 提供。`session.started` 会记录生效配置及来源，端点只记 origin，MCP 只记启动资格和传输信息。[事件字段](session-format.md#v1-事件)
 
 配置位置参考 OpenCode 的用户目录和项目 JSON，覆盖顺序参考 Claude Code 的用户、项目及命令行分层。用标准库 JSON，使 Python 3.10 无需引入 TOML 解析依赖。资料查阅于 2026-12-01。[OpenCode 配置](https://opencode.ai/docs/config/) · [Claude Code 设置](https://code.claude.com/docs/en/settings) · [XDG Base Directory](https://specifications.freedesktop.org/basedir/latest/) · [Python tomllib](https://docs.python.org/3/library/tomllib.html)
+
+### MCP 会话与工具
+
+Python SDK 固定在 `mcp==2.3.0`。SDK 处理 stdio、Streamable HTTP、消息分帧和版本协商，客户端按公开规范 2026-07-28 及协商出的兼容版本工作。Wippen 在内核会话的首个模型请求前完成一次发现，把工具定义冻结为本会话的能力列表。服务器名进入工具名称；不适合模型接口字符或长度约束的名称带稳定后缀。每个 MCP 调用都走任务 1 的有副作用审批。一个服务器异常时，其余服务器和内置工具继续可用。资料核对于 2026-12-01。[MCP 规范](https://modelcontextprotocol.io/specification/2026-07-28) · [SDK 2.3.0](https://pypi.org/project/mcp/2.3.0/)
+
+CLI 保持事件单写入者。SDK 在专用异步运行空间处理传输，事件追加和工具调用审批仍由主会话完成。stdio 使用 SDK 的环境变量白名单。服务端工具的文本结果在进入模型请求前截断，图片等内容块待消息格式方案确认。[事件字段](session-format.md#v1-事件)
+
+### Skills 与自定义斜杠命令
+
+`SkillCatalog` 在会话开始时读取每个 `SKILL.md` 的 YAML `name` 和 `description`，生成固定的 `use_skill` 工具声明。模型调用 `use_skill` 时，正文作为普通工具结果进入历史，system 和工具声明保持稳定。正文和引用文件沿用 `read_file` 的字符分页。正文下发后，模型可用 `skill:<name>/<path>` 读取该技能目录内的资源。扩展发现依次搜索用户、显式开启的附加目录、主项目，同名项以后发现的为准。显式命令行目录替换该类扩展的整份发现列表。项目配置和所属的目录解析后仍须位于各自的工作目录内。
+
+`CommandCatalog` 从同样分层的 `commands` 目录发现 Markdown 命令。非交互入口先展开识别出的 `/name`，把 `$ARGUMENTS` 原样替换成其后文本，再把展开结果作为第一条用户任务记录和发送。交互入口可以使用同一个命令表。查阅于 2026-12-01。[Agent Skills 规范](https://agentskills.io/specification) · [Claude Code 参数替换](https://code.claude.com/docs/en/skills)
 
 ## 从已有 harness 借鉴了什么
 

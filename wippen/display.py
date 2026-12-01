@@ -16,7 +16,11 @@ from prompt_toolkit.styles import Style
 from .interaction import ApprovalRequest
 
 # Brand colours map to the standard ANSI names (docs/brand/README.md), so the
-# user's terminal theme decides the exact shades.
+# user's terminal theme decides the exact shades. Anything the user needs to
+# read uses the default foreground: bright black is often close to the
+# background, so it is kept for rules, hints, placeholders and separators.
+# prompt_toolkit's own menu and toolbar styles use fixed RGB greys, so every
+# class it draws is reset to the terminal's colours here.
 STYLE = Style.from_dict({
     "dim": "ansibrightblack",
     "ok": "ansigreen",
@@ -25,14 +29,16 @@ STYLE = Style.from_dict({
     "bold": "bold",
     "prompt": "ansibrightblack",
     "placeholder": "ansibrightblack",
-    "bottom-toolbar": "noreverse ansibrightblack",
-    "completion-menu": "bg:default noinherit",
-    "completion-menu.completion": "",
-    "completion-menu.completion.current": "reverse",
-    "completion-menu.meta.completion": "ansibrightblack",
-    "completion-menu.meta.completion.current": "reverse",
-    "scrollbar.background": "",
-    "scrollbar.button": "",
+    "bottom-toolbar": "noreverse bg:default fg:default",
+    "completion-menu": "bg:default fg:default",
+    "completion-menu.completion": "bg:default fg:default",
+    "completion-menu.completion.current": "noreverse bg:default ansiyellow bold",
+    "completion-menu.meta.completion": "bg:default fg:default",
+    "completion-menu.meta.completion.current": "noreverse bg:default ansiyellow",
+    "completion-menu.multi-column-meta": "bg:default fg:default",
+    "scrollbar.background": "bg:default",
+    "scrollbar.button": "bg:default",
+    "scrollbar.arrow": "bg:default",
 })
 
 # The piano-keys W. Only the pressed middle key uses the accent colour.
@@ -117,7 +123,11 @@ class TerminalDisplay:
         self._write(list(fragments), end="\n")
 
     def notice(self, text: str) -> None:
-        """Print an indented secondary line."""
+        """Print an indented line of information."""
+        self.line([("", INDENT + text)])
+
+    def hint(self, text: str) -> None:
+        """Print an indented hint about keys or commands."""
         self.line([("class:dim", INDENT + text)])
 
     def error(self, text: str) -> None:
@@ -131,10 +141,10 @@ class TerminalDisplay:
         room = columns - 22 if beside else columns - 2
         details = [
             name,
-            [("class:dim", _fit_end(f"{info.model} · {info.protocol}", room))],
-            [("class:dim", _fit_start(info.workdir, room))],
-            [("class:dim", _fit_end(info.instructions, room))],
-            [("class:dim", f"session {info.session} · /usage shows the log")],
+            [("", _fit_end(f"{info.model} · {info.protocol}", room))],
+            [("", _fit_start(info.workdir, room))],
+            [("", _fit_end(info.instructions, room))],
+            [("", f"session {info.session}"), ("class:dim", " · /usage shows the log")],
         ]
         self.line()
         for row, detail in zip(LOGO, details):
@@ -144,7 +154,7 @@ class TerminalDisplay:
             for detail in details:
                 self.line([("", "  "), *detail])
         self.line()
-        self.line([("class:dim", "  /help lists commands · ctrl+c stops a turn · ctrl+d quits")])
+        self.line([("class:dim", "  /help lists commands · ctrl+c stops a turn · /exit or ctrl+d quits")])
         self.line()
 
     def begin_reply(self) -> None:
@@ -181,7 +191,7 @@ class TerminalDisplay:
             self._names[data["call_id"]] = data["name"]
             self._write([
                 ("class:dim", f"↺ {self._step} "), ("", f"● {data['name']}  "),
-                ("class:dim", _describe_arguments(data.get("arguments"))),
+                ("", _describe_arguments(data.get("arguments"))),
             ])
             self._open_step = True
             self._at_line_start = False
@@ -202,14 +212,14 @@ class TerminalDisplay:
         """Close a reply with its timings, token use and why it stopped."""
         if stop_reason == "cancelled":
             self.after_interrupt()
-        summary = f"{INDENT}─ {timing.describe()} · {_tokens(tokens)}"
+        summary = [("class:dim", f"{INDENT}─ "), ("", f"{timing.describe()} · {_tokens(tokens)}")]
         note = _STOP_NOTES.get(stop_reason)
         if note is None:
-            self.line([("class:dim", summary)])
+            self.line(summary)
         elif stop_reason in _FAILURES:
-            self.line([("class:dim", summary + " · "), ("class:bad", "✗ "), ("class:dim", note)])
+            self.line([*summary, ("", " · "), ("class:bad", "✗ "), ("", note)])
         else:
-            self.line([("class:dim", f"{summary} · {note}")])
+            self.line([*summary, ("", f" · {note}")])
         self.line()
 
     def after_interrupt(self) -> None:
@@ -220,7 +230,7 @@ class TerminalDisplay:
         """Show what a tool is about to do. The accent marks the only thing waiting for the user."""
         self.line([("", INDENT), ("class:accent", "? "), ("class:bold", request.title)])
         self.line([("", f"{INDENT}  {request.subject}")])
-        self.line([("class:dim", f"{INDENT}  {request.effect}")])
+        self.line([("", f"{INDENT}  {request.effect}")])
 
     def _tool_finished(self, data: dict) -> None:
         """Finish the step line, or say that a call was not run."""
@@ -230,9 +240,9 @@ class TerminalDisplay:
             self.notice(f"· {name} not run: {text}")
             return
         if data.get("is_error"):
-            result = [("class:bad", "✗ "), ("class:dim", _first_line(text))]
+            result = [("class:bad", "✗ "), ("", _first_line(text))]
         else:
-            result = [("class:ok", "✓ "), ("class:dim", f"{_size(text)} · {_duration(data.get('elapsed_ns'))}")]
+            result = [("class:ok", "✓ "), ("", f"{_size(text)} · {_duration(data.get('elapsed_ns'))}")]
         if not self._open_step:
             self._close()
             self._write([("", INDENT)])

@@ -2,7 +2,7 @@ import io
 import json
 import os
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -41,6 +41,7 @@ class ConfigTests(unittest.TestCase):
         stderr = io.StringIO()
         with (
             patch("anthropic.Anthropic") as client,
+            patch("wippen.mcp_tools.open_mcp_tools", return_value=nullcontext(())),
             patch.object(cli, "run", return_value=RunResult("ok", "end_turn", 13, Conversation.start("task"), 1)),
             redirect_stdout(stdout),
             redirect_stderr(stderr),

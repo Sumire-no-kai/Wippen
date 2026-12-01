@@ -139,7 +139,7 @@ class ReplSessionTests(unittest.TestCase):
 
     def test_builtin_commands_and_a_new_session(self):
         mock = MockAnthropic(sse("end_turn", text="Hi."))
-        shown, logs = self.drive(mock, "Hello.\r/usage\r/todo\r/nope\r/help\r/new\r\x04")
+        shown, logs = self.drive(mock, "Hello.\r/usage\r/todo\r/nope\r/help\r/new\r/exit\rignored\r")
         self.assertIn("session    25 tokens over 1 model turns", shown)
         self.assertIn("No todo list yet.", shown)
         self.assertIn("Unknown command /nope.", shown)
@@ -163,7 +163,7 @@ class ReplSessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             repl.add_command(Command("help", "again", lambda session, args: None))
         source = SlashCommands(repl.commands)
-        self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/help", "/new", "/todo", "/usage"])
+        self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/exit", "/help", "/new", "/todo", "/usage"])
         self.assertEqual([(s.text, s.replace) for s in source.suggest("/us")], [("/usage", 3)])
         self.assertEqual(list(source.suggest("/usage now")), [])
         self.assertEqual(list(source.suggest("read /us")), [])
