@@ -261,7 +261,7 @@ The author reviewed the architecture on 2026-12-01 in four areas: the event log 
 - *Approvals remembered for a session* are logged and asked again after resume: the one exception to the source-of-truth rule, as in Codex. Lasting rules belong to stage 3.
 - *One path opens every session* (task 27): one-shot runs, the REPL and child sessions share client, adapter, log and `session.started` construction, as in Codex and OpenCode.
 - *Projects and folders* (task 28): a project is the start directory, with no project entity. Configuration can list fixed folders; folders from project configuration need consent the first time, as project MCP servers do. `/add-dir` folders belong to the current session, and `/resume` restores each session's own folders. `--resume <id>` works from any directory and runs in the session's own directory. Worktrees of one repository stay separate until stage 4.
-- *Package layout* (task 21): `core/`, `providers/`, `tools/`, `repl/`.
+- *Package layout* (task 21, **done** in #98): `core/`, `providers/`, `tools/`, `repl/`.
 
 **Limits**
 - *Child sessions* have no default turn, token or time limit; at most two run at once and a child cannot start another (task 29).
