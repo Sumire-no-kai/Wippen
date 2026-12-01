@@ -1,6 +1,6 @@
 """Own one conversation, authorize model turns, and dispatch completed calls."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic_ns
@@ -26,6 +26,8 @@ class _ContextTiming:
 
 class ModelSession(Protocol):
     """An adapter encodes a snapshot supplied by the loop."""
+
+    tools: Sequence[dict]
 
     def prepare(
         self,
@@ -59,6 +61,8 @@ def run(
     context_policy: ContextPolicy = ContextPolicy(),
     registry: ToolRegistry | None = None,
     approve_tool: Callable[[ToolCall], ToolApproval] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    on_usage: Callable[[int], None] | None = None,
 ) -> RunResult:
     """Run admitted model turns and record model, tool, and control outcomes."""
     if registry is None:
@@ -69,6 +73,9 @@ def run(
 
     turn_limit = max_turns if token_budget else 0
     for turn in range(1, turn_limit + 1):
+        if should_cancel is not None and should_cancel():
+            result = RunResult(result.answer, "cancelled", tokens)
+            break
         turn_started = monotonic_ns()
         last_turn = turn == max_turns
         log.append("turn.started", turn=turn, allow_tools=not last_turn)
@@ -77,8 +84,11 @@ def run(
             session, log, turn, conversation, not last_turn, context_limits, context_policy, context_timing,
         )
         tokens += compaction_tokens
-        if prepared is None or tokens >= token_budget:
-            stop = context_stop if prepared is None else "token_budget"
+        if compaction_tokens and on_usage is not None:
+            on_usage(tokens)
+        cancel_requested = should_cancel is not None and should_cancel()
+        if prepared is None or tokens >= token_budget or cancel_requested:
+            stop = "cancelled" if cancel_requested else context_stop if prepared is None else "token_budget"
             result = RunResult(result.answer, stop, tokens)
             _record_timing(log, turn, turn_started, context_timing)
             break
@@ -92,6 +102,8 @@ def run(
         def mark_output() -> None:
             """Record the first observable output, even on a tool-only turn."""
             nonlocal first_output_ns
+            if should_cancel is not None and should_cancel():
+                raise KeyboardInterrupt
             if first_output_ns is None:
                 first_output_ns = monotonic_ns() - model_started
 
@@ -135,6 +147,8 @@ def run(
                 reported_tokens = None
             else:
                 tokens += reported_tokens
+                if on_usage is not None:
+                    on_usage(tokens)
             message = reply.message
             # The model's stop reason and the harness's eventual stop reason
             # can differ, such as when the last requested turn ends normally.
@@ -158,15 +172,22 @@ def run(
             # request cost. A tool continuation must have a known budget.
             if stop == "tool_use" and reported_tokens is None:
                 stop = "usage_unavailable"
+            if should_cancel is not None and should_cancel():
+                stop = "cancelled"
             conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
             if stop == "tool_use" and not last_turn and tokens < token_budget:
                 batch = execute_tool_batch(message.calls, registry, log, turn, approve=approve_tool)
                 tool_ns = batch.elapsed_ns
+                tokens += batch.child_tokens
+                if batch.child_tokens and on_usage is not None:
+                    on_usage(tokens)
                 if batch.cancelled:
                     stop = "cancelled"
                 else:
                     conversation = conversation.append(ToolMessage(batch.results))
+                    if tokens >= token_budget:
+                        stop = "token_budget"
             elif message.calls:
                 if stop == "tool_use":
                     stop = "max_turns" if last_turn else "token_budget"

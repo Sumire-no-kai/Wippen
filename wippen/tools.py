@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from .messages import ToolCall, ToolResult
 from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, read_text
@@ -26,12 +26,36 @@ class ToolDefinition:
 
 
 @dataclass(frozen=True)
+class ToolContext:
+    """Run data for capabilities that create an independent child session."""
+
+    session_id: str
+    turn: int
+    cancelled: Callable[[], bool]
+    report_child: Callable[[str, int | None], None]
+
+
+@dataclass(frozen=True)
 class Tool:
     """A capability declaration paired with its execution handler."""
 
     definition: ToolDefinition
     handler: Callable[[dict], str]
     parallel_safe: bool = True
+
+    def invoke(self, call: ToolCall, context: ToolContext | None) -> str:
+        """Run a capability whose handler only needs validated arguments."""
+        return self.handler(call.arguments)
+
+
+class Capability(Protocol):
+    """Shared boundary for argument-only tools and tools that need run context."""
+
+    definition: ToolDefinition
+    parallel_safe: bool
+
+    def invoke(self, call: ToolCall, context: ToolContext | None) -> str:
+        ...
 
 
 @dataclass(frozen=True)
@@ -45,13 +69,14 @@ class ToolApproval:
 class ToolRegistry:
     """A per-session snapshot of declarations, handlers and JSON Schema validators."""
 
-    def __init__(self, tools: Iterable[Tool]):
+    def __init__(self, tools: Iterable[Capability]):
         """Freeze the declaration order and check schemas before any request."""
         from jsonschema import Draft202012Validator
         from jsonschema.validators import validator_for
         from referencing import Registry
 
         self._tools = {}
+        self._definitions = {}
         self._validators = {}
         for tool in sorted(tools, key=lambda tool: tool.definition.name):
             definition = replace(tool.definition, parameters=deepcopy(tool.definition.parameters))
@@ -62,22 +87,23 @@ class ToolRegistry:
             # An empty referencing registry resolves local fragments without
             # fetching external schemas. See docs/architecture.md.
             self._validators[definition.name] = validator(definition.parameters, registry=Registry())
-            self._tools[definition.name] = replace(tool, definition=definition)
+            self._tools[definition.name] = tool
+            self._definitions[definition.name] = definition
 
     @property
     def definitions(self) -> tuple[ToolDefinition, ...]:
         """Give the adapter an independent, consistently ordered declaration snapshot."""
-        return tuple(deepcopy(tool.definition) for tool in self._tools.values())
+        return tuple(deepcopy(item) for item in self._definitions.values())
 
     def is_read_only(self, name: str) -> bool:
         """Treat an unregistered capability as ineligible for parallel execution."""
-        tool = self._tools.get(name)
-        return tool is not None and tool.definition.read_only
+        definition = self._definitions.get(name)
+        return definition is not None and definition.read_only
 
     def can_run_concurrently(self, name: str) -> bool:
         """Require both read-only behavior and safety across worker threads."""
         tool = self._tools.get(name)
-        return tool is not None and tool.definition.read_only and tool.parallel_safe
+        return tool is not None and self._definitions[name].read_only and tool.parallel_safe
 
     def execute(
         self,
@@ -85,6 +111,7 @@ class ToolRegistry:
         *,
         approve: Callable[[ToolCall], ToolApproval] | None = None,
         on_approval: Callable[[ToolApproval], None] | None = None,
+        context: ToolContext | None = None,
     ) -> ToolResult:
         """Validate, authorize and execute one call, preserving its result ID."""
         from referencing.exceptions import Unresolvable
@@ -109,7 +136,7 @@ class ToolRegistry:
                     return ToolResult(call.id, f"{call.name} requires {article} {expected} {missing}.", True)
             return ToolResult(call.id, f"Invalid arguments for {call.name}: {error.message[:500]}", True)
 
-        if not tool.definition.read_only:
+        if not self._definitions[call.name].read_only:
             decision = ToolApproval(False, "policy")
             if approve is not None:
                 try:
@@ -125,7 +152,7 @@ class ToolRegistry:
                 return ToolResult(call.id, "Tool was not approved and was not executed.", True)
 
         try:
-            text = tool.handler(deepcopy(call.arguments))
+            text = tool.invoke(deepcopy(call), context)
             if not isinstance(text, str):
                 raise TypeError("tool result is not text")
         except ToolError as exc:

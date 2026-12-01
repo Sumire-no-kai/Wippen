@@ -45,12 +45,15 @@ Anthropic 的 checkpoint 包含签名摘要，当前窗口仍保留最新的完�
 | `model.finished` | 原协议 `stop_reason`、内核 `normalized_stop_reason`、原始 `usage`、已知 token、耗时和 `message`。流未完成时 `message` 为 `null`，已收到的可见文字在 `partial_text` |
 | `tool.started` / `tool.finished` | ID、名称、参数；结束时写 `completed`、`interrupted` 或 `skipped`，并记录结果、错误和实际发生的耗时 |
 | `tool.approval` | 副作用工具通过校验之后、执行之前写入。含 `turn`、`call_id`、`approved` 和 `by`，来源是 `--yes`、`user` 或默认拒绝的 `policy` |
+| `subagent.linked` | 父会话记录 `turn`、`call_id`、`child_session_id` 和已报告的 `tokens`（未知为 `null`） |
 | `turn.finished` | `total_ns = model_ns + tool_ns + context_ns + harness_ns`，其中 `context_ns = count_ns + compact_ns` |
 | `session.finished` | 最终答复、停止原因和已知累计 token |
 
 正常完成的 `scores.csv` 会话有两条 `model.started`、两条 `model.finished`，以及一组成对的工具记录。若在模型流中取消，当前一轮会保留已显示的文本、空的完整消息和 `cancelled`，本轮未完成的调用不会派发。若在一批工具中取消，已开始的调用写为 `interrupted`，后续写为 `skipped`。
 
 v0 日志保留原文件和版本号。v0 的 `model.finished.data.text`、`calls` 和 `continuation` 在 v1 合为 `message`。非交互命令的最终 JSON 保持原接口。读取历史日志时按记录版本选择字段；会话恢复和分叉的读取器计划在阶段 4 接入。
+
+子会话的 `session.started` 增加 `parent_session_id`、`parent_turn` 和 `parent_call_id`。主会话的累计 token 包含已报告的子会话用量，未知或中断时尚未报告的调用仍保留在子日志中。
 
 ## Chat Completions 的兼容范围
 
