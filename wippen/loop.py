@@ -374,17 +374,19 @@ def _record_timing(
     first_text_ns: int | None = None,
     display_ns: int = 0,
 ) -> None:
-    """Separate remote context operations and approval waits from the remainder spent in the harness.
+    """Split a turn into its four parts and keep the approval wait apart from them.
 
-    `total_ns = model_ns + tool_ns + context_ns + approval_ns + harness_ns`.
-    Time waiting for the user is its own part, so neither tool time nor the
-    harness's own overhead depends on how quickly someone answers a prompt.
+    `total_ns = model_ns + tool_ns + context_ns + harness_ns`, where
+    `harness_ns` is the remainder spent in the harness. Time waiting for the
+    user to answer an approval prompt is left out of the total and recorded on
+    its own as `approval_ns`, so the statistics do not depend on how quickly
+    someone answers. The turn's wall-clock time is `total_ns + approval_ns`.
     """
-    total_ns = monotonic_ns() - started
+    total_ns = monotonic_ns() - started - approval_ns
     context_ns = context_timing.count_ns + context_timing.compact_ns
     log.append(
         "turn.finished", turn=turn, total_ns=total_ns, model_ns=model_ns, tool_ns=tool_ns,
-        harness_ns=total_ns - model_ns - tool_ns - context_ns - approval_ns, context_ns=context_ns,
+        harness_ns=total_ns - model_ns - tool_ns - context_ns, context_ns=context_ns,
         approval_ns=approval_ns,
         count_ns=context_timing.count_ns, compact_ns=context_timing.compact_ns,
         first_output_ns=first_output_ns,

@@ -82,7 +82,7 @@ class BannerInfo:
 
 @dataclass
 class ReplyTiming:
-    """The four timings of every turn in one reply, added up."""
+    """The four timings of every turn in one reply, added up, with the approval wait kept apart."""
 
     total_ns: int = 0
     model_ns: int = 0
@@ -102,11 +102,15 @@ class ReplyTiming:
         self.approval_ns += turn.get("approval_ns", 0)
 
     def describe(self) -> str:
-        """Seconds in the order the log defines: model, tools, context API, local harness."""
+        """Seconds in the order the log defines: model, tools, context API, local harness.
+
+        The total is the sum of those four. Time spent waiting for approval is
+        not part of it and follows on its own, only when there was any.
+        """
         return (
             f"{self.total_ns / 1e9:.1f} s · model {self.model_ns / 1e9:.1f} · tools {self.tool_ns / 1e9:.1f}"
             f" · context {self.context_ns / 1e9:.1f} · harness {self.harness_ns / 1e9:.1f}"
-            + (f" · approval {self.approval_ns / 1e9:.1f}" if self.approval_ns else "")
+            + (f" · approval wait {self.approval_ns / 1e9:.1f} s" if self.approval_ns else "")
         )
 
 
