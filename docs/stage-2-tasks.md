@@ -376,6 +376,8 @@ Implemented as in the plan's "Attachments and file references" section, with the
 
 ### Task 14: M2 acceptance and the first gap inventory
 
+The [M2 feature gap inventory](m2-gap-inventory.md) records the research baseline and the checks to repeat after attachment support merges.
+
 - **M2**: the author really changes code in their own repositories with Wippen and starts using it daily. The development agent prepares a short guide to trying it out, covering installation, configuration and common commands. The daily use is done by the author.
 - **Gap inventory**: as the plan requires, take the source code of Codex, OpenCode, Gemini CLI, Qwen Code, DeepSeek Harness and Aider and the documentation of Claude Code, make one large "feature × harness" table, and mark item by item whether Wippen has it.
   - Every harness's features are checked at the time, with sources and dates, not from memory;
@@ -537,6 +539,7 @@ Added on 2026-12-01 from the architecture review. Move protocol details out of t
 - Move `before_edits` handling and the model limits table out of the core into the adapters and the provider catalog.
 - Each adapter maps its provider's context-overflow errors to `ContextWindowError`, citing the provider's documented signal.
 - The REPL's messages no longer name protocols.
+- The cost ledger in the core gets prices through the provider side instead of importing the price table (one of the two edges from `core/` into another subpackage left by task 21, issue #92).
 
 **Acceptance**: no module in the core branches on a protocol or provider name (a test can scan for it); existing behaviour unchanged for all four adapters.
 
@@ -563,7 +566,7 @@ Added on 2026-12-01 from the architecture review; retrying moves forward from st
 
 ### Task 27: One path to open a session
 
-Added on 2026-12-01 from the architecture review. One-shot runs, the REPL and child sessions each build the client, the adapter session, the event log with its `session.started` record, and the tool registry separately (three copies of most of it). Move this into one function all three call, as Codex and OpenCode do. No behaviour change.
+Added on 2026-12-01 from the architecture review. One-shot runs, the REPL and child sessions each build the client, the adapter session, the event log with its `session.started` record, and the tool registry separately (three copies of most of it). Move this into one function all three call, as Codex and OpenCode do. No behaviour change. Building the default read-file tool moves out of the core registry module into this path, removing the other edge from `core/` into `tools/` left by task 21 (issue #92).
 
 **Depends on**: task 21.
 

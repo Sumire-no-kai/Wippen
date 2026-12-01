@@ -66,7 +66,7 @@ class AttachmentLogTests(unittest.TestCase):
                     blob.unlink()
                 else:
                     blob.write_bytes(bad)
-                with self.assertRaisesRegex(ResumeError, "sequence 2"):
+                with self.assertRaisesRegex(ResumeError, "record 2"):
                     restore(log.path, {})
 
     def test_media_first_appears_in_tool_and_checkpoint(self):
@@ -98,7 +98,7 @@ class AttachmentLogTests(unittest.TestCase):
             owner = changed[seq - 1] if field == "version" else changed[seq - 1]["data"]
             owner[field] = value
             log.path.write_text("".join(json.dumps(r) + "\n" for r in changed))
-            with self.subTest(field=field, value=value), self.assertRaisesRegex(ResumeError, f"sequence {seq}"):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ResumeError, f"record {seq}\\b"):
                 restore(log.path, {})
 
     def test_reopening_a_media_log_carries_forward_its_recorded_cost(self):
