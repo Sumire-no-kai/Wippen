@@ -180,6 +180,8 @@ class SubagentTests(unittest.TestCase):
                 yield Session(interrupt)
 
             tool = make_tool(root, factory)
+            # Children may run in parallel; this test is about the serial path.
+            tool.parallel_safe = False
             call = ToolCall("delegate", tool.definition.name, {"task": "Inspect this."})
             second = ToolCall("skipped", tool.definition.name, {"task": "Never started."})
             with EventLog(root / "logs") as log:
@@ -233,6 +235,37 @@ class SubagentTests(unittest.TestCase):
                     release.set()
                 self.assertFalse(any(future.result().is_error for future in active))
 
+    def run_budgeted_children(self, root, *, parallel):
+        starts = []
+
+        @contextmanager
+        def factory(_):
+            starts.append(1)
+            yield Session(reply("child", tokens=10))
+
+        tool = make_tool(root, factory)
+        tool.parallel_safe = parallel
+        calls = tuple(ToolCall(str(i), tool.definition.name, {"task": "Read."}) for i in range(4))
+        with EventLog(root / "logs") as log:
+            result = run(
+                Session(reply(calls=calls, tokens=9)), log, root,
+                conversation=Conversation.start("Parent task."), first_turn=1,
+                max_turns=3, token_budget=10, context_limits=ContextLimits(100), on_text=lambda _: None,
+                registry=ToolRegistry((tool,)),
+            )
+        return starts, result, entries(log.path)
+
+    def test_parallel_children_cannot_spend_more_than_the_parent_budget(self):
+        with TemporaryDirectory() as tmp:
+            starts, result, parent = self.run_budgeted_children(Path(tmp), parallel=True)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual((result.stop_reason, result.tokens), ("token_budget", 19))
+        finished = [row["data"] for row in parent if row["event"] == "tool.finished"]
+        self.assertEqual(sorted(row["is_error"] for row in finished), [False, True, True, True])
+        for row in finished:
+            if row["is_error"]:
+                self.assertRegex(row["text"], "budget|limit")
+
     def test_parent_budget_stops_sibling_calls_after_a_child_uses_the_allowance(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -244,6 +277,8 @@ class SubagentTests(unittest.TestCase):
                 yield Session(reply("child", tokens=10))
 
             tool = make_tool(root, factory)
+            # Run the siblings one at a time, so the spent budget stops the rest before they start.
+            tool.parallel_safe = False
             calls = tuple(ToolCall(str(i), tool.definition.name, {"task": "Read."}) for i in range(4))
             with EventLog(root / "logs") as log:
                 result = run(
