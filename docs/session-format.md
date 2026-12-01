@@ -53,7 +53,7 @@ v0 日志保留原文件和版本号。v0 的 `model.finished.data.text`、`call
 
 ## Chat Completions 的兼容范围
 
-首批预设为 DeepSeek 和 Kimi。预设只确定官方地址及独立的凭据变量，调用方显式给出支持流式工具调用的模型 ID 和窗口大小。运行中的每次工具续接必须有本轮实际用量；如果服务未报总量，记 `usage_unavailable`，停止派发待执行调用。已知 token 仍计入任务总量。兼容端点需要支持 `tool_choice: "none"`，最后一轮因此仍能带上原工具定义。Z.ai Chat Completions 的公开文档只列 `auto`，所以本批只加入满足当前接口的两个预设。协议文档核对于 2026-12-01。[DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/) · [DeepSeek 思考模式续接](https://api-docs.deepseek.com/guides/thinking_mode/) · [Kimi Chat Completions](https://platform.kimi.ai/docs/api/chat) · [Z.ai Chat Completions](https://docs.z.ai/api-reference/llm/chat-completion)
+首批预设为 DeepSeek 和 Kimi。预设只确定官方地址及独立的凭据变量，调用方显式给出支持流式工具调用的模型 ID 和窗口大小。运行中的每次工具续接必须有本轮实际用量；如果服务未报总量，记 `usage_unavailable`，停止派发待执行调用。已知 token 仍计入任务总量。兼容端点需要支持 `tool_choice: "none"`，最后一轮因此仍能带上原工具定义。Z.ai Chat Completions 的公开文档只列 `auto`，也没有写 `stream_options` 和流式用量出现在哪里，所以本批只加入满足当前接口的两个预设，GLM 等它补上文档再加。两家报用量的位置不同：DeepSeek 把 `usage` 放在带结束原因的最后一个内容块上，不另发用量块；Kimi 另发一个 `choices` 为空的用量块。适配层两种都接受，各有测试。Kimi 的 `tool_choice: "none"` 在核对时没有找到原文，要等真实调用确认。协议文档核对于 2026-12-01。[DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/) · [DeepSeek 思考模式续接](https://api-docs.deepseek.com/guides/thinking_mode/) · [Kimi Chat Completions](https://platform.kimi.ai/docs/api/chat) · [Z.ai Chat Completions](https://docs.z.ai/api-reference/llm/chat-completion)
 
 ## 验证
 

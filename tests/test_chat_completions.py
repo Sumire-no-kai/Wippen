@@ -123,6 +123,19 @@ class ChatCompletionsTests(unittest.TestCase):
         self.assertEqual((events[2]["data"]["status"], events[2]["data"]["input_tokens"]), ("unavailable", None))
         self.assertEqual(events[7]["data"]["count_ns"], 0)
 
+    def test_usage_on_the_finishing_chunk_counts_for_a_tool_turn(self):
+        # DeepSeek reports usage on the last content chunk instead of a separate usage-only chunk.
+        call = {
+            "index": 0, "id": "read-1", "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path":"scores.csv"}'},
+        }
+        tool_turn = stream(chunk({"tool_calls": [call]}), {**chunk(finish="tool_calls"), "usage": USAGE})
+        answer = stream({**chunk({"content": "78.75"}, finish="stop"), "usage": USAGE})
+        code, output, events, requests, _ = self.run_cli(tool_turn, answer)
+        self.assertEqual((code, output["answer"], output["tokens"], len(requests)), (0, "78.75", 90, 2))
+        tool = next(event["data"] for event in events if event["event"] == "tool.finished")
+        self.assertEqual((tool["status"], tool["call_id"]), ("completed", "read-1"))
+
     def test_preset_endpoints_use_their_own_credentials(self):
         for preset in CHAT_PRESETS:
             with self.subTest(preset=preset):
