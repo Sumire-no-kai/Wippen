@@ -230,7 +230,7 @@ class ExtensionTests(unittest.TestCase):
             patch.object(cli, "run", return_value=RunResult("ok", "end_turn", 0, Conversation.start("task"), 1)) as run,
             redirect_stderr(io.StringIO()),
         ):
-            for flags, turns, task in (([], 10, "/extra notes.md"), (["--load-dir-config"], 7, "Review notes.md")):
+            for flags, turns, task in (([], None, "/extra notes.md"), (["--load-dir-config"], 7, "Review notes.md")):
                 with self.subTest(flags=flags), redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(cli.main(arguments + flags), 0)
                     self.assertEqual(run.call_args.kwargs["conversation"].task, task)

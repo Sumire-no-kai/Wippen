@@ -306,7 +306,7 @@ class CliTests(unittest.TestCase):
             code = cli.main(["--provider", "anthropic", "--workdir", str(root / "work"), "--log-dir", str(root / "logs")])
         self.assertEqual(code, 0)
         chosen = repl.call_args.args[0]
-        self.assertEqual((chosen.model, chosen.protocol, chosen.max_turns), ("claude-haiku-5-5", "anthropic", 10))
+        self.assertEqual((chosen.model, chosen.protocol, chosen.max_turns), ("claude-haiku-5-5", "anthropic", None))
         self.assertNotIn("test-key", json.dumps(chosen.started))
         with patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):
             cli.main(["--fake"])

@@ -74,8 +74,8 @@ class ReplSettings:
     workdir: Path
     started: dict
     limits: ContextLimits
-    max_turns: int
-    token_budget: int
+    max_turns: int | None
+    token_budget: int | None
     policy: ContextPolicy
     model: str
     protocol: str
