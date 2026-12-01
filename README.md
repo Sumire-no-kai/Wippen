@@ -72,8 +72,8 @@ includes an offset for the next page, measured in decoded characters.
 The workspace's `AGENTS.md` must fit within 10,000 characters to load in full.
 Repeat `--add-dir /path/to/directory` to grant file access to additional
 directories. Relative paths still start at `--workdir`. Use absolute paths to
-select files in an additional directory. Their `AGENTS.md` instructions are
-loaded only with `--load-dir-config`.
+select files in an additional directory. Use `--load-dir-config` to load their
+`AGENTS.md`, project configuration, skills, and commands at session startup.
 Use `--yes` to explicitly authorize registered tools with side effects in a
 non-interactive run. Tool approvals are recorded in the event log.
 
@@ -173,6 +173,8 @@ Wippen applies explicit flags, project settings, user settings, and built-in def
 
 The scalar keys are `provider` or `preset`, `model`, `base_url`, `max_turns`, `token_budget`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, and `anthropic_prompt_cache`. An MCP entry uses either `transport: "stdio"` with `command` and optional `args`, or `transport: "streamable-http"` with `url`. Repeating `--mcp-server NAME=JSON` overrides named entries. The highest layer that supplies a directory list replaces that list. File-relative directory paths start at the directory containing `config.json`. CLI overrides `--skill-dir` and `--command-dir` are relative to `--workdir`. Omitted lists use `skills` and `commands` under both the user and project configuration directories. The project settings file and project-defined extension directories must resolve inside the selected workspace.
 
+With `--load-dir-config`, settings and named MCP definitions from added directories override user settings in `--add-dir` order. The primary project and explicit CLI flags have higher precedence. Each added directory contributes its own skill and command folders before those of the primary project. An explicit CLI directory list replaces discovery for that extension type. Project configuration and discovery folders resolve within the project directory that supplied them.
+
 Give each project MCP server startup consent for the current run with `--allow-project-mcp NAME`. Project-provided API endpoints are announced on stderr. If the project endpoint changes the API origin, pass `--allow-project-base-url` after reviewing it or supply an explicit `--base-url`. A user-level base URL applies to its configured provider or preset. If the user settings omit that choice, select it explicitly on the command line to use the user-level URL. Put API keys in the environment or the development checkout's `.env`. The v1 transcript records the effective run options and redacts endpoint paths, queries, and MCP command arguments.
 
 Wippen discovers the tools of eligible MCP servers before the first model request. Tool names use the server namespace, such as `mcp__local-docs__lookup`. Every MCP tool call requires `--yes` in non-interactive mode, independently of startup consent. A failed server does not prevent built-in tools and other servers from running. Use stdio servers you trust because they run as local processes. Server results currently support text.
@@ -183,7 +185,7 @@ Place a skill in `skills/<name>/SKILL.md` under a configuration directory. Provi
 
 Place a command such as `review.md` in a `commands` directory. `wippen '/review notes.md' --provider anthropic` sends that template with `$ARGUMENTS` replaced by `notes.md`. Command parameters are plain text.
 
-When the same name is found in multiple enabled directories, the later directory wins. The default order puts the project directory last. Project-configured directories must resolve within the primary working directory. Use user configuration or explicit directory flags for other locations.
+When the same name is found in multiple enabled directories, the later directory wins. The default order puts the primary project's extensions last. Use user configuration or explicit directory flags for folders outside a project.
 
 ## Running the prototype
 

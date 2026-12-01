@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,7 @@ _RUN_DEFAULTS: dict[str, object] = {
     "anthropic_prompt_cache": False,
 }
 _NAME = re.compile(r"[A-Za-z0-9_-]+")
+_EXTENSION_FOLDERS = {"skill_dirs": "skills", "command_dirs": "commands"}
 
 
 class ConfigError(ValueError):
@@ -121,13 +123,14 @@ def _directory(path: str, relative_to: Path) -> Path:
         raise ConfigError("Cannot resolve a configured extension directory.") from exc
 
 
-def _project_path(path: Path, workdir: Path, label: str = "configuration") -> Path:
-    """Keep project-controlled configuration and discovery in the selected workspace."""
-    if not path.is_relative_to(workdir):
-        raise ConfigError(f"Project {label} must stay inside the working directory.")
-    if is_environment_path(path):
+def _project_path(path: str | Path, root: Path, label: str, *, relative_to: Path | None = None) -> Path:
+    """Keep each project's own config and declared extensions inside its root."""
+    canonical = _directory(str(path), relative_to or root)
+    if not canonical.is_relative_to(root):
+        raise ConfigError(f"Project {label} must stay inside its working directory.")
+    if is_environment_path(Path(path)) or is_environment_path(canonical):
         raise ConfigError(f"Project {label} cannot use an environment file.")
-    return path
+    return canonical
 
 
 def _string_list(value: object, label: str, *, allow_empty_entries: bool = False) -> list[str]:
@@ -172,10 +175,12 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict:
 
 def _read_layer(path: Path) -> dict:
     try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ConfigError("Configuration must be a regular file.")
         payload = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     except FileNotFoundError:
         return {}
-    except (OSError, UnicodeError, ValueError) as exc:
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         raise ConfigError(f"Cannot read a valid JSON configuration from {path}.") from exc
     if not isinstance(payload, dict):
         raise ConfigError(f"The configuration at {path} must be an object.")
@@ -212,28 +217,37 @@ def _user_directory() -> Path:
 def load_config(
     workdir: Path,
     overrides: Mapping[str, object],
+    *,
+    additional_roots: Sequence[Path] = (),
 ) -> RuntimeConfig:
-    """Resolve run settings and track MCP trust at the whole-definition boundary."""
-    workdir = workdir.resolve()
+    """Resolve an ordered set of opted-in project layers, keeping their trust gates."""
+    workdir = _directory(".", workdir)
     user = _user_directory()
     project = workdir / ".wippen"
     options = _RUN_DEFAULTS.copy()
-    sources: dict[str, Source] = dict.fromkeys((*_RUN_DEFAULTS, "skill_dirs", "command_dirs"), "default")
+    sources: dict[str, Source] = dict.fromkeys((*_RUN_DEFAULTS, *_EXTENSION_FOLDERS), "default")
     servers: dict[str, MCPServerConfig] = {}
     extension_dirs = {
-        "skill_dirs": (user / "skills", project / "skills"),
-        "command_dirs": (user / "commands", project / "commands"),
+        key: (user / folder, project / folder) for key, folder in _EXTENSION_FOLDERS.items()
     }
-    user_layer = _read_layer(user / "config.json")
+    attached_dirs: dict[str, list[Path]] = {key: [] for key in _EXTENSION_FOLDERS}
     user_base_url = None
-    project_config = _project_path((project / "config.json").resolve(), workdir)
-    layers: tuple[tuple[Source, Path, Mapping[str, object]], ...] = (
-        ("user", user, user_layer),
-        ("project", project, _read_layer(project_config)),
-        ("cli", workdir, overrides),
-    )
+    user_layer = _read_layer(user / "config.json")
+    layers: list[tuple[Source, Path, Mapping[str, object]]] = [("user", user, user_layer)]
+    attached = dict.fromkeys(_directory(str(root), Path.cwd()) for root in additional_roots)
+    attached.pop(workdir, None)
+    for root in (*attached, workdir):
+        directory = root / ".wippen"
+        layer = _read_layer(_project_path(directory / "config.json", root, "configuration"))
+        layers.append(("project", directory, layer))
+        if root != workdir:
+            for key, folder in _EXTENSION_FOLDERS.items():
+                paths = _string_list(layer.get(key, [folder]), key)
+                if key not in overrides:
+                    attached_dirs[key].extend(_project_path(path, root, key, relative_to=directory) for path in paths)
+    layers.append(("cli", workdir, overrides))
     for source, directory, layer in layers:
-        extra = set(layer) - set(_RUN_DEFAULTS) - {"mcp_servers", "skill_dirs", "command_dirs"}
+        extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {"mcp_servers"}
         if extra:
             raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
         _validate_run_options(layer)
@@ -249,8 +263,14 @@ def load_config(
                 if not isinstance(value, dict):
                     raise ConfigError(f"mcp_servers in the {source} layer must be a mapping.")
                 servers.update({name: _mcp_server(name, spec, source) for name, spec in value.items()})
-            else:
-                extension_dirs[key] = tuple(_directory(path, directory) for path in _string_list(value, key))
+            elif source != "project" or directory == project:
+                paths = _string_list(value, key)
+                if source == "project":
+                    if key in overrides:
+                        continue
+                    extension_dirs[key] = tuple(_project_path(path, workdir, key, relative_to=directory) for path in paths)
+                else:
+                    extension_dirs[key] = tuple(_directory(path, directory) for path in paths)
                 sources[key] = source
         for supplied, replaced in (("provider", "preset"), ("preset", "provider")):
             if supplied in layer:
@@ -258,12 +278,13 @@ def load_config(
                 sources[replaced] = source
 
     for key, dirs in extension_dirs.items():
-        if sources[key] not in ("default", "project"):
+        if sources[key] == "cli":
             continue
-        # The default list starts with a user directory outside this scope.
-        first_project = 1 if sources[key] == "default" else 0
-        project_dirs = tuple(_project_path(path.resolve(), workdir, key) for path in dirs[first_project:])
-        extension_dirs[key] = dirs[:first_project] + project_dirs
+        # The existing user/primary list retains its precedence. Each opted-in
+        # root contributes its own discovery paths between those two scopes.
+        first_project = {"default": 1, "project": 0, "user": len(dirs)}[sources[key]]
+        project_dirs = tuple(_project_path(path, workdir, key) for path in dirs[first_project:])
+        extension_dirs[key] = dirs[:first_project] + tuple(attached_dirs[key]) + project_dirs
 
     # An endpoint trusted for one credential scope cannot silently authorize
     # another. Only an explicit CLI selection may pair an unscoped user URL.
