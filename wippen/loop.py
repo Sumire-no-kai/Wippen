@@ -110,6 +110,7 @@ def run(
         first_text_ns = None
         display_ns = 0
         tool_ns = 0
+        approval_ns = 0
         displayed_text: list[str] = []
 
         def mark_output() -> None:
@@ -207,6 +208,7 @@ def run(
                     available_tokens=token_budget - tokens,
                 )
                 tool_ns = batch.elapsed_ns
+                approval_ns = batch.approval_ns
                 tokens += batch.child_tokens
                 if batch.child_tokens and on_usage is not None:
                     on_usage(tokens)
@@ -235,7 +237,7 @@ def run(
             stop_reason = stop
 
         _record_timing(
-            log, turn, turn_started, context_timing, model_ns=model_ns, tool_ns=tool_ns,
+            log, turn, turn_started, context_timing, model_ns=model_ns, tool_ns=tool_ns, approval_ns=approval_ns,
             first_output_ns=first_output_ns, first_text_ns=first_text_ns, display_ns=display_ns,
         )
         if stop_reason != "tool_use":
@@ -367,16 +369,23 @@ def _record_timing(
     *,
     model_ns: int = 0,
     tool_ns: int = 0,
+    approval_ns: int = 0,
     first_output_ns: int | None = None,
     first_text_ns: int | None = None,
     display_ns: int = 0,
 ) -> None:
-    """Separate remote context operations from the remainder spent in the harness."""
+    """Separate remote context operations and approval waits from the remainder spent in the harness.
+
+    `total_ns = model_ns + tool_ns + context_ns + approval_ns + harness_ns`.
+    Time waiting for the user is its own part, so neither tool time nor the
+    harness's own overhead depends on how quickly someone answers a prompt.
+    """
     total_ns = monotonic_ns() - started
     context_ns = context_timing.count_ns + context_timing.compact_ns
     log.append(
         "turn.finished", turn=turn, total_ns=total_ns, model_ns=model_ns, tool_ns=tool_ns,
-        harness_ns=total_ns - model_ns - tool_ns - context_ns, context_ns=context_ns,
+        harness_ns=total_ns - model_ns - tool_ns - context_ns - approval_ns, context_ns=context_ns,
+        approval_ns=approval_ns,
         count_ns=context_timing.count_ns, compact_ns=context_timing.compact_ns,
         first_output_ns=first_output_ns,
         after_first_output_ns=model_ns - first_output_ns if first_output_ns is not None else None,

@@ -140,10 +140,11 @@ Tools that may change the workspace run only after their start record has been w
 - the total duration of the turn;
 - when the model request starts, when the client receives the first observable output, and when the stream ends. The output can come from text, reasoning or tool events. Also record when the first displayable text arrives. If the request received no output, the corresponding fields are left empty.
 - tools: the interval during which tools run. When several files are read in parallel, take the union of the intervals;
+- approval: the time spent waiting for the user to answer an approval prompt. It is taken out of the tool interval, so tool time measures the tools themselves and does not depend on how fast someone answers;
 - context API: the cumulative client-side time of counting and recounting, with native compaction time counted separately;
 - display: the time spent writing to the terminal while reading the stream is accumulated separately. Otherwise it would count as model time, and the harness's own overhead would be underestimated.
 
-Model time uses client-side timing, which includes the network and adapter processing, minus terminal writes. In stage 1 the operations happen one after another, so the harness's own time equals the total time minus generation, tool and context API time. Terminal writes count toward the harness. Cold start is measured separately. Usage is accumulated per model call and per native compaction event, and cost is calculated with the price for the corresponding model and date. When usage or a price is missing, the report must show the gap. The two real M1 runs each keep their log and the four timings, and Python's overhead is then evaluated as the plan describes. [M1 acceptance criteria and language choice](plan.md#stages-and-milestones)
+Model time uses client-side timing, which includes the network and adapter processing, minus terminal writes. In stage 1 the operations happen one after another, so the harness's own time equals the total time minus generation, tool, context API and approval time. Terminal writes count toward the harness. Cold start is measured separately. Usage is accumulated per model call and per native compaction event, and cost is calculated with the price for the corresponding model and date. When usage or a price is missing, the report must show the gap. The two real M1 runs each keep their log and the four timings, and Python's overhead is then evaluated as the plan describes. [M1 acceptance criteria and language choice](plan.md#stages-and-milestones)
 
 ## Interactive interface
 
@@ -177,7 +178,7 @@ Other features plug in through the types in `wippen/interaction.py` and do not u
 
 Compaction usage counts toward the session's cumulative tokens, and the `trigger` of `context.compacted` is recorded as `user`.
 
-Not done yet: pasting images waits for task 2 to settle the message format for attachments. The status line does not show cost, which first needs a price table checked by model and date. Time spent waiting for user approval is currently counted as tool time.
+Not done yet: pasting images waits for task 2 to settle the message format for attachments. The status line does not show cost, which first needs a price table checked by model and date.
 
 ## Where tools, safety and multiple agents plug in
 

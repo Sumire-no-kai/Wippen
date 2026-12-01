@@ -89,6 +89,7 @@ class ReplyTiming:
     tool_ns: int = 0
     context_ns: int = 0
     harness_ns: int = 0
+    approval_ns: int = 0
 
     def add(self, turn: dict) -> None:
         """Add one `turn.finished` record."""
@@ -97,12 +98,15 @@ class ReplyTiming:
         self.tool_ns += turn["tool_ns"]
         self.context_ns += turn["context_ns"]
         self.harness_ns += turn["harness_ns"]
+        # Logs written before approval waits were split out have no such field.
+        self.approval_ns += turn.get("approval_ns", 0)
 
     def describe(self) -> str:
         """Seconds in the order the log defines: model, tools, context API, local harness."""
         return (
             f"{self.total_ns / 1e9:.1f} s · model {self.model_ns / 1e9:.1f} · tools {self.tool_ns / 1e9:.1f}"
             f" · context {self.context_ns / 1e9:.1f} · harness {self.harness_ns / 1e9:.1f}"
+            + (f" · approval {self.approval_ns / 1e9:.1f}" if self.approval_ns else "")
         )
 
 
