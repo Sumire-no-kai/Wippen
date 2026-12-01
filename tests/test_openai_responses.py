@@ -265,3 +265,37 @@ class OpenAIResponsesTests(unittest.TestCase):
         self.assertEqual(compacted["window"], {
             "checkpoint": {"protocol": "openai", "items": [checkpoint]}, "messages": [],
         })
+
+    def test_cli_accounts_for_failed_compaction_only_with_valid_usage(self):
+        for window, usage, reason in (
+            (None, USAGE, "invalid_compaction_window"),
+            ([{"type": "compaction", "encrypted_content": ""}], USAGE, "missing_encrypted_checkpoint"),
+            ([{"type": "compaction", "encrypted_content": True}], USAGE, "missing_encrypted_checkpoint"),
+            ([{"value": float("inf")}], USAGE, "invalid_compaction_window"),
+            ([], {"total_tokens": False}, None),
+            ([], None, None),
+        ):
+            with self.subTest(window=window, usage=usage), TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "scores.csv").write_text("name,score\na,78.75\n")
+                _, requests, client = self.create_session(
+                    sse(terminal([CALL])), compacted=json.dumps({"output": window, "usage": usage}),
+                )
+                stdout = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True),
+                    patch.object(cli, "load_dotenv"), patch("openai.OpenAI", return_value=client),
+                    redirect_stdout(stdout), redirect_stderr(io.StringIO()),
+                ):
+                    code = cli.main(["--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
+                                     "--compact-after-turn", "1", "Read scores.csv."])
+                result = json.loads(stdout.getvalue())
+                rows = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]
+                event, = [row["data"] for row in rows if row["event"] == "context.compacted"]
+                self.assertEqual((code, result["stop_reason"], len(requests)), (1, "compaction_error", 1))
+                self.assertEqual((event["status"], event["stop_reason"]), ("compaction_error", reason))
+                self.assertEqual(event["usage"], usage if reason else None)
+                self.assertEqual(event["tokens"], USAGE["total_tokens"] if reason else None)
+                self.assertNotIn("window", event)
+                total = USAGE["total_tokens"] + (event["tokens"] or 0)
+                self.assertEqual((result["tokens"], rows[-1]["data"]["tokens"]), (total, total))

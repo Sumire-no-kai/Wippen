@@ -9,7 +9,7 @@ import openai
 
 from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
 from .messages import (
-    FINAL_TURN, AssistantMessage, Conversation, ModelError, ModelReply, NativeContent,
+    FINAL_TURN, AssistantMessage, CompactionError, Conversation, ModelError, ModelReply, NativeContent,
     ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from .tool_loading import ToolLoading
@@ -140,20 +140,25 @@ class ResponsesSession:
         # Read the native JSON so that no retained item is coerced on replay.
         try:
             body = response.http_response.json()
-            # json.loads accepts NaN, Infinity and floats that overflow.
-            # Reject them before using the native objects for replay or logging.
-            json.dumps(body, allow_nan=False)
+            usage = body.get("usage") if isinstance(body, dict) else None
+            # A failure event can carry usage only if it is valid log JSON.
+            json.dumps(usage, allow_nan=False)
         except ValueError as exc:
             raise ModelError("OpenAI returned invalid compaction JSON.") from exc
-        replacement = body.get("output") if isinstance(body, dict) else None
-        if not isinstance(replacement, list) or not all(isinstance(item, dict) for item in replacement):
-            raise ModelError("OpenAI did not return a valid compaction window.")
-        if not any(item.get("type") == "compaction" and item.get("encrypted_content") for item in replacement):
-            raise ModelError("OpenAI did not return a complete encrypted compaction item.")
-        usage = body.get("usage")
         tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
         if type(tokens) is not int or tokens < 0:
             raise ModelError("OpenAI compaction did not report valid total token usage.")
+        try:
+            # The decoder accepts nonfinite numbers; never replay or log them.
+            json.dumps(body, allow_nan=False)
+        except ValueError as exc:
+            raise CompactionError("invalid_compaction_window", usage, tokens) from exc
+        replacement = body.get("output")
+        if not isinstance(replacement, list) or not all(isinstance(item, dict) for item in replacement):
+            raise CompactionError("invalid_compaction_window", usage, tokens)
+        if not any(item.get("type") == "compaction" and isinstance(item.get("encrypted_content"), str)
+                   and item["encrypted_content"] for item in replacement):
+            raise CompactionError("missing_encrypted_checkpoint", usage, tokens)
         return replacement, usage, tokens
 
     def _send(
