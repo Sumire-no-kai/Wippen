@@ -232,7 +232,8 @@ def load_config(
     }
     attached_dirs: dict[str, list[Path]] = {key: [] for key in _EXTENSION_FOLDERS}
     user_base_url = None
-    layers: list[tuple[Source, Path, Mapping[str, object]]] = [("user", user, _read_layer(user / "config.json"))]
+    user_layer = _read_layer(user / "config.json")
+    layers: list[tuple[Source, Path, Mapping[str, object]]] = [("user", user, user_layer)]
     attached = dict.fromkeys(_directory(str(root), Path.cwd()) for root in additional_roots)
     attached.pop(workdir, None)
     for root in (*attached, workdir):
@@ -284,6 +285,17 @@ def load_config(
         first_project = {"default": 1, "project": 0, "user": len(dirs)}[sources[key]]
         project_dirs = tuple(_project_path(path, workdir, key) for path in dirs[first_project:])
         extension_dirs[key] = dirs[:first_project] + tuple(attached_dirs[key]) + project_dirs
+
+    # An endpoint trusted for one credential scope cannot silently authorize
+    # another. Only an explicit CLI selection may pair an unscoped user URL.
+    user_protocol = (user_layer.get("provider"), user_layer.get("preset"))
+    effective_protocol = (options["provider"], options["preset"])
+    cli_selected = "cli" in (sources["provider"], sources["preset"])
+    if user_protocol != effective_protocol and not (user_protocol == (None, None) and cli_selected):
+        user_base_url = None
+        if sources["base_url"] == "user":
+            options["base_url"] = None
+            sources["base_url"] = "default"
 
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],

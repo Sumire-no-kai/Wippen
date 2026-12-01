@@ -1,0 +1,312 @@
+import io
+import json
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import anthropic
+import httpx2
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
+
+from wippen import cli
+from wippen.anthropic_messages import AnthropicSession
+from wippen.context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
+from wippen.events import EventLog
+from wippen.interaction import Approval, ApprovalChoice, ApprovalRequest, Command
+from wippen.loop import run
+from wippen.messages import (
+    FINAL_TURN, AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult,
+    UserMessage,
+)
+from wippen.repl import Repl, ReplSettings, SlashCommands
+from wippen.tools import Tool, ToolApproval, ToolDefinition, ToolRegistry, read_file_tool
+
+
+def sse(stop_reason, *, text=None, tool=None):
+    """One Anthropic Messages stream with a single text or tool_use block."""
+    if tool is None:
+        block = {"type": "text", "text": ""}
+        delta = {"type": "text_delta", "text": text}
+    else:
+        block = {"type": "tool_use", "id": tool[0], "name": "read_file", "input": {}}
+        delta = {"type": "input_json_delta", "partial_json": json.dumps(tool[1])}
+    events = [
+        {"type": "message_start", "message": {
+            "id": "msg", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "content": [],
+            "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 20, "output_tokens": 0},
+        }},
+        {"type": "content_block_start", "index": 0, "content_block": block},
+        {"type": "content_block_delta", "index": 0, "delta": delta},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+         "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    ]
+    body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+
+class MockAnthropic:
+    """Answers count_tokens and replays queued message streams, keeping each request body."""
+
+    def __init__(self, *responses):
+        self.requests = []
+        self._queue = iter(responses)
+        self.client = anthropic.Anthropic(
+            api_key="test-key", base_url="http://tapedeck.test", max_retries=0,
+            http_client=httpx2.Client(transport=httpx2.MockTransport(self._reply)),
+        )
+
+    def _reply(self, request):
+        if request.url.path == "/v1/messages/count_tokens":
+            return httpx2.Response(200, json={"input_tokens": 250})
+        self.requests.append(json.loads(request.content))
+        return next(self._queue)
+
+    def session(self):
+        return AnthropicSession(self.client, "claude-haiku-5-5", "Answer briefly.", 4096)
+
+
+def settings(mock, root, *, max_turns=4):
+    return ReplSettings(
+        new_session=mock.session, log_dir=root / "logs", workdir=root / "work", started={"model": "claude-haiku-5-5"},
+        limits=ContextLimits(1_000_000), max_turns=max_turns, token_budget=100_000, policy=ContextPolicy(),
+        model="claude-haiku-5-5", protocol="anthropic", instructions="no AGENTS.md in this directory",
+        registry=ToolRegistry((read_file_tool(root / "work"),)),
+    )
+
+
+def workspace():
+    directory = TemporaryDirectory()
+    root = Path(directory.name).resolve()
+    (root / "work").mkdir()
+    (root / "work" / "scores.csv").write_text("name,score\na,78.75\n", encoding="utf-8")
+    return directory, root
+
+
+def events_of(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+class ReplSessionTests(unittest.TestCase):
+    def drive(self, mock, keys, **options):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            keyboard.send_text(keys)
+            repl = Repl(
+                settings(mock, root, **options), input=keyboard, output=DummyOutput(),
+                display_output=PlainTextOutput(shown),
+            )
+            self.assertEqual(repl.run(), 0)
+        logs = sorted((root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
+        return shown.getvalue(), [events_of(path) for path in logs]
+
+    def test_two_messages_continue_one_conversation_and_log(self):
+        mock = MockAnthropic(
+            sse("tool_use", tool=("call_read", {"path": "scores.csv"})),
+            sse("end_turn", text="78.75"),
+            sse("end_turn", text="You're welcome."),
+        )
+        shown, (events,) = self.drive(mock, "Read the score.\rThanks.\r\x04")
+
+        first, second, third = mock.requests
+        self.assertEqual(second["messages"][:len(first["messages"]) + 1], [*first["messages"], second["messages"][1]])
+        self.assertEqual(third["messages"][:len(second["messages"])], second["messages"])
+        self.assertEqual(third["messages"][len(second["messages"])]["role"], "assistant")
+        self.assertEqual(third["messages"][-1], {"role": "user", "content": "Thanks."})
+
+        names = [event["event"] for event in events]
+        self.assertEqual((names[0], names[-1]), ("session.started", "session.finished"))
+        self.assertEqual((events[0]["data"]["task"], events[0]["data"]["interactive"]), (None, True))
+        self.assertEqual([e["data"]["text"] for e in events if e["event"] == "user.message"], ["Read the score.", "Thanks."])
+        self.assertEqual([e["data"]["turn"] for e in events if e["event"] == "turn.started"], [1, 2, 3])
+        finished = [e["data"] for e in events if e["event"] == "reply.finished"]
+        self.assertEqual([(data["answer"], data["stop_reason"]) for data in finished],
+                         [("78.75", "end_turn"), ("You're welcome.", "end_turn")])
+        self.assertEqual(events[-1]["data"]["tokens"], 75)
+
+        self.assertIn("██ ██ ██ ██ ██", shown)
+        self.assertIn("claude-haiku-5-5 · anthropic", shown)
+        self.assertIn("↺ 1 ● read_file  scores.csv  ✓ 2 lines", shown)
+        self.assertIn("    78.75", shown)
+        self.assertIn("─ 0.", shown)
+
+    def test_builtin_commands_and_a_new_session(self):
+        mock = MockAnthropic(sse("end_turn", text="Hi."))
+        shown, logs = self.drive(mock, "Hello.\r/usage\r/todo\r/nope\r/help\r/new\r/exit\rignored\r")
+        self.assertIn("session    25 tokens over 1 model turns", shown)
+        self.assertIn("No todo list yet.", shown)
+        self.assertIn("Unknown command /nope.", shown)
+        self.assertIn("/usage", shown)
+        self.assertIn("new session · log", shown)
+        self.assertEqual(len(logs), 2)
+        self.assertEqual([event["event"] for event in logs[1]], ["session.started", "session.finished"])
+
+    def test_added_commands_run_and_complete(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        pipe = create_pipe_input()
+        keyboard = pipe.__enter__()
+        self.addCleanup(pipe.__exit__, None, None, None)
+        repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput(),
+                    display_output=PlainTextOutput(io.StringIO()))
+        calls = []
+        repl.add_command(Command("add-dir", "add a working directory", lambda session, args: calls.append(args)))
+        repl.run_command("/add-dir ../Tapedeck")
+        self.assertEqual(calls, ["../Tapedeck"])
+        with self.assertRaises(ValueError):
+            repl.add_command(Command("help", "again", lambda session, args: None))
+        source = SlashCommands(repl.commands)
+        self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/exit", "/help", "/new", "/todo", "/usage"])
+        self.assertEqual([(s.text, s.replace) for s in source.suggest("/us")], [("/usage", 3)])
+        self.assertEqual(list(source.suggest("/usage now")), [])
+        self.assertEqual(list(source.suggest("read /us")), [])
+
+
+class ApprovalTests(unittest.TestCase):
+    REQUEST = ApprovalRequest("call_1", "run_shell", "Run a shell command?", "pytest -q", "can change files")
+
+    def answer(self, keys, *requests):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            keyboard.send_text(keys)
+            repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput(),
+                        display_output=PlainTextOutput(shown))
+            return [repl.approve(request) for request in requests], shown.getvalue()
+
+    def test_choices(self):
+        (once,), shown = self.answer("y", self.REQUEST)
+        self.assertEqual(once, Approval(ApprovalChoice.ALLOW_ONCE))
+        self.assertIn("? Run a shell command?", shown)
+        self.assertIn("pytest -q", shown)
+
+        session, again = self.answer("s", self.REQUEST, self.REQUEST)[0]
+        self.assertEqual((session.choice, again.choice), (ApprovalChoice.ALLOW_SESSION, ApprovalChoice.ALLOW_SESSION))
+
+        (denied,), _ = self.answer("nNot in this repository.\r", self.REQUEST)
+        self.assertEqual(denied, Approval(ApprovalChoice.DENY, "Not in this repository."))
+
+    def test_ctrl_c_stops_the_turn(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.answer("\x03", self.REQUEST)
+
+
+class ScriptedSession:
+    """Returns one prepared reply per turn without a provider."""
+
+    def __init__(self, *replies):
+        self._replies = iter(replies)
+        self.seen = []
+
+    def prepare(self, conversation, *, allow_tools):
+        self.seen.append(conversation)
+        reply = next(self._replies)
+        return PreparedTurn(100, lambda: InputCount(10), lambda on_output, on_text: reply)
+
+
+def calling(*ids):
+    calls = tuple(ToolCall(call_id, "read_file", {"path": "scores.csv"}) for call_id in ids)
+    return ModelReply(AssistantMessage("", calls, NativeContent("anthropic", ())), "tool_use", "tool_use", {}, 10)
+
+
+class ContinuationTests(unittest.TestCase):
+    def run_loop(self, session, conversation, **options):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        with EventLog(root / "logs") as log:
+            result = run(
+                session, log, root / "work", conversation=conversation, context_limits=ContextLimits(10_000),
+                on_text=lambda _: None, **{"max_turns": 3, "token_budget": 1_000, **options},
+            )
+        return result
+
+    def test_interrupted_batch_leaves_a_result_for_every_call(self):
+        outcomes = iter(["name,score\n", KeyboardInterrupt])
+
+        def read(arguments):
+            outcome = next(outcomes)
+            if outcome is KeyboardInterrupt:
+                raise KeyboardInterrupt
+            return outcome
+
+        definition = ToolDefinition("read_file", "Read a file.", {"type": "object"})
+        # Not parallel-safe, so the calls run one at a time on this thread.
+        registry = ToolRegistry((Tool(definition, read, parallel_safe=False),))
+        session = ScriptedSession(calling("a", "b", "c"))
+        result = self.run_loop(session, Conversation.start("Read."), registry=registry)
+        self.assertEqual(result.stop_reason, "cancelled")
+        batch = result.conversation.messages[-1]
+        self.assertIsInstance(batch, ToolMessage)
+        self.assertEqual([(r.call_id, r.is_error) for r in batch.results], [("a", False), ("b", True), ("c", True)])
+        self.assertEqual(batch.results[1].text, "Run cancelled during tool execution.")
+        self.assertEqual(batch.results[2].text, "Run cancelled before execution.")
+
+    def test_calls_skipped_at_the_budget_still_get_results(self):
+        result = self.run_loop(ScriptedSession(calling("a")), Conversation.start("Read."), token_budget=10)
+        self.assertEqual(result.stop_reason, "token_budget")
+        self.assertEqual(result.conversation.messages[-1], ToolMessage((ToolResult("a", "Tool skipped: token_budget.", True),)))
+
+    def test_turns_continue_and_the_last_turn_note_is_kept(self):
+        mock = MockAnthropic(sse("end_turn", text="First."), sse("end_turn", text="Second."))
+        first = self.run_loop(mock.session(), Conversation.start("One."), max_turns=1)
+        self.assertEqual((first.stop_reason, first.last_turn), ("max_turns", 1))
+        self.assertEqual(first.conversation.messages[1], UserMessage(FINAL_TURN, kind="final_turn"))
+        second = self.run_loop(
+            mock.session(), first.conversation.append(UserMessage("Two.")), first_turn=first.last_turn + 1,
+        )
+        self.assertEqual((second.answer, second.last_turn), ("Second.", 2))
+        before, after = mock.requests
+        self.assertEqual(before["messages"][-1], {"role": "system", "content": FINAL_TURN})
+        self.assertEqual(after["messages"][:len(before["messages"])], before["messages"])
+        self.assertEqual(after["messages"][len(before["messages"])]["role"], "assistant")
+
+
+class ApprovalWiringTests(unittest.TestCase):
+    def test_a_side_effect_tool_asks_through_the_repl(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        definition = ToolDefinition("write_note", "Write a note.", {"type": "object"}, read_only=False)
+        ran = []
+        registry = ToolRegistry((Tool(definition, lambda arguments: ran.append(arguments) or "written"),))
+        mock = MockAnthropic()
+        chosen = settings(mock, root)
+        chosen = ReplSettings(**{**chosen.__dict__, "registry": registry})
+        with create_pipe_input() as keyboard:
+            keyboard.send_text("n\r")
+            repl = Repl(chosen, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(io.StringIO()))
+            denied = repl._approve_tool(ToolCall("c1", "write_note", {"text": "hi"}))
+        self.assertEqual(denied, ToolApproval(False, "user"))
+        result = registry.execute(ToolCall("c1", "write_note", {}), approve=lambda call: denied)
+        self.assertEqual((result.is_error, ran), (True, []))
+
+
+class CliTests(unittest.TestCase):
+    def test_no_task_starts_the_repl_and_fake_needs_a_task(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch("wippen.repl.Repl") as repl,
+        ):
+            repl.return_value.run.return_value = 0
+            code = cli.main(["--provider", "anthropic", "--workdir", str(root / "work"), "--log-dir", str(root / "logs")])
+        self.assertEqual(code, 0)
+        chosen = repl.call_args.args[0]
+        self.assertEqual((chosen.model, chosen.protocol, chosen.max_turns), ("claude-haiku-5-5", "anthropic", 10))
+        self.assertNotIn("test-key", json.dumps(chosen.started))
+        with patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            cli.main(["--fake"])
+        self.assertIn("--fake needs a task", stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

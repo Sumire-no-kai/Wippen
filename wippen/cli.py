@@ -1,22 +1,26 @@
-"""Non-interactive command-line entry point."""
+"""Command-line entry point: one task with a JSON result, or an interactive session."""
 
 import argparse
 import json
 import os
 import sys
 from collections.abc import Sequence
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from . import _fake_adapter
+from .builtins import builtin_registry, workspace_read_tools
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
 from .extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .loop import run
-from .messages import FINAL_TURN
+from .messages import FINAL_TURN, Conversation
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
+from .references import expand_references
+from .subagents import SubagentTool
 from .tools import ToolApproval, ToolRegistry, read_file_tool
 from .workspace import ReadError, Workspace, read_instructions
 
@@ -32,7 +36,7 @@ DEFAULT_ENDPOINTS = {
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse one task, load local configuration and choose its execution mode."""
     parser = argparse.ArgumentParser(prog="wippen", description=__doc__, allow_abbrev=False)
-    parser.add_argument("task", help="Task for the agent")
+    parser.add_argument("task", nargs="?", help="Task for the agent. Omit it to start an interactive session.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fake", action="store_true", help="Run the offline smoke test")
     mode.add_argument("--provider", choices=PROVIDERS, help="Model protocol to use")
@@ -90,6 +94,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.max_turns = args.max_turns if args.max_turns is not None else 10
         args.token_budget = args.token_budget if args.token_budget is not None else 100_000
         args.max_output_tokens = args.max_output_tokens if args.max_output_tokens is not None else DEFAULT_OUTPUT_TOKENS
+        if args.task is None:
+            parser.error("--fake needs a task.")
     if args.max_turns < 0 or args.token_budget < 0:
         parser.error("--max-turns and --token-budget must be nonnegative.")
     if args.max_output_tokens < 1 or (args.context_window is not None and args.context_window < 1):
@@ -172,19 +178,11 @@ def _run_provider(
         session_options = {}
 
     workdir = workspace.primary
-    try:
-        expanded = CommandCatalog(config.command_dirs).expand(args.task)
-    except ExtensionError as exc:
-        parser.error(str(exc))
-    task = args.task if expanded is None else expanded
-    skills = SkillCatalog(config.skill_dirs)
-    for diagnostic in skills.diagnostics:
-        print(f"wippen: {diagnostic}", file=sys.stderr)
-    registry = ToolRegistry(skills.wrap_tools(read_file_tool(workspace)))
     state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     directory = (args.log_dir or state_home / "wippen").resolve()
 
     system = SYSTEM
+    instructions = "no AGENTS.md in this directory"
     additional = workspace.roots[1:]
     if additional:
         paths = json.dumps([str(root.path) for root in additional], ensure_ascii=False)
@@ -197,9 +195,59 @@ def _run_provider(
                 "Workspace instructions (AGENTS.md)" if root.path == workdir
                 else f"Instructions from {root.path / 'AGENTS.md'}"
             )
-            system += f"\n\n{label}:\n" + read_instructions(root.path)
+            agents = read_instructions(root.path)
+            system += f"\n\n{label}:\n" + agents
+            if root.path == workdir:
+                instructions = f"AGENTS.md · {len(agents):,} characters"
     except ReadError as exc:
         parser.error(f"Cannot load AGENTS.md: {exc}")
+
+    started = {
+        "workdir": str(workdir), "provider": args.provider, "model": model, "system": system,
+        "final_turn_prompt": FINAL_TURN, "preset": args.preset,
+        "request_options": {
+            **REQUEST_OPTIONS,
+            ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
+        },
+        "context_window_tokens": limits.window_tokens, "max_input_tokens": limits.max_input_tokens,
+        "max_turns": args.max_turns, "token_budget": args.token_budget,
+        "compact_after_turn": args.compact_after_turn, "compact_at": args.compact_at,
+        "configuration": config.log_data(endpoint, args.allow_project_mcp),
+        "workspace_roots": [root.record() for root in workspace.roots],
+        **session_options,
+    }
+    client_options = {"api_key": os.environ[key_name]} if chat else {}
+    approve_yes = (lambda _: ToolApproval(True, "--yes")) if args.yes else None
+    if args.task is None:
+        from .repl import Repl, ReplSettings
+
+        registry = ToolRegistry((read_file_tool(workspace),))
+
+        try:
+            with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client:
+                def new_session():
+                    return Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
+
+                return Repl(ReplSettings(
+                    new_session=new_session, log_dir=directory, workdir=workdir,
+                    started={**started, "tools": list(new_session().tools)}, limits=limits,
+                    max_turns=args.max_turns, token_budget=args.token_budget,
+                    policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
+                    protocol=args.preset or args.provider, instructions=instructions,
+                    registry=registry, approve_all=approve_yes,
+                )).run()
+        except OSError as exc:
+            print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
+            return 1
+
+    try:
+        expanded = CommandCatalog(config.command_dirs).expand(args.task)
+    except ExtensionError as exc:
+        parser.error(str(exc))
+    task = expand_references(workspace, args.task if expanded is None else expanded)
+    skills = SkillCatalog(config.skill_dirs)
+    for diagnostic in skills.diagnostics:
+        print(f"wippen: {diagnostic}", file=sys.stderr)
 
     displayed = False
 
@@ -209,30 +257,64 @@ def _run_provider(
         print(text, end="", file=sys.stderr, flush=True)
         displayed = True
 
+    @contextmanager
+    def child_session(definitions):
+        """Give each child an independent client with the parent's provider settings."""
+        with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as child_client:
+            yield Session(child_client, model, system, args.max_output_tokens, tools=definitions, **session_options)
+
     try:
-        client_options = {"api_key": os.environ[key_name]} if chat else {}
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
-            session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
-            log.append(
-                "session.started", task=task, workdir=str(workdir), provider=args.provider,
-                model=model, system=system, tools=list(session.tools), final_turn_prompt=FINAL_TURN, preset=args.preset,
-                workspace_roots=[root.record() for root in workspace.roots],
-                request_options={
-                    **REQUEST_OPTIONS,
-                    ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
+            child_tool = SubagentTool(
+                child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
+                model=model, provider=args.provider, system=system, context_limits=limits,
+                log_configuration={
+                    key: started[key] for key in (
+                        "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
+                        "preset",
+                    )
+                } | session_options | {
+                    "workspace_roots": [{**root.record(), "read_only": True} for root in workspace.roots],
                 },
-                context_window_tokens=limits.window_tokens, max_input_tokens=limits.max_input_tokens,
-                max_turns=args.max_turns, token_budget=args.token_budget,
-                compact_after_turn=args.compact_after_turn, compact_at=args.compact_at,
-                configuration=config.log_data(endpoint, args.allow_project_mcp),
-                **session_options,
             )
-            result = run(
-                session,
-                log, workdir, task=task, context_limits=limits, max_turns=args.max_turns,
-                token_budget=args.token_budget, on_text=display,
-                context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
-                registry=registry, approve_tool=(lambda _: ToolApproval(True, "--yes")) if args.yes else None,
+            starting = True
+            startup_events: list[dict] = []
+
+            def record_mcp(event: dict) -> None:
+                if starting:
+                    startup_events.append(event)
+                else:
+                    log.append("mcp.server", **event)
+                if event["status"] in {"failed", "exit_failed"}:
+                    print(
+                        f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).",
+                        file=sys.stderr,
+                    )
+
+            servers = config.allowed_mcp_servers(args.allow_project_mcp)
+            extensions = nullcontext(())
+            if servers:
+                from .mcp_tools import open_mcp_tools
+
+                extensions = open_mcp_tools(servers, workdir, record_mcp)
+            with extensions as tools:
+                registry, todos = builtin_registry(
+                    workspace, log, extra_tools=(child_tool, *tools), wrap_read_tool=skills.wrap_tools,
+                )
+                session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
+                tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}
+                log.append("session.started", task=task, tools=list(session.tools), **started, **tool_options)
+                for event in startup_events:
+                    log.append("mcp.server", **event)
+                starting = False
+                result = run(
+                    session, log, workdir, conversation=Conversation.start(task), first_turn=1,
+                    context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
+                    on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
+                    registry=registry, approve_tool=approve_yes,
+                )
+            log.append(
+                "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
             )
         if displayed:
             print(file=sys.stderr)
@@ -244,7 +326,7 @@ def _run_provider(
 
     print(json.dumps({
         "answer": result.answer, "stop_reason": result.stop_reason, "tokens": result.tokens,
-        "session_id": log.session_id, "event_log": str(log.path),
+        "session_id": log.session_id, "event_log": str(log.path), "todos": todos.items,
     }))
     if result.stop_reason == "cancelled":
         return 130
