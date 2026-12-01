@@ -111,7 +111,7 @@ Chat Completions 用 OpenAI SDK 的模拟 HTTP 传输测试，覆盖完整读文
 }
 ```
 
-建议保留 `version: 1`。当前 `text`、`task`、`call_id` 和 `is_error` 字段继续可读；`content_blocks` 中的文本按顺序拼接为同样的可见正文。首条用户消息的块在 `session.started.data.task_blocks` 存档，后续追加消息和压缩窗口使用同样的消息结构；`tool.finished.data.content_blocks` 只给实际产生内容的调用写入。两个可选字段缺失时使用原文本路径，纯文本会话继续输出既有 v1 形状。v1 的旧阅读器可继续展示文本。将来宣称精确回放的读取器必须识别内容块，遇到未知块类型、缺失文件或校验失败时在发请求前报错。
+建议保留 `version: 1`。当前 `text`、`task`、`call_id` 和 `is_error` 字段继续可读；`content_blocks` 中的文本按顺序拼接为同样的可见正文。非交互入口把初始任务的块记入 `session.started.data.task_blocks`；交互入口的 `task` 仍为 `null`，每次输入把块记在对应的 `user.message.data.content_blocks`。压缩窗口中的消息也使用同样的块结构；`tool.finished.data.content_blocks` 只给实际产生内容的调用写入。两个可选字段缺失时使用原文本路径，纯文本会话继续输出既有 v1 形状。v1 的旧阅读器可继续展示文本。将来宣称精确回放的读取器必须识别内容块，遇到未知块类型、缺失文件或校验失败时在发请求前报错。
 
 ### 附件存档与回放
 
