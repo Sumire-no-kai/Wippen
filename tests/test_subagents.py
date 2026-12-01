@@ -4,6 +4,8 @@ import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
@@ -24,9 +26,9 @@ from wippen.tool_batches import execute_tool_batch
 from wippen.tools import Tool, ToolContext, ToolDefinition, ToolRegistry, read_file_tool
 
 
-def reply(text="", calls=(), tokens=10):
+def reply(text="", calls=(), tokens=10, usage=None):
     stop = "tool_use" if calls else "end_turn"
-    return ModelReply(AssistantMessage(text, calls), stop, stop, {"total_tokens": tokens}, tokens)
+    return ModelReply(AssistantMessage(text, calls), stop, stop, usage or {"total_tokens": tokens}, tokens)
 
 
 class Session:
@@ -42,7 +44,7 @@ class Session:
         return PreparedTurn(10, lambda: InputCount(5), step if callable(step) else lambda *_: step)
 
 
-def make_tool(root, child_factory, **options):
+def make_tool(root, child_factory, *, model="mock-model", provider="openai", **options):
     def read_tools():
         return (
             read_file_tool(root),
@@ -53,7 +55,7 @@ def make_tool(root, child_factory, **options):
 
     return SubagentTool(
         child_factory, read_tools, workdir=root, log_dir=root / "logs",
-        model="mock-model", provider="openai", system="Read-only fixture",
+        model=model, provider=provider, system="Read-only fixture",
         context_limits=ContextLimits(100), **options,
     )
 
@@ -100,6 +102,7 @@ class SubagentTests(unittest.TestCase):
                 ])
             output = json.loads(stdout.getvalue())
             self.assertEqual((code, output["answer"], output["tokens"]), (0, "Parent result", 135))
+            self.assertEqual(output["cost"]["unpriced_calls"], 3)  # Both parent calls and the child call.
             self.assertEqual(constructor.call_count, 2)
             child_request = requests[1]
             self.assertEqual(child_request["model"], requests[0]["model"])
@@ -107,23 +110,27 @@ class SubagentTests(unittest.TestCase):
             self.assertEqual([item["function"]["name"] for item in child_request["tools"]], ["read_file", "search_files"])
             self.assertEqual(requests[-1]["messages"][-1]["content"], "Child result")
 
-    def test_child_has_isolated_history_allowlisted_tools_links_and_parent_usage(self):
+    @patch("wippen.events.datetime")
+    def test_child_has_isolated_history_allowlisted_tools_links_and_parent_usage(self, clock):
+        clock.now.return_value = datetime(2026, 12, 1, tzinfo=timezone.utc)
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             root.joinpath("scores.csv").write_text("78.75")
+            usage = {"input_tokens": 8, "output_tokens": 2}
             child = Session(reply(calls=(
                 ToolCall("read", "read_file", {"path": "scores.csv"}),
                 ToolCall("search", "search_files", {}),
                 ToolCall("write", "write_file", {}),
                 ToolCall("recurse", "run_readonly_subagent", {"task": "try again"}),
-            )), reply("Matches: 78.75"))
+            ), usage=usage), reply("Matches: 78.75", usage=usage))
 
             @contextmanager
             def factory(definitions):
                 self.assertEqual([item.name for item in definitions], ["read_file", "search_files"])
                 yield child
 
-            tool = make_tool(root, factory)
+            tool = make_tool(root, factory, provider="anthropic", model="claude-haiku-5-5",
+                             log_configuration={"configuration": {"endpoint_origin": "https://api.anthropic.com"}})
             call = ToolCall("delegate", tool.definition.name, {"task": "Inspect the score."})
             parent = Session(reply(calls=(call,), tokens=5), reply("Parent answer.", tokens=5))
             with EventLog(root / "logs") as parent_log:
@@ -138,6 +145,9 @@ class SubagentTests(unittest.TestCase):
 
         self.assertEqual(result.tokens, 30)
         self.assertEqual(link["tokens"], 20)
+        self.assertEqual((link["cost"]["priced_calls"], link["cost"]["unpriced_calls"]), (2, 0))
+        self.assertGreater(Decimal(link["cost"]["known_usd"]), 0)
+        self.assertEqual(link["cost"], child_events[-1]["data"]["cost"])
         self.assertEqual((link["call_id"], link["turn"]), ("delegate", 1))
         self.assertEqual(child_events[0]["data"]["parent_session_id"], parent_log.session_id)
         self.assertEqual(child_events[0]["data"]["parent_call_id"], "delegate")
@@ -295,6 +305,46 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(child[0]["data"]["token_budget"], 1)
         finished = [row["data"]["status"] for row in parent if row["event"] == "tool.finished"]
         self.assertEqual(finished, ["completed", "skipped", "skipped", "skipped"])
+
+    @patch("wippen.events.datetime")
+    def test_parallel_cancellation_keeps_child_cost_up_to_the_unfinished_call(self, clock):
+        clock.now.return_value = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        sending, release, finished = Event(), Event(), Event()
+
+        def second_request(*_):
+            sending.set()
+            self.assertTrue(release.wait(5))
+            return reply("Late reply.")
+
+        def interrupt(_):
+            self.assertTrue(sending.wait(5))
+            raise KeyboardInterrupt
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            @contextmanager
+            def factory(_):
+                try:
+                    yield Session(reply(calls=(ToolCall("r", "search_files", {}),),
+                                        usage={"input_tokens": 8, "output_tokens": 2}), second_request)
+                finally:
+                    finished.set()
+
+            child = make_tool(root, factory, provider="anthropic", model="claude-haiku-5-5",
+                              log_configuration={"configuration": {"endpoint_origin": "https://api.anthropic.com"}})
+            sibling = Tool(ToolDefinition("sibling", "Other read", {"type": "object"}), interrupt)
+            calls = (ToolCall("c", child.definition.name, {"task": "Inspect."}), ToolCall("s", "sibling", {}))
+            with EventLog(root / "logs") as log:
+                try:
+                    batch = execute_tool_batch(calls, ToolRegistry((child, sibling)), log, 1)
+                    self.assertTrue(batch.cancelled)
+                    link, = [r["data"] for r in entries(log.path) if r["event"] == "subagent.linked"]
+                    self.assertEqual((link["cost"]["priced_calls"], link["cost"]["unpriced_calls"]), (1, 1))
+                    self.assertGreater(Decimal(link["cost"]["known_usd"]), 0)
+                finally:
+                    release.set()
+                    self.assertTrue(finished.wait(5))
 
     def test_cancelled_parallel_start_cannot_write_an_unlinked_child_log(self):
         with TemporaryDirectory() as tmp:

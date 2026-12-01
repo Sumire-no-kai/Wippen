@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal, Protocol
 
+from .cost import SessionCost
 from .messages import ToolCall, ToolResult
 from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, Workspace, read_text
 
@@ -35,6 +36,7 @@ class ToolContext:
     cancelled: Callable[[], bool]
     report_child: Callable[[str, int | None], bool]
     budget: "ToolBudget | None" = None
+    report_child_cost: Callable[[SessionCost], None] | None = None
 
 
 class ToolBudget:
@@ -92,6 +94,7 @@ class ToolApproval:
     approved: bool
     by: Literal["--yes", "user", "policy"]
     reason: str | None = None
+    scope: Literal["once", "session", "remembered_session"] | None = None
 
 
 class ToolRegistry:

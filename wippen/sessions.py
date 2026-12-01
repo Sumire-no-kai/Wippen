@@ -9,7 +9,9 @@ import json
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import NoneType
 
+from .cost import CostLedger, SessionCost
 from .events import LOG_VERSION, log_in_use
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
@@ -55,6 +57,7 @@ class RestoredSession:
     added_roots: tuple[dict, ...] = ()
     # Messages recorded before the first input, such as an added directory.
     pending: tuple[UserMessage, ...] = ()
+    cost: SessionCost = SessionCost()
 
 
 def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -> list[SessionSummary]:
@@ -79,7 +82,7 @@ def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -
             inputs.insert(0, first["task"])
         if not inputs or log_in_use(path):
             continue
-        updated = datetime.fromisoformat(records[-1]["time"]).astimezone()
+        updated = records[-1]["time"].astimezone()
         sessions.append(SessionSummary(path, records[0]["session_id"], updated, inputs[0], len(inputs)))
     return sorted(sessions, key=lambda session: session.updated, reverse=True)
 
@@ -166,9 +169,11 @@ def restore(path: Path, started: dict) -> RestoredSession:
     calls: tuple[ToolCall, ...] = ()
     results: dict[str, ToolResult] = {}
     loaded: tuple[ToolDefinition, ...] = ()
+    costs = CostLedger(started=first)
     for record in records[1:]:
         event, data = record["event"], record["data"]
         try:
+            costs, _ = costs.advance(event, data, record["time"])
             if event == "user.message":
                 before = (conversation, list(pending))
                 text = data["text"]
@@ -177,67 +182,89 @@ def restore(path: Path, started: dict) -> RestoredSession:
                     pending = []
                 else:
                     conversation = conversation.append(UserMessage(text))
-                exchanges.append([data.get("typed", text), ""])
+                exchanges.append([_field(data, "typed", str, default=text), ""])
                 open_input = True
             elif event == "workspace.directory_added":
-                roots.append(data["root"])
-                message = _message(data["message"])
+                roots.append(_workspace_root(_field(data, "root", dict)))
+                message = _message(_field(data, "message", dict))
+                if not isinstance(message, UserMessage):
+                    raise ResumeError("Expected a user message for the added directory.")
                 if conversation is None:
                     pending.append(message)
                 else:
                     conversation = conversation.append(message)
             elif event == "todo.updated":
-                todos = list(data["items"])
+                todos = [_todo(item) for item in _field(data, "items", list)]
             elif event == "turn.started":
-                last_turn, allow_tools = data["turn"], data["allow_tools"]
+                last_turn, allow_tools = _field(data, "turn", int), _field(data, "allow_tools", bool)
                 calls, results, loaded = (), {}, ()
-            elif event == "context.compacted" and data.get("trigger") == "user" and data.get("status") != "ok":
-                # A /compact that failed after billing; replies count their own compaction.
-                tokens += data.get("tokens") or 0
-            elif event == "context.compacted" and data.get("status") == "ok":
+            elif event == "context.compacted":
+                if _field(data, "status", str) != "ok":
+                    # A /compact that failed after billing; replies count their own compaction.
+                    if data.get("trigger") == "user":
+                        tokens += _field(data, "tokens", int, NoneType, default=None) or 0
+                    continue
+                if conversation is None:
+                    raise ResumeError("A compacted window has no preceding input.")
                 if data.get("trigger") == "user":
-                    tokens += data["tokens"]
-                window = data["window"]
+                    tokens += _field(data, "tokens", int)
+                window = _field(data, "window", dict)
                 conversation = Conversation(
-                    conversation.task, tuple(_message(item) for item in window["messages"]),
-                    _native(window["checkpoint"]), tuple(ToolDefinition(**item) for item in window.get("restored_tools", ())),
+                    conversation.task, tuple(_message(item) for item in _field(window, "messages", list)),
+                    _native(_field(window, "checkpoint", dict, NoneType)),
+                    tuple(_definition(item) for item in _field(window, "restored_tools", list, default=[])),
                 )
-            elif event == "model.finished" and data.get("message") is not None:
+            elif event == "model.finished":
+                saved_message = _field(data, "message", dict, NoneType)
+                if saved_message is None:
+                    continue  # An incomplete model stream has no reply to append.
+                if conversation is None:
+                    raise ResumeError("A model reply has no preceding input.")
                 if not allow_tools:
                     # The loop keeps the last-turn note before the reply it preceded.
                     if not isinstance(first.get("final_turn_prompt"), str):
                         raise ResumeError("The log does not record the last-turn note it sent.")
                     conversation = conversation.append(UserMessage(first["final_turn_prompt"], kind="final_turn"))
-                message = _message(data["message"])
+                message = _message(saved_message)
+                if not isinstance(message, AssistantMessage):
+                    raise ResumeError("Expected an assistant message for a model reply.")
                 conversation = conversation.append(message)
                 calls = message.calls
             elif event == "tool.finished":
-                results[data["call_id"]] = ToolResult(data["call_id"], data["text"], data["is_error"])
+                result = ToolResult(
+                    _field(data, "call_id", str), _field(data, "text", str), _field(data, "is_error", bool),
+                )
+                results[result.call_id] = result
             elif event == "tool.loaded":
-                loaded = tuple(ToolDefinition(**item) for item in data["definitions"])
+                loaded = tuple(_definition(item) for item in _field(data, "definitions", list))
             elif event == "turn.finished" and calls:
-                if any(call.id not in results for call in calls):
+                if conversation is None or any(call.id not in results for call in calls):
                     raise ResumeError("A tool call in the log has no result.")
                 conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
                 calls = ()
             elif event == "reply.finished":
-                if data["answer"] is None and data["tokens"] is None:
+                if not exchanges:
+                    raise ResumeError("A reply has no preceding input.")
+                reply = _field(data, "answer", str, NoneType)
+                spent = _field(data, "tokens", int, NoneType)
+                if reply is None and spent is None:
                     # The REPL kept the conversation from before an interrupted message.
                     conversation, pending = before
                     exchanges.pop()
                 else:
-                    tokens += data["tokens"]
-                    answer = data["answer"] or answer
-                    exchanges[-1][1] = data["answer"] or ""
+                    if spent is None:
+                        raise ResumeError("Missing token count for the reply.")
+                    tokens += spent
+                    answer = reply or answer
+                    exchanges[-1][1] = reply or ""
                 open_input = False
             elif event == "session.finished" and task is not None:
-                tokens, answer = data["tokens"], data["answer"] or ""
+                if not exchanges:
+                    raise ResumeError("A session summary has no preceding input.")
+                tokens, answer = _field(data, "tokens", int), _field(data, "answer", str, NoneType) or ""
                 exchanges[-1][1] = answer
         except ResumeError as exc:
             raise ResumeError(f"Cannot resume at record {record['sequence']}: {exc}") from exc
-        except (KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
-            # Stored field values can contain private prompts and tool arguments.
-            raise ResumeError(f"Cannot decode record {record['sequence']}: invalid event data.") from exc
     if open_input:
         # The process stopped during this message, so it never joined the conversation.
         conversation, pending = before
@@ -247,7 +274,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
     return RestoredSession(
         path, records[0]["session_id"], first, conversation, last_turn, tokens, answer,
         tuple((user, reply) for user, reply in exchanges), records[-1]["sequence"], len(raw),
-        tuple(todos), tuple(roots), tuple(pending),
+        tuple(todos), tuple(roots), tuple(pending), costs.cost,
     )
 
 
@@ -264,9 +291,12 @@ def _records(raw: bytes) -> list[dict]:
             raise ResumeError(f"Cannot decode record {index}: invalid JSON.") from exc
         if not isinstance(record, dict):
             raise ResumeError(f"Cannot decode record {index}: expected a JSON object.")
-        if record.get("version") != LOG_VERSION:
-            raise ResumeError(f"The log uses an unsupported format version at record {index}.")
-        if (record.get("sequence") != index or not isinstance(record.get("session_id"), str)
+        version = record.get("version")
+        if type(version) is not int or version != LOG_VERSION:
+            label = f" {version}" if type(version) is int else ""
+            raise ResumeError(f"The log uses an unsupported format version{label} at record {index}.")
+        if (type(record.get("sequence")) is not int or record["sequence"] != index
+                or not isinstance(record.get("session_id"), str)
                 or (records and record["session_id"] != records[0]["session_id"])):
             raise ResumeError(f"The log is out of order or belongs to a different session at record {index}.")
         data = record.get("data")
@@ -278,31 +308,81 @@ def _records(raw: bytes) -> list[dict]:
         if record["event"] == "session.started" and data.get("task") is not None and not isinstance(data["task"], str):
             raise ResumeError(f"Cannot decode record {index}: invalid session task.")
         try:
-            datetime.fromisoformat(record["time"]).astimezone()
+            timestamp = datetime.fromisoformat(record["time"])
+            timestamp.astimezone()  # The picker must also be able to display it in local time.
+            record["time"] = timestamp
         except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
             raise ResumeError(f"Cannot decode record {index}: invalid timestamp.") from exc
         records.append(record)
     return records
 
 
-def _message(record: dict) -> Message:
-    """Invert `messages.message_record`."""
-    role = record["role"]
+_MISSING = object()
+
+
+def _field(record: object, key: str, *types: type, default=_MISSING):
+    """Decode fields consumed by replay. Unknown keys and opaque payloads stay untouched."""
+    if not isinstance(record, dict):
+        raise ResumeError("Expected a JSON object.")
+    value = record.get(key, default)
+    # Exact JSON types keep true and false out of integer fields.
+    if value is _MISSING or (types and type(value) not in types):
+        raise ResumeError(f"Missing or invalid field '{key}'.")
+    return value
+
+
+def _workspace_root(record: dict) -> dict:
+    path = _field(record, "path", str)
+    if not Path(path).is_absolute() or "\x00" in path:
+        raise ResumeError("Invalid workspace directory path.")
+    return {"path": path, "load_config": _field(record, "load_config", bool),
+            "read_only": _field(record, "read_only", bool)}
+
+
+def _todo(record: object) -> dict:
+    text = _field(record, "text", str)
+    status = _field(record, "status", str)
+    if not text or status not in ("pending", "in_progress", "completed"):
+        raise ResumeError("Invalid todo item.")
+    return {"text": text, "status": status}
+
+
+def _definition(record: object) -> ToolDefinition:
+    return ToolDefinition(
+        _field(record, "name", str), _field(record, "description", str), _field(record, "parameters", dict),
+        source=_field(record, "source", str, default="builtin"), read_only=_field(record, "read_only", bool, default=True),
+    )
+
+
+def _message(record: object) -> Message:
+    """Invert the known fields of messages.message_record."""
+    role = _field(record, "role", str)
     if role == "user":
-        return UserMessage(record["text"], record["kind"])
+        return UserMessage(_field(record, "text", str), _field(record, "kind", str))
     if role == "assistant":
-        calls = tuple(ToolCall(call["id"], call["name"], call["arguments"]) for call in record["calls"])
-        return AssistantMessage(record["text"], calls, _native(record["native"]))
+        calls = tuple(
+            ToolCall(_field(call, "id", str), _field(call, "name", str), _field(call, "arguments"))
+            for call in _field(record, "calls", list)
+        )
+        return AssistantMessage(_field(record, "text", str), calls, _native(_field(record, "native", dict, NoneType)))
     if role == "tool":
         return ToolMessage(
-            tuple(ToolResult(**result) for result in record["results"]),
-            tuple(ToolDefinition(**item) for item in record.get("loaded_tools", ())),
+            tuple(
+                ToolResult(_field(item, "call_id", str), _field(item, "text", str), _field(item, "is_error", bool, default=False))
+                for item in _field(record, "results", list)
+            ),
+            tuple(_definition(item) for item in _field(record, "loaded_tools", list, default=[])),
         )
-    raise ResumeError("The log contains a message with an unknown role.")
+    raise ResumeError(f"The log contains a message with an unknown role: {role!r}.")
 
 
 def _native(record: dict | None) -> NativeContent | None:
-    return None if record is None else NativeContent(record["protocol"], tuple(record["items"]))
+    if record is None:
+        return None
+    items = _field(record, "items", list)
+    if not all(isinstance(item, dict) for item in items):
+        raise ResumeError("Invalid native replay items.")
+    return NativeContent(_field(record, "protocol", str), tuple(items))
 
 
 def _check_pairs(conversation: Conversation) -> None:

@@ -14,7 +14,7 @@ from .context import DEFAULT_OUTPUT_TOKENS
 from .presets import CHAT_PRESETS
 from .workspace import is_environment_path
 
-PROVIDERS = ("anthropic", "openai", "chat-completions")
+PROVIDERS = ("anthropic", "openai", "chat-completions", "gemini")
 Source = Literal["default", "user", "project", "cli"]
 _RUN_DEFAULTS: dict[str, object] = {
     "provider": None,

@@ -66,6 +66,7 @@ class Approval:
 
     choice: ApprovalChoice
     reason: str | None = None
+    remembered: bool = False
 
 
 # An approver returns the user's decision. It raises KeyboardInterrupt when

@@ -1,0 +1,294 @@
+"""Offline Interactions wire fixtures based on https://aistudio.google.com/docs/streaming (2026-12-01)."""
+
+import io
+import json
+import os
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import httpx2
+
+from wippen import cli
+from wippen.gemini_interactions import GeminiSession
+from wippen.messages import FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError, NativeContent
+from wippen.tools import READ_FILE_DEFINITION
+
+
+MODEL = "gemini-3.8-flash"
+BASE_URL = "https://gateway.test/v1beta/"
+SIGNATURE = "AAH+/42="
+USAGE = {"total_input_tokens": 31, "total_output_tokens": 5, "total_thought_tokens": 4, "total_tokens": 40}
+CLIENT = httpx2.Client
+
+
+def event(event_type, **fields):
+    return {"event_type": event_type, **fields}
+
+
+def start(index, kind, **fields):
+    return event("step.start", index=index, step={"type": kind, **fields})
+
+
+def delta(index, kind, **fields):
+    return event("step.delta", index=index, delta={"type": kind, **fields})
+
+
+def stop(index):
+    return event("step.stop", index=index)
+
+
+def completed(status, usage=USAGE):
+    interaction = {"id": "server-only-id", "object": "interaction", "model": MODEL, "status": status,
+                   "service_tier": "standard"}
+    if usage is not None:
+        interaction["usage"] = usage
+    return event("interaction.completed", interaction=interaction)
+
+
+def stream(*events):
+    events = (event("interaction.created", interaction={"id": "server-only-id", "status": "in_progress"}), *events)
+    body = "".join(f"event: {row['event_type']}\ndata: {json.dumps(row)}\n\n" for row in events)
+    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body + "event: done\ndata: [DONE]\n\n")
+
+
+def file_calls(usage=USAGE):
+    return stream(
+        start(0, "thought"),
+        delta(0, "thought_summary", content={"type": "text", "text": "Compare both files."}),
+        delta(0, "thought_signature", signature=SIGNATURE), stop(0),
+        start(1, "function_call", id="read-a", name="read_file", arguments={}),
+        delta(1, "arguments_delta", arguments='{"path":"sco'),
+        delta(1, "arguments_delta", arguments='res.csv"}'), stop(1),
+        start(2, "function_call", id="read-b", name="unknown_tool", arguments={}),
+        delta(2, "arguments_delta", arguments='{"path":"missing.csv"}'), stop(2),
+        completed("requires_action", usage),
+    )
+
+
+def answer(*chunks):
+    return stream(start(0, "model_output"), *(delta(0, "text", text=chunk) for chunk in chunks),
+                  stop(0), completed("completed"))
+
+
+class GeminiInteractionsTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        (self.root / "scores.csv").write_text("score\n78.75\n", encoding="utf-8")
+        self.requests = []
+        self.responses = []
+
+    def handle(self, request):
+        self.assertEqual((request.method, str(request.url)), ("POST", BASE_URL + "interactions"))
+        body = json.loads(request.content)
+        self.requests.append(body)
+        call_names = {}
+        for step in body["input"]:
+            if step["type"] == "function_call":
+                call_names[step["id"]] = step["name"]
+            elif step["type"] == "function_result":
+                name = step.get("name")
+                if not name:
+                    return httpx2.Response(400, json={"error": {"code": "invalid_request",
+                                           "message": "function_response.name: Name cannot be empty"}})
+                self.assertEqual(name, call_names.pop(step["call_id"]))
+        return self.responses.pop(0)
+
+    def run_cli(self, *args):
+        def local_client(**options):
+            self.assertEqual(options["headers"]["x-goog-api-key"], "local-test-key")
+            return CLIENT(**{**options, "transport": httpx2.MockTransport(self.handle)})
+
+        out = io.StringIO()
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "local-test-key", "XDG_CONFIG_HOME": str(self.root)}, clear=True),
+            patch.object(cli, "load_dotenv"), patch.object(httpx2, "Client", side_effect=local_client),
+            redirect_stdout(out), redirect_stderr(io.StringIO()),
+        ):
+            code = cli.main(["--provider", "gemini", "--base-url", BASE_URL, "--workdir", str(self.root),
+                             "--log-dir", str(self.root / "logs"), "--max-turns", "2", *args])
+        return code, out.getvalue()
+
+    def send(self, response, conversation=None):
+        self.responses.append(response)
+        with CLIENT(base_url=BASE_URL, transport=httpx2.MockTransport(self.handle)) as client:
+            session = GeminiSession(client, MODEL, "Stable instructions.", 512, tools=(READ_FILE_DEFINITION,))
+            prepared = session.prepare(conversation or Conversation.start("Inspect."), allow_tools=True)
+            self.assertIsNone(prepared.count_input)
+            self.assertIsNone(prepared.compact)
+            return prepared.send(lambda: None, lambda _: None)
+
+    def test_parallel_tool_results_signatures_and_resumed_prefix(self):
+        self.responses.extend([file_calls(), answer("78", ".75"), answer("Yes.")])
+        code, raw = self.run_cli("Compare the scores.")
+        result = json.loads(raw)
+        self.assertEqual((code, result["answer"], result["tokens"], result["stop_reason"]), (0, "78.75", 80, "max_turns"))
+        path = Path(result["event_log"])
+        original_log = path.read_text(encoding="utf-8")
+        self.assertNotIn("local-test-key", original_log)
+        rows = [json.loads(line) for line in original_log.splitlines()]
+        first, last = self.requests
+        self.assertEqual((first["model"], first["stream"]), (MODEL, True))
+        self.assertEqual(first["tools"], last["tools"])
+        self.assertEqual(first["system_instruction"], last["system_instruction"])
+        self.assertEqual(last["generation_config"]["tool_choice"], "none")
+        names = [tool["name"] for tool in first["tools"]]
+        self.assertIn("read_file", names)
+        self.assertEqual(names, sorted(names))
+
+        thought = {"type": "thought", "signature": SIGNATURE,
+                   "summary": [{"type": "text", "text": "Compare both files."}]}
+        calls = [{"type": "function_call", "id": call_id, "name": tool, "arguments": {"path": path}}
+                 for call_id, tool, path in [("read-a", "read_file", "scores.csv"),
+                                             ("read-b", "unknown_tool", "missing.csv")]]
+        reports = [row["data"] for row in rows if row["event"] == "model.finished"]
+        self.assertEqual((reports[0]["stop_reason"], reports[0]["normalized_stop_reason"]), ("requires_action", "tool_use"))
+        self.assertEqual(reports[0]["message"]["native"], {"protocol": "gemini", "items": [thought, *calls]})
+        self.assertEqual([report["usage"] for report in reports], [USAGE, USAGE])
+        self.assertEqual([report["service_tier"] for report in reports], ["standard", "standard"])
+        prefix = [*first["input"], thought, *calls]
+        self.assertEqual(last["input"][:len(prefix)], prefix)
+        outputs = last["input"][len(prefix):-1]
+        self.assertEqual([out["type"] for out in outputs], ["function_result", "function_result"])
+        self.assertEqual([(out["call_id"], out["name"]) for out in outputs],
+                         [("read-a", "read_file"), ("read-b", "unknown_tool")])
+        self.assertIn("78.75", outputs[0]["result"])
+        self.assertTrue(outputs[1]["is_error"])
+        self.assertEqual(last["input"][-1], {"type": "user_input", "content": [{"type": "text", "text": FINAL_TURN}]})
+
+        # Resume via the CLI in a fresh client. The next wire request must
+        # include the prior closing note, the answer, and the new user input.
+        with patch("wippen.repl.PromptSession.prompt", side_effect=["Confirm.", "/exit"]):
+            self.assertEqual(self.run_cli("--continue")[0], 0)
+        self.assertEqual(len(self.requests), 3)
+        resumed = self.requests[-1]
+        self.assertEqual(resumed["tools"], first["tools"])
+        # Dict equality alone would miss a reordered key in a previously sent step.
+        self.assertEqual(json.dumps(resumed["input"][:len(last["input"])]), json.dumps(last["input"]))
+        self.assertEqual(resumed["input"], [
+            *last["input"], {"type": "model_output", "content": [{"type": "text", "text": "78.75"}]},
+            {"type": "user_input", "content": [{"type": "text", "text": "Confirm."}]},
+        ])
+        for request in self.requests:
+            self.assertIs(request["store"], False)
+            self.assertNotIn("previous_interaction_id", request)
+            self.assertNotIn("server-only-id", json.dumps(request))
+        self.assertIn("session.resumed", path.read_text(encoding="utf-8"))
+
+    def test_budget_or_missing_usage_stops_before_tools_run(self):
+        for usage, flags, reason in [(USAGE, ["--token-budget", "40"], "token_budget"),
+                                     (None, [], "usage_unavailable")]:
+            with self.subTest(reason=reason):
+                self.responses.append(file_calls(usage))
+                _, raw = self.run_cli(*flags, "Compare the scores.")
+                result = json.loads(raw)
+                self.assertEqual(result["stop_reason"], reason)
+                rows = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]
+                self.assertFalse(any(row["event"] == "tool.started" for row in rows))
+                skipped = [row["data"] for row in rows if row["event"] == "tool.finished"]
+                self.assertEqual([(item["call_id"], item["status"]) for item in skipped],
+                                 [("read-a", "skipped"), ("read-b", "skipped")])
+
+    def test_final_turn_never_runs_a_call_even_if_the_provider_returns_one(self):
+        self.responses.append(file_calls())
+        _, raw = self.run_cli("--max-turns", "1", "Compare the scores.")
+        result = json.loads(raw)
+        self.assertEqual(result["stop_reason"], "max_turns")
+        request, = self.requests
+        self.assertEqual(request["generation_config"]["tool_choice"], "none")
+        self.assertTrue(request["tools"])
+        rows = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]
+        self.assertFalse(any(row["event"] == "tool.started" for row in rows))
+        self.assertEqual([row["data"]["call_id"] for row in rows if row["event"] == "tool.finished"],
+                         ["read-a", "read-b"])
+
+    def test_foreign_native_content_is_rejected_before_sending(self):
+        conversation = Conversation.start("Hi.").append(AssistantMessage(
+            "Hi.", native=NativeContent("openai", ({"type": "message"},)),
+        ))
+        with self.assertRaises(ModelError):
+            self.send(answer("Unexpected"), conversation)
+        self.assertFalse(self.requests)
+
+    def test_unfinished_or_malformed_stream_does_not_dispatch_calls(self):
+        for events in [
+            [start(0, "model_output"), delta(0, "text", text="Partial"), stop(0)],
+            [start(0, "function_call", id="c", name="read_file", arguments={}),
+             delta(0, "arguments_delta", arguments='{"path":'), stop(0), completed("requires_action")],
+            [start(0, "function_call", id="c", name="read_file", arguments={}), completed("requires_action")],
+            [start(0, "function_call", id="c", name="read_file", arguments={}), stop(0),
+             start(1, "function_call", id="c", name="read_file", arguments={}), stop(1), completed("requires_action")],
+        ]:
+            with self.subTest(events=events), self.assertRaises(ModelError):
+                self.send(stream(*events))
+
+    def test_unknown_event_is_skipped_but_unknown_native_steps_and_deltas_fail(self):
+        with self.assertLogs("wippen.gemini_interactions", "DEBUG") as log:
+            reply = self.send(stream(event("interaction.heartbeat"),
+                                     start(0, "model_output"), delta(0, "text", text="Done."),
+                                     stop(0), completed("completed")))
+        self.assertIn("interaction.heartbeat", log.output[0])
+        self.assertEqual(reply.message.text, "Done.")
+        for events in ((start(0, "unknown_step"),),
+                       (start(0, "model_output"), delta(0, "unknown_delta"))):
+            with self.subTest(events=events), self.assertRaises(ModelError):
+                self.send(stream(*events, completed("completed")))
+
+    def test_incomplete_tool_arguments_preserve_terminal_usage_without_execution(self):
+        for status, expected in (("incomplete", "incomplete"), ("cancelled", "error")):
+            with self.subTest(status=status):
+                self.responses.append(stream(
+                    start(0, "model_output", content=[{"type": "text", "text": "Partial "}]),
+                    delta(0, "text", text="answer."),
+                    start(1, "function_call", id="a", name="read_file", arguments={}),
+                    delta(1, "arguments_delta", arguments='{"path":'),
+                    start(2, "function_call", id="b", name="read_file", arguments={}),
+                    delta(2, "arguments_delta", arguments='{"path":'), stop(2),
+                    completed(status),
+                ))
+                code, raw = self.run_cli("Try a tool.")
+                self.assertNotEqual(code, 130)
+                result = json.loads(raw)
+                self.assertEqual((result["stop_reason"], result["tokens"]), (expected, USAGE["total_tokens"]))
+                rows = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]
+                finished, = [row["data"] for row in rows if row["event"] == "model.finished"]
+                self.assertEqual((finished["stop_reason"], finished["usage"]), (status, USAGE))
+                self.assertEqual(finished["message"]["calls"], [])
+                self.assertEqual(finished["message"]["native"]["items"], [
+                    {"type": "model_output", "content": [{"type": "text", "text": "Partial answer."}]},
+                ])
+                self.assertFalse(any(row["event"] == "tool.started" for row in rows))
+
+    def test_summary_chunks_join_and_invalid_service_tier_is_omitted(self):
+        terminal = completed("completed")
+        terminal["interaction"]["service_tier"] = {"invalid": True}
+        reply = self.send(stream(
+            start(0, "thought"), delta(0, "thought_signature", signature=SIGNATURE),
+            delta(0, "thought_summary", content={"type": "text", "text": "One "}),
+            delta(0, "thought_summary", content={"type": "text", "text": "summary."}), stop(0), terminal,
+        ))
+        self.assertEqual(reply.message.native.items[0]["summary"], [{"type": "text", "text": "One summary."}])
+        self.assertEqual(reply.message.native.items[0]["signature"], SIGNATURE)
+        self.assertIsNone(reply.service_tier)
+
+    def test_context_limit_is_distinct_from_other_provider_failures(self):
+        detail = "The input token count (20) exceeds the maximum number of tokens allowed (10)."
+        with self.assertRaises(ContextWindowError):
+            self.send(httpx2.Response(400, json={"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": detail}}))
+        with self.assertRaises(ContextWindowError):
+            self.send(stream(event("error", error={"code": "invalid_request", "message": detail})))
+        for status, code in [(400, "INVALID_ARGUMENT"), (429, "RESOURCE_EXHAUSTED"), (503, "UNAVAILABLE")]:
+            with self.subTest(status=status), self.assertRaises(ModelError) as caught:
+                self.send(httpx2.Response(status, json={"error": {"code": status, "status": code, "message": "Other error."}}))
+            self.assertNotIsInstance(caught.exception, ContextWindowError)
+
+    def test_http_validation_diagnostic_keeps_only_the_provider_code(self):
+        detail = "function_response.name: Name cannot be empty; echoed payload"
+        with self.assertRaisesRegex(ModelError, r"HTTP 400 \(invalid_request\)") as caught:
+            self.send(httpx2.Response(400, json={"error": {"code": "invalid_request", "message": detail}}))
+        self.assertNotIsInstance(caught.exception, ContextWindowError)
+        self.assertNotIn(detail, str(caught.exception))

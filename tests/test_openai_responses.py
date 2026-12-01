@@ -3,6 +3,7 @@ import json
 import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -11,7 +12,7 @@ import httpx2
 from openai import OpenAI
 
 from wippen import cli, file_tools
-from wippen.messages import FINAL_TURN, Conversation, ModelError, ToolMessage, ToolResult
+from wippen.messages import FINAL_TURN, CompactionError, Conversation, ModelError, ToolMessage, ToolResult
 from wippen.openai_responses import ResponsesSession
 
 
@@ -37,12 +38,13 @@ def sse(*events):
     )
 
 
-def terminal(output, status="completed", detail=None):
+def terminal(output, status="completed", detail=None, *, service_tier=None):
     return {
         "type": f"response.{status}", "sequence_number": 1,
         "response": {
             "id": "resp_test", "object": "response", "created_at": 0, "model": "gpt-6.2-sol",
             "status": status, "output": output, "usage": USAGE,
+            **({"service_tier": service_tier} if service_tier else {}),
             "incomplete_details": {"reason": detail} if detail else None,
         },
     }
@@ -132,6 +134,27 @@ class OpenAIResponsesTests(unittest.TestCase):
         with self.assertRaisesRegex(ModelError, "terminal response"):
             reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
 
+    def test_foreign_checkpoint_is_an_encoding_error_before_count_or_generation(self):
+        from wippen.context import ContextLimits
+        from wippen.events import EventLog
+        from wippen.loop import run
+        from wippen.messages import NativeContent
+
+        session, _, client = self.create_session()
+        conversation = Conversation("Continue.", (), NativeContent("anthropic", ()))
+        with TemporaryDirectory() as directory, patch.object(client, "request") as request:
+            root = Path(directory)
+            with EventLog(root) as log:
+                result = run(session, log, root, conversation=conversation, context_limits=ContextLimits(10_000),
+                             max_turns=1, token_budget=None, on_text=self.fail)
+            records = [json.loads(line) for line in log.path.read_text().splitlines()]
+            request.assert_not_called()
+        self.assertEqual((result.stop_reason, result.tokens, result.conversation), ("error", 0, conversation))
+        self.assertEqual([row["event"] for row in records], ["turn.started", "context.checked", "turn.finished"])
+        self.assertEqual(records[1]["data"]["status"], "error")
+        self.assertIn("different protocol", records[1]["data"]["error"])
+        self.assertEqual(records[2]["data"]["count_ns"], 0)
+
     def test_completed_response_cannot_dispatch_an_incomplete_function_call(self):
         session, _, _ = self.create_session(sse(terminal([{**CALL, "status": "incomplete"}])))
         result = reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
@@ -178,6 +201,16 @@ class OpenAIResponsesTests(unittest.TestCase):
         }))
         with self.assertRaisesRegex(ModelError, r"\(server_error\)\.$"):
             reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
+
+    def test_unusable_compaction_retains_usage_and_tier(self):
+        session, _, _ = self.create_session(
+            compacted=json.dumps({"output": [], "usage": USAGE, "service_tier": "priority"}),
+        )
+        with self.assertRaises(CompactionError) as caught:
+            conversation = Conversation.start("Read scores.csv.").append(ToolMessage((ToolResult("call_read", "file"),)))
+            session.prepare(conversation, allow_tools=True).compact()
+        self.assertEqual(caught.exception.usage, USAGE)
+        self.assertEqual(caught.exception.service_tier, "priority")
 
     def test_compaction_rejects_nonfinite_native_usage_and_window(self):
         for extra_value in ("NaN", "Infinity", "1e999"):
@@ -235,8 +268,9 @@ class OpenAIResponsesTests(unittest.TestCase):
         checkpoint = {"type": "compaction", "id": "cmp_test", "encrypted_content": "opaque"}
         second_call = {**CALL, "id": "fc_other", "call_id": "call_other"}
         _, requests, client = self.create_session(
-            sse(terminal([CALL])), sse(terminal([REASONING, second_call])), sse(terminal([ANSWER])),
-            compacted=json.dumps({"output": [checkpoint], "usage": USAGE}),
+            sse(terminal([CALL], service_tier="priority")), sse(terminal([REASONING, second_call])),
+            sse(terminal([ANSWER])),
+            compacted=json.dumps({"output": [checkpoint], "usage": USAGE, "service_tier": "flex"}),
         )
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -262,6 +296,63 @@ class OpenAIResponsesTests(unittest.TestCase):
             {"role": "developer", "content": FINAL_TURN},
         ])
         compacted = next(event["data"] for event in events if event["event"] == "context.compacted")
+        calls = [event["data"] for event in events if event["event"] == "model.finished"]
+        self.assertEqual(calls[0]["service_tier"], "priority")
+        self.assertNotIn("service_tier", calls[1])
+        self.assertEqual(compacted["service_tier"], "flex")
+        self.assertEqual(compacted["usage"], USAGE)
+        self.assertEqual(calls[0]["usage"], USAGE)
         self.assertEqual(compacted["window"], {
             "checkpoint": {"protocol": "openai", "items": [checkpoint]}, "messages": [],
         })
+
+    def test_cli_accounts_for_failed_compaction_only_with_valid_usage(self):
+        # 27 ordinary input tokens, 4 cache hits and 7 output tokens cost $0.0001244.
+        priced = {**USAGE, "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 0}}
+        for window, usage, tier, reason in (
+            (None, priced, "default", "invalid_window"),
+            ([{"type": "compaction", "encrypted_content": ""}], priced, "priority", "missing_compaction_item"),
+            ([{"type": "compaction", "encrypted_content": True}], priced, "default", "missing_compaction_item"),
+            ([{"value": float("inf")}], priced, "default", "invalid_window"),
+            ([], priced, float("nan"), "invalid_window"),
+            ([], {"total_tokens": False}, None, None),
+            ([], None, None, None),
+        ):
+            with self.subTest(window=window, usage=usage, tier=tier), TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "scores.csv").write_text("name,score\na,78.75\n")
+                first = terminal([CALL])
+                first["response"]["usage"] = priced
+                _, requests, client = self.create_session(
+                    sse(first), compacted=json.dumps({"output": window, "usage": usage, "service_tier": tier}),
+                )
+                stdout = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True),
+                    patch.object(cli, "load_dotenv"), patch("openai.OpenAI", return_value=client),
+                    patch("wippen.events.datetime") as clock,
+                    redirect_stdout(stdout), redirect_stderr(io.StringIO()),
+                ):
+                    clock.now.return_value = datetime(2026, 12, 1, tzinfo=timezone.utc)
+                    code = cli.main(["--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
+                                     "--compact-after-turn", "1", "Read scores.csv."])
+                result = json.loads(stdout.getvalue())
+                rows = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]
+                event, = [row["data"] for row in rows if row["event"] == "context.compacted"]
+                self.assertEqual((code, result["stop_reason"], len(requests)), (1, "compaction_error", 1))
+                self.assertEqual((event["status"], event["stop_reason"]), ("compaction_error", reason))
+                self.assertEqual(event["usage"], usage if reason else None)
+                self.assertEqual(event["tokens"], USAGE["total_tokens"] if reason else None)
+                self.assertNotIn("window", event)
+                expected_tier = tier if isinstance(tier, str) else "unknown" if reason else None
+                self.assertEqual(event.get("service_tier"), expected_tier)
+                cost = event["cost"]
+                if expected_tier == "default":
+                    self.assertEqual(cost["total_usd"], "0.0001244")
+                    self.assertEqual(result["cost"]["total_usd"], "0.0002488")
+                else:
+                    self.assertEqual(cost["status"], "unknown")
+                    self.assertEqual(result["cost"]["status"], "partial")
+                self.assertEqual(result["cost"], rows[-1]["data"]["cost"])
+                total = USAGE["total_tokens"] + (event["tokens"] or 0)
+                self.assertEqual((result["tokens"], rows[-1]["data"]["tokens"]), (total, total))
