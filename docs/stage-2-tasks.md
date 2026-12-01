@@ -17,7 +17,9 @@ This list only states **what to do** and **what counts as done**. How to write t
 
 **Language**
 
-Everything of Wippen on GitHub is in English (the author's decision on 2026-12-01, see the plan's decision record): documentation, code comments, commit messages, issues and pull requests. Open PRs that still contain Chinese documentation, such as #21, which changes `docs/session-format.md`, are rebased onto the latest `master`, where that file is in English, and continue in English.
+Everything of Wippen on GitHub is in English (the author's decision on 2026-12-01, see the plan's decision record): documentation, code comments, commit messages, issues and pull requests. The documentation was translated in #50 (2026-12-01). Open PRs that still contain Chinese, such as #21, which changes `docs/session-format.md` and now conflicts with master, are redone on top of the English `docs/session-format.md` in the latest `master`, entirely in English.
+
+**Remaining author-owned decisions.** Of the three decisions the author writes by hand, task 3's tool grouping and task 15's `/compact` retention rule are done. Only task 11's old-image clearing remains; its skeleton comes after #21 is approved and task 2 is implemented.
 
 **Self-review (required for every PR)**
 
@@ -81,7 +83,7 @@ Do not write a second interface.
 
 ### Interactive interface hooks
 
-The line-based REPL was implemented in [PR #33](https://github.com/Sumire-no-kai/Wippen/pull/33) and merged on 2026-12-01 (master `65cf756`). The definitions in `wippen/interaction.py` and the interactive interface section of `docs/architecture.md` are authoritative.
+The line-based REPL was implemented in [PR #33](https://github.com/Sumire-no-kai/Wippen/pull/33) and merged on 2026-12-01 (master `65cf756`). The definitions in `wippen/interaction.py` and the [interactive interface](architecture.md#interactive-interface) section of the architecture are authoritative.
 
 - **Slash commands**: `repl.add_command(Command(name, summary, run))`.
   - The handler's signature is `run(repl, args)`;
@@ -105,7 +107,7 @@ The line-based REPL was implemented in [PR #33](https://github.com/Sumire-no-kai
   - `status` is one of `pending`, `in_progress` and `completed`;
   - task 5's todo list is displayed through it.
 - **Pasting images**: connected once task 2 settles the attachment format.
-- **Three more extension points**, added in [PR #45](https://github.com/Sumire-no-kai/Wippen/pull/45), which was not yet merged when this was written (2026-12-01); the interactive interface section of `docs/architecture.md` after the merge is authoritative:
+- **Three more extension points**, added in [PR #45](https://github.com/Sumire-no-kai/Wippen/pull/45), merged on 2026-12-01; the [interactive interface](architecture.md#interactive-interface) section of the architecture is authoritative:
   - `repl.add_message(message)`: a command adds a message to the conversation; when there is no input yet, it is queued before the first input. For example, `/add-dir` uses it to tell the model about the new directory;
   - `repl.session_hooks.append(hook)`: after a session opens, `hook(repl, restored)` is called, where `restored` is the resumed session, or `None` for a new session. In-process state (the todo list, added directories) uses it to follow the current session, and must not be lost when a session is resumed;
   - `ReplSettings.prepare_input`: turns the user's input into what is actually sent, for example expanding `@` references.
@@ -170,13 +172,13 @@ The architecture requires:
 
 - the function skeleton and tests, covering at least all reads, all writes, interleaved reads and writes, a single call, and an empty batch;
 - the execution layer running the plan concurrently, using threads, without introducing a new concurrency framework;
-- timing in parallel: tool time is the union of the intervals, as described in the architecture document's section on measuring a turn's time;
+- timing in parallel: tool time is the union of the intervals, as described under measuring a turn's time in [How the event log supports replay and evaluation](architecture.md#how-the-event-log-supports-replay-and-evaluation);
 - a single log writer: concurrent tools write the log through the session, never on their own;
 - on Ctrl+C, calls already started are recorded as `interrupted` and calls not yet started as `skipped`.
 
 Until the author has written it, the execution layer runs calls one at a time, which is the current behaviour.
 
-**Progress:** the execution layer was merged in #27. Known problem, [issue #44](https://github.com/Sumire-no-kai/Wippen/issues/44): in interactive mode, time spent waiting for the user's approval is counted as tool time, so the "tools" part of the four-part timing is too large; the batch executor has to take the approval wait out. The scheduling decision is still a placeholder and its 5 contract tests are skipped, until the author completes it in [issue #39](https://github.com/Sumire-no-kai/Wippen/issues/39).
+**Progress:** the execution layer was merged in #27. Known problem, [issue #44](https://github.com/Sumire-no-kai/Wippen/issues/44): in interactive mode, time spent waiting for the user's approval is counted as tool time, so the "tools" part of the four-part timing is too large; the batch executor has to take the approval wait out. The scheduling decision is written ([issue #39](https://github.com/Sumire-no-kai/Wippen/issues/39), closed on 2026-12-01) and its contract tests now run and pass, so consecutive read-only calls run in parallel.
 
 **Depends on**: task 1.
 
@@ -372,6 +374,8 @@ When the user types `/compact` in the REPL, the conversation ends with the model
   - several user inputs with tool calls in between;
   - compacting a window that has already been compacted once.
 - Until the author has written it, `/compact` says "compaction is not supported here yet" and sends no request.
+
+**Progress:** `/compact` with the author-owned hook was merged in #48, and the author's retention rule in #49 (2026-12-01).
 
 **The development agent is responsible for**
 - Registering `/compact` with the dispatch framework.
