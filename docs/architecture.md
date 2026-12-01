@@ -77,6 +77,8 @@ Stage 1 uses the two official Python SDKs. Imports and protocol conversion stay 
 
 In stage 2 the core holds the `Conversation`. The adapter encodes the snapshot into this turn's native request and, through `PreparedTurn`, binds the applicable counting, compaction and generation operations. The core commits the complete assistant message and the tool batch that ran. Skipped or interrupted calls stay in the log, and resume handles them by call ID.
 
+A user message or tool result can carry ordered text, image and PDF blocks. The session archives final attachment bytes by digest before it records a reference. Text-only logs remain v1. The first media reference switches the session to v2. Resume verifies every reference, including those in closed or compacted inputs. A provider can explicitly reject a media part when first submitted. The loop may withdraw that input or replace the named part of a new tool result. The original event remains in the archive, and replay applies the same disposition without executing a tool again. [Attachment format and recovery](session-format.md#attachments-and-content-blocks)
+
 All three adapters use the same core message format. Compaction produces a new active window with a native checkpoint. Stage 4 resume and fork use these messages and events. For the fields and real samples, see [Messages and event log](session-format.md). The format must meet these requirements:
 
 1. **The core stores one provider-neutral conversation.** The core decides the next step from the message role, text, tool name, arguments and call ID alone, and reads no field specific to any one protocol.

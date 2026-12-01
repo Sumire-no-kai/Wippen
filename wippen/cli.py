@@ -17,7 +17,8 @@ from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, Context
 from .events import EventLog
 from .extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .loop import run
-from .messages import FINAL_TURN, Conversation, UserMessage, content_fields
+from .media_submission import prepare_user_media
+from .messages import FINAL_TURN, Conversation, ModelError, UserMessage, content_fields
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .references import expand_references
 from .subagents import SubagentTool
@@ -325,7 +326,8 @@ def _run_provider(
         displayed = True
 
     try:
-        with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
+        with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, ExitStack() as resources:
+            log = EventLog(directory)
             starting = True
             startup_events: list[dict] = []
 
@@ -342,19 +344,28 @@ def _run_provider(
                 )
                 session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
                 tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}
+                try:
+                    message = prepare_user_media(message, session)
+                except ModelError as exc:
+                    print(f"wippen: {exc}", file=sys.stderr)
+                    print(json.dumps({"answer": "", "stop_reason": "input_refused", "tokens": 0,
+                                      "session_id": None, "event_log": None, "todos": todos.items}))
+                    return 1
+                resources.enter_context(log)
                 log.append("session.started", task=message.text, **content_fields(message, log.attachments, key="task_blocks"),
                            tools=list(session.tools), **started, **tool_options)
                 for event in startup_events:
                     log.append("mcp.server", **event)
                 starting = False
                 result = run(
-                    session, log, workdir, conversation=Conversation.start(message), first_turn=1,
+                    session, log, workdir, conversation=Conversation.start(message), first_turn=1, input_sequence=1,
                     context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
                     on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
                     registry=registry, approve_tool=approve_yes,
                 )
             log.append(
                 "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
+                **({"input_disposition": "withdrawn", "input_sequence": 1} if result.stop_reason == "input_refused" else {}),
             )
         if displayed:
             print(file=sys.stderr)
@@ -370,6 +381,9 @@ def _run_provider(
     }))
     if result.stop_reason == "cancelled":
         return 130
+    if result.stop_reason == "input_refused":
+        print(f"wippen: {result.input_error} Remove the attachment and retry.", file=sys.stderr)
+        return 1
     if result.stop_reason == "error":
         print(f"wippen: model call failed. See {log.path} for details.", file=sys.stderr)
         return 1

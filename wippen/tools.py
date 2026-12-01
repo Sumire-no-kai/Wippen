@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal, Protocol
 
+from .attachments import ContentBlock
 from .messages import ToolCall, ToolResult
 from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, Workspace, read_text
 
@@ -67,10 +68,10 @@ class Tool:
     """A capability declaration paired with its execution handler."""
 
     definition: ToolDefinition
-    handler: Callable[[dict], str]
+    handler: Callable[[dict], str | tuple[ContentBlock, ...]]
     parallel_safe: bool = True
 
-    def invoke(self, call: ToolCall, context: ToolContext | None) -> str:
+    def invoke(self, call: ToolCall, context: ToolContext | None) -> str | tuple[ContentBlock, ...]:
         """Run a capability whose handler only needs validated arguments."""
         return self.handler(call.arguments)
 
@@ -81,7 +82,7 @@ class Capability(Protocol):
     definition: ToolDefinition
     parallel_safe: bool
 
-    def invoke(self, call: ToolCall, context: ToolContext | None) -> str:
+    def invoke(self, call: ToolCall, context: ToolContext | None) -> str | tuple[ContentBlock, ...]:
         ...
 
 
@@ -184,6 +185,8 @@ class ToolRegistry:
 
         try:
             text = tool.invoke(deepcopy(call), context)
+            if isinstance(text, tuple):
+                return ToolResult.from_blocks(call.id, text)
             if not isinstance(text, str):
                 raise TypeError("tool result is not text")
         except ToolError as exc:

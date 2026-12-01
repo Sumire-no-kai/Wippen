@@ -6,12 +6,13 @@ loop changes the conversation.
 """
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-from .attachments import AttachmentStore, decode_blocks
+from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
 from .events import LOG_VERSION, block_locations, log_in_use
+from .media import replace_tool_media
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
 )
@@ -57,6 +58,7 @@ class RestoredSession:
     # Messages recorded before the first input, such as an added directory.
     pending: tuple[UserMessage, ...] = ()
     version: int = LOG_VERSION
+    retry_text: str | None = None
 
 
 def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -> list[SessionSummary]:
@@ -76,13 +78,18 @@ def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -
             continue
         if any(first.get(field) != started.get(field) for field in MATCHING_FIELDS):
             continue
-        inputs = [record["data"]["text"] for record in records if record["event"] == "user.message"]
-        if first.get("task") is not None:
+        withdrawn = {
+            record["data"].get("input_sequence") for record in records
+            if record["event"] in {"reply.finished", "session.finished"} and record["data"].get("input_disposition") == "withdrawn"
+        }
+        inputs = [record["data"]["text"] for record in records if record["event"] == "user.message"
+                  and record["sequence"] not in withdrawn]
+        if first.get("task") is not None and 1 not in withdrawn:
             inputs.insert(0, first["task"])
-        if not inputs or log_in_use(path):
+        if (not inputs and not withdrawn) or log_in_use(path):
             continue
         updated = datetime.fromisoformat(records[-1]["time"]).astimezone()
-        sessions.append(SessionSummary(path, records[0]["session_id"], updated, inputs[0], len(inputs)))
+        sessions.append(SessionSummary(path, records[0]["session_id"], updated, inputs[0] if inputs else "[Withdrawn input]", len(inputs)))
     return sorted(sessions, key=lambda session: session.updated, reverse=True)
 
 
@@ -162,6 +169,12 @@ def restore(path: Path, started: dict) -> RestoredSession:
     todos: list[dict] = []
     roots: list[dict] = []
     open_input = False
+    one_shot_open = task is not None
+    withdrawable = 1 if first.get("task_blocks") else None
+    media_sequences: dict[str, int] = {}
+    recovery = None
+    reply_tokens = 0
+    retry_text = None
     exchanges: list[list[str]] = [[task, ""]] if task is not None else []
     tokens = 0
     answer = ""
@@ -172,7 +185,36 @@ def restore(path: Path, started: dict) -> RestoredSession:
     loaded: tuple[ToolDefinition, ...] = ()
     for record in records[1:]:
         event, data = record["event"], record["data"]
-        if event == "user.message":
+        if event in {"model.finished", "subagent.linked", "context.compacted"} and data.get("trigger") != "user":
+            reply_tokens += data.get("tokens") or 0
+        if event in {"reply.finished", "session.finished"} and "input_disposition" in data:
+            expected = "reply.finished" if open_input else "session.finished" if one_shot_open else None
+            if (event != expected or data["input_disposition"] != "withdrawn" or data.get("stop_reason") != "input_refused"
+                    or withdrawable is None or type(data.get("input_sequence")) is not int
+                    or data["input_sequence"] != withdrawable):
+                raise ResumeError(f"Invalid input withdrawal at sequence {record['sequence']}.")
+            retry_text = conversation.messages[-1].text or None
+            conversation, pending = before
+            tokens += data["tokens"]
+            exchanges.pop()
+            withdrawable, open_input, one_shot_open = None, False, False
+            recovery = None
+            continue
+        if event == "session.resumed" and (open_input or recovery is not None):
+            # The new process made its next request from the recovered prefix. Close
+            # the abandoned input here as well when replaying a log that kept growing.
+            if recovery is not None:
+                conversation, spent = recovery
+                tokens += spent
+            else:
+                conversation, pending = before
+                exchanges.pop()
+            open_input, recovery, withdrawable = False, None, None
+            calls, results, loaded = (), {}, ()
+        elif event == "user.message":
+            retry_text = None
+            withdrawable = record["sequence"] if data.get("content_blocks") else None
+            reply_tokens, recovery, media_sequences = 0, None, {}
             before = (conversation, list(pending))
             text = data["text"]
             user = UserMessage(text, content_blocks=data.get("content_blocks", ()))
@@ -207,6 +249,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
                 _native(window["checkpoint"]), tuple(ToolDefinition(**item) for item in window.get("restored_tools", ())),
             )
         elif event == "model.finished" and data.get("message") is not None:
+            withdrawable, media_sequences = None, {}
             if not allow_tools:
                 # The loop keeps the last-turn note before the reply it preceded.
                 if not isinstance(first.get("final_turn_prompt"), str):
@@ -216,6 +259,9 @@ def restore(path: Path, started: dict) -> RestoredSession:
             conversation = conversation.append(message)
             calls = message.calls
         elif event == "tool.finished":
+            withdrawable = None
+            if data.get("content_blocks"):
+                media_sequences[data["call_id"]] = record["sequence"]
             results[data["call_id"]] = ToolResult(data["call_id"], data["text"], data["is_error"], data.get("content_blocks", ()))
         elif event == "tool.loaded":
             loaded = tuple(ToolDefinition(**item) for item in data["definitions"])
@@ -224,20 +270,55 @@ def restore(path: Path, started: dict) -> RestoredSession:
                 raise ResumeError("A tool call in the log has no result.")
             conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
             calls = ()
+            if recovery is not None:
+                recovery = (conversation, reply_tokens)
+        elif event == "tool.result_replaced":
+            item = data.get("result")
+            call_id = item.get("call_id") if isinstance(item, dict) else None
+            batch = conversation.messages[-1] if conversation is not None else None
+            if (not isinstance(batch, ToolMessage) or not isinstance(call_id, str) or call_id not in media_sequences
+                    or item.get("is_error") is not True or type(data.get("tool_sequence")) is not int
+                    or data.get("tool_sequence") != media_sequences[call_id] or data.get("turn") != last_turn):
+                raise ResumeError(f"Invalid tool result replacement at sequence {record['sequence']}.")
+            try:
+                normalized = ToolResult(**item)
+            except (TypeError, ValueError) as exc:
+                raise ResumeError(f"Invalid tool result at sequence {record['sequence']}.") from exc
+            original = next((result for result in batch.results if result.call_id == call_id), None)
+            if original is None or not any(
+                replace_tool_media(original, index) == normalized
+                for index, part in enumerate(original.content_blocks) if isinstance(part, (ImageBlock, PdfBlock))
+            ):
+                raise ResumeError(f"Replacement differs from the tool fallback at sequence {record['sequence']}.")
+            replaced = tuple(normalized if result.call_id == call_id else result for result in batch.results)
+            conversation = replace(conversation, messages=(*conversation.messages[:-1], replace(batch, results=replaced)))
+            # Other parts of this unaccepted batch can still be individually refused.
+            # A following crash may discard a partial answer, but paired calls and their
+            # durable replacement must survive so they never need to execute again.
+            recovery = (conversation, reply_tokens)
         elif event == "reply.finished":
+            withdrawable = None
             if data["answer"] is None and data["tokens"] is None:
                 # The REPL kept the conversation from before an interrupted message.
-                conversation, pending = before
-                exchanges.pop()
+                if recovery is None:
+                    conversation, pending = before
+                    exchanges.pop()
+                else:
+                    conversation, spent = recovery
+                    tokens += spent
             else:
                 tokens += data["tokens"]
                 answer = data["answer"] or answer
                 exchanges[-1][1] = data["answer"] or ""
-            open_input = False
-        elif event == "session.finished" and task is not None:
+            open_input, recovery = False, None
+        elif event == "session.finished" and one_shot_open:
+            one_shot_open, withdrawable, recovery = False, None, None
             tokens, answer = data["tokens"], data["answer"] or ""
             exchanges[-1][1] = answer
-    if open_input:
+    if recovery is not None:
+        conversation, spent = recovery
+        tokens += spent
+    elif open_input:
         # The process stopped during this message, so it never joined the conversation.
         conversation, pending = before
         exchanges.pop()
@@ -246,7 +327,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
     return RestoredSession(
         path, records[0]["session_id"], first, conversation, last_turn, tokens, answer,
         tuple((user, reply) for user, reply in exchanges), records[-1]["sequence"], len(raw),
-        tuple(todos), tuple(roots), tuple(pending), records[-1]["version"],
+        tuple(todos), tuple(roots), tuple(pending), records[-1]["version"], retry_text,
     )
 
 
@@ -261,7 +342,13 @@ def _records(raw: bytes, store: AttachmentStore | None = None) -> list[dict]:
     version = LOG_VERSION
     for index, record in enumerate(records, 1):
         try:
-            locations = tuple(block_locations(record["event"], record["data"]))
+            data = record["data"]
+            if record["event"] in {"reply.finished", "session.finished"} and "input_disposition" in data:
+                sequence = data.get("input_sequence")
+                if (data["input_disposition"] != "withdrawn" or type(sequence) is not int
+                        or not 1 <= sequence < index or type(data.get("tokens")) is not int or data["tokens"] < 0):
+                    raise ValueError("Invalid input withdrawal.")
+            locations = tuple(block_locations(record["event"], data))
             if locations:
                 version = 2
             if type(record["version"]) is not int or record["version"] != version:

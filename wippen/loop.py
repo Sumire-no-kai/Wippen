@@ -9,8 +9,9 @@ from typing import Protocol
 
 from .context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from .events import EventLog
+from .media_submission import omit_unhandled_tool_media, recover_rejected_media
 from .messages import (
-    FINAL_TURN, CompactionError, ContextWindowError, Conversation, ModelError, ModelReply,
+    FINAL_TURN, CompactionError, ContextWindowError, Conversation, MediaRejected, ModelError, ModelReply,
     ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
 )
 from .tool_batches import execute_tool_batch, record_skipped
@@ -53,6 +54,7 @@ class RunResult:
     tokens: int
     conversation: Conversation
     last_turn: int
+    input_error: str | None = None
 
 
 def run(
@@ -62,6 +64,7 @@ def run(
     *,
     conversation: Conversation,
     first_turn: int = 1,
+    input_sequence: int | None = None,
     context_limits: ContextLimits,
     max_turns: int | None,
     token_budget: int | None,
@@ -84,24 +87,40 @@ def run(
     stop_reason = "token_budget" if token_budget == 0 else "max_turns"
     answer = ""
     turn = first_turn - 1
+    new_results: dict[str, int] = {}
+    input_error = None
+    new_user = conversation.messages[-1] if input_sequence is not None and conversation.messages else None
     tool_loading = getattr(session, "tool_loading", None)
 
     def over_budget() -> bool:
         return token_budget is not None and tokens >= token_budget
 
-    turns = count(first_turn) if max_turns is None else range(first_turn, first_turn + max_turns)
-    for next_turn in turns if token_budget != 0 else ():
+    # A metadata-attributed rejection did not produce a model decision. Give its
+    # corrected continuation a distinct audit turn, with the same tool/limit policy.
+    logical_turn = 1
+    for next_turn in count(first_turn) if token_budget != 0 and max_turns != 0 else ():
         if should_cancel is not None and should_cancel():
             stop_reason = "cancelled"
             break
         turn = next_turn
         turn_started = monotonic_ns()
-        last_turn = max_turns is not None and turn == first_turn + max_turns - 1
+        last_turn = max_turns is not None and logical_turn == max_turns
         log.append("turn.started", turn=turn, allow_tools=not last_turn)
         context_timing = _ContextTiming()
-        prepared, conversation, context_stop, compaction_tokens = _prepare_turn(
-            session, log, turn, conversation, not last_turn, context_limits, context_policy, context_timing,
-        )
+        try:
+            prepared, conversation, context_stop, compaction_tokens = _prepare_turn(
+                session, log, turn, conversation, not last_turn, context_limits, context_policy, context_timing,
+            )
+        except MediaRejected as exc:
+            stop_reason, conversation = recover_rejected_media(
+                exc, conversation, log, turn, submitted_user=new_user, new_results=new_results,
+            )
+            _record_timing(log, turn, turn_started, context_timing)
+            if stop_reason == "input_refused":
+                input_error = str(exc)
+            if stop_reason == "retry_tool_media":
+                continue
+            break
         tokens += compaction_tokens
         if compaction_tokens and on_usage is not None:
             on_usage(tokens)
@@ -158,8 +177,16 @@ def run(
                 message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
                 elapsed_ns=model_ns, first_output_ns=first_output_ns, first_text_ns=first_text_ns,
             )
+            if isinstance(exc, MediaRejected) and first_output_ns is None and not context_timing.compact_ns:
+                stop, conversation = recover_rejected_media(
+                    exc, conversation, log, turn, submitted_user=new_user, new_results=new_results,
+                )
+                if stop == "input_refused":
+                    input_error = str(exc)
+
             stop_reason = stop
         else:
+            new_user, new_results = None, {}
             model_ns = monotonic_ns() - model_started - display_ns
             reported_tokens = reply.tokens
             if type(reported_tokens) is not int or reported_tokens < 0:
@@ -210,8 +237,10 @@ def run(
 
                 batch = execute_tool_batch(
                     message.calls, registry, log, turn, approve=approve_tool, resolve=resolve,
+                    normalize_result=getattr(session, "normalize_tool_result", omit_unhandled_tool_media),
                     available_tokens=None if token_budget is None else token_budget - tokens,
                 )
+                new_results = batch.media_sequences
                 tool_ns = batch.elapsed_ns
                 approval_ns = batch.approval_ns
                 tokens += batch.child_tokens
@@ -245,10 +274,12 @@ def run(
             log, turn, turn_started, context_timing, model_ns=model_ns, tool_ns=tool_ns, approval_ns=approval_ns,
             first_output_ns=first_output_ns, first_text_ns=first_text_ns, display_ns=display_ns,
         )
-        if stop_reason != "tool_use":
+        if stop_reason == "tool_use":
+            logical_turn += 1
+        elif stop_reason != "retry_tool_media":
             break
 
-    return RunResult(answer, stop_reason, tokens, conversation, turn)
+    return RunResult(answer, stop_reason, tokens, conversation, turn, input_error)
 
 
 def _prepare_turn(
@@ -333,6 +364,9 @@ def _prepare_turn(
             conversation = compacted.conversation
     except (KeyboardInterrupt, ModelError) as exc:
         elapsed = monotonic_ns() - started
+        if isinstance(exc, MediaRejected) and not timing.compact_ns:
+            log.append("context.checked", turn=turn, status="error", elapsed_ns=elapsed, error=str(exc))
+            raise
         stop = "cancelled" if isinstance(exc, KeyboardInterrupt) else "context_count_error"
         log.append("context.checked", turn=turn, status=stop, elapsed_ns=elapsed, error=str(exc))
         return None, conversation, stop, spent
