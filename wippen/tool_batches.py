@@ -268,7 +268,7 @@ def _finished(
     waited = {"approval_ns": invocation.approval_ns} if invocation.approval_ns else {}
     log.append(
         "tool.finished", turn=turn, status=status,
-        elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **result_record(result),
+        elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **result_record(result, log.attachments),
     )
     return result, interval
 

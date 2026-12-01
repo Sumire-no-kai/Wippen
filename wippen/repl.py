@@ -32,7 +32,7 @@ from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
 from .loop import ModelSession, run
-from .messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, message_record
+from .messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
 from .sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
 from .tools import ToolApproval, ToolRegistry
 
@@ -86,7 +86,7 @@ class ReplSettings:
     # Shared with tools that write to the session log.
     current_log: CurrentLog | None = None
     # Turns typed input into the message sent, for example by expanding @ references.
-    prepare_input: Callable[[str], str] | None = None
+    prepare_input: Callable[[str], str | UserMessage] | None = None
     # Process-wide MCP servers emit their final events into the last open session.
     close_extensions: Callable[[], None] | None = None
 
@@ -239,15 +239,18 @@ class Repl:
         template; the log keeps both.
         """
         source = typed if expanded is None else expanded
-        text = source if self.settings.prepare_input is None else self.settings.prepare_input(source)
+        prepared = source if self.settings.prepare_input is None else self.settings.prepare_input(source)
+        message = prepared if isinstance(prepared, UserMessage) else UserMessage(prepared)
+        text = message.text
         previous, pending = self.conversation, list(self._pending)
         if previous is None:
-            conversation = Conversation(text, (*pending, UserMessage(text)))
+            conversation = Conversation(text, (*pending, message))
         else:
-            conversation = previous.append(UserMessage(text))
-        self._pending = []
+            conversation = previous.append(message)
         # The log keeps what was sent, so a resumed session sends it again.
-        self._log.append("user.message", turn=self.turn + 1, text=text, **({"typed": typed} if typed != text else {}))
+        self._log.append("user.message", turn=self.turn + 1, text=text, **content_fields(message, self.log.attachments),
+                         **({"typed": typed} if typed != text else {}))
+        self._pending = []
         self._timing = ReplyTiming()
         self.display.begin_reply()
         try:
@@ -365,7 +368,7 @@ class Repl:
             tokens=compacted.tokens, stop_reason=compacted.stop_reason,
             window={
                 "checkpoint": asdict(window.checkpoint) if window.checkpoint else None,
-                "messages": [message_record(message) for message in window.messages],
+                "messages": [message_record(message, self.log.attachments) for message in window.messages],
                 **({"restored_tools": [asdict(tool) for tool in window.restored_tools]} if window.restored_tools else {}),
             },
         )
@@ -440,7 +443,7 @@ class Repl:
         else:
             log = EventLog.reopen(
                 restored.path, restored.session_id, restored.sequence, restored.read_size,
-                listeners=[self._on_event],
+                listeners=[self._on_event], version=restored.version,
             )
         self._log = log.__enter__()
         self._allowed.clear()

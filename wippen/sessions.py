@@ -1,4 +1,4 @@
-"""Find earlier sessions and rebuild their conversations from the v1 event log.
+"""Find earlier sessions and rebuild their conversations from the versioned event log.
 
 The rebuilt conversation must equal the one the loop held, so the next
 request starts with what was sent before. Each step below mirrors where the
@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from .events import LOG_VERSION, log_in_use
+from .attachments import AttachmentStore, decode_blocks
+from .events import LOG_VERSION, block_locations, log_in_use
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
 )
@@ -55,6 +56,7 @@ class RestoredSession:
     added_roots: tuple[dict, ...] = ()
     # Messages recorded before the first input, such as an added directory.
     pending: tuple[UserMessage, ...] = ()
+    version: int = LOG_VERSION
 
 
 def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -> list[SessionSummary]:
@@ -143,7 +145,7 @@ def _resume_mismatch(field: str, saved: dict, current: dict) -> str:
 def restore(path: Path, started: dict) -> RestoredSession:
     """Rebuild a session's conversation and check that it can continue with `started`."""
     raw = path.read_bytes()
-    records = _records(raw)
+    records = _records(raw, AttachmentStore(path))
     if not records or records[0]["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
     first = records[0]["data"]
@@ -152,7 +154,9 @@ def restore(path: Path, started: dict) -> RestoredSession:
             raise ResumeError(_resume_mismatch(field, first, started))
 
     task = first.get("task")
-    conversation = Conversation.start(task) if task is not None else None
+    conversation = None
+    if task is not None:
+        conversation = Conversation.start(UserMessage(task, content_blocks=first.get("task_blocks", ())))
     pending: list[Message] = []
     before: tuple[Conversation | None, list[Message]] = (None, [])
     todos: list[dict] = []
@@ -171,11 +175,12 @@ def restore(path: Path, started: dict) -> RestoredSession:
         if event == "user.message":
             before = (conversation, list(pending))
             text = data["text"]
+            user = UserMessage(text, content_blocks=data.get("content_blocks", ()))
             if conversation is None:
-                conversation = Conversation(text, (*pending, UserMessage(text)))
+                conversation = Conversation(text, (*pending, user))
                 pending = []
             else:
-                conversation = conversation.append(UserMessage(text))
+                conversation = conversation.append(user)
             exchanges.append([data.get("typed", text), ""])
             open_input = True
         elif event == "workspace.directory_added":
@@ -211,7 +216,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
             conversation = conversation.append(message)
             calls = message.calls
         elif event == "tool.finished":
-            results[data["call_id"]] = ToolResult(data["call_id"], data["text"], data["is_error"])
+            results[data["call_id"]] = ToolResult(data["call_id"], data["text"], data["is_error"], data.get("content_blocks", ()))
         elif event == "tool.loaded":
             loaded = tuple(ToolDefinition(**item) for item in data["definitions"])
         elif event == "turn.finished" and calls:
@@ -241,21 +246,33 @@ def restore(path: Path, started: dict) -> RestoredSession:
     return RestoredSession(
         path, records[0]["session_id"], first, conversation, last_turn, tokens, answer,
         tuple((user, reply) for user, reply in exchanges), records[-1]["sequence"], len(raw),
-        tuple(todos), tuple(roots), tuple(pending),
+        tuple(todos), tuple(roots), tuple(pending), records[-1]["version"],
     )
 
 
-def _records(raw: bytes) -> list[dict]:
-    """Complete, consecutive v1 records of one session, or an error saying what is wrong."""
+def _records(raw: bytes, store: AttachmentStore | None = None) -> list[dict]:
+    """Read one version progression and validate references before applying any recovery policy."""
     if raw and not raw.endswith(b"\n"):
         raise ResumeError("The log ends with an incomplete record.")
     try:
         records = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
     except (UnicodeDecodeError, ValueError) as exc:
         raise ResumeError("The log contains a record that is not valid JSON.") from exc
+    version = LOG_VERSION
     for index, record in enumerate(records, 1):
-        if record.get("version") != LOG_VERSION:
-            raise ResumeError(f"The log uses format version {record.get('version')}, not {LOG_VERSION}.")
+        try:
+            locations = tuple(block_locations(record["event"], record["data"]))
+            if locations:
+                version = 2
+            if type(record["version"]) is not int or record["version"] != version:
+                raise ValueError("Unexpected log version for this record.")
+            if store is not None:
+                if version == 2 and record["session_id"] != store.log_path.stem:
+                    raise ValueError("The media archive does not match the logged session ID.")
+                for owner, field, projection in locations:
+                    owner[field] = decode_blocks(owner[field], owner[projection], store)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise ResumeError(f"Invalid record at sequence {index}: {exc}") from exc
         if record.get("sequence") != index or record.get("session_id") != records[0].get("session_id"):
             raise ResumeError("The log's records are out of order or belong to different sessions.")
     return records
@@ -265,7 +282,7 @@ def _message(record: dict) -> Message:
     """Invert `messages.message_record`."""
     role = record["role"]
     if role == "user":
-        return UserMessage(record["text"], record["kind"])
+        return UserMessage(record["text"], record["kind"], record.get("content_blocks", ()))
     if role == "assistant":
         calls = tuple(ToolCall(call["id"], call["name"], call["arguments"]) for call in record["calls"])
         return AssistantMessage(record["text"], calls, _native(record["native"]))

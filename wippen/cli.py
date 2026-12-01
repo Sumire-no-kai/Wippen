@@ -17,7 +17,7 @@ from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, Context
 from .events import EventLog
 from .extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .loop import run
-from .messages import FINAL_TURN, Conversation
+from .messages import FINAL_TURN, Conversation, UserMessage, content_fields
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .references import expand_references
 from .subagents import SubagentTool
@@ -315,6 +315,7 @@ def _run_provider(
         parser.error(str(exc))
     task = expand_references(workspace, args.task if expanded is None else expanded)
 
+    message = task if isinstance(task, UserMessage) else UserMessage(task)
     displayed = False
 
     def display(text: str) -> None:
@@ -341,12 +342,13 @@ def _run_provider(
                 )
                 session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
                 tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}
-                log.append("session.started", task=task, tools=list(session.tools), **started, **tool_options)
+                log.append("session.started", task=message.text, **content_fields(message, log.attachments, key="task_blocks"),
+                           tools=list(session.tools), **started, **tool_options)
                 for event in startup_events:
                     log.append("mcp.server", **event)
                 starting = False
                 result = run(
-                    session, log, workdir, conversation=Conversation.start(task), first_turn=1,
+                    session, log, workdir, conversation=Conversation.start(message), first_turn=1,
                     context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
                     on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
                     registry=registry, approve_tool=approve_yes,

@@ -324,7 +324,7 @@ def _prepare_turn(
                     stop_reason=compacted.stop_reason,
                     window={
                         "checkpoint": asdict(compacted.conversation.checkpoint) if compacted.conversation.checkpoint else None,
-                        "messages": [message_record(message) for message in compacted.conversation.messages],
+                        "messages": [message_record(message, log.attachments) for message in compacted.conversation.messages],
                         **({"restored_tools": [asdict(tool) for tool in compacted.conversation.restored_tools]}
                            if compacted.conversation.restored_tools else {}),
                     },
