@@ -70,7 +70,7 @@ Sessions with MCP deferred loading enabled append `tool.loaded`, and the log ver
 
 ## How an interactive session continues
 
-In an interactive session, each message starts a run on the same `Conversation`, and turn numbers continue from the previous run, so `turn` never repeats within one log. `max_turns` and `token_budget` apply per message.
+In an interactive session, each message starts a run on the same `Conversation`, and turn numbers continue from the previous run, so `turn` never repeats within one log. `max_turns` and `token_budget` apply per message. Both are optional and unset by default, in which case `session.started` records them as `null` and a run continues until the model stops, the user interrupts, or the context window is exhausted.
 
 The next request must start with exactly the previous request plus its response, so before it continues, the conversation must meet two conditions:
 
