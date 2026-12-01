@@ -265,6 +265,7 @@ def _prepare_turn(
     """Count, optionally compact complete history, then admit the exact next request."""
     started = monotonic_ns()
     spent = 0
+    prepared = None
     try:
         prepared = session.prepare(conversation, allow_tools=allow_tools)
         allowed = limits.allowed_input(prepared.output_tokens)
@@ -337,7 +338,13 @@ def _prepare_turn(
             conversation = compacted.conversation
     except (KeyboardInterrupt, ModelError) as exc:
         elapsed = monotonic_ns() - started
-        stop = "cancelled" if isinstance(exc, KeyboardInterrupt) else "context_count_error"
+        if isinstance(exc, KeyboardInterrupt):
+            stop = "cancelled"
+        elif prepared is None:
+            # The adapter failed to encode the request before its counter existed.
+            stop = "error"
+        else:
+            stop = "context_count_error"
         log.append("context.checked", turn=turn, status=stop, elapsed_ns=elapsed, error=str(exc))
         return None, conversation, stop, spent
 

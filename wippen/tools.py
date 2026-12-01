@@ -94,6 +94,7 @@ class ToolApproval:
     approved: bool
     by: Literal["--yes", "user", "policy"]
     reason: str | None = None
+    scope: Literal["once", "session", "remembered_session"] | None = None
 
 
 class ToolRegistry:

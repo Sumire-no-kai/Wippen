@@ -262,7 +262,7 @@ def _run_provider(
         return SubagentTool(
             child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
             model=model, provider=args.provider, system=system, context_limits=limits,
-            log_configuration={
+            log_configuration=lambda: {
                 key: started[key] for key in (
                     "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
                     "preset",

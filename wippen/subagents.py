@@ -44,7 +44,7 @@ class SubagentTool:
         provider: str,
         system: str,
         context_limits: ContextLimits,
-        log_configuration: dict | None = None,
+        log_configuration: Callable[[], dict] | dict | None = None,
         max_turns: int = 4,
         token_budget: int = 10_000,
         max_concurrent: int = 2,
@@ -59,7 +59,9 @@ class SubagentTool:
         self._provider = provider
         self._system = system
         self._context_limits = context_limits
-        self._log_configuration = dict(log_configuration or {})
+        # CLI workspaces change during a session. Embedders can still supply
+        # a static configuration, snapshotted at construction as before.
+        self._log_configuration = log_configuration if callable(log_configuration) else dict(log_configuration or {}).copy
         self._max_turns = max_turns
         self._token_budget = token_budget
         self._slots = BoundedSemaphore(max_concurrent)
@@ -133,7 +135,7 @@ class SubagentTool:
                     "session.started", task=task, workdir=str(self._workdir), provider=self._provider,
                     model=self._model, system=self._system, parent_session_id=parent.session_id,
                     parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
-                    token_budget=token_budget, tools=list(session.tools), **self._log_configuration,
+                    token_budget=token_budget, tools=list(session.tools), **self._log_configuration(),
                 )
                 result = run(
                     session, log, self._workdir, conversation=Conversation.start(task), first_turn=1,

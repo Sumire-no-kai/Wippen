@@ -87,6 +87,8 @@ The restored token count follows completed replies and the existing compaction r
 
 ## How an interactive session continues
 
+For an interactive grant, `tool.approval.scope` identifies how the call was authorized. A fresh prompt records `once` for this call or `session` for this tool and subject. Reusing a session grant records `remembered_session`. Older v1 records have no scope. Denials, policy decisions and `--yes` omit this field.
+
 In an interactive session, each message starts a run on the same `Conversation`, and turn numbers continue from the previous run, so `turn` never repeats within one log. `max_turns` and `token_budget` apply per message. Both are optional and unset by default, in which case `session.started` records them as `null` and a run continues until the model stops, the user interrupts, or the context window is exhausted.
 
 The next request must start with exactly the previous request plus its response, so before it continues, the conversation must meet two conditions:
