@@ -169,6 +169,52 @@ class ResumeTests(unittest.TestCase):
             log.append("session.started", task="Hello", **STARTED, workspace_roots=[])
         self.assertEqual(restore(log.path, STARTED).conversation, Conversation.start("Hello"))
 
+    def test_malformed_replay_payload_reports_its_sequence(self):
+        for event, data in [
+            ("tool.finished", {"call_id": "c", "is_error": False}),
+            ("tool.loaded", {"definitions": [{"unexpected": "private data"}]}),
+            ("context.compacted", {"status": "ok", "window": {
+                "checkpoint": None, "messages": [{"role": "tool", "results": [{}]}],
+            }}),
+            ("context.compacted", {"status": "ok", "window": {
+                "checkpoint": None, "messages": [], "restored_tools": [{"unexpected": "private data"}],
+            }}),
+        ]:
+            with self.subTest(event=event, data=data):
+                with EventLog(self.root / "logs") as log:
+                    log.append("session.started", task="Read.", **STARTED)
+                    log.append(event, **data)
+                original = log.path.read_bytes()
+                with self.assertRaisesRegex(ResumeError, r"record 2\b") as caught:
+                    restore(log.path, STARTED)
+                self.assertNotIn("private data", str(caught.exception))
+                self.assertEqual(log.path.read_bytes(), original)
+
+    def test_picker_skips_invalid_records_without_hiding_a_healthy_session(self):
+        with EventLog(self.root / "logs") as good:
+            good.append("session.started", task="Keep.", **STARTED)
+        with EventLog(self.root / "logs") as bad:
+            bad.append("session.started", task="Broken.", **STARTED)
+            bad.append("user.message", typed="missing text")
+        header, message = bad.path.read_bytes().splitlines(keepends=True)
+        for invalid in (message, b"null\n", b"{broken\n"):
+            with self.subTest(invalid=invalid):
+                bad.path.write_bytes(header + invalid)
+                self.assertEqual([s.path for s in list_sessions(self.root / "logs", STARTED)], [good.path])
+                with self.assertRaisesRegex(ResumeError, r"record 2\b"):
+                    restore(bad.path, STARTED)
+
+    def test_slash_resume_reports_corrupt_batch_and_keeps_the_active_session(self):
+        mock = MockAnthropic(sse("end_turn", text="Still here."))
+        with EventLog(self.root / "logs") as bad:
+            bad.append("session.started", **(settings(mock, self.root).started | {"task": "Broken."}))
+            bad.append("tool.loaded", definitions=[{}])
+        before = bad.path.read_bytes()
+        repl, shown = self.repl(mock, f"/resume {bad.session_id}\rHello.\r/exit\r")
+        self.assertIn("record 2", shown)
+        self.assertEqual(repl.answer, "Still here.")
+        self.assertEqual(bad.path.read_bytes(), before)
+
     def test_other_settings_and_child_sessions_are_left_out(self):
         original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
         (path,) = self.logs()
