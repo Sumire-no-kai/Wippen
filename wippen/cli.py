@@ -15,6 +15,7 @@ from .builtins import builtin_registry, workspace_read_tools
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
+from .extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .loop import run
 from .messages import FINAL_TURN, Conversation
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
@@ -231,6 +232,15 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
             print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
             return 1
 
+    try:
+        expanded = CommandCatalog(config.command_dirs).expand(args.task)
+    except ExtensionError as exc:
+        parser.error(str(exc))
+    task = args.task if expanded is None else expanded
+    skills = SkillCatalog(config.skill_dirs)
+    for diagnostic in skills.diagnostics:
+        print(f"wippen: {diagnostic}", file=sys.stderr)
+
     displayed = False
 
     def display(text: str) -> None:
@@ -280,15 +290,17 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
 
                 extensions = open_mcp_tools(servers, workdir, record_mcp)
             with extensions as tools:
-                registry, todos = builtin_registry(workspace, log, extra_tools=(child_tool, *tools))
+                registry, todos = builtin_registry(
+                    workspace, log, extra_tools=(child_tool, *tools), wrap_read_tool=skills.wrap_tools,
+                )
                 session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
                 tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}
-                log.append("session.started", task=args.task, tools=list(session.tools), **started, **tool_options)
+                log.append("session.started", task=task, tools=list(session.tools), **started, **tool_options)
                 for event in startup_events:
                     log.append("mcp.server", **event)
                 starting = False
                 result = run(
-                    session, log, workdir, conversation=Conversation.start(args.task), first_turn=1,
+                    session, log, workdir, conversation=Conversation.start(task), first_turn=1,
                     context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
                     on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
                     registry=registry, approve_tool=approve_yes,

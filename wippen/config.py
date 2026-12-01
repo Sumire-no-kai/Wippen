@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from .context import DEFAULT_OUTPUT_TOKENS
 from .presets import CHAT_PRESETS
+from .workspace import is_environment_path
 
 PROVIDERS = ("anthropic", "openai", "chat-completions")
 Source = Literal["default", "user", "project", "cli"]
@@ -120,10 +121,12 @@ def _directory(path: str, relative_to: Path) -> Path:
         raise ConfigError("Cannot resolve a configured extension directory.") from exc
 
 
-def _project_path(path: Path, workdir: Path) -> Path:
+def _project_path(path: Path, workdir: Path, label: str = "configuration") -> Path:
     """Keep project-controlled configuration and discovery in the selected workspace."""
     if not path.is_relative_to(workdir):
-        raise ConfigError("Project configuration and extension paths must stay inside the working directory.")
+        raise ConfigError(f"Project {label} must stay inside the working directory.")
+    if is_environment_path(path):
+        raise ConfigError(f"Project {label} cannot use an environment file.")
     return path
 
 
@@ -217,8 +220,10 @@ def load_config(
     options = _RUN_DEFAULTS.copy()
     sources: dict[str, Source] = dict.fromkeys((*_RUN_DEFAULTS, "skill_dirs", "command_dirs"), "default")
     servers: dict[str, MCPServerConfig] = {}
-    skill_dirs = (user / "skills", project / "skills")
-    command_dirs = (user / "commands", project / "commands")
+    extension_dirs = {
+        "skill_dirs": (user / "skills", project / "skills"),
+        "command_dirs": (user / "commands", project / "commands"),
+    }
     user_layer = _read_layer(user / "config.json")
     user_base_url = None
     project_config = _project_path((project / "config.json").resolve(), workdir)
@@ -245,21 +250,20 @@ def load_config(
                     raise ConfigError(f"mcp_servers in the {source} layer must be a mapping.")
                 servers.update({name: _mcp_server(name, spec, source) for name, spec in value.items()})
             else:
-                dirs = tuple(_directory(path, directory) for path in _string_list(value, key))
-                if key == "skill_dirs":
-                    skill_dirs = dirs
-                else:
-                    command_dirs = dirs
+                extension_dirs[key] = tuple(_directory(path, directory) for path in _string_list(value, key))
                 sources[key] = source
         for supplied, replaced in (("provider", "preset"), ("preset", "provider")):
             if supplied in layer:
                 options[replaced] = None
                 sources[replaced] = source
 
-    if sources["skill_dirs"] == "project":
-        skill_dirs = tuple(_project_path(directory, workdir) for directory in skill_dirs)
-    if sources["command_dirs"] == "project":
-        command_dirs = tuple(_project_path(directory, workdir) for directory in command_dirs)
+    for key, dirs in extension_dirs.items():
+        if sources[key] not in ("default", "project"):
+            continue
+        # The default list starts with a user directory outside this scope.
+        first_project = 1 if sources[key] == "default" else 0
+        project_dirs = tuple(_project_path(path.resolve(), workdir, key) for path in dirs[first_project:])
+        extension_dirs[key] = dirs[:first_project] + project_dirs
 
     # An endpoint trusted for one credential scope cannot silently authorize
     # another. Only an explicit CLI selection may pair an unscoped user URL.
@@ -272,7 +276,10 @@ def load_config(
             options["base_url"] = None
             sources["base_url"] = "default"
 
-    return RuntimeConfig(options, sources, user_base_url, tuple(servers.values()), skill_dirs, command_dirs)
+    return RuntimeConfig(
+        options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
+        extension_dirs["command_dirs"],
+    )
 
 
 def cli_overrides(values: Mapping[str, object], mcp_entries: Sequence[str]) -> dict[str, object]:

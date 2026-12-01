@@ -1,6 +1,6 @@
 """Create the built-in capabilities and state for one Wippen session."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
 
@@ -67,6 +67,7 @@ def workspace_read_tools(workspace: Workspace, files: FileTools | None = None) -
 
 def builtin_registry(
     workspace: Workspace, log: EventLog, *, extra_tools: Iterable[Capability] = (),
+    wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
     """Give the CLI these handlers and the session-owned todo state."""
     files = FileTools(workspace)
@@ -108,8 +109,11 @@ def builtin_registry(
             },
         }, ["items"],
     )
+    reader, search_tool = workspace_read_tools(workspace, files)
+    readers = (reader,) if wrap_read_tool is None else wrap_read_tool(reader)
     return ToolRegistry((
-        *workspace_read_tools(workspace, files),
+        *readers,
+        search_tool,
         Tool(edit, files.edit),
         Tool(write, files.write),
         Tool(shell, partial(run_command, workspace)),
