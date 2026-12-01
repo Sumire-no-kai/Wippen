@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -12,6 +14,17 @@ from wippen.workspace import TEXT_LIMIT
 
 
 class CliTests(unittest.TestCase):
+    def test_module_entry_point_runs_cli_and_returns_its_exit_status(self):
+        command = [sys.executable, "-m", "wippen"]
+        run = subprocess.run([*command, "--fake", "hello"], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), {"answer": cli._fake_adapter.complete("hello")})
+        self.assertEqual(run.stderr, "")
+
+        invalid = subprocess.run([*command, "--unknown-option"], capture_output=True, text=True)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("--unknown-option", invalid.stderr)
+
     def test_fake_mode_returns_one_json_object_and_passes_task_to_adapter(self):
         stdout = io.StringIO()
         stderr = io.StringIO()

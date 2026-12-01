@@ -454,6 +454,7 @@ Added on 2026-12-01. The plan requires cost "calculated with the price for the c
 - A price table for the default models and preset models, taken from each provider's official pricing page, with the URL and the date checked next to every entry. Include the prices that apply to cached input and to native compaction where the provider lists them. Never guess a price.
 - Cost per model call is computed from its usage, including the usage of child sessions and of compaction, and accumulated per session.
 - The REPL status line, `/usage` and the non-interactive final JSON show the cost (a new field; existing fields stay). When a model has no price, or a call has no usage, show that the cost is unknown or incomplete, never zero.
+- **An optional cost limit per message** (added on 2026-12-01, after #66 was opened; its own PR): `--max-cost` in US dollars and a `max_cost` configuration key, unset by default like `--max-turns` and `--token-budget` (plan decision record). When the accumulated cost reaches it, stop the same way as at the token budget, with the stop reason `cost_limit`. When the cost is unknown or incomplete for the model in use, refuse to start with `--max-cost` rather than ignore the limit.
 - Document the new fields in `docs/session-format.md`, and remove the cost item from the known limits in [`trying-wippen.md`](trying-wippen.md).
 
 **Depends on**: nothing.

@@ -199,6 +199,33 @@ class ApprovalTests(unittest.TestCase):
         (denied,), _ = self.answer("nNot in this repository.\r", self.REQUEST)
         self.assertEqual(denied, Approval(ApprovalChoice.DENY, "Not in this repository."))
 
+    def test_new_and_resumed_sessions_require_fresh_approval(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        mock = MockAnthropic(sse("end_turn", text="Done."))
+        with create_pipe_input() as keyboard:
+            repl = Repl(settings(mock, root), input=keyboard, output=DummyOutput(),
+                        display_output=PlainTextOutput(io.StringIO()))
+            self.addCleanup(repl._close_session)
+            repl.new_session()
+            first_session = repl.log.session_id
+            repl.send("Remember this session.")
+            with patch.object(repl, "_choose", side_effect=["s", "s", "y"]) as choose:
+                repl.approve(self.REQUEST)
+                repl.resume("missing-id")
+                repl.approve(self.REQUEST)
+                self.assertEqual(choose.call_count, 1)
+
+                repl.new_session()
+                self.assertNotEqual(repl.log.session_id, first_session)
+                repl.approve(self.REQUEST)
+                self.assertEqual(choose.call_count, 2)
+
+                repl.resume(first_session)
+                self.assertEqual(repl.log.session_id, first_session)
+                self.assertEqual(repl.approve(self.REQUEST).choice, ApprovalChoice.ALLOW_ONCE)
+                self.assertEqual(choose.call_count, 3)
+
     def test_ctrl_c_stops_the_turn(self):
         with self.assertRaises(KeyboardInterrupt):
             self.answer("\x03", self.REQUEST)
@@ -306,7 +333,7 @@ class CliTests(unittest.TestCase):
             code = cli.main(["--provider", "anthropic", "--workdir", str(root / "work"), "--log-dir", str(root / "logs")])
         self.assertEqual(code, 0)
         chosen = repl.call_args.args[0]
-        self.assertEqual((chosen.model, chosen.protocol, chosen.max_turns), ("claude-haiku-5-5", "anthropic", 10))
+        self.assertEqual((chosen.model, chosen.protocol, chosen.max_turns), ("claude-haiku-5-5", "anthropic", None))
         self.assertNotIn("test-key", json.dumps(chosen.started))
         with patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):
             cli.main(["--fake"])
