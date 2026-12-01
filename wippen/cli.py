@@ -1,4 +1,4 @@
-"""Non-interactive command-line entry point."""
+"""Command-line entry point: one task with a JSON result, or an interactive session."""
 
 import argparse
 import json
@@ -10,24 +10,28 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from . import _fake_adapter
+from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
 from .loop import run
-from .messages import FINAL_TURN
+from .messages import FINAL_TURN, Conversation
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools import ToolApproval, ToolRegistry, read_file_tool
 from .workspace import ReadError, Workspace, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol"}
-PROVIDERS = (*DEFAULT_MODELS, "chat-completions")
 SYSTEM = "Work inside the selected directory. Use read_file when needed and answer concisely."
+DEFAULT_ENDPOINTS = {
+    "anthropic": ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
+    "openai": ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse one task, load local configuration and choose its execution mode."""
     parser = argparse.ArgumentParser(prog="wippen", description=__doc__, allow_abbrev=False)
-    parser.add_argument("task", help="Task for the agent")
+    parser.add_argument("task", nargs="?", help="Task for the agent. Omit it to start an interactive session.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fake", action="store_true", help="Run the offline smoke test")
     mode.add_argument("--provider", choices=PROVIDERS, help="Model protocol to use")
@@ -39,20 +43,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--load-dir-config", action="store_true", help="Allow configuration from added directories")
     parser.add_argument("--log-dir", type=Path, help="Directory for session JSONL files")
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
-    parser.add_argument("--max-turns", type=int, default=10)
-    parser.add_argument("--token-budget", type=int, default=100_000, help="Stop before another call after this many tokens")
-    parser.add_argument("--max-output-tokens", type=int, default=DEFAULT_OUTPUT_TOKENS,
+    parser.add_argument("--max-turns", type=int, help="Stop after this many turns (default: 10)")
+    parser.add_argument("--token-budget", type=int, help="Stop before another call after this many tokens (default: 100000)")
+    parser.add_argument("--max-output-tokens", type=int,
                         help="Reserve this many tokens for each response")
     parser.add_argument("--context-window", type=int, help="Set a lower context window or declare one for a custom model")
     parser.add_argument("--compact-after-turn", type=int, help="Compact after this completed tool turn")
     parser.add_argument("--compact-at", type=int, help="Automatically compact at this many input tokens")
     parser.add_argument("--clear-old-at", type=int, help="Clear old Anthropic tool results above this input count")
-    parser.add_argument("--anthropic-prompt-cache", action="store_true", help="Enable Anthropic automatic prompt caching")
+    parser.add_argument("--anthropic-prompt-cache", action=argparse.BooleanOptionalAction,
+                        help="Enable or disable Anthropic automatic prompt caching")
+    parser.add_argument("--mcp-server", action="append", default=[], metavar="NAME=JSON",
+                        help="Override an MCP server definition")
+    parser.add_argument("--allow-project-mcp", action="append", default=[], metavar="NAME",
+                        help="Permit the named project MCP server to start for this run")
+    parser.add_argument("--allow-project-base-url", action="store_true",
+                        help="Permit a project API endpoint on a different origin")
+    parser.add_argument("--skill-dir", dest="skill_dirs", action="append", metavar="PATH",
+                        help="Override skill discovery directories; repeat to set several")
+    parser.add_argument("--command-dir", dest="command_dirs", action="append", metavar="PATH",
+                        help="Override slash command directories; repeat to set several")
     args = parser.parse_args(argv)
+    if not args.fake:
+        try:
+            config = load_config(args.workdir.resolve(), cli_overrides(vars(args), args.mcp_server))
+        except (OSError, RuntimeError, ConfigError) as exc:
+            parser.error(str(exc) if isinstance(exc, ConfigError) else "Cannot resolve the working directory.")
+        for key, value in config.options.items():
+            setattr(args, key, value)
     if args.preset:
         args.provider = "chat-completions"
     if not args.fake and args.provider is None:
         parser.error("Select --provider or --preset. Use --fake for an offline smoke test.")
+    # Fake runs do not consume configuration, but retain validation of explicit flags.
+    if args.fake:
+        args.max_turns = args.max_turns if args.max_turns is not None else 10
+        args.token_budget = args.token_budget if args.token_budget is not None else 100_000
+        args.max_output_tokens = args.max_output_tokens if args.max_output_tokens is not None else DEFAULT_OUTPUT_TOKENS
+        if args.task is None:
+            parser.error("--fake needs a task.")
     if args.max_turns < 0 or args.token_budget < 0:
         parser.error("--max-turns and --token-budget must be nonnegative.")
     if args.max_output_tokens < 1 or (args.context_window is not None and args.context_window < 1):
@@ -81,10 +110,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.fake:
         print(json.dumps({"answer": _fake_adapter.complete(args.task)}))
         return 0
-    return _run_provider(args, parser)
+    return _run_provider(args, parser, config)
 
 
-def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, config: RuntimeConfig) -> int:
     """Configure one provider, run the core, and serialize the final result."""
     preset = CHAT_PRESETS.get(args.preset)
     chat = args.provider == "chat-completions"
@@ -95,6 +124,16 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     else:
         key_name = f"{args.provider.upper()}_API_KEY"
         limits = _resolve_limits(model, args.context_window)
+    try:
+        base_url, endpoint = _resolve_endpoint(args, config)
+    except ConfigError as exc:
+        parser.error(str(exc))
+    project_servers = {server.name for server in config.mcp_servers if server.source == "project"}
+    if set(args.allow_project_mcp) - project_servers:
+        parser.error("--allow-project-mcp must name a server in the effective project configuration.")
+    for name in sorted(project_servers - set(args.allow_project_mcp)):
+        print(f"wippen: project MCP server '{name}' is disabled until you pass --allow-project-mcp {name}.",
+              file=sys.stderr)
     if not os.getenv(key_name):
         parser.error(f"--provider {args.provider} requires {key_name}.")
     if limits is None:
@@ -132,6 +171,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     directory = (args.log_dir or state_home / "wippen").resolve()
 
     system = SYSTEM
+    instructions = "no AGENTS.md in this directory"
     additional = workspace.roots[1:]
     if additional:
         paths = json.dumps([str(root.path) for root in additional], ensure_ascii=False)
@@ -144,9 +184,48 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
                 "Workspace instructions (AGENTS.md)" if root.path == workdir
                 else f"Instructions from {root.path / 'AGENTS.md'}"
             )
-            system += f"\n\n{label}:\n" + read_instructions(root.path)
+            agents = read_instructions(root.path)
+            system += f"\n\n{label}:\n" + agents
+            if root.path == workdir:
+                instructions = f"AGENTS.md · {len(agents):,} characters"
     except ReadError as exc:
         parser.error(f"Cannot load AGENTS.md: {exc}")
+
+    started = {
+        "workdir": str(workdir), "provider": args.provider, "model": model, "system": system,
+        "final_turn_prompt": FINAL_TURN, "preset": args.preset,
+        "request_options": {
+            **REQUEST_OPTIONS,
+            ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
+        },
+        "context_window_tokens": limits.window_tokens, "max_input_tokens": limits.max_input_tokens,
+        "max_turns": args.max_turns, "token_budget": args.token_budget,
+        "compact_after_turn": args.compact_after_turn, "compact_at": args.compact_at,
+        "configuration": config.log_data(endpoint, args.allow_project_mcp),
+        "workspace_roots": [root.record() for root in workspace.roots],
+        **session_options,
+    }
+    client_options = {"api_key": os.environ[key_name]} if chat else {}
+    approve_yes = (lambda _: ToolApproval(True, "--yes")) if args.yes else None
+    if args.task is None:
+        from .repl import Repl, ReplSettings
+
+        try:
+            with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client:
+                def new_session():
+                    return Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
+
+                return Repl(ReplSettings(
+                    new_session=new_session, log_dir=directory, workdir=workdir,
+                    started={**started, "tools": list(new_session().tools)}, limits=limits,
+                    max_turns=args.max_turns, token_budget=args.token_budget,
+                    policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
+                    protocol=args.preset or args.provider, instructions=instructions,
+                    registry=registry, approve_all=approve_yes,
+                )).run()
+        except OSError as exc:
+            print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
+            return 1
 
     displayed = False
 
@@ -157,29 +236,17 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         displayed = True
 
     try:
-        base_url = args.base_url or (preset.base_url if preset else None)
-        client_options = {"api_key": os.environ[key_name]} if chat else {}
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
             session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
-            log.append(
-                "session.started", task=args.task, workdir=str(workdir), provider=args.provider,
-                model=model, system=system, tools=list(session.tools), final_turn_prompt=FINAL_TURN, preset=args.preset,
-                workspace_roots=[root.record() for root in workspace.roots],
-                request_options={
-                    **REQUEST_OPTIONS,
-                    ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
-                },
-                context_window_tokens=limits.window_tokens, max_input_tokens=limits.max_input_tokens,
-                max_turns=args.max_turns, token_budget=args.token_budget,
-                compact_after_turn=args.compact_after_turn, compact_at=args.compact_at,
-                **session_options,
-            )
+            log.append("session.started", task=args.task, tools=list(session.tools), **started)
             result = run(
-                session,
-                log, workdir, task=args.task, context_limits=limits, max_turns=args.max_turns,
-                token_budget=args.token_budget, on_text=display,
+                session, log, workdir, conversation=Conversation.start(args.task), first_turn=1, context_limits=limits,
+                max_turns=args.max_turns, token_budget=args.token_budget, on_text=display,
                 context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
-                registry=registry, approve_tool=(lambda _: ToolApproval(True, "--yes")) if args.yes else None,
+                registry=registry, approve_tool=approve_yes,
+            )
+            log.append(
+                "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
             )
         if displayed:
             print(file=sys.stderr)
@@ -202,6 +269,30 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         print(f"wippen: {result.stop_reason}. See {log.path} for details.", file=sys.stderr)
         return 1
     return 0
+
+
+def _resolve_endpoint(args: argparse.Namespace, config: RuntimeConfig) -> tuple[str | None, str]:
+    """Keep SDK defaults and check project-supplied origins before creating a client."""
+    preset = CHAT_PRESETS.get(args.preset)
+    if preset:
+        default = preset.base_url
+    elif args.provider in DEFAULT_ENDPOINTS:
+        env_name, default = DEFAULT_ENDPOINTS[args.provider]
+        default = os.getenv(env_name) or default
+    else:
+        default = None
+
+    endpoint = args.base_url or default
+    if endpoint is None:
+        raise ConfigError("Select an API base URL.")
+    origin = endpoint_origin(endpoint)
+    if config.sources["base_url"] == "project":
+        print(f"wippen: project configuration sets the API base URL to {origin} (origin shown).",
+              file=sys.stderr)
+        trusted = config.user_base_url or default
+        if (trusted is None or origin != endpoint_origin(trusted)) and not args.allow_project_base_url:
+            raise ConfigError("Pass --allow-project-base-url to use this project endpoint or override it with --base-url.")
+    return args.base_url or (preset.base_url if preset else None), endpoint
 
 
 def _resolve_limits(model: str, requested_window: int | None) -> ContextLimits | None:

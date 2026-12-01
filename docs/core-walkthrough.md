@@ -45,7 +45,8 @@ flowchart LR
 | `loop._record_timing` | 记录整轮时间、模型时间、工具时间和剩余的 harness 时间。把 `count_ns`（含重计数）和 `compact_ns` 加总为 `context_ns`。本地 `harness_ns` 扣除生成、工具与上下文 API，终端写入仍计在本地。 |
 | `tools.ToolRegistry.execute` | 查找工具、校验参数、记录副作用审批，执行后返回带调用 ID 的 `ToolResult`。 |
 | `tools.read_file_tool` | 把读取处理函数绑定到工作目录。省略或传 `null` 的 `offset` 从文件开头读。 |
-| `loop._record_skipped` | 给已经收到但未执行的工具请求逐个写结果，保留调用 ID 和原因。下次排查日志时能区分一次失败的读取与一次根本没派发的读取。 |
+| `tool_batches.record_skipped` | 给已经收到但未执行的工具请求逐个写结果，保留调用 ID 和原因。 |
+| `tool_batches.execute_tool_batch` | 验证调度分组并按序执行，工具耗时取执行区间的并集。会话线程负责写日志和收集取消时的结果。 |
 
 [CLI 实现](../wippen/cli.py) · [循环实现](../wippen/loop.py) · [假适配层](../wippen/_fake_adapter.py)
 

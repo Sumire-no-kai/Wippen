@@ -241,6 +241,9 @@ def _encode_messages(conversation: Conversation) -> list[dict]:
                     for result in message.results
                 ],
             })
+        elif message.kind == "final_turn":
+            # Same encoding as the note `prepare` appends to the last request.
+            messages.append({"role": "system", "content": message.text})
         else:
             messages.append({"role": "user", "content": message.text})
     return messages
