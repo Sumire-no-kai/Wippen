@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import os
 import sys
 import unittest
@@ -8,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 
 from fixtures.mcp_server import VERSION, response
@@ -153,6 +155,30 @@ class MCPToolsTests(unittest.TestCase):
             ("missing", "starting"), ("missing", "failed"),
             ("local", "starting"), ("local", "ready"), ("local", "exited"),
         ])
+
+    def test_invalid_transport_messages_do_not_echo_server_content(self):
+        events = []
+        diagnostic = io.StringIO()
+        logger = logging.getLogger("mcp.client.stdio")
+        handler = logging.StreamHandler(diagnostic)
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+        with open_mcp_tools([stdio("invalid", "malformed")], Path.cwd(), events.append) as tools:
+            self.assertEqual(tools, ())
+        self.assertEqual([event["status"] for event in events], ["starting", "failed"])
+        self.assertNotIn("private-malformed-mcp-test-marker", diagnostic.getvalue())
+        logger.warning("fixture after Wippen transport closed")
+        self.assertIn("fixture after Wippen transport closed", diagnostic.getvalue())
+
+    def test_stdio_exit_without_an_in_flight_request_is_logged(self):
+        events = []
+        eof = Event()
+        with patch("wippen.mcp_tools.Event", return_value=eof):
+            with open_mcp_tools([stdio("idle", "crash-idle")], Path.cwd(), events.append) as tools:
+                self.assertEqual(len(tools), 1)
+                self.assertTrue(eof.wait(2), "transport did not observe the peer's exit")
+        self.assertEqual([event["status"] for event in events], ["starting", "ready", "exit_failed"])
+        self.assertEqual(events[-1]["reason"], "connection_closed")
 
     def test_crash_and_timeout_return_errors_while_good_server_keeps_working(self):
         events = []

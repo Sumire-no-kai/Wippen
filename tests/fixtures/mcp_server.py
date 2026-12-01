@@ -43,6 +43,12 @@ def response(message, mode="normal"):
 if __name__ == "__main__":
     behavior = sys.argv[1] if len(sys.argv) > 1 else "normal"
     for line in sys.stdin:
-        reply = response(json.loads(line), behavior)
+        message = json.loads(line)
+        if behavior == "malformed" and message["method"] == "tools/list":
+            print("private-malformed-mcp-test-marker", flush=True)
+            break
+        reply = response(message, behavior)
         if reply is not None:
             print(json.dumps(reply), flush=True)
+            if behavior == "crash-idle" and message["method"] == "tools/list":
+                raise SystemExit(3)
