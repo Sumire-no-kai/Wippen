@@ -67,9 +67,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.fake:
         try:
-            config = load_config(args.workdir.resolve(), cli_overrides(vars(args), args.mcp_server))
-        except (OSError, RuntimeError, ConfigError) as exc:
-            parser.error(str(exc) if isinstance(exc, ConfigError) else "Cannot resolve the working directory.")
+            workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config)
+        except ReadError as exc:
+            parser.error(f"Invalid --workdir or --add-dir: {exc}")
+        try:
+            config = load_config(
+                workspace.primary, cli_overrides(vars(args), args.mcp_server),
+                additional_roots=tuple(root.path for root in workspace.roots[1:] if root.load_config),
+            )
+        except ConfigError as exc:
+            parser.error(str(exc))
+        except (OSError, RuntimeError):
+            parser.error("Cannot resolve the configuration paths.")
         for key, value in config.options.items():
             setattr(args, key, value)
     if args.preset:
@@ -109,10 +118,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.fake:
         print(json.dumps({"answer": _fake_adapter.complete(args.task)}))
         return 0
-    return _run_provider(args, parser, config)
+    return _run_provider(args, parser, config, workspace)
 
 
-def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, config: RuntimeConfig) -> int:
+def _run_provider(
+    args: argparse.Namespace, parser: argparse.ArgumentParser, config: RuntimeConfig, workspace: Workspace,
+) -> int:
     """Configure one provider, run the core, and serialize the final result."""
     preset = CHAT_PRESETS.get(args.preset)
     chat = args.provider == "chat-completions"
@@ -160,10 +171,6 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
 
         session_options = {}
 
-    try:
-        workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config)
-    except ReadError as exc:
-        parser.error(f"Invalid --workdir or --add-dir: {exc}")
     workdir = workspace.primary
     try:
         expanded = CommandCatalog(config.command_dirs).expand(args.task)

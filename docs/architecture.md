@@ -142,11 +142,11 @@ flowchart TD
 
 ### 多工作目录
 
-多目录会话由主目录和按输入顺序添加的目录组成。相对路径从主目录解析，附加目录中的文件可用绝对路径引用。工具先解析符号链接，再检查目标是否仍在允许的目录内，环境文件限制在所有目录里生效。启动时可用 `--load-dir-config` 显式允许加载附加目录的文件指令。会话中途添加目录时，命令层追加一条对话消息并记录事件，工具清单和 system 前缀沿用原值。
+多目录会话由主目录和按输入顺序添加的目录组成。相对路径从主目录解析，附加目录中的文件可用绝对路径引用。工具先解析符号链接，再检查目标是否仍在允许的目录内，环境文件限制在所有目录里生效。启动时用 `--load-dir-config` 显式允许加载附加目录的 `AGENTS.md`、`.wippen/config.json`、skills 和命令。会话中途添加目录时，命令层追加一条对话消息并记录事件，工具清单和 system 前缀沿用原值。
 
 ### 运行配置与信任来源
 
-CLI 在非交互运行开始时解析一次配置。命令行、主工作目录的 `.wippen/config.json`、用户的 `$XDG_CONFIG_HOME/wippen/config.json`（默认 `~/.config/wippen/config.json`）依次覆盖，最低层为内置默认。各层的协议选择由 `provider` 或 `preset` 之一表达。MCP 按名称合并，同名项的定义和来源一起替换。项目定义需在本次命令用 `--allow-project-mcp NAME` 明确授权，供 MCP 运行时筛选。
+CLI 在非交互运行开始时解析一次配置。从低到高依次为内置默认、用户的 `$XDG_CONFIG_HOME/wippen/config.json`（默认 `~/.config/wippen/config.json`）、显式开启的附加目录配置、主工作目录的 `.wippen/config.json`、命令行。附加目录按参数传入顺序覆盖。各层的协议选择由 `provider` 或 `preset` 之一表达。MCP 按名称合并，同名项的定义和来源一起替换。主目录或附加目录的项目定义都需要 `--allow-project-mcp NAME` 明确授权。
 
 项目提供生效的 API base URL 时，CLI 在发送模型请求前提示其 origin。若不同于用户配置、预设或提供方默认的可信 origin，需显式使用 `--allow-project-base-url`，也可以用 `--base-url` 选择地址。这避免刚打开的项目改走另一台服务器并带上现有凭据。凭据继续由环境和开发仓库的 `.env` 提供。`session.started` 会记录生效配置及来源，端点只记 origin，MCP 只记启动资格和传输信息。[事件字段](session-format.md#v1-事件)
 
@@ -154,7 +154,7 @@ CLI 在非交互运行开始时解析一次配置。命令行、主工作目录�
 
 ### Skills 与自定义斜杠命令
 
-`SkillCatalog` 在会话开始时读取每个 `SKILL.md` 的 YAML `name` 和 `description`，生成固定的 `use_skill` 工具声明。模型调用 `use_skill` 时，正文作为普通工具结果进入历史，system 和工具声明保持稳定。正文和引用文件沿用 `read_file` 的字符分页。正文下发后，模型可用 `skill:<name>/<path>` 读取该技能目录内的资源。默认搜索用户配置与主工作目录的 `skills`，同名项目技能覆盖用户技能；显式配置的目录按顺序覆盖。项目控制的目录必须留在主工作目录内，附加工作目录不会自动参与发现。
+`SkillCatalog` 在会话开始时读取每个 `SKILL.md` 的 YAML `name` 和 `description`，生成固定的 `use_skill` 工具声明。模型调用 `use_skill` 时，正文作为普通工具结果进入历史，system 和工具声明保持稳定。正文和引用文件沿用 `read_file` 的字符分页。正文下发后，模型可用 `skill:<name>/<path>` 读取该技能目录内的资源。扩展发现依次搜索用户、显式开启的附加目录、主项目，同名项以后发现的为准。显式命令行目录替换该类扩展的整份发现列表。项目配置和所属的目录解析后仍须位于各自的工作目录内。
 
 `CommandCatalog` 从同样分层的 `commands` 目录发现 Markdown 命令。非交互入口先展开识别出的 `/name`，把 `$ARGUMENTS` 原样替换成其后文本，再把展开结果作为第一条用户任务记录和发送。交互入口可以使用同一个命令表。查阅于 2026-12-01。[Agent Skills 规范](https://agentskills.io/specification) · [Claude Code 参数替换](https://code.claude.com/docs/en/skills)
 

@@ -145,3 +145,107 @@ class ExtensionTests(unittest.TestCase):
         self.assertEqual(start["task"], "Inspect notes.md")
         self.assertIn("Catalog metadata", event_log)
         self.assertNotIn("Private fixture body", event_log)
+
+    def test_added_layers_keep_primary_and_cli_precedence(self):
+        first = self.root / "first"
+        second = self.root / "second"
+        self.write(self.user, "config.json", json.dumps({"max_turns": 5, "token_budget": 500}))
+        self.write(first / ".wippen", "config.json", json.dumps({
+            "max_turns": 4, "token_budget": 400, "skill_dirs": ["special-skills"],
+        }))
+        self.write(second / ".wippen", "config.json", json.dumps({"max_turns": 3, "token_budget": 300}))
+        self.write(self.project, "config.json", json.dumps({"max_turns": 2, "skill_dirs": ["primary-skills"]}))
+        config = load_config(self.workdir, {"max_turns": 1}, additional_roots=(first, second))
+        self.assertEqual(config.options["max_turns"], 1)
+        self.assertEqual(config.options["token_budget"], 300)
+        self.assertEqual(config.sources["token_budget"], "project")
+        self.assertEqual(config.skill_dirs, (
+            first / ".wippen" / "special-skills", second / ".wippen" / "skills", self.project / "primary-skills",
+        ))
+        config = load_config(self.workdir, {"skill_dirs": ["cli-skills"]}, additional_roots=(first, second))
+        self.assertEqual(config.options["max_turns"], 2)
+        self.assertEqual(config.skill_dirs, (self.workdir / "cli-skills",))
+
+    def test_extra_projects_cannot_read_other_roots_for_configuration_or_extensions(self):
+        extra = self.root / "extra"
+        settings = extra / ".wippen"
+        settings.mkdir(parents=True)
+        settings_file = settings / "config.json"
+        primary_config = self.write(self.project, "config.json", "{}")
+        settings_file.symlink_to(primary_config)
+        with self.assertRaisesRegex(ConfigError, "Project configuration"):
+            load_config(self.workdir, {}, additional_roots=(extra,))
+        settings_file.unlink()
+        local_env = self.write(settings, ".env", "fixture-only")
+        settings_file.symlink_to(local_env)
+        with self.assertRaisesRegex(ConfigError, "environment file"):
+            load_config(self.workdir, {}, additional_roots=(extra,))
+        settings_file.unlink()
+        (settings / "skills").symlink_to(self.project, target_is_directory=True)
+        with self.assertRaisesRegex(ConfigError, "Project skill_dirs"):
+            load_config(self.workdir, {}, additional_roots=(extra,))
+        self.assertEqual(load_config(self.workdir, {}).skill_dirs[-1], self.project / "skills")
+
+    def test_added_content_is_loaded_only_on_startup_opt_in(self):
+        extra = self.root / "extra"
+        settings = extra / ".wippen"
+        self.write(extra, "AGENTS.md", "Extra project instructions")
+        self.skill(settings, "extra", "description: Extra skill metadata", "Extension body")
+        self.write(settings, "commands/extra.md", "Review $ARGUMENTS")
+        self.write(settings, "config.json", json.dumps({"max_turns": 7}))
+        arguments = [
+            "/extra notes.md", "--provider", "anthropic", "--workdir", str(self.workdir),
+            "--add-dir", str(extra), "--log-dir", str(self.root / "logs"),
+        ]
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),
+            patch.object(cli, "load_dotenv"),
+            patch("anthropic.Anthropic"),
+            patch.object(cli, "run", return_value=RunResult("ok", "end_turn", 0)) as run,
+            redirect_stderr(io.StringIO()),
+        ):
+            for flags, turns, task in (([], 10, "/extra notes.md"), (["--load-dir-config"], 7, "Review notes.md")):
+                with self.subTest(flags=flags), redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cli.main(arguments + flags), 0)
+                    self.assertEqual(run.call_args.kwargs["task"], task)
+                    self.assertEqual(run.call_args.kwargs["max_turns"], turns)
+                    transcript = Path(json.loads(output.getvalue())["event_log"]).read_text()
+                    self.assertEqual("Extra project instructions" in transcript, bool(flags))
+                    self.assertEqual("Extra skill metadata" in transcript, bool(flags))
+                    self.assertNotIn("Extension body", transcript)
+
+    def test_opt_in_does_not_authorize_the_added_endpoint_or_mcp_server(self):
+        extra = self.root / "extra"
+        self.write(extra / ".wippen", "config.json", json.dumps({
+            "base_url": "https://elsewhere.invalid/private-path",
+            "mcp_servers": {"docs": {"transport": "stdio", "command": "fixture-server", "args": ["masked"]}},
+        }))
+        arguments = [
+            "task", "--provider", "anthropic", "--workdir", str(self.workdir), "--add-dir", str(extra),
+            "--load-dir-config", "--log-dir", str(self.root / "logs"), "--yes",
+        ]
+        diagnostic = io.StringIO()
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),
+            patch.object(cli, "load_dotenv"),
+            patch("anthropic.Anthropic") as client,
+            patch.object(cli, "run", return_value=RunResult("ok", "end_turn", 0)),
+            redirect_stderr(diagnostic),
+        ):
+            with self.assertRaises(SystemExit) as rejected:
+                cli.main(arguments)
+            self.assertEqual(rejected.exception.code, 2)
+            client.assert_not_called()
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(cli.main(arguments + ["--allow-project-base-url"]), 0)
+        transcript = Path(json.loads(output.getvalue())["event_log"]).read_text()
+        record = json.loads(transcript.splitlines()[0])["data"]["configuration"]
+        self.assertEqual(record["endpoint_origin"], "https://elsewhere.invalid")
+        self.assertEqual(record["mcp_servers"], [{
+            "name": "docs", "source": "project", "transport": "stdio", "eligible": False,
+        }])
+        config = load_config(self.workdir, {}, additional_roots=(extra,))
+        self.assertEqual(tuple(server.name for server in config.allowed_mcp_servers(("docs",))), ("docs",))
+        self.assertIn("--allow-project-base-url", diagnostic.getvalue())
+        self.assertNotIn("private-path", diagnostic.getvalue() + transcript)
+        self.assertNotIn("masked", transcript)
