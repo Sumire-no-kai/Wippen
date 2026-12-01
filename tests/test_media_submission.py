@@ -1,0 +1,449 @@
+import io
+import json
+import os
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
+
+from test_repl import events_of, settings, workspace
+from wippen import cli
+from wippen.attachments import ImageBlock, PdfBlock, TextBlock
+from wippen.context import InputCount, PreparedTurn
+from wippen.events import EventLog
+from wippen.media import INLINE_INPUTS, SessionMedia
+from wippen.media_submission import omit_unhandled_tool_media, validate_user_media
+from wippen.messages import (
+    AssistantMessage, Conversation, MediaRejected, ModelError, ModelReply, ToolCall, ToolResult, UserMessage,
+)
+from wippen.presets import CHAT_PRESETS
+from wippen.repl import Repl
+from wippen.sessions import ResumeError, list_sessions, restore
+from wippen.tools import Tool, ToolDefinition, ToolRegistry
+
+
+IMAGE = ImageBlock(b"pixel", "image/png")
+MIXED = UserMessage.from_blocks((TextBlock("review @picture"), IMAGE))
+
+
+def answer(text="done", calls=()):
+    reason = "tool_use" if calls else "end_turn"
+    return ModelReply(AssistantMessage(text, calls), reason, reason, {}, 7)
+
+
+def denied(message=0, block=1, call_id=None):
+    return MediaRejected("Unsupported image at the indicated position.", message_index=message,
+                         block_index=block, call_id=call_id)
+
+
+class Endpoint(SessionMedia):
+    tools = ()
+    tool_loading = SimpleNamespace(active=False)
+
+    def __init__(self, *outcomes, preflight=False):
+        super().__init__(INLINE_INPUTS)
+        self.outcomes = iter(outcomes)
+        self.requests = []
+        self.tool_policies = []
+        self.preflight = preflight
+
+    def prepare(self, conversation, *, allow_tools):
+        self.requests.append(conversation)
+        self.tool_policies.append(allow_tools)
+        outcome = next(self.outcomes)
+
+        def count():
+            if self.preflight and isinstance(outcome, Exception):
+                raise outcome
+            return InputCount(5)
+
+        def send(mark, show):
+            if isinstance(outcome, Exception):
+                raise outcome
+            if callable(outcome):
+                return outcome(mark)
+            return outcome
+
+        return PreparedTurn(32, count, send)
+
+
+class MediaSubmissionTests(unittest.TestCase):
+    def setUp(self):
+        temporary, self.root = workspace()
+        self.addCleanup(temporary.cleanup)
+
+    def repl(self, model, prepare=lambda _: MIXED, registry=None, max_turns=4):
+        config = replace(settings(SimpleNamespace(session=lambda: model), self.root, max_turns=max_turns), prepare_input=prepare)
+        if registry is not None:
+            config = replace(config, registry=registry)
+        keyboard_context = create_pipe_input()
+        keyboard = keyboard_context.__enter__()
+        self.addCleanup(keyboard_context.__exit__, None, None, None)
+        return Repl(config, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(io.StringIO()))
+
+    def test_first_input_withdraws_at_count_and_preserves_pending_messages(self):
+        model = Endpoint(denied(1), answer(), preflight=True)
+        expand = Mock(return_value=MIXED)
+        repl = self.repl(model, expand)
+        repl._open_session()
+        try:
+            note = UserMessage("workspace instructions")
+            repl.log.append("workspace.directory_added", root={"path": str(self.root), "load_config": False, "read_only": True},
+                            message={"role": "user", "text": note.text, "kind": "input"})
+            repl.add_message(note)
+            repl.send("initial input")
+            self.assertIsNone(repl.conversation)
+            self.assertEqual(repl._pending, [note])
+            self.assertEqual(repl._retry_text, MIXED.text)
+            restored = restore(repl.log.path, repl.settings.started)
+            self.assertIsNone(restored.conversation)
+            self.assertEqual(restored.pending, (note,))
+            self.assertEqual(restored.exchanges, ())
+            self.assertEqual(restored.version, 2)
+            self.assertEqual(restored.retry_text, MIXED.text)
+            terminal = events_of(repl.log.path)[-1]["data"]
+            self.assertEqual((terminal["stop_reason"], terminal["input_disposition"], terminal["input_sequence"]),
+                             ("input_refused", "withdrawn", 3))
+            repl.send(repl._retry_text, text_only=True)
+            expand.assert_called_once()
+            self.assertEqual(model.requests[1].messages, (note, UserMessage(MIXED.text)))
+            self.assertEqual(repl.turn, 2)
+            self.assertEqual(restore(repl.log.path, repl.settings.started).conversation, repl.conversation)
+        finally:
+            repl._close_session()
+
+    def test_withdrawn_draft_expands_only_edited_inputs_and_runs_slash_commands(self):
+        for entered in (MIXED.text, "new @file", "/exit"):
+            with self.subTest(entered=entered):
+                expand = Mock(side_effect=lambda text: MIXED if text == "image" else "expanded reference")
+                model = Endpoint(denied(), answer())
+                repl = self.repl(model, expand)
+                lines = ["image", entered] if entered == "/exit" else ["image", entered, "/exit"]
+                with patch.object(repl._prompt, "prompt", side_effect=lines) as prompt:
+                    self.assertEqual(repl.run(), 0)
+                self.assertEqual(prompt.call_args_list[1].kwargs["default"], MIXED.text)
+                if entered == "/exit":
+                    self.assertEqual(len(model.requests), 1)
+                    self.assertIsNone(repl.conversation)
+                else:
+                    expected = MIXED.text if entered == MIXED.text else "expanded reference"
+                    self.assertEqual(model.requests[1].messages, (UserMessage(expected),))
+                self.assertEqual([args.args[0] for args in expand.call_args_list],
+                                 ["image", entered] if entered == "new @file" else ["image"])
+
+    def test_full_attachment_window_rejected_before_committing_new_input(self):
+        model = Endpoint(answer())
+        repl = self.repl(model, lambda text: text if text == "hello" else MIXED)
+        repl._open_session()
+        try:
+            repl.send("hello")
+            first = repl.conversation
+            start = repl.log.sequence
+            model.validate_media_window = Mock(side_effect=ModelError("Too many images."))
+            repl.send("another image")
+            model.validate_media_window.assert_called_once_with(first.append(MIXED))
+            self.assertEqual((repl.conversation, repl.log.sequence), (first, start))
+            self.assertFalse(repl.log.path.with_suffix(".attachments").exists())
+        finally:
+            repl._close_session()
+
+    def test_later_input_preserves_answer_and_ignores_ambiguous_or_old_rejections(self):
+        for failure, withdraw in ((denied(2), True), (denied(0), False), (ModelError("Connection lost."), False)):
+            with self.subTest(failure=failure):
+                model = Endpoint(answer("first"), failure, answer())
+                repl = self.repl(model, lambda text: MIXED if text == "image" else text)
+                repl._open_session()
+                try:
+                    repl.send("hello")
+                    original = repl.conversation
+                    repl.send("image")
+                    self.assertEqual(repl.conversation == original, withdraw)
+                    self.assertEqual((repl.answer, repl.tokens, repl.turn), ("first", 7, 2))
+                    restored = restore(repl.log.path, repl.settings.started)
+                    self.assertEqual(restored.conversation, repl.conversation)
+                    self.assertEqual(len(restored.exchanges), 1 if withdraw else 2)
+                    repl.send("another")
+                    self.assertEqual(model.requests[-1], restored.conversation.append(UserMessage("another")))
+                finally:
+                    repl._close_session()
+
+    def test_output_observed_before_rejection_retains_input(self):
+        def partial(mark):
+            mark()
+            raise denied()
+        repl = self.repl(Endpoint(partial))
+        repl._open_session()
+        try:
+            repl.send("image")
+            self.assertEqual(repl.conversation, Conversation.start(MIXED))
+            self.assertNotIn("input_disposition", events_of(repl.log.path)[-1]["data"])
+        finally:
+            repl._close_session()
+
+    def test_one_shot_failed_json_and_invalid_marker_sequences(self):
+        model = Endpoint(denied())
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (patch.dict(os.environ, {"OPENAI_API_KEY": "offline"}, clear=True),
+              patch.object(cli, "load_dotenv"), patch.object(cli, "expand_references", return_value=MIXED),
+              patch("wippen.openai_responses.ResponsesSession", return_value=model), redirect_stdout(stdout),
+              redirect_stderr(stderr)):
+            status = cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
+                               "--log-dir", str(self.root / "logs"), "describe"])
+        self.assertEqual(status, 1)
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["stop_reason"], "input_refused")
+        path = Path(result["event_log"])
+        records = events_of(path)
+        self.assertTrue(all(row["version"] == 2 for row in records))
+        self.assertEqual(records[-1]["data"]["input_sequence"], 1)
+        started = records[0]["data"]
+        self.assertEqual(restore(path, started).exchanges, ())
+        self.assertIsNone(restore(path, started).conversation)
+        for bad in ([*records, records[-1] | {"sequence": len(records) + 1}],
+                    [*records[:-1], records[-1] | {"data": records[-1]["data"] | {"input_sequence": 2}}]):
+            path.write_text("".join(json.dumps(row) + "\n" for row in bad))
+            with self.assertRaisesRegex(ResumeError, "withdrawal"):
+                restore(path, started)
+        for value in ({}, True):
+            malformed = [*records[:-1], records[-1] | {"data": records[-1]["data"] | {"input_sequence": value}}]
+            path.write_text("".join(json.dumps(row) + "\n" for row in malformed))
+            self.assertEqual(list_sessions(path.parent, started), [])
+            with self.assertRaisesRegex(ResumeError, "withdrawal"):
+                restore(path, started)
+
+    def test_attach_time_rejection_leaves_no_log_or_blob(self):
+        model = Endpoint()
+        model.validate_input = Mock(side_effect=ModelError("Unsupported attachment."))
+        directory = self.root / "logs"
+        stdout = io.StringIO()
+        with (patch.dict(os.environ, {"OPENAI_API_KEY": "offline"}, clear=True),
+              patch.object(cli, "load_dotenv"), patch.object(cli, "expand_references", return_value=MIXED),
+              patch("wippen.openai_responses.ResponsesSession", return_value=model),
+              redirect_stdout(stdout), redirect_stderr(io.StringIO())):
+            status = cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
+                               "--log-dir", str(directory), "describe"])
+        self.assertEqual(status, 1)
+        refusal = json.loads(stdout.getvalue())
+        self.assertIsNone(refusal["event_log"])
+        self.assertIsNone(refusal["session_id"])
+        self.assertEqual((refusal["cost"]["total_usd"], refusal["cost"]["unpriced_calls"]), ("0", 0))
+        self.assertFalse(list(directory.glob("*")))
+        self.assertFalse(model.requests)
+
+        # Even when the archive has not been created, evaluators receive the
+        # same final report fields as a completed call with a session log.
+        success = io.StringIO()
+        with (patch.dict(os.environ, {"OPENAI_API_KEY": "offline"}, clear=True),
+              patch.object(cli, "load_dotenv"),
+              patch("wippen.openai_responses.ResponsesSession", return_value=Endpoint(answer("ok"))),
+              redirect_stdout(success), redirect_stderr(io.StringIO())):
+            self.assertEqual(cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
+                                       "--log-dir", str(directory), "describe"]), 0)
+        self.assertEqual(json.loads(stdout.getvalue()).keys(), json.loads(success.getvalue()).keys())
+
+    def test_rejected_tool_part_is_replaced_and_durable_before_retry(self):
+        calls = (ToolCall("p", "preview", {}), ToolCall("s", "sibling", {}))
+        preview = Mock(return_value=(TextBlock("preview"), IMAGE, ImageBlock(b"second", "image/jpeg")))
+        sibling = Mock(return_value="sibling text")
+        registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}), preview),
+                                 Tool(ToolDefinition("sibling", "sibling", {"type": "object"}), sibling)))
+        model = Endpoint(answer("", calls), denied(2, 1, "p"), answer("OK"))
+        repl = self.repl(model, lambda text: text, registry)
+        repl._open_session()
+        try:
+            repl.send("preview both")
+            rows = events_of(repl.log.path)
+            marker, = [row for row in rows if row["event"] == "tool.result_replaced"]
+            old = rows[marker["data"]["tool_sequence"] - 1]
+            self.assertEqual((old["event"], old["data"]["call_id"]), ("tool.finished", "p"))
+            self.assertEqual(model.requests[1].messages[:-1], model.requests[2].messages[:-1])
+            before, after = model.requests[1].messages[-1], model.requests[2].messages[-1]
+            self.assertEqual(before.results[1], after.results[1])
+            self.assertTrue(after.results[0].is_error)
+            self.assertIn("Attachment omitted", after.results[0].text)
+            self.assertEqual(after.results[0].content_blocks[-1], before.results[0].content_blocks[-1])
+            preview.assert_called_once()
+            sibling.assert_called_once()
+            path = repl.log.path
+            self.assertEqual(restore(path, repl.settings.started).conversation, repl.conversation)
+        finally:
+            repl._close_session()
+        # A newer writer may append metadata to a replacement record.
+        marker["data"]["result"]["future_field"] = {"metadata": True}
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertEqual(restore(path, repl.settings.started).conversation, repl.conversation)
+        # The final model reply used seven tokens after the durable replacement.
+        # An interrupt before reply.finished recovers the batch but counts both requests.
+        cutoff = next(row["sequence"] for row in reversed(rows) if row["event"] == "model.finished")
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows[:cutoff]))
+        interrupted = restore(path, repl.settings.started)
+        self.assertEqual((interrupted.conversation, interrupted.tokens), (model.requests[2], repl.tokens))
+        with EventLog.reopen(path, interrupted.session_id, interrupted.sequence, interrupted.read_size,
+                             version=interrupted.version) as log:
+            log.append("session.resumed", after_sequence=interrupted.sequence)
+        self.assertEqual(restore(path, repl.settings.started).tokens, repl.tokens)
+        # Simulate the worker disappearing immediately after the durable replacement.
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows[:marker["sequence"]]))
+        recovered = restore(path, repl.settings.started)
+        self.assertEqual(recovered.conversation, model.requests[2])
+        self.assertEqual((recovered.tokens, recovered.last_turn, len(recovered.exchanges)), (7, 2, 1))
+
+    def test_tool_normalization_sees_prior_results_in_their_committed_order(self):
+        calls = tuple(ToolCall(str(i), "preview", {}) for i in range(2))
+        registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}), lambda _: (IMAGE,)),))
+        model = Endpoint(answer("", calls), answer())
+
+        def normalize(result, conversation, earlier):
+            self.assertEqual(conversation.messages[-1].calls, calls)
+            if not earlier:
+                return result
+            self.assertEqual(earlier, (ToolResult.from_blocks("0", (IMAGE,)),))
+            return omit_unhandled_tool_media(result)
+
+        model.normalize_tool_result_in_window = Mock(side_effect=normalize)
+        repl = self.repl(model, lambda text: text, registry)
+        repl._open_session()
+        try:
+            repl.send("both images")
+            batch = model.requests[-1].messages[-1]
+            logged = [row["data"] for row in events_of(repl.log.path) if row["event"] == "tool.finished"]
+            self.assertEqual([row["call_id"] for row in logged], ["0", "1"])
+            self.assertIn("content_blocks", logged[0])
+            self.assertNotIn("content_blocks", logged[1])
+            self.assertEqual((logged[1]["text"], logged[1]["is_error"]), (batch.results[1].text, True))
+            self.assertEqual(restore(repl.log.path, repl.settings.started).conversation, repl.conversation)
+        finally:
+            repl._close_session()
+
+    def test_refusals_on_the_final_continuation_only_retry_strictly_smaller_batches(self):
+        for preflight in (True, False):
+            with self.subTest(preflight=preflight):
+                call = ToolCall("p", "preview", {})
+                preview = Mock(return_value=(IMAGE, ImageBlock(b"second", "image/jpeg")))
+                registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}), preview),))
+                model = Endpoint(answer("", (call,)), denied(2, 0, "p"), denied(2, 1, "p"), answer(), preflight=preflight)
+                repl = self.repl(model, lambda text: text, registry, max_turns=2)
+                repl._open_session()
+                try:
+                    repl.send("preview")
+                    self.assertEqual(model.tool_policies, [True, False, False, False])
+                    preview.assert_called_once()
+                    rows = events_of(repl.log.path)
+                    self.assertEqual([row["data"]["turn"] for row in rows if row["event"] == "turn.started"], [1, 2, 3, 4])
+                    self.assertEqual(sum(row["event"] == "model.finished" for row in rows), 2 if preflight else 4)
+                    edits = [row["data"] for row in rows if row["event"] == "tool.result_replaced"]
+                    self.assertEqual(len(edits), 2)
+                    self.assertEqual(edits[0]["tool_sequence"], edits[1]["tool_sequence"])
+                    self.assertFalse(model.requests[-1].messages[-1].results[0].content_blocks)
+                    self.assertEqual(rows[-1]["data"]["stop_reason"], "max_turns")
+                    restored = restore(repl.log.path, repl.settings.started)
+                    self.assertEqual(restored.conversation, repl.conversation)
+                    self.assertEqual(restored.tokens, 14)
+                finally:
+                    repl._close_session()
+
+    def test_abandoned_input_stays_out_after_reopen_and_another_exchange(self):
+        model = Endpoint(denied())
+        repl = self.repl(model)
+        repl._open_session()
+        try:
+            repl.send("image")
+            path = repl.log.path
+            rows = events_of(path)
+        finally:
+            repl._close_session()
+        # Failure was recorded, but the writer stopped before the withdrawal marker.
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows[:-1]))
+        recovered = restore(path, repl.settings.started)
+        self.assertIsNone(recovered.conversation)
+        with EventLog.reopen(path, recovered.session_id, recovered.sequence, recovered.read_size) as log:
+            log.append("session.resumed", after_sequence=recovered.sequence)
+            log.append("user.message", text="new text")
+            log.append("reply.finished", answer=None, tokens=0, stop_reason="max_turns")
+        again = restore(path, repl.settings.started)
+        self.assertEqual(again.conversation, Conversation.start("new text"))
+        self.assertEqual(again.exchanges, (("new text", ""),))
+
+    def test_reopening_withdrawn_media_preserves_log_version_and_accumulated_cost(self):
+        first = self.repl(Endpoint(denied()))
+        first._open_session()
+        try:
+            first.send("image")
+            path = first.log.path
+            initial_cost = first.log.cost
+            self.assertEqual(initial_cost.unpriced_calls, 1)
+        finally:
+            first._close_session()
+        recovered = restore(path, first.settings.started)
+        self.assertIsNone(recovered.conversation)
+        self.assertEqual(recovered.cost, initial_cost)
+
+        model = Endpoint(answer())
+        second = self.repl(model, lambda text: text)
+        second._open_session(recovered)
+        try:
+            self.assertEqual(second.log.cost, initial_cost)
+            self.assertEqual(second.log.version, 2)
+            second.send("new text")
+            self.assertEqual(model.requests[0], Conversation.start("new text"))
+            self.assertEqual(second.log.cost.unpriced_calls, 2)
+            self.assertEqual(restore(path, second.settings.started).cost, second.log.cost)
+        finally:
+            second._close_session()
+
+    def test_generic_chat_tool_fallback_is_identical_in_the_log_and_next_request(self):
+        call = ToolCall("p", "preview", {})
+        model = Endpoint(answer("", (call,)), answer())
+        model.input_capabilities = None
+        registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}),
+                                      lambda _: (TextBlock("preview"), IMAGE)),))
+        repl = self.repl(model, lambda text: text, registry)
+        repl._open_session()
+        try:
+            repl.send("get preview")
+            result = model.requests[1].messages[-1].results[0]
+            records = events_of(repl.log.path)
+            logged, = [row["data"] for row in records if row["event"] == "tool.finished"]
+            self.assertEqual((logged["call_id"], logged["text"], logged["is_error"]),
+                             (result.call_id, result.text, True))
+            self.assertTrue(all(row["version"] == 1 for row in records))
+            self.assertFalse(repl.log.path.with_suffix(".attachments").exists())
+        finally:
+            repl._close_session()
+
+    def test_adapter_without_media_contract_rejects_input_and_logs_omitted_tool_parts(self):
+        with self.assertRaisesRegex(ModelError, "does not accept attachments"):
+            validate_user_media(MIXED, object(), Conversation.start(MIXED))
+        result = ToolResult.from_blocks("call", (IMAGE, TextBlock("read"), PdfBlock(b"%PDF")))
+        normalized = omit_unhandled_tool_media(result)
+        self.assertTrue(normalized.is_error)
+        self.assertFalse(normalized.content_blocks)
+        self.assertEqual(normalized.text.count("Attachment omitted"), 2)
+        self.assertIn("read", normalized.text)
+
+    def test_extraction_only_pdf_is_rejected_before_submission(self):
+        user = UserMessage.from_blocks((TextBlock("Read: "), PdfBlock(b"%PDF")))
+        kimi = SessionMedia(CHAT_PRESETS["kimi"].input_capabilities("kimi-k3"))
+        with self.assertRaisesRegex(ModelError, "model with native PDF support"):
+            validate_user_media(user, kimi, Conversation.start(user))
+
+    def test_interrupt_with_unrecoverable_batch_closes_session(self):
+        repl = self.repl(Endpoint(), lambda text: text)
+
+        def interrupt(*args, **kwargs):
+            repl._has_replacement = True
+            raise KeyboardInterrupt
+
+        with (patch.object(repl._prompt, "prompt", side_effect=["run"]),
+              patch("wippen.repl.run", side_effect=interrupt),
+              patch("wippen.repl.restore", side_effect=ResumeError("corrupt replacement")),
+              patch.object(repl.display, "error") as error):
+            self.assertEqual(repl.run(), 1)
+        self.assertIn("corrupt replacement", error.call_args.args[0])
+        self.assertIsNone(repl._log)

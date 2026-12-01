@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from threading import Event, Lock
 from time import monotonic_ns
 
@@ -81,6 +81,7 @@ class ToolBatchResult:
     cancelled: bool
     child_tokens: int = 0
     approval_ns: int = 0
+    media_sequences: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -113,6 +114,7 @@ def execute_tool_batch(
     planner: Planner = plan_tool_groups,
     resolve: Callable[[ToolCall], ToolResult | None] | None = None,
     available_tokens: int | None = None,
+    normalize_result: Callable[[ToolResult, Sequence[ToolResult]], ToolResult] | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
     eligible = tuple(registry.can_run_concurrently(call.name) for call in calls)
@@ -128,6 +130,7 @@ def execute_tool_batch(
         raise ValueError("Tool schedule must keep order and give side effects a serial barrier.")
 
     outcomes = []
+    media_sequences = {}
     intervals = []
     child_tokens = 0
     approval_ns = 0
@@ -180,7 +183,9 @@ def execute_tool_batch(
                     _started(log, turn, invocation.call)
 
         for invocation in invocations:
-            result, interval = _finished(log, turn, invocation)
+            result, interval = _finished(log, turn, invocation, outcomes, normalize_result)
+            if result.content_blocks:
+                media_sequences[result.call_id] = log.sequence
             outcomes.append(result)
             if interval is not None:
                 intervals.append(interval)
@@ -189,9 +194,9 @@ def execute_tool_batch(
         if cancelled:
             outcomes.extend(record_skipped(log, turn, calls[group[-1] + 1:], "Run cancelled before execution."))
             return ToolBatchResult(
-                tuple(outcomes), _interval_union_ns(intervals) - approval_ns, True, child_tokens, approval_ns,
+                tuple(outcomes), _interval_union_ns(intervals) - approval_ns, True, child_tokens, approval_ns, media_sequences,
             )
-    return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns, False, child_tokens, approval_ns)
+    return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns, False, child_tokens, approval_ns, media_sequences)
 
 
 def _run_read_group(
@@ -260,7 +265,8 @@ def _started(log: EventLog, turn: int, call: ToolCall) -> None:
 
 
 def _finished(
-    log: EventLog, turn: int, invocation: _Invocation,
+    log: EventLog, turn: int, invocation: _Invocation, earlier: Sequence[ToolResult],
+    normalize_result: Callable[[ToolResult, Sequence[ToolResult]], ToolResult] | None,
 ) -> tuple[ToolResult, tuple[int, int] | None]:
     """Emit one result and report the interval that actually ran."""
     if invocation.started_ns is None:
@@ -279,6 +285,9 @@ def _finished(
     if result is None:
         result = ToolResult(invocation.call.id, "Run cancelled during tool execution.", True)
         status = "interrupted"
+    if result.content_blocks and normalize_result is not None:
+        # Earlier siblings are already durable, including any archive-error fallback.
+        result = normalize_result(result, tuple(earlier))
     try:
         record = result_record(result, log.attachments)
     except OSError:

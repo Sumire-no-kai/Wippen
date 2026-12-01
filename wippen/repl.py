@@ -32,6 +32,7 @@ from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
 from .loop import ModelSession, run
+from .media_submission import validate_user_media
 from .messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
 from .sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
 from .tools import ToolApproval, ToolRegistry
@@ -166,7 +167,7 @@ class Repl:
         window.dont_extend_height = to_filter(True)
         window.height = self._input_height
         self._log: EventLog | None = None
-        self._quit = False
+        self._exit_status: int | None = None
 
     @property
     def log(self) -> EventLog:
@@ -207,23 +208,28 @@ class Repl:
                 self.display.recap(restored.session_id, restored.exchanges)
             while True:
                 try:
+                    draft = self._retry_text
                     text = self._prompt.prompt(
-                        self._prompt_message, bottom_toolbar=self._status,
+                        self._prompt_message, bottom_toolbar=self._status, default=draft or "",
                         placeholder=FormattedText([("class:placeholder", "Ask Wippen. / opens commands.")]),
                     )
                 except KeyboardInterrupt:
+                    self._retry_text = None
                     continue
                 except EOFError:
                     break
-                text = text.strip()
-                if not text:
+                self._retry_text = None
+                entry = text.strip()
+                if not entry:
                     continue
-                if text.startswith("/"):
-                    self.run_command(text)
+                if entry.startswith("/"):
+                    self.run_command(entry)
+                elif draft is not None and text == draft:
+                    self.send(text, text_only=True)
                 else:
-                    self.send(text)
-                if self._quit:
-                    break
+                    self.send(entry)
+                if self._exit_status is not None:
+                    return self._exit_status
         finally:
             try:
                 if self.settings.close_extensions is not None:
@@ -232,14 +238,14 @@ class Repl:
                 self._close_session()
         return 0
 
-    def send(self, typed: str, *, expanded: str | None = None) -> None:
+    def send(self, typed: str, *, expanded: str | None = None, text_only: bool = False) -> None:
         """Add a message to the conversation and run the loop until it stops.
 
         `expanded` replaces what was typed, for example a custom command's
         template; the log keeps both.
         """
         source = typed if expanded is None else expanded
-        prepared = source if self.settings.prepare_input is None else self.settings.prepare_input(source)
+        prepared = source if text_only or self.settings.prepare_input is None else self.settings.prepare_input(source)
         message = prepared if isinstance(prepared, UserMessage) else UserMessage(prepared)
         text = message.text
         previous, pending = self.conversation, list(self._pending)
@@ -247,16 +253,24 @@ class Repl:
             conversation = Conversation(text, (*pending, message))
         else:
             conversation = previous.append(message)
+        try:
+            validate_user_media(message, self._model, conversation)
+        except ModelError as exc:
+            self.display.error(str(exc))
+            return
         # The log keeps what was sent, so a resumed session sends it again.
         self._log.append("user.message", turn=self.turn + 1, text=text, **content_fields(message, self.log.attachments),
                          **({"typed": typed} if typed != text else {}))
+        input_sequence = self.log.sequence
+        self._retry_text = None
+        self._has_replacement = False
         self._pending = []
         self._timing = ReplyTiming()
         self.display.begin_reply()
         try:
             result = run(
                 self._model, self._log, self.settings.workdir, conversation=conversation,
-                first_turn=self.turn + 1, context_limits=self.settings.limits,
+                first_turn=self.turn + 1, input_sequence=input_sequence, context_limits=self.settings.limits,
                 max_turns=self.settings.max_turns, token_budget=self.settings.token_budget,
                 on_text=self.display.text, context_policy=self.settings.policy,
                 registry=self.settings.registry, approve_tool=self.settings.approve_all or self._approve_tool,
@@ -269,8 +283,27 @@ class Repl:
             self._pending = pending
             self._log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
             self.display.after_interrupt()
-            self.display.notice("─ stopped with ctrl+c; this message was not added to the conversation")
+            if self._has_replacement:
+                try:
+                    self._restore_interrupted_input()
+                except (ResumeError, OSError) as exc:
+                    self.display.error(f"Closing the session because its interrupted tool batch could not be recovered: {exc}")
+                    self._exit_status = 1
+                    return
+            notice = ("stopped with ctrl+c; the completed tool batch was kept" if self._has_replacement
+                      else "stopped with ctrl+c; this message was not added to the conversation")
+            self.display.notice("─ " + notice)
             self.display.line()
+            return
+        if result.stop_reason == "input_refused":
+            self.log.append("reply.finished", answer=None, stop_reason="input_refused", tokens=result.tokens,
+                            input_disposition="withdrawn", input_sequence=input_sequence)
+            self._pending = pending
+            self.turn = result.last_turn
+            self.tokens += result.tokens
+            self.last_timing = self._timing
+            self._retry_text = message.text or None
+            self.display.error(f"{result.input_error} The message was not added. Edit the text to send it again.")
             return
         self.conversation = result.conversation
         self.turn = result.last_turn
@@ -279,6 +312,12 @@ class Repl:
         self.last_timing = self._timing
         self._log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
         self.display.reply_end(result.stop_reason, result.tokens, self._timing)
+
+    def _restore_interrupted_input(self) -> None:
+        restored = restore(self.log.path, self.settings.started)
+        self.conversation = restored.conversation
+        self._pending = list(restored.pending)
+        self.tokens = restored.tokens
 
     def run_command(self, text: str) -> None:
         """Run `/name args`, or say that the command does not exist."""
@@ -291,7 +330,7 @@ class Repl:
 
     def quit(self) -> None:
         """Leave after the current command; the log is closed as with ctrl+d."""
-        self._quit = True
+        self._exit_status = 0
 
     def resume(self, reference: str | None = None) -> None:
         """Switch to an earlier session: by ID prefix, or chosen from a list."""
@@ -462,6 +501,7 @@ class Repl:
         self.answer = restored.answer if restored else ""
         self.last_timing: ReplyTiming | None = None
         self.context: tuple[int, int] | None = None
+        self._retry_text = restored.retry_text if restored else None
         self._logged_turn = self.turn
         self._timing = ReplyTiming()
         self._model = self.settings.new_session()
@@ -523,13 +563,17 @@ class Repl:
         if self.settings.current_log is not None:
             self.settings.current_log.attach(None)
         try:
-            log.append("session.finished", answer=self.answer, stop_reason="exit", tokens=self.tokens)
+            # A failed recovery leaves the session totals unknown. Keep the last durable event.
+            if self._exit_status != 1:
+                log.append("session.finished", answer=self.answer, stop_reason="exit", tokens=self.tokens)
         finally:
             log.__exit__(None, None, None)
 
     def _on_event(self, name: str, data: dict) -> None:
         """Keep what the status line shows, then let the display render the event."""
-        if name == "turn.started":
+        if name == "tool.result_replaced":
+            self._has_replacement = True
+        elif name == "turn.started":
             self._logged_turn = data["turn"]
         elif name == "turn.finished":
             self._timing.add(data)

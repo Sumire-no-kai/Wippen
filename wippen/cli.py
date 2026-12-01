@@ -11,13 +11,14 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from . import _fake_adapter
-from .builtins import builtin_registry, workspace_read_tools
+from .builtins import SessionTodos, builtin_registry, workspace_read_tools
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
 from .extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .loop import run
-from .messages import FINAL_TURN, Conversation, UserMessage, content_fields
+from .media_submission import validate_user_media
+from .messages import FINAL_TURN, Conversation, ModelError, UserMessage, content_fields
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .references import expand_references
 from .subagents import SubagentTool
@@ -346,7 +347,8 @@ def _run_provider(
         displayed = True
 
     try:
-        with open_client() as client, EventLog(directory) as log:
+        with open_client() as client, ExitStack() as resources:
+            log = EventLog(directory)
             starting = True
             startup_events: list[dict] = []
 
@@ -363,19 +365,28 @@ def _run_provider(
                 )
                 session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
                 tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}
+                conversation = Conversation.start(message)
+                try:
+                    validate_user_media(message, session, conversation)
+                except ModelError as exc:
+                    print(f"wippen: {exc}", file=sys.stderr)
+                    print(_one_shot_json(log, todos, "", "input_refused", 0))
+                    return 1
+                resources.enter_context(log)
                 log.append("session.started", task=message.text, **content_fields(message, log.attachments, key="task_blocks"),
                            tools=list(session.tools), **started, **tool_options)
                 for event in startup_events:
                     log.append("mcp.server", **event)
                 starting = False
                 result = run(
-                    session, log, workdir, conversation=Conversation.start(message), first_turn=1,
+                    session, log, workdir, conversation=conversation, first_turn=1, input_sequence=1,
                     context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
                     on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
                     registry=registry, approve_tool=approve_yes,
                 )
             log.append(
                 "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
+                **({"input_disposition": "withdrawn", "input_sequence": 1} if result.stop_reason == "input_refused" else {}),
             )
         if displayed:
             print(file=sys.stderr)
@@ -385,12 +396,12 @@ def _run_provider(
     except KeyboardInterrupt:
         return 130
 
-    print(json.dumps({
-        "answer": result.answer, "stop_reason": result.stop_reason, "tokens": result.tokens,
-        "session_id": log.session_id, "event_log": str(log.path), "todos": todos.items, "cost": log.cost.record(),
-    }))
+    print(_one_shot_json(log, todos, result.answer, result.stop_reason, result.tokens))
     if result.stop_reason == "cancelled":
         return 130
+    if result.stop_reason == "input_refused":
+        print(f"wippen: {result.input_error} Remove the attachment and retry.", file=sys.stderr)
+        return 1
     if result.stop_reason == "error":
         print(f"wippen: model call failed. See {log.path} for details.", file=sys.stderr)
         return 1
@@ -398,6 +409,15 @@ def _run_provider(
         print(f"wippen: {result.stop_reason}. See {log.path} for details.", file=sys.stderr)
         return 1
     return 0
+
+
+def _one_shot_json(log: EventLog, todos: SessionTodos, answer: str, stop_reason: str, tokens: int) -> str:
+    """Serialize the same public fields whether or not the first input was admitted."""
+    return json.dumps({
+        "answer": answer, "stop_reason": stop_reason, "tokens": tokens,
+        "session_id": log.session_id if log.sequence else None,
+        "event_log": str(log.path) if log.sequence else None, "todos": todos.items, "cost": log.cost.record(),
+    })
 
 
 def _resolve_endpoint(args: argparse.Namespace, config: RuntimeConfig) -> tuple[str | None, str]:
