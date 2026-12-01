@@ -205,6 +205,5 @@ A log holds the system prompt with `AGENTS.md`, every message as sent (including
 
 - No attachments or screenshots yet. `@` on an image or PDF passes only its path, and there is no `/screenshot`.
 - The status line and `/usage` show tokens, not cost.
-- A reason you give when denying a tool call is not passed to the model.
 - `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions has no native compaction.
 - There is no sandbox or permission system yet. Both are planned for stage 3.
