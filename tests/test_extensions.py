@@ -135,13 +135,15 @@ class ExtensionTests(unittest.TestCase):
 
     def test_cli_sends_and_records_effective_task_and_metadata(self):
         self.skill(self.user, "inspect", "description: Catalog metadata", "Private fixture body")
-        self.write(self.project / "commands", "inspect.md", "Inspect $ARGUMENTS")
+        self.write(self.project / "commands", "inspect.md", "Inspect @$ARGUMENTS")
+        self.write(self.workdir, "notes.md", "Workspace reference")
+        expected = 'Inspect @notes.md\n\nReferenced file "notes.md":\nWorkspace reference'
         output = io.StringIO()
         with (
             patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),
             patch.object(cli, "load_dotenv"),
             patch("anthropic.Anthropic"),
-            patch.object(cli, "run", return_value=RunResult("ok", "end_turn", 0, Conversation.start("Inspect notes.md"), 1)) as run,
+            patch.object(cli, "run", return_value=RunResult("ok", "end_turn", 0, Conversation.start(expected), 1)) as run,
             redirect_stdout(output),
             redirect_stderr(io.StringIO()),
         ):
@@ -151,9 +153,9 @@ class ExtensionTests(unittest.TestCase):
             ])
         self.assertEqual(code, 0)
         self.assertEqual(len(output.getvalue().splitlines()), 1)
-        self.assertEqual(run.call_args.kwargs["conversation"].task, "Inspect notes.md")
+        self.assertEqual(run.call_args.kwargs["conversation"].task, expected)
         event_log = Path(json.loads(output.getvalue())["event_log"]).read_text()
         start = json.loads(event_log.splitlines()[0])["data"]
-        self.assertEqual(start["task"], "Inspect notes.md")
+        self.assertEqual(start["task"], expected)
         self.assertIn("Catalog metadata", event_log)
         self.assertNotIn("Private fixture body", event_log)

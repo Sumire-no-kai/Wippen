@@ -19,6 +19,7 @@ from .extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .loop import run
 from .messages import FINAL_TURN, Conversation
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
+from .references import expand_references
 from .subagents import SubagentTool
 from .tools import ToolApproval, ToolRegistry, read_file_tool
 from .workspace import ReadError, Workspace, read_instructions
@@ -236,7 +237,7 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser, con
         expanded = CommandCatalog(config.command_dirs).expand(args.task)
     except ExtensionError as exc:
         parser.error(str(exc))
-    task = args.task if expanded is None else expanded
+    task = expand_references(workspace, args.task if expanded is None else expanded)
     skills = SkillCatalog(config.skill_dirs)
     for diagnostic in skills.diagnostics:
         print(f"wippen: {diagnostic}", file=sys.stderr)

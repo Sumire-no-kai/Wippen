@@ -89,6 +89,11 @@ range, replace a unique match in a recently read file, and write a whole file
 atomically. Search follows nested `.gitignore` files and excludes Git metadata
 and private environment files. The final JSON includes the session's `todos`.
 
+In a task, use `@path/to/file.py`, `@"a file with spaces.txt"`, or
+`@path/to/file.py#20-45` to supply workspace text. Directories contribute a
+one-level listing. UTF-8 files up to 256 KB are included. Larger and media
+files remain path references.
+
 An approved shell command runs with the current user's OS permissions. Stage 2
 has no process sandbox. Commands have a timeout and their output is bounded, and
 provider API key environment variables are removed from the child environment.

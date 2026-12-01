@@ -15,13 +15,13 @@ SEARCH_LIMIT = 100
 MATCH_TEXT_LIMIT = 300
 
 
-def visible_files(workspace: Workspace) -> Iterator[tuple[Path, Path]]:
-    """Yield each visible file and its selected root, with no link traversal."""
+def visible_paths(workspace: Workspace, *, include_directories: bool = False) -> Iterator[tuple[Path, Path]]:
+    """Yield each visible path and its selected root, with no link traversal."""
     seen: set[Path] = set()
     for root in workspace.roots:
         if any(part.casefold() == ".git" for part in root.path.parts):
             continue
-        for path in _walk(workspace, root.path, ()):
+        for path in _walk(workspace, root.path, (), include_directories=include_directories):
             if path not in seen:
                 seen.add(path)
                 yield root.path, path
@@ -31,6 +31,8 @@ def _walk(
     workspace: Workspace,
     directory: Path,
     inherited: tuple[tuple[Path, GitIgnoreSpec], ...],
+    *,
+    include_directories: bool,
 ) -> Iterator[Path]:
     """Apply each .gitignore relative to its directory and prune ignored trees."""
     spec = inherited
@@ -61,7 +63,9 @@ def _walk(
         if ignored:
             continue
         if is_dir:
-            yield from _walk(workspace, path, spec)
+            if include_directories:
+                yield path
+            yield from _walk(workspace, path, spec, include_directories=include_directories)
         elif path.is_file():
             yield path
 
@@ -84,7 +88,7 @@ def search(workspace: Workspace, args: dict) -> str:
             matches.append(value)
             size += len(value) + 1
 
-    for root, path in visible_files(workspace):
+    for root, path in visible_paths(workspace):
         label = str(path.relative_to(root)) if root == workspace.primary else str(path)
         quoted_label = json.dumps(label, ensure_ascii=False)
         if expression is None:
