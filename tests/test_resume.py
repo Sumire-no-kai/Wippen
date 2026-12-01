@@ -15,7 +15,7 @@ from wippen import cli
 from wippen.context import ContextLimits, ContextPolicy
 from wippen.events import EventLog, LogUnavailable
 from wippen.loop import run
-from wippen.messages import FINAL_TURN, Conversation, ToolMessage
+from wippen.messages import FINAL_TURN, Conversation, ToolMessage, ToolResult
 from wippen.repl import Repl
 from wippen.sessions import ResumeError, list_sessions, restore
 from wippen.tools import Tool, ToolDefinition, ToolRegistry
@@ -168,6 +168,87 @@ class ResumeTests(unittest.TestCase):
         with EventLog(self.root / "logs") as log:
             log.append("session.started", task="Hello", **STARTED, workspace_roots=[])
         self.assertEqual(restore(log.path, STARTED).conversation, Conversation.start("Hello"))
+
+    def test_malformed_replay_payload_reports_its_sequence(self):
+        for event, data in [
+            ("tool.finished", {"call_id": "c", "is_error": False}),
+            ("model.finished", {"normalized_stop_reason": "completed"}),
+            ("model.finished", {"message": {"role": "tool", "results": []}}),
+            ("turn.started", {"turn": True, "allow_tools": True}),
+            ("tool.loaded", {"definitions": [{"unexpected": "private data"}]}),
+            ("context.compacted", {"status": "ok", "window": {
+                "checkpoint": None, "messages": [{"role": "tool", "results": [{}]}],
+            }}),
+            ("context.compacted", {"status": "ok", "window": {
+                "checkpoint": None, "messages": [], "restored_tools": [{"unexpected": "private data"}],
+            }}),
+        ]:
+            with self.subTest(event=event, data=data):
+                with EventLog(self.root / "logs") as log:
+                    log.append("session.started", task="Read.", **STARTED)
+                    log.append(event, **data)
+                original = log.path.read_bytes()
+                with self.assertRaisesRegex(ResumeError, r"record 2\b") as caught:
+                    restore(log.path, STARTED)
+                self.assertNotIn("private data", str(caught.exception))
+                self.assertEqual(log.path.read_bytes(), original)
+
+    def test_picker_skips_invalid_records_without_hiding_a_healthy_session(self):
+        with EventLog(self.root / "logs") as good:
+            good.append("session.started", task="Keep.", **STARTED)
+        with EventLog(self.root / "logs") as bad:
+            bad.append("session.started", task="Broken.", **STARTED)
+            bad.append("user.message", typed="missing text")
+        header, message = bad.path.read_bytes().splitlines(keepends=True)
+        for invalid in (message, b"null\n", b"{broken\n"):
+            with self.subTest(invalid=invalid):
+                bad.path.write_bytes(header + invalid)
+                self.assertEqual([s.path for s in list_sessions(self.root / "logs", STARTED)], [good.path])
+                with self.assertRaisesRegex(ResumeError, r"record 2\b"):
+                    restore(bad.path, STARTED)
+
+    def test_unknown_fields_in_replayed_results_and_definitions_are_ignored(self):
+        definition = {"name": "lookup", "description": "Find.", "parameters": {}, "future": 123}
+        result = {"call_id": "c", "text": "found", "future": {"metadata": True}}
+        call = {"id": "c", "name": "lookup", "arguments": {}}
+        assistant = {"role": "assistant", "text": "", "calls": [call], "native": None}
+        tool_message = {"role": "tool", "results": [result], "loaded_tools": [definition]}
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Read.", **STARTED)
+            log.append("model.finished", message=assistant)
+            log.append("tool.finished", **result, is_error=False)
+            log.append("tool.loaded", definitions=[definition])
+            log.append("turn.finished")
+            before_compaction = restore(log.path, STARTED).conversation
+            log.append("context.compacted", status="ok", window={
+                "messages": [assistant, tool_message], "restored_tools": [definition], "checkpoint": None,
+            })
+            log.append("future.audit", metadata={"unknown": True})
+        expected = ToolDefinition("lookup", "Find.", {})
+        after_compaction = restore(log.path, STARTED).conversation
+        for window in (before_compaction, after_compaction):
+            self.assertEqual(window.messages[-1], ToolMessage((ToolResult("c", "found"),), (expected,)))
+        self.assertEqual(after_compaction.restored_tools, (expected,))
+
+    def test_internal_replay_error_is_not_reported_as_a_damaged_record(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Read.", **STARTED)
+            log.append("future.audit")
+        with patch("wippen.sessions.CostLedger.advance", side_effect=TypeError("internal error")):
+            with self.assertRaisesRegex(TypeError, "internal error"):
+                restore(log.path, STARTED)
+
+    def test_unknown_version_and_role_name_the_value_and_sequence(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Read.", **STARTED)
+            log.append("model.finished", message={"role": "future_role"})
+        with self.assertRaisesRegex(ResumeError, r"record 2.*future_role"):
+            restore(log.path, STARTED)
+        rows = events_of(log.path)
+        rows[-1]["version"] = 83
+        log.path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        with self.assertRaisesRegex(ResumeError, r"version 83.*record 2"):
+            restore(log.path, STARTED)
 
     def test_other_settings_and_child_sessions_are_left_out(self):
         original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
