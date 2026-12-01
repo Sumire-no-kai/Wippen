@@ -45,6 +45,7 @@ Anthropic 的 checkpoint 包含签名摘要，当前窗口仍保留最新的完�
 | `model.started` | `turn`。在发起生成前已写入，进程中断时仍能定位这次尝试 |
 | `model.finished` | 原协议 `stop_reason`、内核 `normalized_stop_reason`、原始 `usage`、已知 token、耗时和 `message`。流未完成时 `message` 为 `null`，已收到的可见文字在 `partial_text` |
 | `tool.started` / `tool.finished` | ID、名称、参数；结束时写 `completed`、`interrupted` 或 `skipped`，并记录结果、错误和实际发生的耗时 |
+| `tool.approval` | 副作用工具通过校验之后、执行之前写入。含 `turn`、`call_id`、`approved` 和 `by`，来源是 `--yes`、`user` 或默认拒绝的 `policy` |
 | `turn.finished` | `total_ns = model_ns + tool_ns + context_ns + harness_ns`，其中 `context_ns = count_ns + compact_ns` |
 | `reply.finished` | 只在交互会话里出现：一条消息运行结束时的答复、停止原因和这次的 token。中断落在循环处理范围之外时，`answer` 和 `tokens` 为 `null`，这条消息不进入对话 |
 | `session.finished` | 最终答复、停止原因和已知累计 token。由命令行写在会话末尾：非交互模式只有一次运行；交互会话的停止原因是 `exit`，token 是整个会话的累计 |

@@ -143,12 +143,16 @@ flowchart TD
 |---|---|
 | `repl.add_command(Command(name, summary, run))` | 注册斜杠命令。`run(repl, args)` 拿到会话和命令名后面的文字，名字重复会报错。内置 `/help`、`/new`、`/usage`、`/todo` |
 | `repl.completion_sources.append(source)` | 补全来源，实现 `suggest(before_cursor) -> Iterable[Suggestion]`。`Suggestion(text, replace, display, meta)` 用 `text` 替换光标前的 `replace` 个字符。`@` 文件补全接在这里 |
-| `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | 有副作用的工具执行前询问。返回 `ALLOW_ONCE`、`ALLOW_SESSION`（同一工具、同一 `subject` 在本会话里不再询问）或 `DENY`（可带用户给的理由）。用户按 esc 或 Ctrl+C 时抛出 `KeyboardInterrupt`，按中断处理这一轮 |
+| `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | 有副作用的工具执行前询问。返回 `ALLOW_ONCE`、`ALLOW_SESSION`（同一工具、同一 `subject` 在本会话里不再询问）或 `DENY`（可带用户给的理由）。用户按 esc 或 Ctrl+C 时抛出 `KeyboardInterrupt`，按中断处理这一轮。交互会话把它接到工具注册表的审批回调上，`--yes` 时不询问；注册表的审批结果还没有理由字段，所以拒绝的理由现在只显示，不交给模型 |
 | `repl.todos = source` | 待办清单来源，返回 `TodoItem(text, status)` 的列表。状态行显示完成数，`/todo` 列出全部 |
 
 还没有做的：`/compact` 需要在两条消息之间做原生压缩，现在的压缩只发生在一批工具结果之后；粘贴图片要等任务 2 定下附件的消息格式；状态行不显示费用，要先有按模型和日期核对过的价格表。
 
 ## 工具、安全和多 agent 在哪里接进来
+
+会话启动时，`ToolRegistry` 对能力按名字排序并保存参数 schema。适配层分别编码这份声明供模型使用。工具层先校验参数，再检查副作用审批，最后执行处理函数。非交互模式的显式授权通过 `--yes` 传入，交互入口接同一个审批回调。审批在处理函数前落日志，预期失败返回带调用 ID 的结果。JSON Schema 用固定版本的 `jsonschema` 校验，空的引用注册表允许本地片段引用，避免工具 schema 引发外部读取。查阅于 2026-12-01。[JSON Schema 引用配置](https://python-jsonschema.readthedocs.io/en/stable/referencing/)
+
+`tool_batches.plan_tool_groups` 是作者要补的调度决策。输入为原请求批次和允许进线程的只读标记，输出为连续有序的下标分组。暂时按单调用分组串行执行。执行器会先验证每个调用只出现一次，副作用或需要单线程的调用单独成组。单组的工具区间取并集，各组依次运行。并行工作线程只返回结果和执行区间，会话线程合并记录和处理取消。
 
 | 阶段 | 接进哪个模块 | 需要保持的约束 |
 |---|---|---|

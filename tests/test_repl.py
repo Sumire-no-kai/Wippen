@@ -23,6 +23,7 @@ from wippen.messages import (
     UserMessage,
 )
 from wippen.repl import Repl, ReplSettings, SlashCommands
+from wippen.tools import Tool, ToolApproval, ToolDefinition, ToolRegistry, read_file_tool
 
 
 def sse(stop_reason, *, text=None, tool=None):
@@ -75,6 +76,7 @@ def settings(mock, root, *, max_turns=4):
         new_session=mock.session, log_dir=root / "logs", workdir=root / "work", started={"model": "claude-haiku-5-5"},
         limits=ContextLimits(1_000_000), max_turns=max_turns, token_budget=100_000, policy=ContextPolicy(),
         model="claude-haiku-5-5", protocol="anthropic", instructions="no AGENTS.md in this directory",
+        registry=ToolRegistry((read_file_tool(root / "work"),)),
     )
 
 
@@ -227,10 +229,19 @@ class ContinuationTests(unittest.TestCase):
         return result
 
     def test_interrupted_batch_leaves_a_result_for_every_call(self):
+        outcomes = iter(["name,score\n", KeyboardInterrupt])
+
+        def read(arguments):
+            outcome = next(outcomes)
+            if outcome is KeyboardInterrupt:
+                raise KeyboardInterrupt
+            return outcome
+
+        definition = ToolDefinition("read_file", "Read a file.", {"type": "object"})
+        # Not parallel-safe, so the calls run one at a time on this thread.
+        registry = ToolRegistry((Tool(definition, read, parallel_safe=False),))
         session = ScriptedSession(calling("a", "b", "c"))
-        done = ToolResult("a", "name,score\n")
-        with patch("wippen.loop._execute", side_effect=[done, KeyboardInterrupt]):
-            result = self.run_loop(session, Conversation.start("Read."))
+        result = self.run_loop(session, Conversation.start("Read."), registry=registry)
         self.assertEqual(result.stop_reason, "cancelled")
         batch = result.conversation.messages[-1]
         self.assertIsInstance(batch, ToolMessage)
@@ -256,6 +267,25 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(before["messages"][-1], {"role": "system", "content": FINAL_TURN})
         self.assertEqual(after["messages"][:len(before["messages"])], before["messages"])
         self.assertEqual(after["messages"][len(before["messages"])]["role"], "assistant")
+
+
+class ApprovalWiringTests(unittest.TestCase):
+    def test_a_side_effect_tool_asks_through_the_repl(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        definition = ToolDefinition("write_note", "Write a note.", {"type": "object"}, read_only=False)
+        ran = []
+        registry = ToolRegistry((Tool(definition, lambda arguments: ran.append(arguments) or "written"),))
+        mock = MockAnthropic()
+        chosen = settings(mock, root)
+        chosen = ReplSettings(**{**chosen.__dict__, "registry": registry})
+        with create_pipe_input() as keyboard:
+            keyboard.send_text("n\r")
+            repl = Repl(chosen, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(io.StringIO()))
+            denied = repl._approve_tool(ToolCall("c1", "write_note", {"text": "hi"}))
+        self.assertEqual(denied, ToolApproval(False, "user"))
+        result = registry.execute(ToolCall("c1", "write_note", {}), approve=lambda call: denied)
+        self.assertEqual((result.is_error, ran), (True, []))
 
 
 class CliTests(unittest.TestCase):

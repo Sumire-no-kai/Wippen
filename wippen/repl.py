@@ -5,6 +5,7 @@ terminal's own scrollback; only the input line and the status below it are
 redrawn. Other features extend the session through `wippen.interaction`.
 """
 
+import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
@@ -29,7 +30,8 @@ from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
 from .loop import ModelSession, run
-from .messages import Conversation, UserMessage
+from .messages import Conversation, ToolCall, UserMessage
+from .tools import ToolApproval, ToolRegistry
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,9 @@ class ReplSettings:
     model: str
     protocol: str
     instructions: str
+    registry: ToolRegistry
+    # Set by --yes: approve every side-effecting call without asking.
+    approve_all: Callable[[ToolCall], ToolApproval] | None = None
 
 
 class SlashCommands:
@@ -167,6 +172,7 @@ class Repl:
                 first_turn=self.turn + 1, context_limits=self.settings.limits,
                 max_turns=self.settings.max_turns, token_budget=self.settings.token_budget,
                 on_text=self.display.text, context_policy=self.settings.policy,
+                registry=self.settings.registry, approve_tool=self.settings.approve_all or self._approve_tool,
             )
         except KeyboardInterrupt:
             # The loop turns ctrl+c inside model and tool calls into a stop. One
@@ -225,6 +231,18 @@ class Repl:
         ).strip()
         self.display.line([("", "    "), ("class:bad", "✗ "), ("class:dim", "denied")])
         return Approval(ApprovalChoice.DENY, reason or None)
+
+    def _approve_tool(self, call: ToolCall) -> ToolApproval:
+        """Ask the user about a call the registry marks as having side effects.
+
+        The registry records approvals without a reason, so a reason given
+        with a denial is shown here but not yet passed to the model.
+        """
+        approval = self.approve(ApprovalRequest(
+            call.id, call.name, f"Allow {call.name}?", _describe_call(call.arguments),
+            "this tool can change files or run commands",
+        ))
+        return ToolApproval(approval.choice is not ApprovalChoice.DENY, "user")
 
     def _choose(self) -> str:
         """Read one key: y, s, n, or esc and ctrl+c to stop the turn."""
@@ -320,6 +338,11 @@ class Repl:
         left = _fit(" " + " · ".join(parts), columns - len(right) - 1)
         gap = max(1, columns - len(left) - len(right))
         return FormattedText([("class:dim", "─" * columns + "\n" + left + " " * gap + right)])
+
+
+def _describe_call(arguments: object) -> str:
+    """Show the call's arguments as one line of JSON."""
+    return json.dumps(arguments, ensure_ascii=False, separators=(", ", ": "))
 
 
 def _fit(text: str, width: int) -> str:

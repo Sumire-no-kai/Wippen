@@ -1,7 +1,8 @@
 """Stateless OpenAI Responses adapter."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from copy import deepcopy
 from functools import partial
 
 import openai
@@ -11,16 +12,8 @@ from .messages import (
     FINAL_TURN, AssistantMessage, Conversation, ModelError, ModelReply, NativeContent,
     ToolCall, ToolMessage, validate_tool_arguments,
 )
-from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS
+from .tools import DEFAULT_TOOL_DEFINITIONS, READ_FILE_DEFINITION, ToolDefinition
 
-READ_FILE = {
-    "type": "function",
-    "name": READ_FILE_NAME,
-    "description": READ_FILE_DESCRIPTION,
-    # A nullable offset represents omission while keeping the strict schema.
-    "parameters": {**READ_FILE_PARAMETERS, "required": ["path", "offset"]},
-    "strict": True,
-}
 REQUEST_OPTIONS = {
     "max_output_tokens": DEFAULT_OUTPUT_TOKENS,
     "store": False,
@@ -35,13 +28,15 @@ class ResponsesSession:
 
     def __init__(
         self, client: openai.OpenAI, model: str, system: str,
-        output_tokens: int = DEFAULT_OUTPUT_TOKENS,
+        output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
+        tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
     ):
         """Save the client, model, stable instructions and output reservation."""
         self._client = client
         self._model = model
         self._system = system
         self._output_tokens = output_tokens
+        self.tools = tuple(_encode_tool(tool) for tool in tools)
 
     def prepare(
         self,
@@ -55,7 +50,7 @@ class ResponsesSession:
             items.append({"role": "developer", "content": FINAL_TURN})
 
         request = {
-            "model": self._model, "instructions": self._system, "input": items, "tools": [READ_FILE],
+            "model": self._model, "instructions": self._system, "input": items, "tools": list(self.tools),
             "tool_choice": "auto" if allow_tools else "none", "reasoning": REQUEST_OPTIONS["reasoning"],
         }
         return self._prepared(request, conversation.task)
@@ -202,6 +197,19 @@ class ResponsesSession:
             usage=usage.to_dict() if usage is not None else None,
             tokens=usage.total_tokens if usage is not None else None,
         )
+
+
+def _encode_tool(tool: ToolDefinition) -> dict:
+    """Keep the original read_file schema and forward general schemas without strict mode."""
+    parameters = deepcopy(tool.parameters)
+    strict = tool == READ_FILE_DEFINITION
+    if strict:
+        # The strict schema represents omitted offset as null.
+        parameters["required"] = ["path", "offset"]
+    return {
+        "type": "function", "name": tool.name, "description": tool.description,
+        "parameters": parameters, "strict": strict,
+    }
 
 
 def _encode_input(conversation: Conversation) -> list[dict]:
