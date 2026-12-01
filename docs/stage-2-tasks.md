@@ -127,7 +127,7 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 Updated on 2026-12-01, second batch. Merged since the first batch: task 17's five fixes (#57, #58, #61, #63, #64), the attachment format proposal (#21, approved by the author), and no turn or token limit by default (#69). In review with changes requested: #66 (task 18, cost) and #68 (task 16, Gemini). An architecture review with the author is in progress; its decisions will be written into the plan. Until then, keep changes to `wippen/sessions.py`, `wippen/loop.py` and `wippen/cli.py` within each task's scope, with no broader restructuring.
 
-Step 4 moves every module, so it waits until every code PR open on 2026-12-01 has merged: #66, #68, task 20's (#77, #79, #82, #83, #86) and task 2's first four (#80, #85, #87, #89). Open no new code PR until task 21 has merged; the rest of task 2 continues on the new layout. Step 6 changes no code and can run alongside any of them.
+Step 4 moves every module, so it waited until every code PR open on 2026-12-01 had merged: #66, #68, task 20's (#77, #79, #82, #83, #86) and task 2's first four (#80, #85, #87, #89). **All of them merged on 2026-12-01, and the layout in #92 is approved, so task 21 can start.** Open no new code PR until task 21 has merged; the rest of task 2 continues on the new layout. Step 6 changes no code and can run alongside any of them.
 
 1. **Revise #68** as the [review](https://github.com/Sumire-no-kai/Wippen/pull/68) and the [live checks](https://github.com/Sumire-no-kai/Wippen/pull/68) on the PR ask. Most important: every `function_result` must carry the function's `name`; the live service rejects it otherwise.
 2. **Revise #66** as its review asks, then add the optional cost limit (`--max-cost`, task 18's last bullet) in its own PR after #66 merges.
@@ -139,7 +139,7 @@ Step 4 moves every module, so it waits until every code PR open on 2026-12-01 ha
 8. **Task 24, a protocol-neutral core**, after task 22.
 9. **Task 25, context management**, after task 24.
 10. **Task 26, retries**, after task 24.
-11. **Tasks 23, 28, 29 and 30**, small and independent of each other; any time after task 21.
+11. **Tasks 23, 28, 29, 30 and 31**, small and independent of each other; any time after task 21.
 12. **Task 14, the gap inventory: research now, final pass at M2.** The feature-by-harness research does not change code, so it continues alongside everything else. The Wippen column is checked again once the tasks above have merged.
 13. **Task 11, the rest** (attachments, PDF, `/screenshot`, the skeleton for the author's old-image clearing), after task 2.
 14. **Task 19, image results from MCP tools**, after tasks 2 and 8.
@@ -345,6 +345,7 @@ Implemented as in the plan's "Attachments and file references" section, with the
 - Images that are too large are shrunk and recompressed automatically. Size limits follow each provider's official documentation and live in the adapter or preset, not hard-coded in the core.
 - Each adapter and preset declares which inputs its models accept. **Check at the moment the attachment is added**, and when it is not supported, say so in plain words, for example "The current model does not support images. You can switch to model X, or remove this image."
 - For a model the user filled in themselves, whose capabilities are unknown, send as usual first; if refused, translate the error into plain words.
+- *Added on 2026-12-01:* when a provider refuses a request that carried new attachments and the refusal cannot be attributed to one of them (only OpenAI's documented image and file codes with a structured `param` path can be; Anthropic and Gemini give no stable index), offer the user an explicit choice to drop the new attachments and resend the text, recorded with the withdrawal marker from task 2. Until then the input stays and the error is shown.
 - When a PDF is about to go to a model that does not support PDFs, say so in plain words and suggest a model that reads PDFs. *Changed on 2026-12-01: Wippen does not extract PDF text locally for now, so there is no consent step.*
 - *Deferred on 2026-12-01 together with local extraction, because splitting pages also needs a local PDF library:* reading a long PDF page by page (over 10 pages, at most 20 at a time). Until then a PDF within the 20 MB limit goes to the model whole when the model reads PDFs.
 
@@ -593,5 +594,18 @@ Added on 2026-12-01. Small items left from #66 and #68:
 - Give the price table a "verified through" date per entry and report cost as unknown after it, so a later price change is never applied silently.
 - `docs/session-format.md`'s attachment section still says "all three adapters"; there are four.
 - Say in the docs that Gemini cost shows as unknown until its prices are added (issue #71).
+
+**Depends on**: task 21.
+
+### Task 31: Small fixes from the external harness research
+
+Added on 2026-12-01. An external research draft (not checked into the repository) pointed at these; each was confirmed against Wippen's code and the cited harness source before being listed. One PR each, with a regression test.
+
+1. **`edit_file` fails on files with CRLF line endings.** `file_tools.py` reads with `newline=""`, so `\r\n` stays in the text, while models send `\n` in `old_text`; the match fails. A UTF-8 byte order mark has the same effect on edits that touch the first line. Match on normalised line endings, and write back the file's own line endings and BOM.
+2. **`.env.example` is treated as a private environment file.** `is_environment_path` blocks every name starting with `.env.`. Allow the usual template names (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`) and keep blocking the rest.
+3. **Long command output keeps only the beginning.** `shell_tool.py` keeps the first 10,000 bytes and drops the end, where test failures and compiler errors usually are. Keep the head and the tail and say how much was cut from the middle, as Codex does (`codex-rs/utils/string/src/truncate.rs`, `truncate_middle_chars`, at 51957a2). Saving the full output to a file is a stage 3 decision.
+4. **A turn's output limit and broken tool arguments.**
+   - The default output reservation is 4,096 tokens (`context.py`), small for writing a long file or for models that think. Codex sends no output limit and OpenCode uses the model catalog's limit. Use each model's documented output limit where known and keep `--max-output-tokens` to lower it.
+   - When a Chat Completions model returns tool arguments that are not valid JSON, the run stops with `error`. Return an error result for that call instead, so the model can correct itself; this is not a new stop condition.
 
 **Depends on**: task 21.
