@@ -119,7 +119,7 @@ class ToolRegistry:
                 return ToolResult(call.id, "Tool was not approved and was not executed.", True)
 
         try:
-            text = tool.handler(call.arguments)
+            text = tool.handler(deepcopy(call.arguments))
             if not isinstance(text, str):
                 raise TypeError("tool result is not text")
         except ToolError as exc:

@@ -90,3 +90,13 @@ class ToolRegistryTests(unittest.TestCase):
 
         self.assertFalse(registry.execute(call, approve=approve).is_error)
         handler.assert_called_once_with({"name": "original"})
+
+    def test_handler_cannot_modify_the_saved_tool_arguments(self):
+        def modify(arguments):
+            arguments["name"] = "modified"
+            return "done"
+
+        registry = ToolRegistry((Tool(ToolDefinition("known", "A fixture", SCHEMA), modify),))
+        call = ToolCall("read", "known", {"name": "original"})
+        self.assertFalse(registry.execute(call).is_error)
+        self.assertEqual(call.arguments, {"name": "original"})
