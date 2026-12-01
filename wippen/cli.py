@@ -15,6 +15,7 @@ from .events import EventLog
 from .loop import run
 from .messages import FINAL_TURN
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
+from .tools import ToolApproval, ToolRegistry, read_file_tool
 from .workspace import ReadError, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
@@ -35,6 +36,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--base-url", help="Model API base URL, including a local proxy if selected")
     parser.add_argument("--workdir", type=Path, default=Path.cwd())
     parser.add_argument("--log-dir", type=Path, help="Directory for session JSONL files")
+    parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
     parser.add_argument("--max-turns", type=int, default=10)
     parser.add_argument("--token-budget", type=int, default=100_000, help="Stop before another call after this many tokens")
     parser.add_argument("--max-output-tokens", type=int, default=DEFAULT_OUTPUT_TOKENS,
@@ -102,25 +104,26 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     if args.provider == "anthropic":
         from anthropic import Anthropic as Client
 
-        from .anthropic_messages import READ_FILE, REQUEST_OPTIONS, AnthropicSession as Session
+        from .anthropic_messages import REQUEST_OPTIONS, AnthropicSession as Session
 
         session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": args.anthropic_prompt_cache}
     elif args.provider == "openai":
         from openai import OpenAI as Client
 
-        from .openai_responses import READ_FILE, REQUEST_OPTIONS, ResponsesSession as Session
+        from .openai_responses import REQUEST_OPTIONS, ResponsesSession as Session
 
         session_options = {}
     else:
         from openai import OpenAI as Client
 
-        from .chat_completions import READ_FILE, REQUEST_OPTIONS, ChatCompletionsSession as Session
+        from .chat_completions import REQUEST_OPTIONS, ChatCompletionsSession as Session
 
         session_options = {}
 
     workdir = args.workdir.resolve()
     if not workdir.is_dir():
         parser.error("--workdir must be a directory.")
+    registry = ToolRegistry((read_file_tool(workdir),))
     state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     directory = (args.log_dir or state_home / "wippen").resolve()
 
@@ -143,9 +146,10 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         base_url = args.base_url or (preset.base_url if preset else None)
         client_options = {"api_key": os.environ[key_name]} if chat else {}
         with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, EventLog(directory) as log:
+            session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
             log.append(
                 "session.started", task=args.task, workdir=str(workdir), provider=args.provider,
-                model=model, system=system, tools=[READ_FILE], final_turn_prompt=FINAL_TURN, preset=args.preset,
+                model=model, system=system, tools=list(session.tools), final_turn_prompt=FINAL_TURN, preset=args.preset,
                 request_options={
                     **REQUEST_OPTIONS,
                     ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
@@ -156,10 +160,11 @@ def _run_provider(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
                 **session_options,
             )
             result = run(
-                Session(client, model, system, args.max_output_tokens, **session_options),
+                session,
                 log, workdir, task=args.task, context_limits=limits, max_turns=args.max_turns,
                 token_budget=args.token_budget, on_text=display,
                 context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
+                registry=registry, approve_tool=(lambda _: ToolApproval(True, "--yes")) if args.yes else None,
             )
         if displayed:
             print(file=sys.stderr)

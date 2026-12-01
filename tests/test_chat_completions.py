@@ -13,6 +13,7 @@ from openai import OpenAI
 from wippen import cli
 from wippen.messages import FINAL_TURN
 from wippen.presets import CHAT_PRESETS
+from wippen.tools import Tool, ToolDefinition, ToolRegistry
 
 
 USAGE = {"prompt_tokens": 40, "completion_tokens": 5, "total_tokens": 45}
@@ -33,11 +34,11 @@ def stream(*events):
     return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body + "data: [DONE]\n\n")
 
 
-def tool_stream(*, argument_tail='res.csv"}', finish="tool_calls", include_usage=True):
+def tool_stream(*, argument_tail='res.csv"}', finish="tool_calls", include_usage=True, tool_name="read_file"):
     """Emit a reasoning delta and one tool call whose arguments span two chunks."""
     first_call = {
         "index": 0, "id": "read-1", "type": "function",
-        "function": {"name": "read_file", "arguments": '{"path":"sco'},
+        "function": {"name": tool_name, "arguments": '{"path":"sco'},
     }
     last_call = {"index": 0, "function": {"arguments": argument_tail}}
     parts = [
@@ -188,3 +189,49 @@ class ChatCompletionsTests(unittest.TestCase):
         self.assertEqual((code, output["stop_reason"], len(requests)), (0, "max_turns", 1))
         self.assertFalse(any(event["event"] == "tool.started" for event in events))
         self.assertEqual(requests[0]["tool_choice"], "none")
+
+    def test_noninteractive_side_effect_needs_yes_and_logs_the_decision(self):
+        for granted in (False, True):
+            with self.subTest(granted=granted):
+                side_effects = []
+                tool = Tool(
+                    ToolDefinition("write_fixture", "A side effect in the test", {"type": "object"}, read_only=False),
+                    lambda arguments: side_effects.append(arguments["path"]) or "saved",
+                )
+                answer = stream(chunk({"content": "done"}), chunk(finish="stop"), chunk(usage=USAGE))
+                with patch.object(cli, "read_file_tool", return_value=tool):
+                    code, _, events, requests, _ = self.run_cli(
+                        tool_stream(tool_name="write_fixture"), answer,
+                        extra_args=("--yes",) if granted else (),
+                    )
+                self.assertEqual(code, 0)
+                self.assertEqual(side_effects, ["scores.csv"] if granted else [])
+                approval = next(row for row in events if row["event"] == "tool.approval")
+                finished = next(row for row in events if row["event"] == "tool.finished")
+                self.assertLess(approval["sequence"], finished["sequence"])
+                self.assertEqual(approval["data"], {
+                    "turn": 1, "call_id": "read-1", "approved": granted, "by": "--yes" if granted else "policy",
+                })
+                self.assertEqual(finished["data"]["is_error"], not granted)
+                self.assertEqual(requests[1]["messages"][-2]["tool_call_id"], "read-1")
+
+    def test_tool_declarations_are_sorted_and_results_keep_call_order(self):
+        calls = [
+            {"index": 0, "id": "first", "type": "function", "function": {"name": "z", "arguments": "{}"}},
+            {"index": 1, "id": "second", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+        ]
+        registry = ToolRegistry(tuple(
+            Tool(ToolDefinition(name, "A fixture", {"type": "object"}), lambda _, selected=name: selected)
+            for name in ("z", "a")
+        ))
+        called = stream(chunk({"tool_calls": calls}), chunk(finish="tool_calls"), chunk(usage=USAGE))
+        answer = stream(chunk({"content": "done"}), chunk(finish="stop"), chunk(usage=USAGE))
+        with patch.object(cli, "ToolRegistry", return_value=registry):
+            code, _, _, requests, _ = self.run_cli(called, answer)
+        self.assertEqual(code, 0)
+        self.assertEqual([tool["function"]["name"] for tool in requests[0]["tools"]], ["a", "z"])
+        self.assertEqual(requests[0]["tools"], requests[1]["tools"])
+        results = [message for message in requests[1]["messages"] if message["role"] == "tool"]
+        self.assertEqual([(result["tool_call_id"], result["content"]) for result in results], [
+            ("first", "z"), ("second", "a"),
+        ])

@@ -1,0 +1,147 @@
+"""Register capabilities and enforce their execution boundary."""
+
+from collections.abc import Callable, Iterable
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Literal
+
+from .messages import ToolCall, ToolResult
+from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, read_text
+
+
+class ToolError(Exception):
+    """An actionable tool failure whose message is safe to show to the model."""
+
+
+@dataclass(frozen=True)
+class ToolDefinition:
+    """Provider-neutral declaration and execution policy for a capability."""
+
+    name: str
+    description: str
+    parameters: dict
+    source: Literal["builtin", "mcp", "skill", "subagent"] = "builtin"
+    read_only: bool = True
+
+
+@dataclass(frozen=True)
+class Tool:
+    """A capability declaration paired with its execution handler."""
+
+    definition: ToolDefinition
+    handler: Callable[[dict], str]
+
+
+@dataclass(frozen=True)
+class ToolApproval:
+    """The decision and who made it, including the default refusal."""
+
+    approved: bool
+    by: Literal["--yes", "user", "policy"]
+
+
+class ToolRegistry:
+    """A per-session snapshot of declarations, handlers and JSON Schema validators."""
+
+    def __init__(self, tools: Iterable[Tool]):
+        """Freeze the declaration order and check schemas before any request."""
+        from jsonschema import Draft202012Validator
+        from jsonschema.validators import validator_for
+        from referencing import Registry
+
+        self._tools = {}
+        self._validators = {}
+        for tool in sorted(tools, key=lambda tool: tool.definition.name):
+            definition = replace(tool.definition, parameters=deepcopy(tool.definition.parameters))
+            if definition.name in self._tools:
+                raise ValueError(f"Duplicate tool name: {definition.name}")
+            validator = validator_for(definition.parameters, default=Draft202012Validator)
+            validator.check_schema(definition.parameters)
+            # An empty referencing registry resolves local fragments without
+            # fetching external schemas. See docs/architecture.md.
+            self._validators[definition.name] = validator(definition.parameters, registry=Registry())
+            self._tools[definition.name] = replace(tool, definition=definition)
+
+    @property
+    def definitions(self) -> tuple[ToolDefinition, ...]:
+        """Give the adapter an independent, consistently ordered declaration snapshot."""
+        return tuple(deepcopy(tool.definition) for tool in self._tools.values())
+
+    def is_read_only(self, name: str) -> bool:
+        """Treat an unregistered capability as ineligible for parallel execution."""
+        tool = self._tools.get(name)
+        return tool is not None and tool.definition.read_only
+
+    def execute(
+        self,
+        call: ToolCall,
+        *,
+        approve: Callable[[ToolCall], ToolApproval] | None = None,
+        on_approval: Callable[[ToolApproval], None] | None = None,
+    ) -> ToolResult:
+        """Validate, authorize and execute one call, preserving its result ID."""
+        from referencing.exceptions import Unresolvable
+
+        tool = self._tools.get(call.name)
+        if tool is None:
+            return ToolResult(call.id, f"Unknown tool: {call.name}.", True)
+        if not isinstance(call.arguments, dict):
+            return ToolResult(call.id, "Tool arguments must be a JSON object.", True)
+        try:
+            error = next(self._validators[call.name].iter_errors(call.arguments), None)
+        except Unresolvable:
+            # Schema resolution can fail for an unregistered $ref. Keep the
+            # call paired and leave the handler untouched.
+            return ToolResult(call.id, "This tool's argument schema could not be resolved.", True)
+        if error is not None:
+            if error.validator == "required":
+                missing = next(key for key in error.validator_value if key not in error.instance)
+                expected = error.schema.get("properties", {}).get(missing, {}).get("type")
+                if isinstance(expected, str):
+                    article = "an" if expected[0] in "aeiou" else "a"
+                    return ToolResult(call.id, f"{call.name} requires {article} {expected} {missing}.", True)
+            return ToolResult(call.id, f"Invalid arguments for {call.name}: {error.message[:500]}", True)
+
+        if not tool.definition.read_only:
+            decision = ToolApproval(False, "policy")
+            if approve is not None:
+                try:
+                    proposed = approve(deepcopy(call))
+                except Exception:
+                    # An unavailable approval interface must fail closed.
+                    proposed = decision
+                if isinstance(proposed, ToolApproval) and proposed.by in ("--yes", "user"):
+                    decision = proposed
+            if on_approval is not None:
+                on_approval(decision)
+            if decision.approved is not True:
+                return ToolResult(call.id, "Tool was not approved and was not executed.", True)
+
+        try:
+            text = tool.handler(call.arguments)
+            if not isinstance(text, str):
+                raise TypeError("tool result is not text")
+        except ToolError as exc:
+            return ToolResult(call.id, str(exc), True)
+        except Exception as exc:
+            # Arbitrary handler messages can include credentials or data that
+            # a library included in a failed request. Keep only its type.
+            return ToolResult(call.id, f"Tool {call.name} failed ({type(exc).__name__}).", True)
+        return ToolResult(call.id, text)
+
+
+READ_FILE_DEFINITION = ToolDefinition(READ_FILE_NAME, READ_FILE_DESCRIPTION, READ_FILE_PARAMETERS)
+DEFAULT_TOOL_DEFINITIONS = (READ_FILE_DEFINITION,)
+
+
+def read_file_tool(workdir: Path) -> Tool:
+    """Bind the built-in read operation to the selected workspace."""
+    def read(arguments: dict) -> str:
+        offset = arguments.get("offset")
+        try:
+            return read_text(workdir, arguments["path"], 0 if offset is None else offset)
+        except ReadError as exc:
+            raise ToolError(str(exc)) from exc
+
+    return Tool(READ_FILE_DEFINITION, read)
