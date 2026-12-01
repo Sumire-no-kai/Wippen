@@ -62,8 +62,9 @@ The CLI streams text to stderr and writes one final JSON object to stdout.
 The result includes the stop reason and log path. Use `--log-dir` to select
 where the JSONL records are saved. They include the prompt and text
 read from files. Use `--base-url`, `ANTHROPIC_BASE_URL`, or `OPENAI_BASE_URL` to select an endpoint
-and `--max-turns` or `--token-budget` to bound the run. The token budget is
-checked after each response, so the last call can exceed it.
+and `--max-turns` or `--token-budget` to bound the run; by default neither is
+set. The token budget is checked after each response, so the last call can
+exceed it.
 
 Before generation with Anthropic Messages or OpenAI Responses, Wippen asks the provider to count the prepared input.
 `--max-output-tokens` reserves space for the response. `--context-window`
@@ -165,7 +166,8 @@ calls and per-reply timings print into the terminal's scrollback; only the
 input line and the status line below it are redrawn. Press Enter to send,
 Esc then Enter or Ctrl+J for a new line, Ctrl+C to stop the current turn,
 and Ctrl+D or `/exit` to quit. `/help` lists the commands. `--max-turns`
-and `--token-budget` apply to each message.
+and `--token-budget` apply to each message when set; by default there is no
+limit.
 
 The session has the same tools as a one-shot run: reading, searching,
 editing and writing files, running commands, a todo list, read-only child

@@ -91,6 +91,7 @@ class ToolApproval:
 
     approved: bool
     by: Literal["--yes", "user", "policy"]
+    reason: str | None = None
 
 
 class ToolRegistry:
@@ -176,7 +177,10 @@ class ToolRegistry:
             if on_approval is not None:
                 on_approval(decision)
             if decision.approved is not True:
-                return ToolResult(call.id, "Tool was not approved and was not executed.", True)
+                message = "Tool was not approved and was not executed."
+                if decision.reason:
+                    message += f" Reason: {decision.reason}"
+                return ToolResult(call.id, message, True)
 
         try:
             text = tool.invoke(deepcopy(call), context)

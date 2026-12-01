@@ -88,7 +88,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(effective.options["context_window"], 8000)
         self.assertIsNone(effective.options["preset"])
         self.assertEqual(effective.options["provider"], "anthropic")
-        self.assertEqual(effective.options["token_budget"], 100_000)
+        self.assertIsNone(effective.options["token_budget"])
         self.assertEqual(effective.sources["max_turns"], "cli")
         self.assertEqual(effective.sources["model"], "user")
         self.assertEqual(effective.sources["context_window"], "project")

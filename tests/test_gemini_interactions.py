@@ -62,7 +62,7 @@ def file_calls(usage=USAGE):
         start(1, "function_call", id="read-a", name="read_file", arguments={}),
         delta(1, "arguments_delta", arguments='{"path":"sco'),
         delta(1, "arguments_delta", arguments='res.csv"}'), stop(1),
-        start(2, "function_call", id="read-b", name="read_file", arguments={}),
+        start(2, "function_call", id="read-b", name="unknown_tool", arguments={}),
         delta(2, "arguments_delta", arguments='{"path":"missing.csv"}'), stop(2),
         completed("requires_action", usage),
     )
@@ -84,7 +84,18 @@ class GeminiInteractionsTests(unittest.TestCase):
 
     def handle(self, request):
         self.assertEqual((request.method, str(request.url)), ("POST", BASE_URL + "interactions"))
-        self.requests.append(json.loads(request.content))
+        body = json.loads(request.content)
+        self.requests.append(body)
+        call_names = {}
+        for step in body["input"]:
+            if step["type"] == "function_call":
+                call_names[step["id"]] = step["name"]
+            elif step["type"] == "function_result":
+                name = step.get("name")
+                if not name:
+                    return httpx2.Response(400, json={"error": {"code": "invalid_request",
+                                           "message": "function_response.name: Name cannot be empty"}})
+                self.assertEqual(name, call_names.pop(step["call_id"]))
         return self.responses.pop(0)
 
     def run_cli(self, *args):
@@ -131,8 +142,9 @@ class GeminiInteractionsTests(unittest.TestCase):
 
         thought = {"type": "thought", "signature": SIGNATURE,
                    "summary": [{"type": "text", "text": "Compare both files."}]}
-        calls = [{"type": "function_call", "id": call_id, "name": "read_file", "arguments": {"path": name}}
-                 for call_id, name in [("read-a", "scores.csv"), ("read-b", "missing.csv")]]
+        calls = [{"type": "function_call", "id": call_id, "name": tool, "arguments": {"path": path}}
+                 for call_id, tool, path in [("read-a", "read_file", "scores.csv"),
+                                             ("read-b", "unknown_tool", "missing.csv")]]
         reports = [row["data"] for row in rows if row["event"] == "model.finished"]
         self.assertEqual((reports[0]["stop_reason"], reports[0]["normalized_stop_reason"]), ("requires_action", "tool_use"))
         self.assertEqual(reports[0]["message"]["native"], {"protocol": "gemini", "items": [thought, *calls]})
@@ -142,7 +154,8 @@ class GeminiInteractionsTests(unittest.TestCase):
         self.assertEqual(last["input"][:len(prefix)], prefix)
         outputs = last["input"][len(prefix):-1]
         self.assertEqual([out["type"] for out in outputs], ["function_result", "function_result"])
-        self.assertEqual([out["call_id"] for out in outputs], ["read-a", "read-b"])
+        self.assertEqual([(out["call_id"], out["name"]) for out in outputs],
+                         [("read-a", "read_file"), ("read-b", "unknown_tool")])
         self.assertIn("78.75", outputs[0]["result"])
         self.assertTrue(outputs[1]["is_error"])
         self.assertEqual(last["input"][-1], {"type": "user_input", "content": [{"type": "text", "text": FINAL_TURN}]})
@@ -213,13 +226,69 @@ class GeminiInteractionsTests(unittest.TestCase):
             with self.subTest(events=events), self.assertRaises(ModelError):
                 self.send(stream(*events))
 
+    def test_unknown_event_is_skipped_but_unknown_native_steps_and_deltas_fail(self):
+        with self.assertLogs("wippen.gemini_interactions", "DEBUG") as log:
+            reply = self.send(stream(event("interaction.heartbeat"),
+                                     start(0, "model_output"), delta(0, "text", text="Done."),
+                                     stop(0), completed("completed")))
+        self.assertIn("interaction.heartbeat", log.output[0])
+        self.assertEqual(reply.message.text, "Done.")
+        for events in ((start(0, "unknown_step"),),
+                       (start(0, "model_output"), delta(0, "unknown_delta"))):
+            with self.subTest(events=events), self.assertRaises(ModelError):
+                self.send(stream(*events, completed("completed")))
+
+    def test_incomplete_tool_arguments_preserve_terminal_usage_without_execution(self):
+        for status, expected in (("incomplete", "incomplete"), ("cancelled", "error")):
+            with self.subTest(status=status):
+                self.responses.append(stream(
+                    start(0, "model_output", content=[{"type": "text", "text": "Partial "}]),
+                    delta(0, "text", text="answer."),
+                    start(1, "function_call", id="a", name="read_file", arguments={}),
+                    delta(1, "arguments_delta", arguments='{"path":'),
+                    start(2, "function_call", id="b", name="read_file", arguments={}),
+                    delta(2, "arguments_delta", arguments='{"path":'), stop(2),
+                    completed(status),
+                ))
+                code, raw = self.run_cli("Try a tool.")
+                self.assertNotEqual(code, 130)
+                result = json.loads(raw)
+                self.assertEqual((result["stop_reason"], result["tokens"]), (expected, USAGE["total_tokens"]))
+                rows = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]
+                finished, = [row["data"] for row in rows if row["event"] == "model.finished"]
+                self.assertEqual((finished["stop_reason"], finished["usage"]), (status, USAGE))
+                self.assertEqual(finished["message"]["calls"], [])
+                self.assertEqual(finished["message"]["native"]["items"], [
+                    {"type": "model_output", "content": [{"type": "text", "text": "Partial answer."}]},
+                ])
+                self.assertFalse(any(row["event"] == "tool.started" for row in rows))
+
+    def test_summary_chunks_join_and_invalid_service_tier_is_omitted(self):
+        terminal = completed("completed")
+        terminal["interaction"]["service_tier"] = {"invalid": True}
+        reply = self.send(stream(
+            start(0, "thought"), delta(0, "thought_signature", signature=SIGNATURE),
+            delta(0, "thought_summary", content={"type": "text", "text": "One "}),
+            delta(0, "thought_summary", content={"type": "text", "text": "summary."}), stop(0), terminal,
+        ))
+        self.assertEqual(reply.message.native.items[0]["summary"], [{"type": "text", "text": "One summary."}])
+        self.assertEqual(reply.message.native.items[0]["signature"], SIGNATURE)
+        self.assertIsNone(reply.service_tier)
+
     def test_context_limit_is_distinct_from_other_provider_failures(self):
         detail = "The input token count (20) exceeds the maximum number of tokens allowed (10)."
         with self.assertRaises(ContextWindowError):
             self.send(httpx2.Response(400, json={"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": detail}}))
         with self.assertRaises(ContextWindowError):
-            self.send(stream(event("error", error={"code": "context_length_exceeded", "message": detail})))
+            self.send(stream(event("error", error={"code": "invalid_request", "message": detail})))
         for status, code in [(400, "INVALID_ARGUMENT"), (429, "RESOURCE_EXHAUSTED"), (503, "UNAVAILABLE")]:
             with self.subTest(status=status), self.assertRaises(ModelError) as caught:
                 self.send(httpx2.Response(status, json={"error": {"code": status, "status": code, "message": "Other error."}}))
             self.assertNotIsInstance(caught.exception, ContextWindowError)
+
+    def test_http_validation_diagnostic_keeps_only_the_provider_code(self):
+        detail = "function_response.name: Name cannot be empty; echoed payload"
+        with self.assertRaisesRegex(ModelError, r"HTTP 400 \(invalid_request\)") as caught:
+            self.send(httpx2.Response(400, json={"error": {"code": "invalid_request", "message": detail}}))
+        self.assertNotIsInstance(caught.exception, ContextWindowError)
+        self.assertNotIn(detail, str(caught.exception))

@@ -50,9 +50,9 @@ flowchart LR
 
 [CLI implementation](../wippen/cli.py) · [Loop implementation](../wippen/loop.py) · [Fake adapter](../wippen/_fake_adapter.py)
 
-### How each of the three protocols connects
+### How the four protocols connect
 
-In Anthropic Messages, a call is a `tool_use`, the result goes in the user message that immediately follows it, and the matching field is `tool_use_id`. In OpenAI Responses, the call and the result each take one item in the input array, and the matching field is `call_id`. In Chat Completions, the result is a tool message with `tool_call_id`. The core reads generic calls and results. The adapter sends back, in its protocol's form, the thinking or reasoning items stored on the messages.
+In Anthropic Messages, a call is a `tool_use`, the result goes in the user message that immediately follows it, and the matching field is `tool_use_id`. In OpenAI Responses, the call and the result each take one item in the input array, and the matching field is `call_id`. In Chat Completions, the result is a tool message with `tool_call_id`. In Gemini, a `function_result` matches the original call by ID and function name. The core reads generic calls and results. The adapter sends back, in its protocol's form, the thinking or reasoning items stored on the messages.
 
 | Function | Input, output and key decisions |
 |---|---|
@@ -76,7 +76,9 @@ In Anthropic Messages, a call is a `tool_use`, the result goes in the user messa
 | `chat_completions.ChatCompletionsSession._send` | Joins and validates argument fragments by call index, and keeps reading usage after the finish reason arrives. The core uses the known total usage to decide whether a tool turn has budget. |
 | `chat_completions._CallFragments.add` / `.finish` | Verifies that IDs are stable and collects fragments. On finish it produces a generic call, and keeps the raw argument string for later requests to send. |
 | `chat_completions._encode_messages` | Keeps the assistant's raw message and reasoning fields, and pairs results by `tool_call_id`. |
-| `messages.validate_tool_arguments` | All three adapters decode first, then check that the value is a JSON object that can be serialized. Invalid arguments are rejected. |
+| `gemini_interactions.GeminiSession.prepare` | Replays signed Interactions steps and pairs each result with the call ID and function name. Every request uses `store: false`. |
+| `gemini_interactions.GeminiSession._send` | Assembles indexed SSE steps and takes usage from the terminal interaction. A truncated argument cannot become a runnable call. |
+| `messages.validate_tool_arguments` | All four adapters decode first, then check that the value is a JSON object that can be serialized. Invalid arguments are rejected. |
 
 When tools are disabled on the last turn, each protocol still sends the original tool definitions. Keeping the model stream separate from tool dispatch also matters. For example, if "I'll read the file first" has been shown and part of a call's arguments has arrived when the stream breaks, the adapter reports a failed model call, and the execution layer receives no runnable call. If a tool item in a complete OpenAI reply is still marked incomplete, the core also receives an error result with the native diagnostic data. [Anthropic adapter](../wippen/anthropic_messages.py) · [OpenAI adapter](../wippen/openai_responses.py)
 
@@ -98,7 +100,7 @@ A normal tool turn goes `turn.started` → `context.checked` → `model.started`
 ### The budgets within one task
 
 1. **The window budget** limits one turn. Space is first reserved for model output, and the input limit is `min(window size - output reserve, model's separate input limit)`. For a model without a separate input limit, only the first term applies. For example, in the experiment the window was set to 512 and the output reserve to 500, so the input could use at most 12 tokens. The counting endpoints of both providers judged the sample to exceed this input limit, and the number of generation requests was 0.
-2. **The cumulative token budget** limits what one task consumes across turns. It currently accumulates the usage returned in model responses. Once the budget is exceeded, no tools are dispatched for the next turn. A generation that has already been sent can still push the cumulative amount past the threshold.
+2. **The cumulative token budget**, when one is set, limits what one task consumes across turns. There is none by default. It currently accumulates the usage returned in model responses. Once the budget is exceeded, no tools are dispatched for the next turn. A generation that has already been sent can still push the cumulative amount past the threshold.
 3. **The character limit per file result** limits the text a tool puts into the context. A page currently holds at most 10,000 decoded characters, and the end-of-page hint is appended separately. Characters and the tokens of the two protocols each have their own unit of measure.
 
 What the window actually counts is this turn's prepared protocol request. It includes the system instructions, the task, the earlier conversation, the tool definitions, the tool results just received, and the prompt that may be appended on the last turn. The `PreparedTurn` bound to this prepared request provides both `count_input` and `send`, so after counting there is no second code path that rebuilds the history.

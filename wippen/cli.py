@@ -5,7 +5,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -54,8 +54,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--load-dir-config", action="store_true", help="Allow configuration from added directories")
     parser.add_argument("--log-dir", type=Path, help="Directory for session JSONL files")
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
-    parser.add_argument("--max-turns", type=int, help="Stop after this many turns (default: 10)")
-    parser.add_argument("--token-budget", type=int, help="Stop before another call after this many tokens (default: 100000)")
+    parser.add_argument("--max-turns", type=int, help="Stop each message after this many turns (default: no limit)")
+    parser.add_argument("--token-budget", type=int,
+                        help="Stop each message before another call after this many tokens (default: no limit)")
     parser.add_argument("--max-output-tokens", type=int,
                         help="Reserve this many tokens for each response")
     parser.add_argument("--context-window", type=int, help="Set a lower context window or declare one for a custom model")
@@ -97,14 +98,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("Select --provider or --preset. Use --fake for an offline smoke test.")
     # Fake runs do not consume configuration, but retain validation of explicit flags.
     if args.fake:
-        args.max_turns = args.max_turns if args.max_turns is not None else 10
-        args.token_budget = args.token_budget if args.token_budget is not None else 100_000
         args.max_output_tokens = args.max_output_tokens if args.max_output_tokens is not None else DEFAULT_OUTPUT_TOKENS
         if args.task is None:
             parser.error("--fake needs a task.")
     if (args.continue_session or args.resume is not None) and (args.task is not None or args.fake):
         parser.error("--continue and --resume open an interactive session; leave out the task.")
-    if args.max_turns < 0 or args.token_budget < 0:
+    if any(limit is not None and limit < 0 for limit in (args.max_turns, args.token_budget)):
         parser.error("--max-turns and --token-budget must be nonnegative.")
     if args.max_output_tokens < 1 or (args.context_window is not None and args.context_window < 1):
         parser.error("--max-output-tokens and --context-window must be positive.")
@@ -112,7 +111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         value = getattr(args, field)
         if value is not None and value < 1:
             parser.error(f"--{field.replace('_', '-')} must be positive.")
-    if args.compact_after_turn is not None and args.compact_after_turn >= args.max_turns:
+    if args.compact_after_turn is not None and args.max_turns is not None and args.compact_after_turn >= args.max_turns:
         parser.error("--compact-after-turn must leave a subsequent generation turn.")
     if args.provider != "anthropic" and (args.clear_old_at is not None or args.anthropic_prompt_cache):
         parser.error("--clear-old-at and --anthropic-prompt-cache require --provider anthropic.")
@@ -300,8 +299,9 @@ def _run_provider(
         try:
             with (
                 open_client() as client,
-                open_extensions(record_session_mcp) as tools,
+                ExitStack() as extensions,
             ):
+                tools = extensions.enter_context(open_extensions(record_session_mcp))
                 # The registry lives for the whole process; its tools write to
                 # whichever session is open through `current_log`.
                 registry, todos = builtin_registry(
@@ -320,6 +320,7 @@ def _run_provider(
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
                     registry=registry, approve_all=approve_yes, current_log=current_log,
+                    close_extensions=extensions.close,
                     prepare_input=lambda text: expand_references(workspace, text),
                 ))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)

@@ -21,8 +21,9 @@ _RUN_DEFAULTS: dict[str, object] = {
     "preset": None,
     "model": None,
     "base_url": None,
-    "max_turns": 10,
-    "token_budget": 100_000,
+    # No limit unless a layer sets one (author's decision, 2026-12-01).
+    "max_turns": None,
+    "token_budget": None,
     "max_output_tokens": DEFAULT_OUTPUT_TOKENS,
     "context_window": None,
     "compact_after_turn": None,

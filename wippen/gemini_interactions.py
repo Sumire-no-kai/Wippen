@@ -5,6 +5,8 @@ and https://aistudio.google.com/api-reference/interactions-api.
 """
 
 import json
+import logging
+import re
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -21,6 +23,7 @@ from .tool_loading import ToolLoading
 from .tools import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
 
 REQUEST_OPTIONS = {"store": False, "stream": True}
+_LOG = logging.getLogger(__name__)
 
 
 class GeminiSession:
@@ -45,20 +48,29 @@ class GeminiSession:
         if conversation.checkpoint is not None or conversation.restored_tools:
             raise ModelError("Gemini cannot replay a compaction checkpoint.")
         steps = []
+        call_names: dict[str, str] = {}
         for message in conversation.messages:
             if isinstance(message, UserMessage):
                 steps.append(_user_input(message.text))
+                call_names.clear()
             elif isinstance(message, ToolMessage):
                 if message.loaded_tools:
                     raise ModelError("Gemini cannot replay inline tool definitions.")
-                steps.extend({
-                    "type": "function_result", "call_id": result.call_id,
-                    "result": result.text, "is_error": result.is_error,
-                } for result in message.results)
+                for result in message.results:
+                    # Gemini matches on both the name and ID. v1 replay
+                    # already preserves the original call in the assistant message.
+                    name = call_names.pop(result.call_id, None)
+                    if not name:
+                        raise ModelError("Gemini tool result has no matching function call.")
+                    steps.append({
+                        "type": "function_result", "call_id": result.call_id, "name": name,
+                        "result": result.text, "is_error": result.is_error,
+                    })
             else:
                 if message.native is None:
                     raise ModelError("Gemini assistant message is missing its native steps.")
                 steps.extend(message.native.for_protocol("gemini"))
+                call_names = {call.id: call.name for call in message.calls}
         if not allow_tools:
             steps.append(_user_input(FINAL_TURN))
         request = {
@@ -103,6 +115,9 @@ class GeminiSession:
                         raise _provider_error(payload.get("error"))
                     if kind == "interaction.completed":
                         return _finish(steps, payload.get("interaction"))
+                    if kind not in ("step.start", "step.delta", "step.stop"):
+                        _LOG.debug("Skipping unknown Gemini stream event: %r", _error_code(kind))
+                        continue
                     index = payload.get("index")
                     if type(index) is not int or index < 0:
                         raise ModelError("Gemini returned an invalid step index.")
@@ -122,10 +137,9 @@ class GeminiSession:
                         raise ModelError("Gemini returned data outside an open step.")
                     elif kind == "step.delta":
                         steps[index].add(payload.get("delta"), on_output, on_text)
-                    elif kind == "step.stop":
-                        steps[index].finish()
                     else:
-                        raise ModelError("Gemini returned an unsupported stream event.")
+                        # Decode at completion, when we know whether truncation is expected.
+                        steps[index].closed = True
         except httpx2.HTTPError as exc:
             raise ModelError(f"Gemini request failed ({type(exc).__name__}).") from exc
         raise ModelError("Gemini stream ended before the completion event.")
@@ -170,33 +184,50 @@ class _Step:
                 summary = self.item.setdefault("summary", [])
                 if not isinstance(content, dict) or not isinstance(summary, list):
                     raise ModelError("Gemini returned an invalid thought summary.")
-                summary.append(content)
+                _append_text(summary, content)
                 on_output()
             case _:
                 raise ModelError("Gemini returned an unsupported delta for this step.")
 
-    def finish(self) -> None:
-        """Convert the stream representation into the step the next request must replay."""
+    def finish(self, *, incomplete: bool) -> bool:
+        """Assemble the replay item. Omit incomplete calls and unsigned partial thoughts."""
         item = self.item
         if item["type"] == "function_call":
-            if not all(isinstance(item.get(key), str) and item[key].strip() for key in ("id", "name")):
-                raise ModelError("Gemini returned a function call without a valid ID or name.")
             try:
+                if not all(isinstance(item.get(key), str) and item[key].strip() for key in ("id", "name")):
+                    raise ValueError("Missing function ID or name.")
                 args = item.get("arguments")
                 if self.fragments:
                     if args not in (None, {}):
                         raise ValueError("Conflicting initial and streamed arguments.")
                     args = json.loads("".join(self.fragments))
+                # An open call with empty initial arguments may still be waiting for its first delta.
+                if incomplete and not self.closed and not self.fragments and args == {}:
+                    return False
                 item["arguments"] = validate_tool_arguments(args)
             except ValueError as exc:
-                raise ModelError("Gemini returned invalid function call arguments.") from exc
+                if incomplete:
+                    return False
+                raise ModelError("Gemini returned an invalid function call ID, name or arguments.") from exc
         elif item["type"] == "model_output":
             content = item.setdefault("content", [])
             if self.fragments:
-                content.append({"type": "text", "text": "".join(self.fragments)})
+                _append_text(content, {"type": "text", "text": "".join(self.fragments)})
         elif not isinstance(item.get("signature"), str) or not item["signature"]:
+            if incomplete:
+                return False
             raise ModelError("Gemini returned an unsigned thought step.")
-        self.closed = True
+        return True
+
+
+def _append_text(parts: list[dict], part: dict) -> None:
+    """Join plain text chunks while preserving content parts with extra metadata."""
+    if (parts and isinstance(parts[-1], dict) and parts[-1].keys() == part.keys() == {"type", "text"}
+            and parts[-1]["type"] == part["type"] == "text"
+            and isinstance(parts[-1]["text"], str) and isinstance(part["text"], str)):
+        parts[-1]["text"] += part["text"]
+    else:
+        parts.append(part)
 
 
 def _output_content(item: dict) -> list[dict]:
@@ -214,49 +245,59 @@ def _finish(steps: dict[int, _Step], interaction: object) -> ModelReply:
     """Expose complete ordered steps and the provider's reported metering exactly once."""
     if not isinstance(interaction, dict) or not isinstance(interaction.get("status"), str):
         raise ModelError("Gemini completion has no terminal status.")
-    if sorted(steps) != list(range(len(steps))) or not all(step.closed for step in steps.values()):
+    status = interaction["status"]
+    incomplete = status in {"incomplete", "requires_continuation"}
+    allow_partial = incomplete or status in {"cancelled", "failed"}
+    if sorted(steps) != list(range(len(steps))) or (not allow_partial and not all(step.closed for step in steps.values())):
         raise ModelError("Gemini completed with missing or unfinished steps.")
-    items = tuple(steps[index].item for index in range(len(steps)))
+    items = tuple(steps[index].item for index in range(len(steps))
+                  if steps[index].finish(incomplete=allow_partial))
     calls = tuple(
         ToolCall(item["id"], item["name"], item["arguments"]) for item in items if item["type"] == "function_call"
     )
     if len({call.id for call in calls}) != len(calls):
         raise ModelError("Gemini returned duplicate function call IDs.")
     text = "".join(part["text"] for item in items if item["type"] == "model_output" for part in item["content"])
-    status = interaction["status"]
-    if any(item.get("error") for item in items) or interaction.get("errors"):
-        stop = "error"
-    elif status == "requires_action" and calls:
+    if status == "requires_action" and calls:
         stop = "tool_use"
     elif status == "completed" and not calls:
         stop = "end_turn"
-    elif status in {"incomplete", "requires_continuation"}:
+    elif incomplete:
         stop = "incomplete"
-    elif status == "cancelled":
-        stop = "cancelled"
     else:
         stop = "error"
     usage = interaction.get("usage")
     if usage is not None and not isinstance(usage, dict):
         raise ModelError("Gemini returned an invalid usage record.")
     tokens = usage.get("total_tokens") if usage is not None else None
+    tier = _error_code(interaction.get("service_tier"))
     return ModelReply(
         AssistantMessage(text, calls, NativeContent("gemini", items)), stop, status, usage,
         tokens if type(tokens) is int and tokens >= 0 else None,
-        service_tier=interaction.get("service_tier"),
+        service_tier=tier,
     )
 
 
+def _error_code(value: object) -> str | None:
+    """Keep bounded identifiers in diagnostics, without echoed request content."""
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", value) else None
+
+
 def _provider_error(error: object, status: int | None = None) -> ModelError:
-    """Identify input-size refusals without writing the provider's echoed request into the log."""
+    """Classify explicit size diagnostics and keep provider codes separate from echoed content."""
+    code = None
+    detail = ""
     if isinstance(error, dict):
-        code = str(error.get("code", "")).lower()
-        detail = str(error.get("message", "")).lower()
-        if status in (None, 400, 413) and (
-            code in {"context_length_exceeded", "context_window_exceeded"}
-            or ("input token count" in detail and ("exceed" in detail or "only supports up to" in detail))
-        ):
-            return ContextWindowError("Gemini rejected the input context length.")
+        code = _error_code(error.get("code")) or _error_code(error.get("status"))
+        message = error.get("message")
+        detail = message.lower() if isinstance(message, str) else ""
+    diagnostic = f" ({code})" if code else ""
+    # The live HTTP validation envelope uses invalid_request (PR #68).
+    # The exact message for oversized input still needs live confirmation.
+    if status in (None, 400, 413) and ("input token count" in detail or "input context" in detail) and (
+        "exceed" in detail or "too long" in detail or "only supports up to" in detail
+    ):
+        return ContextWindowError(f"Gemini rejected the input context length{diagnostic}.")
     if status is not None:
-        return ModelError(f"Gemini returned HTTP {status}.")
-    return ModelError("Gemini returned an error in the interaction stream.")
+        return ModelError(f"Gemini returned HTTP {status}{diagnostic}.")
+    return ModelError(f"Gemini returned an error in the interaction stream{diagnostic}.")

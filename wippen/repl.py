@@ -74,8 +74,8 @@ class ReplSettings:
     workdir: Path
     started: dict
     limits: ContextLimits
-    max_turns: int
-    token_budget: int
+    max_turns: int | None
+    token_budget: int | None
     policy: ContextPolicy
     model: str
     protocol: str
@@ -87,6 +87,8 @@ class ReplSettings:
     current_log: CurrentLog | None = None
     # Turns typed input into the message sent, for example by expanding @ references.
     prepare_input: Callable[[str], str] | None = None
+    # Process-wide MCP servers emit their final events into the last open session.
+    close_extensions: Callable[[], None] | None = None
 
 
 class SlashCommands:
@@ -223,7 +225,11 @@ class Repl:
                 if self._quit:
                     break
         finally:
-            self._close_session()
+            try:
+                if self.settings.close_extensions is not None:
+                    self.settings.close_extensions()
+            finally:
+                self._close_session()
         return 0
 
     def send(self, typed: str, *, expanded: str | None = None) -> None:
@@ -399,14 +405,10 @@ class Repl:
         return Approval(ApprovalChoice.DENY, reason or None)
 
     def _approve_tool(self, call: ToolCall) -> ToolApproval:
-        """Ask the user about a call the registry marks as having side effects.
-
-        The registry records approvals without a reason, so a reason given
-        with a denial is shown here but not yet passed to the model.
-        """
+        """Ask about a side effect and carry the user's denial reason into the tool result."""
         title, subject, effect = _approval_text(call)
         approval = self.approve(ApprovalRequest(call.id, call.name, title, subject, effect))
-        return ToolApproval(approval.choice is not ApprovalChoice.DENY, "user")
+        return ToolApproval(approval.choice is not ApprovalChoice.DENY, "user", approval.reason)
 
     def _choose(self) -> str:
         """Read one key: y, s, n, or esc and ctrl+c to stop the turn."""
@@ -441,6 +443,7 @@ class Repl:
                 listeners=[self._on_event],
             )
         self._log = log.__enter__()
+        self._allowed.clear()
         self.conversation: Conversation | None = restored.conversation if restored else None
         self.turn = restored.last_turn if restored else 0
         self.tokens = restored.tokens if restored else 0
