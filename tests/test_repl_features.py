@@ -122,6 +122,21 @@ class FeatureRepl(unittest.TestCase):
         self.assertEqual((approval["approved"], approval["by"]), (True, "user"))
         self.assertEqual([e["data"]["items"] for e in events if e["event"] == "todo.updated"], [todo["items"]])
 
+    def test_log_distinguishes_fresh_and_remembered_grants(self):
+        _, _, _, shown = self.run_repl(
+            "Write the files.\rys/exit\r",
+            sse("tool_use", tool=("a", "write_file", {"path": "a.txt", "text": "once"})),
+            sse("tool_use", tool=("b", "write_file", {"path": "b.txt", "text": "first"})),
+            sse("tool_use", tool=("c", "write_file", {"path": "b.txt", "text": "again"})),
+            sse("end_turn", text="Done."),
+        )
+        self.assertEqual(shown.count("? Write a file?"), 2)
+        approvals = [e["data"] for e in events_of(self.logs()[0]) if e["event"] == "tool.approval"]
+        self.assertEqual(
+            [(a["call_id"], a["by"], a["approved"], a.get("scope")) for a in approvals],
+            [("a", "user", True, "once"), ("b", "user", True, "session"), ("c", "user", True, "remembered_session")],
+        )
+
     def test_a_denied_write_returns_the_reason_to_the_model_and_log(self):
         _, _, requests, _ = self.run_repl(
             "Make notes.\rnKeep the workspace clean.\r/exit\r",

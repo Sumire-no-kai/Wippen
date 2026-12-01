@@ -389,7 +389,7 @@ class Repl:
         """Ask before a tool with side effects runs. Raises KeyboardInterrupt to stop the turn."""
         key = (request.tool, request.subject)
         if key in self._allowed:
-            return Approval(ApprovalChoice.ALLOW_SESSION)
+            return Approval(ApprovalChoice.ALLOW_SESSION, remembered=True)
         self.display.approval(request)
         choice = self._choose()
         if choice == "stop":
@@ -413,7 +413,11 @@ class Repl:
         """Ask about a side effect and carry the user's denial reason into the tool result."""
         title, subject, effect = _approval_text(call)
         approval = self.approve(ApprovalRequest(call.id, call.name, title, subject, effect))
-        return ToolApproval(approval.choice is not ApprovalChoice.DENY, "user", approval.reason)
+        if approval.choice is ApprovalChoice.DENY:
+            return ToolApproval(False, "user", approval.reason)
+        if approval.choice is ApprovalChoice.ALLOW_ONCE:
+            return ToolApproval(True, "user", scope="once")
+        return ToolApproval(True, "user", scope="remembered_session" if approval.remembered else "session")
 
     def _choose(self) -> str:
         """Read one key: y, s, n, or esc and ctrl+c to stop the turn."""
