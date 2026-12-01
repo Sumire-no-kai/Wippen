@@ -18,7 +18,7 @@ from wippen.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.context import InputCount, PreparedTurn
 from wippen.events import EventLog
 from wippen.media import SessionMedia
-from wippen.media_submission import omit_unhandled_tool_media, prepare_user_media
+from wippen.media_submission import omit_unhandled_tool_media, validate_user_media
 from wippen.messages import (
     AssistantMessage, Conversation, MediaRejected, ModelError, ModelReply, ToolCall, ToolResult, UserMessage,
 )
@@ -93,7 +93,7 @@ class MediaSubmissionTests(unittest.TestCase):
         repl._open_session()
         try:
             note = UserMessage("workspace instructions")
-            repl.log.append("workspace.directory_added", root={"path": "test"},
+            repl.log.append("workspace.directory_added", root={"path": str(self.root), "load_config": False, "read_only": True},
                             message={"role": "user", "text": note.text, "kind": "input"})
             repl.add_message(note)
             repl.send("initial input")
@@ -114,6 +114,41 @@ class MediaSubmissionTests(unittest.TestCase):
             self.assertEqual(model.requests[1].messages, (note, UserMessage(MIXED.text)))
             self.assertEqual(repl.turn, 2)
             self.assertEqual(restore(repl.log.path, repl.settings.started).conversation, repl.conversation)
+        finally:
+            repl._close_session()
+
+    def test_withdrawn_draft_expands_only_edited_inputs_and_runs_slash_commands(self):
+        for entered in (MIXED.text, "new @file", "/exit"):
+            with self.subTest(entered=entered):
+                expand = Mock(side_effect=lambda text: MIXED if text == "image" else "expanded reference")
+                model = Endpoint(denied(), answer())
+                repl = self.repl(model, expand)
+                lines = ["image", entered] if entered == "/exit" else ["image", entered, "/exit"]
+                with patch.object(repl._prompt, "prompt", side_effect=lines) as prompt:
+                    self.assertEqual(repl.run(), 0)
+                self.assertEqual(prompt.call_args_list[1].kwargs["default"], MIXED.text)
+                if entered == "/exit":
+                    self.assertEqual(len(model.requests), 1)
+                    self.assertIsNone(repl.conversation)
+                else:
+                    expected = MIXED.text if entered == MIXED.text else "expanded reference"
+                    self.assertEqual(model.requests[1].messages, (UserMessage(expected),))
+                self.assertEqual([args.args[0] for args in expand.call_args_list],
+                                 ["image", entered] if entered == "new @file" else ["image"])
+
+    def test_full_attachment_window_rejected_before_committing_new_input(self):
+        model = Endpoint(answer())
+        repl = self.repl(model, lambda text: text if text == "hello" else MIXED)
+        repl._open_session()
+        try:
+            repl.send("hello")
+            first = repl.conversation
+            start = repl.log.sequence
+            model.validate_media_window = Mock(side_effect=ModelError("Too many images."))
+            repl.send("another image")
+            model.validate_media_window.assert_called_once_with(first.append(MIXED))
+            self.assertEqual((repl.conversation, repl.log.sequence), (first, start))
+            self.assertFalse(repl.log.path.with_suffix(".attachments").exists())
         finally:
             repl._close_session()
 
@@ -235,6 +270,20 @@ class MediaSubmissionTests(unittest.TestCase):
             self.assertEqual(restore(path, repl.settings.started).conversation, repl.conversation)
         finally:
             repl._close_session()
+        # A newer writer may append metadata to a replacement record.
+        marker["data"]["result"]["future_field"] = {"metadata": True}
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertEqual(restore(path, repl.settings.started).conversation, repl.conversation)
+        # The final model reply used seven tokens after the durable replacement.
+        # An interrupt before reply.finished recovers the batch but counts both requests.
+        cutoff = next(row["sequence"] for row in reversed(rows) if row["event"] == "model.finished")
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows[:cutoff]))
+        interrupted = restore(path, repl.settings.started)
+        self.assertEqual((interrupted.conversation, interrupted.tokens), (model.requests[2], repl.tokens))
+        with EventLog.reopen(path, interrupted.session_id, interrupted.sequence, interrupted.read_size,
+                             version=interrupted.version) as log:
+            log.append("session.resumed", after_sequence=interrupted.sequence)
+        self.assertEqual(restore(path, repl.settings.started).tokens, repl.tokens)
         # Simulate the worker disappearing immediately after the durable replacement.
         path.write_text("".join(json.dumps(row) + "\n" for row in rows[:marker["sequence"]]))
         recovered = restore(path, repl.settings.started)
@@ -312,7 +361,7 @@ class MediaSubmissionTests(unittest.TestCase):
 
     def test_adapter_without_media_contract_rejects_input_and_logs_omitted_tool_parts(self):
         with self.assertRaisesRegex(ModelError, "does not accept attachments"):
-            prepare_user_media(MIXED, object())
+            validate_user_media(MIXED, object(), Conversation.start(MIXED))
         result = ToolResult.from_blocks("call", (IMAGE, TextBlock("read"), PdfBlock(b"%PDF")))
         normalized = omit_unhandled_tool_media(result)
         self.assertTrue(normalized.is_error)
@@ -320,15 +369,23 @@ class MediaSubmissionTests(unittest.TestCase):
         self.assertEqual(normalized.text.count("Attachment omitted"), 2)
         self.assertIn("read", normalized.text)
 
-    def test_pdf_extraction_is_local_and_requires_consent(self):
+    def test_extraction_only_pdf_is_rejected_before_submission(self):
         user = UserMessage.from_blocks((TextBlock("Read: "), PdfBlock(b"%PDF")))
         kimi = SessionMedia("chat-completions", "https://api.moonshot.ai/v1", "kimi-k3")
-        with patch("wippen.media_submission.subprocess.run", return_value=SimpleNamespace(stdout=b"page\f")) as extract:
-            with self.assertRaisesRegex(ModelError, "consent"):
-                prepare_user_media(user, kimi, lambda: False)
-            extract.assert_not_called()
-            self.assertEqual(prepare_user_media(user, kimi, lambda: True), UserMessage("Read: page\f"))
-            self.assertEqual(extract.call_args.kwargs["input"], b"%PDF")
-            extract.side_effect = FileNotFoundError()
-            with self.assertRaisesRegex(ModelError, "pdftotext"):
-                prepare_user_media(user, kimi, lambda: True)
+        with self.assertRaisesRegex(ModelError, "Supply its text"):
+            validate_user_media(user, kimi, Conversation.start(user))
+
+    def test_interrupt_with_unrecoverable_batch_closes_session(self):
+        repl = self.repl(Endpoint(), lambda text: text)
+
+        def interrupt(*args, **kwargs):
+            repl._has_replacement = True
+            raise KeyboardInterrupt
+
+        with (patch.object(repl._prompt, "prompt", side_effect=["run"]),
+              patch("wippen.repl.run", side_effect=interrupt),
+              patch("wippen.repl.restore", side_effect=ResumeError("corrupt replacement")),
+              patch.object(repl.display, "error") as error):
+            self.assertEqual(repl.run(), 1)
+        self.assertIn("corrupt replacement", error.call_args.args[0])
+        self.assertIsNone(repl._log)

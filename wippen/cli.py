@@ -17,7 +17,7 @@ from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, Context
 from .events import EventLog
 from .extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .loop import run
-from .media_submission import prepare_user_media
+from .media_submission import validate_user_media
 from .messages import FINAL_TURN, Conversation, ModelError, UserMessage, content_fields
 from .presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .references import expand_references
@@ -344,8 +344,9 @@ def _run_provider(
                 )
                 session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
                 tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}
+                conversation = Conversation.start(message)
                 try:
-                    message = prepare_user_media(message, session)
+                    validate_user_media(message, session, conversation)
                 except ModelError as exc:
                     print(f"wippen: {exc}", file=sys.stderr)
                     print(_one_shot_json(log, todos, "", "input_refused", 0))
@@ -357,7 +358,7 @@ def _run_provider(
                     log.append("mcp.server", **event)
                 starting = False
                 result = run(
-                    session, log, workdir, conversation=Conversation.start(message), first_turn=1, input_sequence=1,
+                    session, log, workdir, conversation=conversation, first_turn=1, input_sequence=1,
                     context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
                     on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
                     registry=registry, approve_tool=approve_yes,

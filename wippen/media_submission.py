@@ -1,52 +1,26 @@
 """Intake and first-submission recovery for the approved attachment format."""
 
-import subprocess
-from collections.abc import Callable
 from dataclasses import replace
 
-from .attachments import ImageBlock, PdfBlock, TextBlock
+from .attachments import ImageBlock, PdfBlock
 from .events import EventLog
 from .media import PdfExtractionRequired, replace_tool_media
 from .messages import Conversation, MediaRejected, ModelError, ToolMessage, ToolResult, UserMessage, result_record
 
 
-def prepare_user_media(
-    message: UserMessage, session, consent: Callable[[], bool] | None = None,
-) -> UserMessage:
-    """Check before writing any blob. Local PDF extraction must be explicitly chosen."""
+def validate_user_media(message: UserMessage, session, conversation: Conversation) -> None:
+    """Validate input before creating a log record or attachment blob."""
     if not message.content_blocks:
-        return message
+        return
     if not hasattr(session, "validate_input"):
         raise ModelError("This adapter does not accept attachments yet. Remove the attachments or switch models.")
     try:
         session.validate_input(message)
+        validate_window = getattr(session, "validate_media_window", None)
+        if validate_window is not None:
+            validate_window(conversation)
     except PdfExtractionRequired:
-        if consent is None or not consent():
-            raise ModelError("PDF text extraction requires consent. Remove the PDF or add its text manually.") from None
-        converted = tuple(_extract_pdf(part) if isinstance(part, PdfBlock) else part for part in message.content_blocks)
-        message = UserMessage.from_blocks(converted)
-        session.validate_input(message)
-    return message
-
-
-def _extract_pdf(part: PdfBlock) -> TextBlock:
-    # Poppler pdftotext(1), checked 2026-12-01: '-' reads stdin/writes stdout.
-    # Keep page boundaries to route longer documents to paged reading.
-    try:
-        process = subprocess.run(
-            ["pdftotext", "-enc", "UTF-8", "-l", "11", "-", "-"],
-            input=part.data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=True,
-        )
-        text = process.stdout.decode("utf-8")
-    except FileNotFoundError:
-        raise ModelError("Install Poppler's pdftotext or supply the extracted text manually.") from None
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        raise ModelError("Local PDF extraction failed. Remove the file or provide its text manually.") from None
-    if text.count("\f") > 10:
-        raise ModelError("This PDF exceeds 10 pages. Select a page range instead.")
-    if not text.strip():
-        raise ModelError("No text was found in this PDF. Provide text or an image of the relevant page.")
-    return TextBlock(text)
+        raise ModelError("This endpoint cannot accept the PDF directly. Supply its text or switch models.") from None
 
 
 def omit_unhandled_tool_media(result: ToolResult) -> ToolResult:

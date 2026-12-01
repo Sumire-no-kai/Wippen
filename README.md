@@ -59,6 +59,7 @@ Set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in the environment or in the checkou
 ```
 
 The CLI streams text to stderr and writes one final JSON object to stdout.
+If an attachment fails validation before a one-shot session starts, the command exits with status 1. The final JSON has `stop_reason: "input_refused"` and both `session_id` and `event_log` are `null`.
 The result includes the stop reason and log path. Use `--log-dir` to select
 where the JSONL records are saved. They include the prompt and text
 read from files. Use `--base-url`, `ANTHROPIC_BASE_URL`, or `OPENAI_BASE_URL` to select an endpoint

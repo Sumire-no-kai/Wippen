@@ -32,7 +32,7 @@ from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
 from .loop import ModelSession, run
-from .media_submission import prepare_user_media
+from .media_submission import validate_user_media
 from .messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
 from .sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
 from .tools import ToolApproval, ToolRegistry
@@ -167,7 +167,7 @@ class Repl:
         window.dont_extend_height = to_filter(True)
         window.height = self._input_height
         self._log: EventLog | None = None
-        self._quit = False
+        self._exit_status: int | None = None
 
     @property
     def log(self) -> EventLog:
@@ -218,20 +218,18 @@ class Repl:
                     continue
                 except EOFError:
                     break
-                if draft is not None:
-                    self._retry_text = None
-                    if text.strip():
-                        self.send(text, text_only=True)
+                self._retry_text = None
+                entry = text.strip()
+                if not entry:
                     continue
-                text = text.strip()
-                if not text:
-                    continue
-                if text.startswith("/"):
-                    self.run_command(text)
+                if entry.startswith("/"):
+                    self.run_command(entry)
+                elif draft is not None and text == draft:
+                    self.send(text, text_only=True)
                 else:
-                    self.send(text)
-                if self._quit:
-                    break
+                    self.send(entry)
+                if self._exit_status is not None:
+                    return self._exit_status
         finally:
             try:
                 if self.settings.close_extensions is not None:
@@ -249,17 +247,17 @@ class Repl:
         source = typed if expanded is None else expanded
         prepared = source if text_only or self.settings.prepare_input is None else self.settings.prepare_input(source)
         message = prepared if isinstance(prepared, UserMessage) else UserMessage(prepared)
-        try:
-            message = prepare_user_media(message, self._model, self._confirm_pdf_text)
-        except ModelError as exc:
-            self.display.error(str(exc))
-            return
         text = message.text
         previous, pending = self.conversation, list(self._pending)
         if previous is None:
             conversation = Conversation(text, (*pending, message))
         else:
             conversation = previous.append(message)
+        try:
+            validate_user_media(message, self._model, conversation)
+        except ModelError as exc:
+            self.display.error(str(exc))
+            return
         # The log keeps what was sent, so a resumed session sends it again.
         self._log.append("user.message", turn=self.turn + 1, text=text, **content_fields(message, self.log.attachments),
                          **({"typed": typed} if typed != text else {}))
@@ -284,9 +282,14 @@ class Repl:
             self.turn = self._logged_turn
             self._pending = pending
             self._log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
-            if self._has_replacement:
-                self._restore_interrupted_input()
             self.display.after_interrupt()
+            if self._has_replacement:
+                try:
+                    self._restore_interrupted_input()
+                except (ResumeError, OSError) as exc:
+                    self.display.error(f"Closing the session because its interrupted tool batch could not be recovered: {exc}")
+                    self._exit_status = 1
+                    return
             notice = ("stopped with ctrl+c; the completed tool batch was kept" if self._has_replacement
                       else "stopped with ctrl+c; this message was not added to the conversation")
             self.display.notice("─ " + notice)
@@ -310,14 +313,6 @@ class Repl:
         self._log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
         self.display.reply_end(result.stop_reason, result.tokens, self._timing)
 
-    def _confirm_pdf_text(self) -> bool:
-        prompt = PromptSession(input=self._input, output=self._output)
-        try:
-            answer = prompt.prompt("Extract PDF text locally and send only the extracted text? [y/N] ")
-            return answer.strip().lower() in {"y", "yes"}
-        except (EOFError, KeyboardInterrupt):
-            return False
-
     def _restore_interrupted_input(self) -> None:
         restored = restore(self.log.path, self.settings.started)
         self.conversation = restored.conversation
@@ -335,7 +330,7 @@ class Repl:
 
     def quit(self) -> None:
         """Leave after the current command; the log is closed as with ctrl+d."""
-        self._quit = True
+        self._exit_status = 0
 
     def resume(self, reference: str | None = None) -> None:
         """Switch to an earlier session: by ID prefix, or chosen from a list."""
@@ -559,7 +554,9 @@ class Repl:
         if self.settings.current_log is not None:
             self.settings.current_log.attach(None)
         try:
-            log.append("session.finished", answer=self.answer, stop_reason="exit", tokens=self.tokens)
+            # A failed recovery leaves the session totals unknown. Keep the last durable event.
+            if self._exit_status != 1:
+                log.append("session.finished", answer=self.answer, stop_reason="exit", tokens=self.tokens)
         finally:
             log.__exit__(None, None, None)
 

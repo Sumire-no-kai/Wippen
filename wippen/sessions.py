@@ -200,12 +200,12 @@ def restore(path: Path, started: dict) -> RestoredSession:
             withdrawable, open_input, one_shot_open = None, False, False
             recovery = None
             continue
-        if event == "session.resumed" and (open_input or recovery is not None):
+        if event == "session.resumed" and record["version"] == 2 and (open_input or recovery is not None):
             # The new process made its next request from the recovered prefix. Close
             # the abandoned input here as well when replaying a log that kept growing.
             if recovery is not None:
-                conversation, spent = recovery
-                tokens += spent
+                conversation = recovery
+                tokens += reply_tokens
             else:
                 conversation, pending = before
                 exchanges.pop()
@@ -271,7 +271,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
             conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
             calls = ()
             if recovery is not None:
-                recovery = (conversation, reply_tokens)
+                recovery = conversation
         elif event == "tool.result_replaced":
             item = data.get("result")
             call_id = item.get("call_id") if isinstance(item, dict) else None
@@ -281,8 +281,8 @@ def restore(path: Path, started: dict) -> RestoredSession:
                     or data.get("tool_sequence") != media_sequences[call_id] or data.get("turn") != last_turn):
                 raise ResumeError(f"Invalid tool result replacement at sequence {record['sequence']}.")
             try:
-                normalized = ToolResult(**item)
-            except (TypeError, ValueError) as exc:
+                normalized = ToolResult(call_id, item["text"], item["is_error"], item.get("content_blocks", ()))
+            except (KeyError, TypeError, ValueError) as exc:
                 raise ResumeError(f"Invalid tool result at sequence {record['sequence']}.") from exc
             original = next((result for result in batch.results if result.call_id == call_id), None)
             if original is None or not any(
@@ -295,7 +295,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
             # Other parts of this unaccepted batch can still be individually refused.
             # A following crash may discard a partial answer, but paired calls and their
             # durable replacement must survive so they never need to execute again.
-            recovery = (conversation, reply_tokens)
+            recovery = conversation
         elif event == "reply.finished":
             withdrawable = None
             if data["answer"] is None and data["tokens"] is None:
@@ -304,8 +304,8 @@ def restore(path: Path, started: dict) -> RestoredSession:
                     conversation, pending = before
                     exchanges.pop()
                 else:
-                    conversation, spent = recovery
-                    tokens += spent
+                    conversation = recovery
+                    tokens += reply_tokens
             else:
                 tokens += data["tokens"]
                 answer = data["answer"] or answer
@@ -316,8 +316,8 @@ def restore(path: Path, started: dict) -> RestoredSession:
             tokens, answer = data["tokens"], data["answer"] or ""
             exchanges[-1][1] = answer
     if recovery is not None:
-        conversation, spent = recovery
-        tokens += spent
+        conversation = recovery
+        tokens += reply_tokens
     elif open_input:
         # The process stopped during this message, so it never joined the conversation.
         conversation, pending = before
