@@ -150,7 +150,12 @@ def restore(path: Path, started: dict) -> RestoredSession:
         elif event == "turn.started":
             last_turn, allow_tools = data["turn"], data["allow_tools"]
             calls, results, loaded = (), {}, ()
+        elif event == "context.compacted" and data.get("trigger") == "user" and data.get("status") != "ok":
+            # A /compact that failed after billing; replies count their own compaction.
+            tokens += data.get("tokens") or 0
         elif event == "context.compacted" and data.get("status") == "ok":
+            if data.get("trigger") == "user":
+                tokens += data["tokens"]
             window = data["window"]
             conversation = Conversation(
                 conversation.task, tuple(_message(item) for item in window["messages"]),

@@ -167,7 +167,7 @@ class ReplSessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             repl.add_command(Command("help", "again", lambda session, args: None))
         source = SlashCommands(repl.commands)
-        self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/exit", "/help", "/new", "/resume", "/todo", "/usage"])
+        self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/compact", "/exit", "/help", "/new", "/resume", "/todo", "/usage"])
         self.assertEqual([(s.text, s.replace) for s in source.suggest("/us")], [("/usage", 3)])
         self.assertEqual(list(source.suggest("/usage now")), [])
         self.assertEqual(list(source.suggest("read /us")), [])

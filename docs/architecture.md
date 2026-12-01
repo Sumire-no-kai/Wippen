@@ -169,7 +169,15 @@ flowchart TD
 | `repl.session_hooks.append(hook)` | 会话打开后调用 `hook(repl, restored)`，`restored` 是恢复的会话或 `None`。用来让进程里的状态（待办、加入的目录）跟上当前会话 |
 | `ReplSettings.prepare_input` | 把输入变成实际发送的内容，例如展开 `@` 引用 |
 
-还没有做的：`/compact` 需要在两条消息之间做原生压缩，现在的压缩只发生在一批工具结果之后；粘贴图片要等任务 2 定下附件的消息格式；状态行不显示费用，要先有按模型和日期核对过的价格表；等待用户批准的时间现在算在工具耗时里。
+`/compact` 在两次输入之间压缩（任务 15）。压缩后原样保留哪几条消息、追加什么提醒，由作者写的 `manual_compaction.plan_manual_compaction` 决定；作者写完之前，它只提示还不支持，不发请求。`check_plan` 在发请求前拒绝协议不接受的切法：至少要摘要一条消息，工具调用和它的结果不能分到切点两边。两家的做法按 2026-12-01 查的文档：
+
+- Anthropic 按需压缩允许被摘要的消息以模型的回答结尾；签名摘要放在下一次请求的最前面，保留的消息原样跟在后面，中间不插入也不跳过消息，所以它们的 thinking 仍然有效。[按需压缩](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) · [保留最近几轮](https://platform.claude.com/docs/en/build-with-claude/compaction-keep-recent-turns)
+- OpenAI 的独立压缩接口返回的窗口要原样作为下一次请求的开头，文档只说可以在后面追加新输入，没有说能不能把没送去压缩的旧消息接在后面。所以这里把整个窗口送去压缩，保留什么由接口决定，作者决策里的保留条数不生效，提醒仍然加在返回的窗口后面。[压缩指南](https://developers.openai.com/api/docs/guides/compaction)
+- Chat Completions 没有原生压缩，`/compact` 直接说明不可用，不删历史。
+
+压缩用量计入会话的累计 token，`context.compacted` 的 `trigger` 记为 `user`。
+
+还没有做的：粘贴图片要等任务 2 定下附件的消息格式；状态行不显示费用，要先有按模型和日期核对过的价格表；等待用户批准的时间现在算在工具耗时里。
 
 ## 工具、安全和多 agent 在哪里接进来
 

@@ -159,7 +159,8 @@ editing and writing files, running commands, a todo list, read-only child
 sessions, skills and allowed MCP servers. Edits, writes and commands ask
 before they run, unless you pass `--yes`. Type `@` to complete a workspace
 path and include that file in the message, `/add-dir PATH` to give the model
-another directory, and `/todo` to see the model's task list. Custom commands
+another directory, `/todo` to see the model's task list, and `/compact` to
+summarize the conversation so far. Custom commands
 from your command directories appear as slash commands.
 
 To pick up where you left off, `--continue` opens the latest session for the

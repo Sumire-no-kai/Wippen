@@ -42,7 +42,7 @@ Anthropic 的 checkpoint 包含签名摘要，当前窗口仍保留最新的完�
 | `workspace.directory_added` | 会话中途成功添加目录后记录 `root` 和追加到对话的 `message`。日志回放可以恢复新增路径和当时告诉模型的消息 |
 | `turn.started` | `turn`、`allow_tools`。只表示进入一轮 |
 | `context.checked` | 计数条件、来源、有效输入量、输出预留和准入结果。Chat Completions 在兼容接口上无通用前置计数，记录 `status: "unavailable"`、`input_tokens: null`。提供方本身执行窗口限制 |
-| `context.compacted` | 触发原因、摘要覆盖轮次、前后计数、用量和耗时。成功响应附 `window`，其中 `checkpoint` 带协议和原生项，`messages` 是剩下的统一消息。是否实际生成可结合之后的 `model.started` 判定 |
+| `context.compacted` | 触发原因、摘要覆盖轮次、前后计数、用量和耗时。成功响应附 `window`，其中 `checkpoint` 带协议和原生项，`messages` 是剩下的统一消息。是否实际生成可结合之后的 `model.started` 判定。交互会话里 `/compact` 写的这条 `trigger` 为 `user`，另记 `kept_messages`；它不在任何一次运行里，所以它的 `tokens` 不包含在 `reply.finished` 里 |
 | `model.started` | `turn`。在发起生成前已写入，进程中断时仍能定位这次尝试 |
 | `model.finished` | 原协议 `stop_reason`、内核 `normalized_stop_reason`、原始 `usage`、已知 token、耗时和 `message`。流未完成时 `message` 为 `null`，已收到的可见文字在 `partial_text` |
 | `tool.started` / `tool.finished` | ID、名称、参数；结束时写 `completed`、`interrupted` 或 `skipped`，并记录结果、错误和实际发生的耗时 |
@@ -86,7 +86,8 @@ v0 日志保留原文件和版本号。v0 的 `model.finished.data.text`、`call
 - `context.compacted` 成功时，用 `window` 里的 checkpoint、消息和恢复的工具定义替换当前窗口；
 - `reply.finished` 的 `answer` 和 `tokens` 都为 `null` 时，退回这条消息之前的对话；日志停在一条消息中途时同样处理；
 - `workspace.directory_added` 把告诉模型的那条消息加进对话，第一条输入之前的先排着，和第一条输入一起开始对话；它的目录在恢复时重新加入工作区；
-- 最后一条 `todo.updated` 是恢复后的待办清单。
+- 最后一条 `todo.updated` 是恢复后的待办清单；
+- `trigger` 为 `user` 的 `context.compacted` 的 `tokens` 计入会话累计，因为 `/compact` 不属于任何一次运行。
 
 只有和原会话的工作目录、协议、平台预设、模型、稳定指令、工具定义和收尾提示都相同，才允许恢复，否则下一次请求的开头会变。日志最后一行不完整、记录序号不连续、有工具调用缺结果时，拒绝恢复并说明原因。
 
