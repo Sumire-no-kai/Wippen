@@ -1,0 +1,210 @@
+# Trying Wippen
+
+This guide takes you from a fresh checkout to using Wippen every day in your own repositories. It matches the code as of 2026-12-01. The [README](../README.md) explains each option in more detail.
+
+## What you need
+
+- Python 3.10 or newer.
+- macOS or Linux. Session logs use `fcntl` file locks, which Windows does not have.
+- An API key for one of the supported services: Anthropic, OpenAI, DeepSeek, Kimi (Moonshot), or another Chat Completions endpoint.
+
+## Install
+
+Install Wippen from a checkout into its own virtual environment:
+
+```bash
+git clone https://github.com/Sumire-no-kai/Wippen.git
+cd Wippen
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/wippen --fake "hello"
+```
+
+The last command calls no model and prints a fixed JSON answer. Install with `-e '.[test]'` instead if you also want to run the tests.
+
+Put API keys in a `.env` file at the root of the Wippen checkout (copy `.env.example`), or export them in your shell. A variable already set in the environment wins over `.env`. Wippen reads `.env` only when it runs from an editable checkout like this one.
+
+| Service | Select it with | Key variable |
+|---|---|---|
+| Anthropic Messages | `--provider anthropic` | `ANTHROPIC_API_KEY` |
+| OpenAI Responses | `--provider openai` | `OPENAI_API_KEY` |
+| DeepSeek | `--preset deepseek` | `DEEPSEEK_API_KEY` |
+| Kimi | `--preset kimi` | `MOONSHOT_API_KEY` |
+| Other Chat Completions endpoint | `--provider chat-completions --base-url URL` | `WIPPEN_CHAT_API_KEY` |
+
+To run Wippen from any directory, add an alias to your shell profile. The examples below assume it.
+
+```bash
+alias wippen="$HOME/path/to/Wippen/.venv/bin/wippen"
+```
+
+## Start a session in another repository
+
+```bash
+wippen --provider anthropic --workdir ~/code/my-project
+```
+
+Without `--workdir`, Wippen works in the current directory. The default model is `claude-haiku-5-5` for `anthropic` and `gpt-6.2-sol` for `openai`. Wippen knows the context window of these two models only, so any other `--model` also needs `--context-window`.
+
+If the directory has an `AGENTS.md`, Wippen adds it to the system prompt. It must be at most 10,000 characters, or Wippen refuses to start. Wippen does not read other instruction files such as `CLAUDE.md`.
+
+A Chat Completions preset needs the model ID and its context window, because Wippen does not choose them for you. `--provider chat-completions` needs `--base-url` as well.
+
+```bash
+wippen --preset deepseek --model "$DEEPSEEK_MODEL" \
+  --context-window "$DEEPSEEK_CONTEXT_WINDOW" --workdir ~/code/my-project
+```
+
+To run one task without opening a session, give it as the last argument, for example `wippen --provider anthropic "Explain src/cli.py"`. Text streams to stderr, and one JSON object with the answer, the stop reason and the log path goes to stdout. A one-shot run refuses edits, writes, commands and MCP calls unless you pass `--yes`.
+
+### Continue later
+
+```bash
+wippen --provider anthropic --workdir ~/code/my-project --continue
+wippen --provider anthropic --workdir ~/code/my-project --resume
+wippen --provider anthropic --workdir ~/code/my-project --resume 3f2a
+```
+
+`--continue` opens the latest session for the same directory, protocol and model. `--resume` lists up to ten earlier sessions and asks for a number. `--resume ID` opens the session whose ID starts with `ID`. Inside a session, `/resume` does the same. Wippen rebuilds the conversation from the log and keeps writing to that log. One-shot runs can be continued too.
+
+Wippen resumes a session only if the next request would start exactly like the earlier ones: same directory, protocol, model, system prompt and tool list. Start with the same `--add-dir`, `--load-dir-config`, `--allow-project-mcp` and `--log-dir` flags as before. If `AGENTS.md`, your skills or your MCP servers changed, Wippen refuses with a short reason that names only the recorded setting, such as "a different system", and at startup opens a new session instead. A session that another Wippen process has open is not listed.
+
+## What the model can do, and what asks first
+
+| Tool | What it does | Asks first |
+|---|---|---|
+| `read_file` | Reads a file in pages of 10,000 characters, or a range of lines | No |
+| `search_files` | Finds paths by glob or lines by regular expression, skipping ignored files and `.git` | No |
+| `edit_file` | Replaces one exact match in a file read earlier in this session | Yes |
+| `write_file` | Creates or replaces a whole file | Yes |
+| `run_command` | Runs a shell command, with a 30 s timeout by default and at most 120 s | Yes |
+| `update_todos` | Keeps the session's task list | No |
+| `run_readonly_subagent` | Hands a read-only investigation to a child session that can only read and search | No |
+| `use_skill` | Loads a skill's instructions; present only when skills exist | No |
+| `mcp__<server>__<tool>` | Calls a tool of an MCP server | Yes |
+
+File tools work only inside `--workdir` and added directories. They refuse `.env` files and do not write inside `.git`.
+
+In a session, a tool that asks first shows what it is about to do and waits for one key:
+
+```text
+    ? Run a shell command?
+      pytest -q
+      runs with your permissions; there is no sandbox yet
+      y allow once · s allow for this session · n deny · esc stop the turn
+```
+
+- `y` runs this call.
+- `s` runs it and stops asking for the same tool with the same command, path or arguments until you quit Wippen. This still holds after `/new` and `/resume`.
+- `n` denies it. Wippen asks for a reason but does not pass it to the model. The model gets "Tool was not approved and was not executed." and may try something else.
+- `esc` or Ctrl+C stops the turn before the call runs.
+
+`--yes` approves every such call without asking, in a session and in a one-shot run. No configuration key does this.
+
+**There is no sandbox yet.** An approved command runs with your own user's permissions. The file tools check paths, but a shell command can reach anything your account can. Commands get no standard input, their output is cut at 10,000 bytes, and environment variables whose names end in `API_KEY` or `API_TOKEN` are removed from their environment.
+
+## Everyday commands and keys
+
+| Input | Effect |
+|---|---|
+| Enter | Send the message |
+| Esc then Enter, or Ctrl+J | New line |
+| `/` | Shows matching commands as you type; Tab moves through them |
+| `@path` | Completes a workspace path and includes that file in the message |
+| Ctrl+C | Stops the current turn; while typing, clears the line |
+| Ctrl+D on an empty line, or `/exit` | Quit |
+| `/help` | List commands and keys |
+| `/new` | Start a new session with an empty conversation and a new log |
+| `/resume [ID]` | Switch to an earlier session for this directory and model |
+| `/compact` | Summarize the conversation so far to free context |
+| `/add-dir PATH` | Give the model file access to another directory; writes still ask |
+| `/todo` | Show the model's task list |
+| `/usage` | Session tokens, context use, the last reply's timings and the log path |
+| `/<name> text` | Run a custom command |
+
+`@` accepts `@src/app.py`, `@"notes with spaces.md"` and `@src/app.py#20-45` for a line range. A UTF-8 text file up to 256 KB is included in full, and a directory adds a one-level listing. Larger files, images and PDFs are passed by path only.
+
+`/add-dir` takes a path relative to `--workdir` and keeps the directory until you quit. It does not load that directory's `AGENTS.md` or configuration. For that, start with `--add-dir PATH --load-dir-config`.
+
+The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
+
+Each message may use 10 model turns and 100,000 tokens by default. On the last turn, tools are switched off and the model answers with what it has. Raise the limits with `--max-turns` and `--token-budget`, or in the configuration.
+
+## Configuration
+
+Wippen reads two JSON files:
+
+- user: `$XDG_CONFIG_HOME/wippen/config.json`, or `~/.config/wippen/config.json` when `XDG_CONFIG_HOME` is not an absolute path;
+- project: `.wippen/config.json` in `--workdir`.
+
+From lowest to highest precedence: built-in defaults, the user file, added directories (only with `--load-dir-config`, in `--add-dir` order), the project file, command-line flags.
+
+The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), and `mcp_servers`. An unknown or repeated key stops Wippen with an error.
+
+A user file. With it, `wippen` alone opens an Anthropic session in the current directory:
+
+```json
+{
+  "provider": "anthropic",
+  "max_turns": 30,
+  "token_budget": 300000
+}
+```
+
+A project file:
+
+```json
+{
+  "max_turns": 20,
+  "mcp_servers": {
+    "docs": {"transport": "stdio", "command": "python3", "args": ["tools/docs_server.py"]}
+  }
+}
+```
+
+Wippen trusts a project file less than your user file:
+
+- Its MCP servers start only with `--allow-project-mcp NAME`, on every run. Wippen prints a notice for each server it leaves off.
+- Wippen always prints the origin of a project `base_url`. If that origin is not the one Wippen would use otherwise (your user `base_url` for that provider, or else the provider's default), Wippen stops unless you pass `--allow-project-base-url` or give `--base-url`.
+- The file, and the skill and command folders it names, must resolve inside `--workdir` and cannot be `.env` files.
+
+### Skills and custom commands
+
+By default Wippen looks in `skills/` and `commands/` next to each `config.json`, that is in `~/.config/wippen/` and in the project's `.wippen/`. Relative paths in `skill_dirs` and `command_dirs` start from the folder that holds that `config.json`. `--skill-dir` and `--command-dir` start from `--workdir`. A list in a higher layer replaces the lower lists, default folders included. When two folders have an item with the same name, the later folder wins, so the project wins over the user.
+
+A skill is a folder such as `skills/check-style/` with a `SKILL.md` that starts with YAML frontmatter:
+
+```markdown
+---
+name: check-style
+description: How this repository formats Python code.
+---
+Run the formatter before you finish.
+```
+
+`name` uses lowercase letters, digits and hyphens, and must match the folder name. The model sees each name and description, calls `use_skill` to read the body, and reads other files in the folder with `read_file` on `skill:<name>/<path>`. Wippen reports invalid skills on stderr and skips them.
+
+A custom command is a Markdown file such as `commands/review.md`. `/review src/app.py` sends the file's text with `$ARGUMENTS` replaced by `src/app.py`. It works in a session and as a one-shot task. A command with the name of a built-in command, such as `help`, is not available in a session.
+
+### MCP servers
+
+`mcp_servers` maps a name (letters, digits, `-` and `_`) to one of:
+
+- `{"transport": "stdio", "command": "...", "args": ["..."]}`: a local process started in `--workdir` with your permissions;
+- `{"transport": "streamable-http", "url": "http://localhost:8000/mcp"}`: a URL with no credentials, query or fragment.
+
+Servers from the user file and from `--mcp-server NAME=JSON` start without a flag. Project servers need `--allow-project-mcp NAME`. Wippen connects before the first request. A server that fails is reported on stderr, and the other tools still work. Every MCP call asks first, and a one-shot run needs `--yes` for it. Only text results are supported. On some models and endpoints, the model first sees a catalog of MCP tools and calls `load_tool` to get a tool's schema.
+
+## Logs
+
+Each session writes one JSONL file, named after its session ID, to `$XDG_STATE_HOME/wippen/` (by default `~/.local/state/wippen/`) or to `--log-dir`. All projects share this directory, and child sessions write their own files there. Each file is created readable only by you.
+
+A log holds the system prompt with `AGENTS.md`, every message as sent (including the full text of `@` references), tool arguments and results (file contents and command output), and the model's replies, with usage and timings. Wippen does not write API keys to it. Treat a log like the repository it came from. `/usage` prints the current log's path, and a one-shot run returns it as `event_log` in its JSON.
+
+## Known limits
+
+- No attachments or screenshots yet. `@` on an image or PDF passes only its path, and there is no `/screenshot`.
+- The status line and `/usage` show tokens, not cost.
+- A reason you give when denying a tool call is not passed to the model.
+- `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions has no native compaction.
+- There is no sandbox or permission system yet. Both are planned for stage 3.

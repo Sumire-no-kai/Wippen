@@ -437,7 +437,7 @@ Added on 2026-12-01 after the author's decision on task 13. Gemini gets a fourth
 
 ### Task 17: Fixes from the first trial
 
-Added on 2026-12-01. Writing the trial guide found these. Each is small and independent: one PR each, with a regression test.
+Added on 2026-12-01. Writing the trial guide found these. Each is small and independent: one PR each, with a regression test. Each PR also corrects what [`trying-wippen.md`](trying-wippen.md) says about the old behaviour.
 
 1. **The reason for a denial reaches the model.** In interactive mode, `n` asks for a reason, but the registry's `ToolApproval` has no field for it, so the model only sees a generic refusal. Add the reason to `ToolApproval`, put it into the error result returned to the model, and record it in `tool.approval`. Document the field in `docs/session-format.md`.
 2. **`python -m wippen` works.** It currently exits with status 0 and does nothing, because the package has no `__main__.py`. Add one that runs the same entry point as the `wippen` script.
@@ -454,7 +454,7 @@ Added on 2026-12-01. The plan requires cost "calculated with the price for the c
 - A price table for the default models and preset models, taken from each provider's official pricing page, with the URL and the date checked next to every entry. Include the prices that apply to cached input and to native compaction where the provider lists them. Never guess a price.
 - Cost per model call is computed from its usage, including the usage of child sessions and of compaction, and accumulated per session.
 - The REPL status line, `/usage` and the non-interactive final JSON show the cost (a new field; existing fields stay). When a model has no price, or a call has no usage, show that the cost is unknown or incomplete, never zero.
-- Document the new fields in `docs/session-format.md`.
+- Document the new fields in `docs/session-format.md`, and remove the cost item from the known limits in [`trying-wippen.md`](trying-wippen.md).
 
 **Depends on**: nothing.
 
