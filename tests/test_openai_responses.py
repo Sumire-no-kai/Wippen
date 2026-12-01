@@ -10,7 +10,7 @@ from unittest.mock import patch
 import httpx2
 from openai import OpenAI
 
-from wippen import cli, loop
+from wippen import cli, tools
 from wippen.messages import FINAL_TURN, Conversation, ModelError, ToolMessage, ToolResult
 from wippen.openai_responses import ResponsesSession
 
@@ -205,7 +205,7 @@ class OpenAIResponsesTests(unittest.TestCase):
                     patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True),
                     patch.object(cli, "load_dotenv"),
                     patch("openai.OpenAI", return_value=client),
-                    patch.object(loop, "_execute", wraps=loop._execute,
+                    patch.object(tools, "read_text", wraps=tools.read_text,
                           side_effect=KeyboardInterrupt if cancelled else None) as execute,
                     redirect_stdout(stdout), redirect_stderr(stderr),
                 ):

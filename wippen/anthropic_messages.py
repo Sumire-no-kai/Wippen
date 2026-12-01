@@ -1,7 +1,8 @@
 """Encode an active conversation as Anthropic Messages."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from copy import deepcopy
 from functools import partial
 
 import anthropic
@@ -11,13 +12,8 @@ from .messages import (
     FINAL_TURN, AssistantMessage, CompactionError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
-from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS
+from .tools import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
 
-READ_FILE = {
-    "name": READ_FILE_NAME,
-    "description": READ_FILE_DESCRIPTION,
-    "input_schema": READ_FILE_PARAMETERS,
-}
 REQUEST_OPTIONS = {"max_tokens": DEFAULT_OUTPUT_TOKENS}
 CLEAR_BETA = "context-management-2025-06-27"
 COMPACTION_BETA = "compact-2026-09-04"
@@ -30,6 +26,7 @@ class AnthropicSession:
         self, client: anthropic.Anthropic, model: str, system: str,
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
         clear_old_at: int | None = None, prompt_cache: bool = False,
+        tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
     ):
         """Fix the client, model, system prompt and provider options for the run."""
         self._client = client
@@ -38,6 +35,10 @@ class AnthropicSession:
         self._output_tokens = output_tokens
         self._clear_old_at = clear_old_at
         self._prompt_cache = prompt_cache
+        self.tools = tuple(
+            {"name": tool.name, "description": tool.description, "input_schema": deepcopy(tool.parameters)}
+            for tool in tools
+        )
 
     def prepare(
         self,
@@ -57,7 +58,7 @@ class AnthropicSession:
             messages.append({"role": "system", "content": FINAL_TURN})
 
         request = {
-            "model": self._model, "system": self._system, "tools": [READ_FILE],
+            "model": self._model, "system": self._system, "tools": list(self.tools),
             "tool_choice": {"type": "auto" if allow_tools else "none"}, "messages": messages,
         }
         # A signed summary must retain its beta header during both count and
