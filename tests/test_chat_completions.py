@@ -103,6 +103,8 @@ class ChatCompletionsTests(unittest.TestCase):
         answer = stream(chunk({"content": "78.75"}), chunk(finish="stop"), chunk(usage=USAGE))
         code, output, events, requests, displayed = self.run_cli(tool_stream(), answer)
         self.assertEqual((code, output["answer"], output["stop_reason"], output["tokens"]), (0, "78.75", "max_turns", 90))
+        self.assertEqual(output["cost"], events[-1]["data"]["cost"])
+        self.assertIsNone(output["cost"]["total_usd"])
         self.assertEqual(displayed, "78.75\n")
         self.assertTrue(all(event["version"] == 1 for event in events))
         self.assertEqual([event["sequence"] for event in events], list(range(1, len(events) + 1)))

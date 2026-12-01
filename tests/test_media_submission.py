@@ -17,11 +17,12 @@ from wippen import cli
 from wippen.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.context import InputCount, PreparedTurn
 from wippen.events import EventLog
-from wippen.media import SessionMedia
+from wippen.media import INLINE_INPUTS, SessionMedia
 from wippen.media_submission import omit_unhandled_tool_media, validate_user_media
 from wippen.messages import (
     AssistantMessage, Conversation, MediaRejected, ModelError, ModelReply, ToolCall, ToolResult, UserMessage,
 )
+from wippen.presets import CHAT_PRESETS
 from wippen.repl import Repl
 from wippen.sessions import ResumeError, list_sessions, restore
 from wippen.tools import Tool, ToolDefinition, ToolRegistry
@@ -46,7 +47,7 @@ class Endpoint(SessionMedia):
     tool_loading = SimpleNamespace(active=False)
 
     def __init__(self, *outcomes, preflight=False):
-        super().__init__("openai", "https://example.invalid", "test-model")
+        super().__init__(INLINE_INPUTS)
         self.outcomes = iter(outcomes)
         self.requests = []
         self.tool_policies = []
@@ -228,7 +229,10 @@ class MediaSubmissionTests(unittest.TestCase):
             status = cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                "--log-dir", str(directory), "describe"])
         self.assertEqual(status, 1)
-        self.assertIsNone(json.loads(stdout.getvalue())["event_log"])
+        refusal = json.loads(stdout.getvalue())
+        self.assertIsNone(refusal["event_log"])
+        self.assertIsNone(refusal["session_id"])
+        self.assertEqual((refusal["cost"]["total_usd"], refusal["cost"]["unpriced_calls"]), ("0", 0))
         self.assertFalse(list(directory.glob("*")))
         self.assertFalse(model.requests)
 
@@ -366,10 +370,37 @@ class MediaSubmissionTests(unittest.TestCase):
         self.assertEqual(again.conversation, Conversation.start("new text"))
         self.assertEqual(again.exchanges, (("new text", ""),))
 
+    def test_reopening_withdrawn_media_preserves_log_version_and_accumulated_cost(self):
+        first = self.repl(Endpoint(denied()))
+        first._open_session()
+        try:
+            first.send("image")
+            path = first.log.path
+            initial_cost = first.log.cost
+            self.assertEqual(initial_cost.unpriced_calls, 1)
+        finally:
+            first._close_session()
+        recovered = restore(path, first.settings.started)
+        self.assertIsNone(recovered.conversation)
+        self.assertEqual(recovered.cost, initial_cost)
+
+        model = Endpoint(answer())
+        second = self.repl(model, lambda text: text)
+        second._open_session(recovered)
+        try:
+            self.assertEqual(second.log.cost, initial_cost)
+            self.assertEqual(second.log.version, 2)
+            second.send("new text")
+            self.assertEqual(model.requests[0], Conversation.start("new text"))
+            self.assertEqual(second.log.cost.unpriced_calls, 2)
+            self.assertEqual(restore(path, second.settings.started).cost, second.log.cost)
+        finally:
+            second._close_session()
+
     def test_generic_chat_tool_fallback_is_identical_in_the_log_and_next_request(self):
         call = ToolCall("p", "preview", {})
         model = Endpoint(answer("", (call,)), answer())
-        model.media_protocol = "chat-completions"
+        model.input_capabilities = None
         registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}),
                                       lambda _: (TextBlock("preview"), IMAGE)),))
         repl = self.repl(model, lambda text: text, registry)
@@ -398,8 +429,8 @@ class MediaSubmissionTests(unittest.TestCase):
 
     def test_extraction_only_pdf_is_rejected_before_submission(self):
         user = UserMessage.from_blocks((TextBlock("Read: "), PdfBlock(b"%PDF")))
-        kimi = SessionMedia("chat-completions", "https://api.moonshot.ai/v1", "kimi-k3")
-        with self.assertRaisesRegex(ModelError, "Supply its text"):
+        kimi = SessionMedia(CHAT_PRESETS["kimi"].input_capabilities("kimi-k3"))
+        with self.assertRaisesRegex(ModelError, "model with native PDF support"):
             validate_user_media(user, kimi, Conversation.start(user))
 
     def test_interrupt_with_unrecoverable_batch_closes_session(self):

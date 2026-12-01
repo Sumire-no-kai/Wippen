@@ -126,7 +126,7 @@ class MediaCompactionTests(unittest.TestCase):
     def test_responses_replays_all_returned_items_including_the_original_image(self):
         retained = {"type": "message", "role": "user", "content": [
             {"type": "input_text", "text": "Compare."},
-            {"type": "input_image", "image_url": "data:image/png;base64," + b64encode(USER_IMAGE.data).decode()},
+            {"type": "input_image", "detail": "auto", "image_url": "data:image/png;base64," + b64encode(USER_IMAGE.data).decode()},
         ]}
         checkpoint = {"type": "compaction", "id": "cmp", "encrypted_content": "opaque-checkpoint"}
         window = [retained, checkpoint]

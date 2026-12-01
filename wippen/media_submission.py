@@ -4,8 +4,9 @@ from dataclasses import replace
 
 from .attachments import ImageBlock, PdfBlock
 from .events import EventLog
-from .media import PdfExtractionRequired, replace_tool_media
-from .messages import Conversation, MediaRejected, ModelError, ToolMessage, ToolResult, UserMessage, result_record
+from .messages import (
+    Conversation, MediaRejected, ModelError, ToolMessage, ToolResult, UserMessage, replace_tool_media, result_record,
+)
 
 
 def validate_user_media(message: UserMessage, session, conversation: Conversation) -> None:
@@ -14,13 +15,10 @@ def validate_user_media(message: UserMessage, session, conversation: Conversatio
         return
     if not hasattr(session, "validate_input"):
         raise ModelError("This adapter does not accept attachments yet. Remove the attachments or switch models.")
-    try:
-        session.validate_input(message)
-        validate_window = getattr(session, "validate_media_window", None)
-        if validate_window is not None:
-            validate_window(conversation)
-    except PdfExtractionRequired:
-        raise ModelError("This endpoint cannot accept the PDF directly. Supply its text or switch models.") from None
+    session.validate_input(message)
+    validate_window = getattr(session, "validate_media_window", None)
+    if validate_window is not None:
+        validate_window(conversation)
 
 
 def omit_unhandled_tool_media(result: ToolResult) -> ToolResult:
@@ -44,7 +42,7 @@ def recover_rejected_media(
         return "error", conversation
     tail = conversation.messages[-1]
     if error.call_id is None:
-        if (submitted_user is not None and tail is submitted_user and index < len(tail.content_blocks)
+        if (isinstance(tail, UserMessage) and tail is submitted_user and index < len(tail.content_blocks)
                 and isinstance(tail.content_blocks[index], (ImageBlock, PdfBlock))):
             return "input_refused", conversation
         return "error", conversation

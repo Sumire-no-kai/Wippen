@@ -5,14 +5,18 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
+from io import BytesIO
 
 import openai
+from PIL import Image
 
+from .attachments import ContentBlock, ImageBlock, TextBlock
 from .context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
-from .media import SessionMedia, WireMedia
+from .media import SessionMedia, WireMedia, inline_url, pdf_name
+from .media_rejection import classify_media_rejection
 from .messages import (
     FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError,
-    ModelReply, NativeContent, ToolCall, ToolMessage, validate_tool_arguments,
+    ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, validate_tool_arguments,
 )
 from .presets import CHAT_PRESETS
 from .tool_loading import ToolLoading
@@ -67,13 +71,24 @@ KIMI_INLINE_MODELS = {"kimi-k3.1-pro", "kimi-k3"}
 class ChatCompletionsSession(SessionMedia):
     """Encode native chat messages without retaining an adapter-owned history."""
 
+    def encode_part(self, block: ContentBlock) -> dict:
+        if isinstance(block, TextBlock):
+            return {"type": "text", "text": block.text}
+        if isinstance(block, ImageBlock):
+            return {"type": "image_url", "image_url": {"url": inline_url(block)}}
+        return {"type": "file", "file": {"file_data": inline_url(block), "filename": pdf_name(block)}}
+
     def __init__(
         self, client: openai.OpenAI, model: str, system: str,
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
     ):
         """Keep the client, model, stable instructions and output reservation."""
-        super().__init__("chat-completions", str(getattr(client, "base_url", "")), model)
+        endpoint = str(getattr(client, "base_url", "")).rstrip("/")
+        preset = next((p for p in CHAT_PRESETS.values() if endpoint == p.base_url), None)
+        if endpoint == CHAT_PRESETS["deepseek"].base_url + "/v1":
+            preset = CHAT_PRESETS["deepseek"]
+        super().__init__(preset.input_capabilities(model) if preset else None)
         self._client = client
         self._model = model
         self._system = system
@@ -86,8 +101,71 @@ class ChatCompletionsSession(SessionMedia):
         )
         self.tools = tuple(_encode_tool(tool) for tool in self.tool_loading.startup_tools)
 
+    def validate_input(self, message: UserMessage) -> None:
+        super().validate_input(message)
+        self._validate_dimensions([part for part in message.content_blocks if isinstance(part, ImageBlock)])
+
+    def validate_media_window(self, conversation: Conversation) -> None:
+        """Count user and tool images across the exact history about to be sent."""
+        if not self.input_capabilities or not self.input_capabilities.image_edge_limits:
+            return
+        self._validate_dimensions(_window_images(conversation))
+
+    def _validate_dimensions(self, images: list[ImageBlock]) -> None:
+        edge = self._max_image_edge(len(images))
+        if edge is not None and any(_image_edge(block) > edge for block in images):
+            raise ModelError(f"This request allows at most {edge} pixels per image edge. Resize or remove the image.")
+
+    def _max_image_edge(self, count: int) -> int | None:
+        if self.input_capabilities is None:
+            return None
+        return min((edge for threshold, edge in self.input_capabilities.image_edge_limits if count >= threshold),
+                   default=None)
+
+    def normalize_tool_result(self, result: ToolResult) -> ToolResult:
+        return self._normalize_result(result, ())
+
+    def normalize_tool_result_in_window(
+        self, result: ToolResult, conversation: Conversation, earlier_results: Sequence[ToolResult],
+    ) -> ToolResult:
+        """Keep committed images intact if a new tool image would lower their allowed edge."""
+        caps = self.input_capabilities
+        if not caps or not caps.image_edge_limits or not any(isinstance(p, ImageBlock) for p in result.content_blocks):
+            return self.normalize_tool_result(result)
+        committed = _window_images(conversation)
+        for earlier in earlier_results:
+            committed.extend(part for part in earlier.content_blocks if isinstance(part, ImageBlock))
+        return self._normalize_result(result, committed)
+
+    def _normalize_result(self, result: ToolResult, committed: Sequence[ImageBlock]) -> ToolResult:
+        result = super().normalize_tool_result(result)
+        if not self.input_capabilities or not self.input_capabilities.image_edge_limits:
+            return result
+        count = len(committed)
+        largest = max((_image_edge(part) for part in committed), default=0)
+        blocks = []
+        for part in result.content_blocks:
+            if isinstance(part, ImageBlock):
+                edge = self._max_image_edge(count + 1)
+                try:
+                    size = _image_edge(part)
+                    if edge is not None and max(size, largest) > edge:
+                        # Keep earlier parts in order. Adding this part could make
+                        # an already accepted image exceed the tighter request bound.
+                        raise ModelError(f"Including this image would exceed the {edge}-pixel edge limit.")
+                except ModelError as exc:
+                    blocks.append(TextBlock(f"[Attachment omitted: {exc}]"))
+                    continue
+                largest = max(largest, size)
+                count += 1
+            blocks.append(part)
+        if tuple(blocks) == result.content_blocks:
+            return result
+        return ToolResult.from_blocks(result.call_id, tuple(blocks), is_error=True)
+
     def prepare(self, conversation: Conversation, *, allow_tools: bool) -> PreparedTurn[ModelReply]:
         """Bind one chat request, which has no portable token count or compaction endpoint."""
+        self.validate_media_window(conversation)
         media = WireMedia(self)
         messages = _encode_messages(conversation, self._system, media, inline_tools=self.tool_loading.active)
         if not allow_tools:
@@ -109,9 +187,12 @@ class ChatCompletionsSession(SessionMedia):
         fragments: dict[int, _CallFragments] = {}
         finish_reason = None
         usage = None
+        service_tier = None
         try:
             with self._client.chat.completions.create(**request) as stream:
                 for chunk in stream:
+                    if chunk.service_tier is not None:
+                        service_tier = chunk.service_tier
                     if not chunk.choices:
                         if finish_reason is not None and chunk.usage is not None:
                             usage = chunk.usage.to_dict()
@@ -146,7 +227,8 @@ class ChatCompletionsSession(SessionMedia):
         except openai.APIStatusError as exc:
             if exc.code == "context_length_exceeded":
                 raise ContextWindowError("Chat Completions rejected the input context length.") from exc
-            raise media.http_error(exc, request, f"Chat Completions returned HTTP {exc.status_code}.") from exc
+            rejection = classify_media_rejection(exc, request, media.locations)
+            raise (rejection or ModelError(f"Chat Completions returned HTTP {exc.status_code}.")) from exc
         except openai.APIError as exc:
             raise ModelError(f"Chat Completions request failed ({type(exc).__name__}).") from exc
         except (TypeError, ValueError) as exc:
@@ -190,8 +272,31 @@ class ChatCompletionsSession(SessionMedia):
             stop, detail = "error", "unexpected_finish_reason"
         return ModelReply(
             AssistantMessage(text, calls, NativeContent("chat-completions", (native,))),
-            stop, finish_reason, usage, tokens, provider_detail=detail,
+            stop, finish_reason, usage, tokens, provider_detail=detail, service_tier=service_tier,
         )
+
+
+def _window_images(conversation: Conversation) -> list[ImageBlock]:
+    images = []
+    for message in conversation.messages:
+        if isinstance(message, UserMessage):
+            images.extend(part for part in message.content_blocks if isinstance(part, ImageBlock))
+        elif isinstance(message, ToolMessage):
+            for result in message.results:
+                images.extend(part for part in result.content_blocks if isinstance(part, ImageBlock))
+    return images
+
+
+def _image_edge(block: ImageBlock) -> int:
+    # Inspect headers without decoding the pixels. DeepSeek checks the actual
+    # format, so restrict the parsers and check the declared MIME as well.
+    try:
+        with Image.open(BytesIO(block.data), formats=("PNG", "JPEG", "GIF", "WEBP")) as image:
+            if Image.MIME[image.format] != block.media_type:
+                raise ModelError("The declared image type does not match its contents.")
+            return max(image.size)
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise ModelError("The image dimensions could not be read safely. Remove or replace the image.") from exc
 
 
 def _encode_tool(tool: ToolDefinition) -> dict:

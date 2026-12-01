@@ -1,6 +1,7 @@
 """Encode an active conversation as Anthropic Messages."""
 
 import json
+from base64 import b64encode
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import replace
@@ -8,8 +9,9 @@ from functools import partial
 
 import anthropic
 
+from .attachments import ContentBlock, ImageBlock, TextBlock
 from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
-from .media import SessionMedia, WireMedia
+from .media import INLINE_INPUTS, SessionMedia, WireMedia
 from .messages import (
     FINAL_TURN, AssistantMessage, CompactionError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
@@ -27,6 +29,17 @@ INLINE_TOOL_MODELS = {"claude-haiku-5-5"}
 class AnthropicSession(SessionMedia):
     """Encode Anthropic content blocks in their original order for replay."""
 
+    native_tool_errors = True
+    allow_unknown_tool_media = True
+
+    def encode_part(self, block: ContentBlock) -> dict:
+        if isinstance(block, TextBlock):
+            return {"type": "text", "text": block.text}
+        return {
+            "type": "image" if isinstance(block, ImageBlock) else "document",
+            "source": {"type": "base64", "media_type": block.media_type, "data": b64encode(block.data).decode("ascii")},
+        }
+
     def __init__(
         self, client: anthropic.Anthropic, model: str, system: str,
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
@@ -34,7 +47,8 @@ class AnthropicSession(SessionMedia):
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
     ):
         """Fix the client, model, system prompt and provider options for the run."""
-        super().__init__("anthropic", str(getattr(client, "base_url", "")), model)
+        endpoint = str(getattr(client, "base_url", "")).rstrip("/")
+        super().__init__(INLINE_INPUTS if endpoint == "https://api.anthropic.com" and model == "claude-haiku-5-5" else None)
         self._client = client
         self._model = model
         self._system = system
@@ -88,16 +102,16 @@ class AnthropicSession(SessionMedia):
             request["betas"] = betas
         if self._prompt_cache:
             request["cache_control"] = {"type": "ephemeral"}
-        return self._prepared(request, media, conversation if isinstance(tail, ToolMessage) and results else None)
+        return self._prepared(request, conversation if isinstance(tail, ToolMessage) and results else None)
 
     def _prepared(
-        self, request: dict, media: WireMedia, source: Conversation | None = None,
+        self, request: dict, source: Conversation | None = None,
     ) -> PreparedTurn[ModelReply]:
         """Bind all context operations to the same ordered Messages payload."""
         return PreparedTurn(
             self._output_tokens,
-            partial(self._count_input, request, media),
-            partial(self._send, request, media),
+            partial(self._count_input, request),
+            partial(self._send, request),
             partial(self._compact, request, source) if source is not None else None,
         )
 
@@ -105,14 +119,16 @@ class AnthropicSession(SessionMedia):
         """Select the beta Messages resource only when the request uses a beta."""
         return self._client.beta.messages if request.get("betas") else self._client.messages
 
-    def _count_input(self, request: dict, media: WireMedia) -> InputCount:
+    def _count_input(self, request: dict) -> InputCount:
         """Forecast the input with the official Messages token count endpoint."""
         try:
             count = self._messages_api(request).count_tokens(**request)
             edits = getattr(count, "context_management", None)
             return InputCount(count.input_tokens, getattr(edits, "original_input_tokens", None))
         except anthropic.APIStatusError as exc:
-            raise media.http_error(exc, request, f"Anthropic token count returned HTTP {exc.status_code}.") from exc
+            # The documented InvalidRequestError has no verified media locator. Leave
+            # the input pending rather than deriving a rollback index from free text.
+            raise ModelError(f"Anthropic token count returned HTTP {exc.status_code}.") from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic token count failed ({type(exc).__name__}).") from exc
 
@@ -191,7 +207,7 @@ class AnthropicSession(SessionMedia):
         return block, usage, tokens, reply.stop_reason
 
     def _send(
-        self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
+        self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
     ) -> ModelReply:
         """Read a terminal SDK response before committing any assistant blocks."""
         tool_input_fragments: dict[int, list[str]] = {}
@@ -214,7 +230,7 @@ class AnthropicSession(SessionMedia):
                 else:
                     raise ModelError("Anthropic stream ended before message_stop.")
         except anthropic.APIStatusError as exc:
-            raise media.http_error(exc, request, f"Anthropic returned HTTP {exc.status_code}.") from exc
+            raise ModelError(f"Anthropic returned HTTP {exc.status_code}.") from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic request failed ({type(exc).__name__}).") from exc
         except (ValueError, IndexError) as exc:

@@ -1,0 +1,88 @@
+"""Aggregate billable events without counting reply and session summaries twice."""
+
+import re
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from decimal import Decimal
+
+from .pricing import price_call
+
+
+@dataclass(frozen=True)
+class SessionCost:
+    known_usd: Decimal = Decimal(0)
+    priced_calls: int = 0
+    unpriced_calls: int = 0
+
+    def plus(self, other: "SessionCost") -> "SessionCost":
+        return SessionCost(self.known_usd + other.known_usd, self.priced_calls + other.priced_calls,
+                           self.unpriced_calls + other.unpriced_calls)
+
+    @classmethod
+    def from_record(cls, data: dict | None) -> "SessionCost":
+        """An old or incomplete charge record represents a billing gap."""
+        if isinstance(data, dict) and data.get("currency") == "USD":
+            priced, missing = data.get("priced_calls"), data.get("unpriced_calls")
+            amount = data.get("known_usd")
+            if (type(priced) is int and priced >= 0 and type(missing) is int and missing >= 0
+                    and isinstance(amount, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", amount)):
+                value = Decimal(amount)
+                if priced or not value:
+                    return cls(value, priced, missing)
+        return cls(unpriced_calls=1)
+
+    def record(self) -> dict:
+        status = "complete"
+        if self.unpriced_calls:
+            status = "partial" if self.priced_calls else "unknown"
+        amount = format(self.known_usd, "f")
+        return {"currency": "USD", "total_usd": amount if not self.unpriced_calls else None,
+                "known_usd": amount, "priced_calls": self.priced_calls,
+                "unpriced_calls": self.unpriced_calls, "status": status}
+
+    def display(self) -> str:
+        if self.unpriced_calls and not self.priced_calls:
+            return "unknown"
+        # Round only the terminal view. Keep the exact amount in JSONL and JSON.
+        amount = f"${self.known_usd:.6f}"
+        if self.known_usd and amount == "$0.000000":
+            amount = "<$0.000001"
+        return amount + (" + unknown" if self.unpriced_calls else "")
+
+
+@dataclass(frozen=True)
+class CostLedger:
+    """Follow one writer's event stream, including attempts left open by a crash."""
+
+    started: dict = field(default_factory=dict)
+    total: SessionCost = SessionCost()
+    began: datetime | None = None
+
+    @property
+    def cost(self) -> SessionCost:
+        if self.began is not None:
+            return self.total.plus(SessionCost(unpriced_calls=1))
+        return self.total
+
+    def advance(self, event: str, data: dict, when: datetime) -> tuple["CostLedger", SessionCost | None]:
+        """Compute the next state and the charge or summary to persist on this event."""
+        if event in ("session.started", "session.resumed"):
+            return CostLedger(data, self.cost), None
+        if event in ("model.started", "context.compaction_started"):
+            return replace(self, total=self.cost, began=when), None
+        if event == "session.finished":
+            return self, self.cost
+        if event not in ("model.finished", "context.compacted", "subagent.linked"):
+            return self, None
+        if "cost" in data or event == "subagent.linked":
+            # A child reports its own calls. On resume prefer the prices actually recorded.
+            charge = SessionCost.from_record(data.get("cost"))
+        elif event == "context.compacted" and data.get("request_sent") is False:
+            return self, None
+        else:
+            amount = price_call(self.started, data.get("usage"), when,
+                                began=self.began,
+                                service_tier=data.get("service_tier"), compaction=event == "context.compacted")
+            charge = SessionCost(amount, 1) if amount is not None else SessionCost(unpriced_calls=1)
+        return replace(self, total=self.total.plus(charge),
+                       began=self.began if event == "subagent.linked" else None), charge

@@ -4,12 +4,12 @@ import json
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
-from .attachments import AttachmentStore, ContentBlock, TextBlock, encode_blocks, text_projection
+from .attachments import AttachmentStore, ContentBlock, ImageBlock, MediaBlock, PdfBlock, TextBlock, encode_blocks, text_projection
 
 if TYPE_CHECKING:
     from .tools import ToolDefinition
 
-ProtocolName = Literal["anthropic", "openai", "chat-completions"]
+ProtocolName = Literal["anthropic", "openai", "chat-completions", "gemini"]
 FINAL_TURN = "This is the last turn. Use the information you have, and say what is still missing."
 
 
@@ -36,13 +36,26 @@ class ToolResult:
 
     @classmethod
     def from_blocks(cls, call_id: str, blocks: tuple[ContentBlock, ...], is_error: bool = False) -> "ToolResult":
-        return cls(call_id, text_projection(blocks), is_error, blocks)
+        return cls(call_id, text_projection(blocks), is_error, _without_empty_text(blocks))
 
     def as_text(self) -> str:
         """Carry error metadata through protocols whose tool output is only text."""
         if self.is_error:
             return json.dumps({"is_error": True, "message": self.text})
         return self.text
+
+
+def omitted_tool_media(block: MediaBlock) -> TextBlock:
+    return TextBlock(f"[Attachment omitted: {block.media_type} is unsupported in tool results on this endpoint.]")
+
+
+def replace_tool_media(result: ToolResult, block_index: int) -> ToolResult:
+    """Keep sibling parts and the call ID when one rejected attachment has to be omitted."""
+    blocks = list(result.content_blocks)
+    if not 0 <= block_index < len(blocks) or not isinstance(blocks[block_index], (ImageBlock, PdfBlock)):
+        raise ModelError("The refused part does not identify an attachment in this tool result.")
+    blocks[block_index] = omitted_tool_media(blocks[block_index])
+    return ToolResult.from_blocks(result.call_id, tuple(blocks), is_error=True)
 
 
 class ModelError(Exception):
@@ -66,12 +79,13 @@ class ContextWindowError(ModelError):
 class CompactionError(ModelError):
     """A completed compaction call supplied usage but no usable summary."""
 
-    def __init__(self, stop_reason: str, usage: dict, tokens: int):
+    def __init__(self, stop_reason: str, usage: dict, tokens: int, *, service_tier: str | None = None):
         """Keep the provider status and billed tokens available to the loop."""
         super().__init__(f"Compaction did not return a usable summary ({stop_reason}).")
         self.stop_reason = stop_reason
         self.usage = usage
         self.tokens = tokens
+        self.service_tier = service_tier
 
 
 @dataclass(frozen=True)
@@ -105,7 +119,12 @@ class UserMessage:
 
     @classmethod
     def from_blocks(cls, blocks: tuple[ContentBlock, ...]) -> "UserMessage":
-        return cls(text_projection(blocks), content_blocks=blocks)
+        return cls(text_projection(blocks), content_blocks=_without_empty_text(blocks))
+
+
+def _without_empty_text(blocks: tuple[ContentBlock, ...]) -> tuple[ContentBlock, ...]:
+    """Omit empty text parts on new submissions while preserving whitespace and archived input."""
+    return tuple(block for block in blocks if not isinstance(block, TextBlock) or block.text)
 
 
 def _check_content(message: UserMessage | ToolResult) -> None:
@@ -183,6 +202,7 @@ class ModelReply:
     tokens: int | None
     provider_detail: str | None = None
     context_edits: dict[str, object] | None = None
+    service_tier: str | None = None
 
 
 def content_fields(message: UserMessage | ToolResult, store: AttachmentStore | None, *, key: str = "content_blocks") -> dict:

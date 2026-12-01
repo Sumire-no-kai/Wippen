@@ -26,11 +26,12 @@ from .tools import ToolApproval
 from .workspace import ReadError, Workspace, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
-DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol"}
+DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol", "gemini": "gemini-3.8-flash"}
 SYSTEM = "Work inside the selected directory. Use read_file when needed and answer concisely."
 DEFAULT_ENDPOINTS = {
     "anthropic": ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
     "openai": ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+    "gemini": ("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/"),
 }
 
 
@@ -115,9 +116,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--compact-after-turn must leave a subsequent generation turn.")
     if args.provider != "anthropic" and (args.clear_old_at is not None or args.anthropic_prompt_cache):
         parser.error("--clear-old-at and --anthropic-prompt-cache require --provider anthropic.")
-    if args.provider == "chat-completions":
+    if args.provider in ("chat-completions", "gemini"):
         if args.compact_at is not None or args.compact_after_turn is not None:
             parser.error("Native compaction requires --provider anthropic or --provider openai.")
+    if args.provider == "chat-completions":
         if not args.model or args.context_window is None:
             parser.error("Chat Completions requires --model and --context-window.")
         if not args.preset and not args.base_url:
@@ -177,6 +179,12 @@ def _run_provider(
         from .openai_responses import REQUEST_OPTIONS, ResponsesSession as Session
 
         session_options = {}
+    elif args.provider == "gemini":
+        import httpx2
+
+        from .gemini_interactions import REQUEST_OPTIONS, GeminiSession as Session
+
+        session_options = {}
     else:
         from openai import OpenAI as Client
 
@@ -214,7 +222,7 @@ def _run_provider(
         "final_turn_prompt": FINAL_TURN, "preset": args.preset,
         "request_options": {
             **REQUEST_OPTIONS,
-            ("max_output_tokens" if args.provider == "openai" else "max_tokens"): args.max_output_tokens,
+            ("max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"): args.max_output_tokens,
         },
         "context_window_tokens": limits.window_tokens, "max_input_tokens": limits.max_input_tokens,
         "max_turns": args.max_turns, "token_budget": args.token_budget,
@@ -223,7 +231,19 @@ def _run_provider(
         "workspace_roots": [root.record() for root in workspace.roots],
         **session_options,
     }
-    client_options = {"api_key": os.environ[key_name]} if chat else {}
+
+    def open_client():
+        """Open one independent client for the REPL, a one-shot run or a child."""
+        if args.provider == "gemini":
+            # An API key header must stay on the selected origin. An HTTP
+            # redirect or transparent retry would also bypass per-call logging.
+            return httpx2.Client(
+                base_url=endpoint, headers={"x-goog-api-key": os.environ[key_name]},
+                follow_redirects=False, timeout=60, transport=httpx2.HTTPTransport(retries=0),
+            )
+        client_options = {"api_key": os.environ[key_name]} if chat else {}
+        return Client(base_url=base_url, max_retries=0, timeout=60, **client_options)
+
     approve_yes = (lambda _: ToolApproval(True, "--yes")) if args.yes else None
     try:
         commands = CommandCatalog(config.command_dirs)
@@ -236,19 +256,20 @@ def _run_provider(
     @contextmanager
     def child_session(definitions):
         """Give each child an independent client with the parent's provider settings."""
-        with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as child_client:
+        with open_client() as child_client:
             yield Session(child_client, model, system, args.max_output_tokens, tools=definitions, **session_options)
 
     def child_tool() -> SubagentTool:
         return SubagentTool(
             child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
             model=model, provider=args.provider, system=system, context_limits=limits,
-            log_configuration={
+            log_configuration=lambda: {
                 key: started[key] for key in (
                     "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
                     "preset",
                 )
             } | session_options | {
+                "configuration": {"endpoint_origin": started["configuration"]["endpoint_origin"]},
                 "workspace_roots": [{**root.record(), "read_only": True} for root in workspace.roots],
             },
         )
@@ -279,7 +300,7 @@ def _run_provider(
 
         try:
             with (
-                Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client,
+                open_client() as client,
                 ExitStack() as extensions,
             ):
                 tools = extensions.enter_context(open_extensions(record_session_mcp))
@@ -326,7 +347,7 @@ def _run_provider(
         displayed = True
 
     try:
-        with Client(base_url=base_url, max_retries=0, timeout=60, **client_options) as client, ExitStack() as resources:
+        with open_client() as client, ExitStack() as resources:
             log = EventLog(directory)
             starting = True
             startup_events: list[dict] = []
@@ -395,7 +416,7 @@ def _one_shot_json(log: EventLog, todos: SessionTodos, answer: str, stop_reason:
     return json.dumps({
         "answer": answer, "stop_reason": stop_reason, "tokens": tokens,
         "session_id": log.session_id if log.sequence else None,
-        "event_log": str(log.path) if log.sequence else None, "todos": todos.items,
+        "event_log": str(log.path) if log.sequence else None, "todos": todos.items, "cost": log.cost.record(),
     })
 
 
