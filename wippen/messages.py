@@ -36,7 +36,7 @@ class ToolResult:
 
     @classmethod
     def from_blocks(cls, call_id: str, blocks: tuple[ContentBlock, ...], is_error: bool = False) -> "ToolResult":
-        return cls(call_id, text_projection(blocks), is_error, blocks)
+        return cls(call_id, text_projection(blocks), is_error, _without_empty_text(blocks))
 
     def as_text(self) -> str:
         """Carry error metadata through protocols whose tool output is only text."""
@@ -106,7 +106,12 @@ class UserMessage:
 
     @classmethod
     def from_blocks(cls, blocks: tuple[ContentBlock, ...]) -> "UserMessage":
-        return cls(text_projection(blocks), content_blocks=blocks)
+        return cls(text_projection(blocks), content_blocks=_without_empty_text(blocks))
+
+
+def _without_empty_text(blocks: tuple[ContentBlock, ...]) -> tuple[ContentBlock, ...]:
+    """Omit empty text parts on new submissions while preserving whitespace and archived input."""
+    return tuple(block for block in blocks if not isinstance(block, TextBlock) or block.text)
 
 
 def _check_content(message: UserMessage | ToolResult) -> None:
