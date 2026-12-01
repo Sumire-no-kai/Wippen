@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>wippen</code> · said <em>WIP-en</em> · <a href="docs/plan.md">Plan (中文)</a> · <a href="docs/architecture.md">Architecture (中文)</a> · <a href="docs/brand/">Brand</a>
+  <code>wippen</code> · said <em>WIP-en</em> · <a href="docs/plan.md">Plan</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/brand/">Brand</a>
 </p>
 
 ---
@@ -27,7 +27,7 @@ Wippen is an open-source Python harness for running a coding agent locally from 
 
 The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, and compatible Chat Completions endpoints. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
 
-**In development · Stage 2.** The `wippen` package runs tasks through three protocols, with optional approval for edits and shell commands. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan (中文)](docs/plan.md#路线与里程碑)
+**In development · Stage 2.** The `wippen` package runs tasks through three protocols, with optional approval for edits and shell commands. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](docs/plan.md#stages-and-milestones)
 
 ## The name
 
@@ -136,8 +136,8 @@ The model IDs and streaming behavior were checked against the official docs on 2
 [OpenAI model](https://developers.openai.com/api/docs/models/gpt-6.2-sol) ·
 [OpenAI Responses reasoning](https://developers.openai.com/api/docs/guides/reasoning)
 
-[Core code walkthrough and context measurements (中文)](docs/core-walkthrough.md) ·
-[Unified messages and JSONL v1 (中文)](docs/session-format.md)
+[Core code walkthrough and context measurements](docs/core-walkthrough.md) ·
+[Unified messages and JSONL v1](docs/session-format.md)
 
 ## Running an interactive session
 
