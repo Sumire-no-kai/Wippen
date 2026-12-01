@@ -102,6 +102,46 @@ def find_session(log_dir: Path, started: dict, reference: str, *, exclude: str |
     return matches[0]
 
 
+def _tools_by_name(tools: object) -> dict[str, dict]:
+    """Index known native tool shapes for diagnostics. Resume compares the original lists."""
+    definitions = {}
+    if not isinstance(tools, list):
+        return definitions
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        function = tool.get("function", tool)  # Chat nests the definition under function.
+        if isinstance(function, dict) and isinstance(function.get("name"), str):
+            definitions[function["name"]] = tool
+    return definitions
+
+
+def _resume_mismatch(field: str, saved: dict, current: dict) -> str:
+    """Describe a rejected prefix without printing instructions, paths or tool schemas."""
+    if field == "system":
+        component = "system prompt"
+        if ("workspace_roots" in saved and "workspace_roots" in current
+                and saved["workspace_roots"] != current["workspace_roots"]):
+            advice = ("The workspace directory settings also changed. "
+                      "Restore the original --add-dir and --load-dir-config options")
+        else:
+            advice = "Check the original AGENTS.md files, workspace directory options and built-in instructions"
+    elif field == "tools":
+        old, new = _tools_by_name(saved.get(field)), _tools_by_name(current.get(field))
+        changed = {name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}
+        sources = []
+        if "use_skill" in changed:
+            sources.append("skill catalog (SKILL.md names and descriptions)")
+        if "load_tool" in changed or any(name.startswith("mcp__") for name in changed):
+            sources.append("MCP tool catalog (server configuration, availability and --allow-project-mcp)")
+        component = "tool list"
+        advice = "Restore the original " + (" and ".join(sources) if sources else "tool definitions and their order")
+    else:
+        component = {"workdir": "working directory", "final_turn_prompt": "final-turn prompt"}.get(field, field)
+        advice = f"Restore the original {component}"
+    return f"The {component} differs from the saved session. {advice}, or start a new session."
+
+
 def restore(path: Path, started: dict) -> RestoredSession:
     """Rebuild a session's conversation and check that it can continue with `started`."""
     raw = path.read_bytes()
@@ -111,7 +151,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
     first = records[0]["data"]
     for field in (*MATCHING_FIELDS, *PREFIX_FIELDS):
         if first.get(field) != started.get(field):
-            raise ResumeError(f"The session was started with a different {field.replace('_', ' ')}.")
+            raise ResumeError(_resume_mismatch(field, first, started))
 
     task = first.get("task")
     conversation = Conversation.start(task) if task is not None else None

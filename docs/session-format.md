@@ -42,29 +42,30 @@ The outer fields are `version: 1`, `session_id`, `sequence`, `event`, UTC `time`
 | `workspace.directory_added` | After a directory is added successfully mid-session, records `root` and the `message` appended to the conversation. Log replay can restore the added path and the message the model was given at the time |
 | `turn.started` | `turn`, `allow_tools`. Only marks entry into a turn |
 | `context.checked` | Counting conditions, source, effective input size, output reserve and admission result. Chat Completions has no general pre-request count on compatible endpoints, so it records `status: "unavailable"` and `input_tokens: null`. The provider itself enforces the window limit |
-| `context.compacted` | Trigger, turns covered by the summary, counts before and after, usage and duration. A successful response adds `window`, where `checkpoint` carries the protocol and native items and `messages` holds the remaining unified messages. Whether generation actually happened can be judged together with the later `model.started`. In an interactive session, the record that `/compact` writes has `trigger` set to `user` and also records `kept_messages`; it belongs to no run, so its `tokens` are not included in `reply.finished` |
+| `context.compaction_started` | `turn` and `trigger`. Written before a native compaction request. An unmatched start contributes an unknown charge on resume. |
+| `context.compacted` | Trigger, turns covered by the summary, counts before and after, usage and duration. A successful response adds `window`, where `checkpoint` carries the protocol and native items and `messages` holds the remaining unified messages. Whether generation actually happened can be judged together with the later `model.started`. In an interactive session, the record that `/compact` writes has `trigger` set to `user` and also records `kept_messages`; it belongs to no run, so its `tokens` are not included in `reply.finished`. Includes optional `service_tier` and the per-call `cost` for submitted attempts. `request_sent: false` means manual compaction failed before its native request and did not add a charge. |
 | `model.started` | `turn`. Written before generation is requested, so the attempt can still be located if the process is interrupted |
-| `model.finished` | The protocol's own `stop_reason`, the core's `normalized_stop_reason`, the raw `usage`, known tokens, duration and `message`. If the stream did not complete, `message` is `null` and the visible text already received is in `partial_text` |
+| `model.finished` | The protocol's own `stop_reason`, the core's `normalized_stop_reason`, the raw `usage`, known tokens, duration and `message`. If the stream did not complete, `message` is `null` and the visible text already received is in `partial_text`. Includes per-call `cost` and the optional provider-reported `service_tier`. |
 | `tool.started` / `tool.finished` | ID, name, arguments; on finish, writes `completed`, `interrupted` or `skipped`, and records the result, the error and the time actually spent |
 | `tool.loaded` | `turn`, and the `definitions` persisted in declaration order. Recorded only after every `tool.finished` of the same batch; on continuation, native tool declarations are appended from this position. `session.started.tools` keeps the native tool list of the first turn, and `tool_loading: "inline"` means deferred loading is enabled |
 | `todo.updated` | The new list `items` accepted by the session todo tool. Each item has `text` and `status`. The log appends the full list each time, and an empty list means the list was cleared |
 | `mcp.server` | Server name, transport and status. Connection events are `starting`, `ready` and `failed`; a failed request uses `request_failed`; shutdown uses `exited` or `exit_failed` |
-| `tool.approval` | Written for a tool with side effects after it passes validation and before it runs. Contains `turn`, `call_id`, `approved` and `by`; the source is `--yes`, `user`, or `policy` for the default denial |
-| `subagent.linked` | The parent session records `turn`, `call_id`, `child_session_id` and the reported `tokens` (`null` if unknown) |
+| `tool.approval` | Written for a tool with side effects after it passes validation and before it runs. Contains `turn`, `call_id`, `approved` and `by`; the source is `--yes`, `user`, or `policy` for the default denial. `reason` is present only when the user supplies a denial reason |
+| `subagent.linked` | The parent session records `turn`, `call_id`, `child_session_id` and the reported `tokens` (`null` if unknown). The `cost` object contains the child’s reported subtotal and any unknown charges. |
 | `turn.finished` | `total_ns = model_ns + tool_ns + context_ns + harness_ns`, where `context_ns = count_ns + compact_ns`. `approval_ns` is the time spent waiting for approval prompts. It is recorded on its own and is not part of `total_ns`, so the turn's wall-clock time is `total_ns + approval_ns`. Logs written before `approval_ns` existed count that wait inside `tool_ns` and `total_ns`. A `tool.finished` that waited for approval records the wait as `approval_ns`, and its `elapsed_ns` leaves it out |
 | `reply.finished` | Only in interactive sessions: the answer, stop reason and tokens of the run when the run for one message ends. If an interruption falls outside what the loop handles, `answer` and `tokens` are `null` and the message does not enter the conversation |
-| `session.finished` | Final answer, stop reason and known cumulative tokens. The CLI writes it at the end of the session: non-interactive mode has only one run; in an interactive session the stop reason is `exit` and the tokens are the total for the whole session |
+| `session.finished` | Final answer, stop reason and known cumulative tokens. The CLI writes it at the end of the session: non-interactive mode has only one run; in an interactive session the stop reason is `exit` and the tokens are the total for the whole session. The `cost` object summarizes the full session. |
 | `session.resumed` | Only when a session is resumed: `after_sequence` (the last record read at resume) and the configuration in effect for this process, with the same fields as `session.started`. It is written at the end of the original log, so records may follow `session.finished` |
 
 A `scores.csv` session that completes normally has two `model.started`, two `model.finished` and one pair of tool records. If the run is cancelled during the model stream, the current turn keeps the text already shown, an empty complete message and `cancelled`, and the turn's unfinished calls are not dispatched. If the run is cancelled during a tool batch, calls already started are written as `interrupted` and the rest as `skipped`.
 
 `configuration` is an optional field added in v1. The API origin keeps only the scheme, host and port. The commands, arguments and full URLs in MCP definitions stay in the local configuration; `eligible` in the log means the configuration passed the launch approval gate. The effective model, budget and request options still use the existing fields.
 
-`mcp.server` is an optional v1 event. Connection states are written after `session.started`, and `ready` also carries the negotiated protocol version and the number of tools discovered. On failure, only the classified `reason` is recorded. If a stdio server disconnects before the local side closes it, the event is `exit_failed` with reason `connection_closed`. Each MCP tool request still has its own tool approval and result events. MCP cleanup events are written after the model run ends and before `session.finished`.
+`mcp.server` is an optional v1 event. Connection states are written after `session.started`, and `ready` also carries the negotiated protocol version and the number of tools discovered. On failure, only the classified `reason` is recorded. If a stdio server disconnects before the local side closes it, the event is `exit_failed` with reason `connection_closed`. Each MCP tool request still has its own tool approval and result events. MCP cleanup events are written before `session.finished`. Interactive servers stay connected across `/new` and `/resume`. When the REPL exits, the final active session records each server’s shutdown outcome before closing its log.
 
 v0 logs keep their original files and version number. The v0 fields `model.finished.data.text`, `calls` and `continuation` are merged into `message` in v1. The final JSON of the non-interactive command keeps its original interface. Readers of older logs choose fields by the record's version; the readers for session resume and forking are planned for stage 4.
 
-A child session's `session.started` adds `parent_session_id`, `parent_turn` and `parent_call_id`. The parent session's cumulative tokens include the usage reported by child sessions. When usage is unknown or the call was interrupted, the unreported call is still kept in the child log.
+A child session's `session.started` adds `parent_session_id`, `parent_turn` and `parent_call_id`. Its `configuration.endpoint_origin` records the parent’s API origin for selecting the child’s rate. The parent session's cumulative tokens include the usage reported by child sessions. When usage is unknown or the call was interrupted, the unreported call is still kept in the child log.
 
 Sessions with MCP deferred loading enabled append `tool.loaded`, and the log version stays v1. After compaction, the active window records the kept definitions in `context.compacted.data.window.restored_tools`. Responses resends these definitions; Anthropic continues from the signed summary, which is kept as is. A kept tool batch can carry `loaded_tools`, the definitions added only after all its results were returned.
 
@@ -80,11 +81,13 @@ Each `model.finished` and submitted `context.compacted` event carries a `cost` o
 | `priced_calls`, `unpriced_calls` | Counts of priced calls and gaps, including an unfinished attempt or child whose final cost is unavailable |
 | `status` | `complete`, `partial` (some charges known) or `unknown` (no charge could be priced) |
 
-`subagent.linked.cost` records the child's contribution once. `session.finished.cost` and the one-shot final JSON report the cumulative estimate. Resume sums the individual events, including native compaction and linked children, and ignores session and reply summaries to prevent double counting. Earlier logs without cost fields can be priced only when their timestamp, origin, model and usage match verified rates. A started generation without a completion is a gap. The optional v1 event `context.compaction_started` records the turn and trigger immediately before a compaction request. An unmatched start contributes one unpriced call on resume. The price table and its official sources are in [the pricing module](../wippen/pricing.py).
+`subagent.linked.cost` records the child's contribution once. `session.finished.cost` and the one-shot final JSON report the cumulative estimate. Resume sums the individual events, including native compaction and linked children, and ignores session and reply summaries to prevent double counting. Earlier logs without cost fields can be priced only when their timestamp, origin, model and usage match verified rates. A started generation without a completion is a gap. The optional v1 event `context.compaction_started` records the turn and trigger immediately before a compaction request. An unmatched start contributes one unpriced call on resume. The price table and its official sources are in [the pricing module](../wippen/pricing.py). The table is a dated snapshot. Before a release, recheck the provider sources and add effective-dated rows for confirmed changes. Keep previous rates for historical calls and keep prices of existing recorded events on resume. Terminal views round to six decimal places. The JSON and JSONL retain the exact decimal values.
+
+The restored token count follows completed replies and the existing compaction rules. If an interrupted reply is rolled back, its recorded model calls still contribute to cost, even when their tokens are absent from the restored conversation total.
 
 ## How an interactive session continues
 
-In an interactive session, each message starts a run on the same `Conversation`, and turn numbers continue from the previous run, so `turn` never repeats within one log. `max_turns` and `token_budget` apply per message.
+In an interactive session, each message starts a run on the same `Conversation`, and turn numbers continue from the previous run, so `turn` never repeats within one log. `max_turns` and `token_budget` apply per message. Both are optional and unset by default, in which case `session.started` records them as `null` and a run continues until the model stops, the user interrupts, or the context window is exhausted.
 
 The next request must start with exactly the previous request plus its response, so before it continues, the conversation must meet two conditions:
 
@@ -126,3 +129,116 @@ Checked on 2026-12-01. [DeepSeek model list](https://api-docs.deepseek.com/api/l
 On 2026-12-01, the same `scores.csv` task ran against the official Anthropic and OpenAI APIs, once with plain continuation and once with continuation after manual compaction on each API. All four runs called the file read tool, produced **78.75** under the `ORCHID` constraint, and wrote v1 logs. Both compaction runs recorded the checkpoint of their own protocol.
 
 Chat Completions is tested with a mock HTTP transport for the OpenAI SDK, covering the full file-read path, chunked arguments, prefix and reasoning continuation, usage, cancellation, malformed input and platform configuration. In addition, the real non-interactive process was started against a local HTTP server. It completed the same `scores.csv` task, and both model calls and the tool result round trip were checked. Real calls to the DeepSeek and Kimi services still await verification once their credentials are configured.
+
+## Proposal: attachments and content blocks
+
+This section proposes the format for task 2, pending the author's approval. The current writer and reader use v1.
+
+### Log versions and resume
+
+A text-only session uses `version: 1`. The **first committed record that references media** uses `version: 2`, as does every subsequent record, including after compaction or resume. For a non-interactive task with an initial attachment, that record is `session.started`. An interactive session can start on v1 and switch at a later `user.message` or `tool.finished`. The session ID and sequence continue across the transition. An attachment rejected before commit, or a tool result reduced entirely to text before commit, does not trigger the switch.
+
+The proposed reader accepts an all-v1 log or one that uses v2 from the first media reference onward. It reopens the log at the version of the last record. A version change back to v1, an unknown version, or a media reference in a v1 record raises `ResumeError`. The current v1 reader checks the version of every record before rebuilding the conversation, so it rejects a media session even when the session started on v1. [Session reader](../wippen/sessions.py)
+
+Before reopening the log or sending a model request, validate **every recorded attachment reference**, including those in interrupted inputs and history covered by compaction. Each must resolve to a regular file in the session's attachment store with the recorded byte length and SHA-256 digest. For an unknown block type, invalid path, missing file, or size or digest mismatch, raise `ResumeError` with the source event's sequence number. Once validation succeeds, rebuild the in-memory blocks from those bytes and apply the existing rules for unfinished inputs and compaction windows.
+
+### In-memory blocks and JSON records
+
+`UserMessage` and `ToolResult` can carry an immutable `tuple[TextBlock | ImageBlock | PdfBlock, ...]`. A text block holds `text: str`. A media block holds validated `data: bytes`, `media_type: str` and an optional display name. Read the source once when the attachment is added. Complete any resizing or conversion before committing the message, then derive `size_bytes` and SHA-256 from the final bytes. Adapters take the bytes from the conversation snapshot and encode them as base64 or a data URL as the protocol requires.
+
+Write a block list only when it contains at least one image or PDF. Text-only content keeps its existing string encoding in all three adapters. For mixed content, concatenate the text blocks in order with an empty separator, preserving whitespace. Media-only content has the text projection `""`. The blocks determine the recorded text. A mismatch on resume raises `ResumeError`. `Conversation.task` holds the initial text projection used for automatic compaction reminders. Manual `/compact` draws its optional reminder from user text in the active window. Neither reminder reattaches media.
+
+Use explicit serializers for `message_record`, tool completion and compaction windows. Recursive `asdict` would copy raw bytes into the JSON record. A text block records `type: "text"` and `text`. A media block records `type` (`"image"` or `"pdf"`), `media_type`, `size_bytes`, a 64-character lowercase hexadecimal `sha256` and an optional `name`. The binary payload stays in memory and in the attachment store. Tool results retain their original call ID and `is_error`.
+
+| Location | Block list | Text projection |
+|---|---|---|
+| First non-interactive task | `session.started.data.task_blocks` | `session.started.data.task` |
+| Interactive input | `user.message.data.content_blocks` | `user.message.data.text`. The interactive `session.started.data.task` stays `null`. |
+| Tool completion | `tool.finished.data.content_blocks` | `tool.finished.data.text` |
+| Compaction window | `content_blocks` on the user message or on each individual tool result in `context.compacted.data.window.messages` | The corresponding message's or result's `text` |
+
+A user message in a compaction window can look like this. Sizes and digests in both examples are illustrative.
+
+```json
+{
+  "role": "user",
+  "kind": "input",
+  "text": "Compare the screenshot with the report.",
+  "content_blocks": [
+    {"type": "text", "text": "Compare the screenshot "},
+    {"type": "image", "media_type": "image/png", "size_bytes": 1200, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    {"type": "text", "text": "with the report."},
+    {"type": "pdf", "media_type": "application/pdf", "size_bytes": 3800, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+  ]
+}
+```
+
+An excerpt from `tool.finished.data` shows how a tool returns a preview.
+
+```json
+{
+  "call_id": "call_preview",
+  "status": "completed",
+  "text": "Preview of page 2",
+  "is_error": false,
+  "content_blocks": [
+    {"type": "text", "text": "Preview of page 2"},
+    {"type": "image", "media_type": "image/png", "size_bytes": 2400, "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+  ]
+}
+```
+
+### Capability checks and tool fallbacks
+
+The Anthropic Messages and OpenAI Responses adapters would each look up input capabilities by verified endpoint and exact model ID. Chat Completions uses the declarations in `presets.py`. Extend the shared `InputCapabilities` to distinguish user inputs from tool results and to record the applicable media types and limits for each. An unverified endpoint or model returns `None`.
+
+Check capabilities when the user adds an attachment. For a known text-only model such as `deepseek-v4-pro`, reject an image immediately and explain how to remove it or switch models. When a PDF has no supported direct input path, ask for consent before extracting its text locally in Wippen and committing the result as plain text. If extraction fails, tell the user how to proceed. Remote DeepSeek uploads and Kimi file extraction are deferred. For an unknown Chat endpoint, send the standard user image or file part. If the endpoint refuses it, explain how to remove the attachment and retry. If an adapter encounters committed media incompatible with its protocol or the model's known capabilities, it raises `ModelError` before sending.
+
+Before writing `tool.finished` or appending the result to the conversation, replace each unsupported tool media block in place with a text block containing `[Attachment omitted: <media_type> is unsupported in tool results on this endpoint.]`, substituting the actual MIME type. Set `is_error` to true and retain the call ID, original text and supported media. If no media remains, commit the text projection as a string. The log and the conversation receive the same result. Generic Chat tool messages take text. A verified endpoint extension may also accept tool images.
+
+### Withdrawing a provider-refused input
+
+An endpoint with unknown capabilities can reject an attachment at send time. Withdraw the interactive input only when the first submission of that input is definitively rejected because of its **new media**, before any assistant output is accepted or any tool runs. The adapter must attribute the error to the new image or file using the provider's structured validation detail (including a field path or block index when available). Anthropic maps its invalid-request detail, Responses its structured error code and parameter, and Chat its endpoint's validation detail to the offending encoded block. Apply the same distinction if a provider's preflight count is the first operation to reject that content. A generic 400 is insufficient. Timeouts, disconnections, rate limits, 5xx responses, authentication errors, context-window errors, malformed streams and unclassified errors retain the input and follow the existing error path. A refusal delivered as a normal model answer also stays in the conversation.
+
+Before appending `user.message`, save the active conversation, pending startup messages, previous answer and visible exchange boundary. On a qualifying rejection, finish logging the failed attempt and append one terminal `reply.finished` with `input_disposition: "withdrawn"`, `input_sequence` pointing to that open `user.message`, and `stop_reason: "input_refused"`. Record the actual known usage and timing of the attempt by the usual rules. The explicit disposition distinguishes withdrawal from the existing interrupted-reply convention. After the marker is durable, restore the saved conversation (including an empty first session), pending messages and prior answer, and remove that exchange from the active transcript. Keep sequence and turn counters monotonic and retain incurred usage. Restore applies the same rollback when it reads the marker. It rejects a marker pointing to another or already closed input. A truncated run before the marker follows the existing unfinished-input recovery rule. On a one-shot refusal, exit with a failed final JSON and mark `session.finished` with the same disposition and the initial `session.started` sequence. Restore treats that task as withdrawn, with no active conversation or exchange.
+
+The original input event, failed attempt and blob remain in the private archive. The log stays v2 even when its only media reference belongs to a withdrawn input. Resume validates that reference for audit but excludes it from the next request. Show a sanitized provider reason, tell the user the message was not added, and offer its **text projection** in the input editor for explicit resubmission without attachments. Resubmitting must bypass attachment expansion for those removed parts. Do not resubmit automatically.
+
+A refused **tool result** is a different boundary. Keep the assistant call and every result in its batch. If the provider explicitly identifies newly submitted tool media as unacceptable before accepting that continuation, replace the affected block with the documented tool fallback, set `is_error`, and append `tool.result_replaced` with `turn`, the original `tool.finished` sequence and the complete normalized result (including the same call ID). Apply that record to the active batch during replay, preserving sibling results, ordering and loaded definitions. Resume must retain a durably recorded replacement and its paired calls even if the process stopped before the subsequent generation or `reply.finished`; that completed tool batch is the recovery boundary. Retry the continuation with the recorded result, without rerunning any tool. Only replace a block on a definitive rejection of the first request carrying that result, with no accepted output. For an ambiguous failure or an already accepted result, retain the batch and surface the error.
+
+Implementation tests must cover each adapter's definitive media rejection and a transient failure, first and later interactive inputs, pending messages, a one-shot refusal, and removal followed by a successful text-only retry. Compare the next request before and after resume. Check the disposition, turn numbers, audit history, retained blob and a v2 session whose only media was withdrawn. Refuse one tool image in a batch with multiple calls and verify the replacement survives interruption and resume, preserves call pairing, and never repeats tool execution.
+
+### Adapter encoding
+
+Protocol references were checked on 2026-12-01. For PDF inputs on Responses and Chat, use the explicit display `name` as the filename when present. Otherwise use `attachment-<sha256>.pdf` with the full lowercase digest.
+
+| Protocol | User message | Tool result |
+|---|---|---|
+| Anthropic Messages | Encode mixed blocks in order as `text`, `image` and PDF `document`. A media block's base64 `source` carries its MIME type and data. | Preserve block order in `tool_result.content` alongside `tool_use_id` and `is_error`. Place tool results before other blocks in the same user message. [Images](https://platform.claude.com/docs/en/build-with-claude/vision) · [PDFs](https://platform.claude.com/docs/en/build-with-claude/pdf-support) · [Tool results](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls) |
+| OpenAI Responses | Encode mixed blocks in order as `input_text`, `input_image` with an inline data URL, or `input_file` with a filename and data URL. | Preserve `call_id`. For text-only output, send the string from `ToolResult.as_text()`. For successful media output, put the ordered input blocks in `function_call_output.output`. For an error with media, the first block is `input_text` with its `text` set to `ToolResult.as_text()`. Append only the media blocks in their original relative order, so the text appears once. [Images](https://developers.openai.com/api/docs/guides/images-vision) · [Files](https://developers.openai.com/api/docs/guides/file-inputs) · [Tool results](https://developers.openai.com/api/docs/guides/function-calling#formatting-results) |
+| Chat Completions | Use `text` and inline `image_url` parts. For a PDF on an endpoint that supports standard file input or whose capabilities are unknown, use a `file` part with `file.file_data` and `file.filename`. | The generic `tool` role carries the `ToolResult.as_text()` string and `tool_call_id`. A verified DeepSeek vision endpoint can take `text` and `image_url` parts. For an error with media, send `ToolResult.as_text()` in the first `text` part, followed only by images in their original order. [Chat schema](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) · [DeepSeek vision](https://api-docs.deepseek.com/guides/vision/) · [DeepSeek document parsing](https://api-docs.deepseek.com/guides/document_parsing/) · [Kimi file extraction](https://platform.kimi.ai/docs/guide/use-kimi-api-for-file-based-qa) |
+
+### Compaction and old images
+
+The author-owned decision in task 11 selects candidate images. The placeholder is `{"type":"text","text":"[Image omitted from this context.]"}`. Substitution is allowed only in a separate compaction request where the adapter has verified support, or in the part of a new window that Wippen controls. Ordinary continuation reproduces the earlier history verbatim. The original bytes and events stay available for replay. Until the selection rule exists, report `context_limit` when images exceed the limit.
+
+Record substitutions in order in `context.compacted.data.media_replacements`. Each entry holds the `target` (`"compaction_input"` or `"window"`), the zero-based `message_index` in the **pre-compaction** active window, the zero-based `block_index` within the original message or tool result, the source image's `sha256` and the literal `replacement` block. For an image in a tool result, the replacement entry also records `call_id` to identify the result within the batch. Log input substitutions that were actually sent even if compaction failed. On failure the original window stays active. Resume only applies window placeholders from a successfully committed window.
+
+- **Anthropic Messages.** Preserve any input that earlier signatures depend on, the signed summary itself and the retained suffix verbatim. After automatic post-tool compaction this includes the latest complete tool batch. For manual compaction it includes the suffix selected by the retention rule, with any kept calls, results and attached definitions intact. Today's on-demand compaction summarizes the original input. If a future implementation verifies that an image was omitted and can mark it in the new window, append the marker only at a legal position after the retained suffix. Avoid the encoding path that would fold it into a retained tool result. [On-demand compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) · [Keeping recent turns](https://platform.claude.com/docs/en/build-with-claude/compaction-keep-recent-turns)
+- **OpenAI Responses.** Continue with the entire window returned by `/responses/compact` in its original order. The endpoint may retain items from the input. Media retention still needs live verification. Append a placeholder only when the image is confirmed absent and the protocol permits appending it there. [Standalone compaction](https://developers.openai.com/api/docs/guides/compaction#standalone-compact-endpoint)
+- **Chat Completions.** The adapter has no native compaction path. When the context is too large, report `context_limit` and retain the original messages.
+
+### Attachment storage and deletion
+
+Store the final binary bytes next to the session log at `<session_id>.attachments/sha256/<sha256>`. Identical bytes share one file within the session. Create directories with mode `0700` and files, including temporary files, with mode `0600`. Write a temporary file in the same directory and publish it atomically before appending the first event that references it. Commit the conversation snapshot and send it only after both writes succeed. On resume, validate the digest syntax, construct the path from the session ID and digest, and reject symlinks in the store path or at the file. An interrupted write may leave an unreferenced file under the session's retention policy. Resume reads the archived copy even if the source file has changed or disappeared.
+
+Omit `name` by default. Record a display name only when the user explicitly supplies a safe single filename without path separators or control characters. The original user text or tool arguments can still contain paths. When a parent adopts media from a subagent or MCP tool, copy those bytes into the parent's own store before recording the parent reference. Resuming the parent then requires only its own log and store.
+
+Attachment metadata contains references to the bytes. Native signatures, encrypted reasoning and checkpoints are stored verbatim. A Responses checkpoint may retain inline media, so the JSONL itself may contain base64. Treat the log and store as one unit of private session data for retention and migration. To delete a closed session, take its exclusive lock, delete its JSONL first, then delete its attachment directory. An interruption can leave an unreferenced directory. Compaction and placeholders do not delete individual blobs.
+
+### Acceptance criteria for the implementation
+
+- Verify the text-only v1 format, first media at session start or later, continued v2 writes after resume and rejection of mixed-version logs by an old reader. Check missing, size-mismatched and tampered blobs in interrupted inputs and compacted history.
+- For all three adapters, test mixed input, request N+1 preserving the previous prefix, and agreement between the logged and sent result after fallback. Cover unnamed PDFs, unknown Chat endpoints, attach-time rejection on known text-only models and consent for local PDF extraction.
+- Simulate success, failure and a native compaction response that retains media. Check placeholder locations, archive retention and exact replay of signed summaries or checkpoints. Live media verification requires the author's approval.
+- Check owner-only permissions and verify that a parent still resumes with its own media after the child session is deleted.

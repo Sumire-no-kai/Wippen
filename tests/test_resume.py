@@ -140,11 +140,40 @@ class ResumeTests(unittest.TestCase):
             restore(path, original.settings.started)
         self.assertEqual(list_sessions(self.root / "logs", original.settings.started), [])
 
+    def test_mismatch_reports_the_component_without_echoing_its_contents(self):
+        for label, earlier, current, expected in [
+            ("workspace", {"system": "old", "workspace_roots": [{"path": "/one"}]},
+             {"system": "new", "workspace_roots": [{"path": "/two"}]}, "--add-dir"),
+            ("legacy instructions", {"system": "private old instructions"},
+             {"system": "private new instructions"}, "AGENTS.md"),
+            ("skill", {"tools": [{"name": "use_skill", "description": "private old description"}]},
+             {"tools": [{"name": "use_skill", "description": "private new description"}]}, "skill catalog"),
+            ("deferred MCP", {"tools": [{"name": "load_tool", "description": "private old catalog"}]},
+             {"tools": [{"name": "load_tool", "description": "private new catalog"}]}, "MCP"),
+            ("nested Chat tool", {"tools": [{"type": "function", "function": {"name": "mcp__private__tool"}}]},
+             {"tools": []}, "MCP"),
+            ("tool order", {"tools": [{"name": "one"}, {"name": "two"}]},
+             {"tools": [{"name": "two"}, {"name": "one"}]}, "order"),
+        ]:
+            with self.subTest(label=label):
+                with EventLog(self.root / "logs") as log:
+                    log.append("session.started", task="Hello", **(STARTED | earlier))
+                with self.assertRaises(ResumeError) as caught:
+                    restore(log.path, STARTED | current)
+                self.assertIn(expected, str(caught.exception))
+                self.assertIn("new session", str(caught.exception))
+                self.assertNotIn("private", str(caught.exception))
+
+    def test_workspace_metadata_alone_does_not_block_resume(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Hello", **STARTED, workspace_roots=[])
+        self.assertEqual(restore(log.path, STARTED).conversation, Conversation.start("Hello"))
+
     def test_other_settings_and_child_sessions_are_left_out(self):
         original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
         (path,) = self.logs()
         started = original.settings.started
-        with self.assertRaisesRegex(ResumeError, "different system"):
+        with self.assertRaisesRegex(ResumeError, "system prompt"):
             restore(path, {**started, "system": "Changed instructions."})
         self.assertEqual(list_sessions(self.root / "logs", {**started, "model": "other"}), [])
         with EventLog(self.root / "logs") as child:

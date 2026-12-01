@@ -21,17 +21,6 @@ KIMI = session("chat-completions", "https://api.moonshot.ai", "kimi-k3.1-pro")
 
 
 class PriceTests(unittest.TestCase):
-    def test_gemini_charges_cached_input_and_thoughts_at_the_dated_standard_price(self):
-        gemini = session("gemini", "https://generativelanguage.googleapis.com", "gemini-3.8-flash")
-        usage = {"total_input_tokens": 138, "total_cached_tokens": 8, "total_output_tokens": 20,
-                 "total_thought_tokens": 141, "total_tool_use_tokens": 0, "total_tokens": 299}
-        stamp = datetime(2026, 12, 1, tzinfo=timezone.utc)
-        cost = price_call(gemini, usage, stamp, service_tier="standard")
-        self.assertEqual(cost, Decimal("0.00070185"))
-        self.assertEqual(price_call(gemini, usage, stamp.replace(year=2027)), cost * 2)
-        self.assertIsNone(price_call(gemini, usage, stamp, service_tier="priority"))
-        self.assertIsNone(price_call(gemini, {**usage, "total_tokens": 300}, stamp))
-
     def test_haiku_threshold_includes_all_cache_categories(self):
         usage = {
             "input_tokens": 99_700, "output_tokens": 1_000, "cache_read_input_tokens": 100,

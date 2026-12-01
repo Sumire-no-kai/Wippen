@@ -43,11 +43,11 @@ class SessionCost:
     def display(self) -> str:
         if self.unpriced_calls and not self.priced_calls:
             return "unknown"
-        # Keep sub-cent charges visible in short sessions.
-        amount = format(self.known_usd, "f")
-        if "." in amount:
-            amount = amount.rstrip("0").rstrip(".")
-        return f"${amount}" + (" + unknown" if self.unpriced_calls else "")
+        # Round only the terminal view. Keep the exact amount in JSONL and JSON.
+        amount = f"${self.known_usd:.6f}"
+        if self.known_usd and amount == "$0.000000":
+            amount = "<$0.000001"
+        return amount + (" + unknown" if self.unpriced_calls else "")
 
 
 @dataclass(frozen=True)

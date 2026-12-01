@@ -164,7 +164,7 @@ Other features plug in through the types in `wippen/interaction.py` and do not u
 |---|---|
 | `repl.add_command(Command(name, summary, run))` | Registers a slash command. `run(repl, args)` gets the session and the text after the command name. A duplicate name raises an error. Built in: `/help`, `/new`, `/usage`, `/todo` |
 | `repl.completion_sources.append(source)` | A completion source that implements `suggest(before_cursor) -> Iterable[Suggestion]`. `Suggestion(text, replace, display, meta)` replaces the `replace` characters before the cursor with `text`. `@` file completion plugs in here |
-| `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | Asks before a tool with side effects runs. Returns `ALLOW_ONCE`, `ALLOW_SESSION` (no more asking for the same tool and the same `subject` in this session) or `DENY` (optionally with a reason from the user). When the user presses esc or Ctrl+C, it raises `KeyboardInterrupt`, and the turn is handled as an interruption. Interactive sessions connect it to the approval callback of the tool registry, and `--yes` skips asking. The registry's approval result has no reason field yet, so a denial's reason is currently only displayed and not given to the model |
+| `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | Asks before a tool with side effects runs. Returns `ALLOW_ONCE`, `ALLOW_SESSION` (no more asking for the same tool and the same `subject` in this session) or `DENY` (optionally with a reason from the user). When the user presses esc or Ctrl+C, it raises `KeyboardInterrupt`, and the turn is handled as an interruption. Interactive sessions connect it to the approval callback of the tool registry, and `--yes` skips asking. The registry records an optional denial reason in the approval event and includes it in the error result sent to the model |
 | `repl.todos = source` | The todo list source, which returns a list of `TodoItem(text, status)`. The status line shows how many are done, and `/todo` lists them all |
 | `repl.add_message(message)` | A command adds a message to the conversation. If there is no input yet, the message is queued before the first input |
 | `repl.session_hooks.append(hook)` | Calls `hook(repl, restored)` after a session opens. `restored` is the resumed session or `None`. Used to keep in-process state (todos, added directories) in step with the current session |
@@ -178,7 +178,7 @@ Other features plug in through the types in `wippen/interaction.py` and do not u
 
 Compaction usage counts toward the session's cumulative tokens, and the `trigger` of `context.compacted` is recorded as `user`.
 
-Not done yet: pasting images waits for task 2 to settle the message format for attachments. The status line displays the session cost derived from dated provider rates, including known child and compaction charges.
+The status line displays the session cost derived from dated provider rates, including known child and compaction charges. Pasting images waits for the attachment implementation.
 
 ## Where tools, safety and multiple agents plug in
 

@@ -34,13 +34,19 @@ class SessionCostTests(unittest.TestCase):
             self.assertEqual(saved.cost, log.cost)
             self.assertEqual(saved.cost.record()["status"], "partial")
             self.assertIsNone(saved.cost.record()["total_usd"])
-            self.assertEqual(saved.cost.display(), "$0.02007 + unknown")
+            self.assertEqual(saved.cost.display(), "$0.020070 + unknown")
             with EventLog.reopen(log.path, saved.session_id, saved.sequence, saved.read_size, cost=saved.cost) as resumed:
                 resumed.append("session.resumed", **START)
                 resumed.append("model.started", turn=2)  # crash before completion
             self.assertEqual(restore(log.path, START).cost, SessionCost(Decimal("0.020070"), 4, 2))
             events = [json.loads(line) for line in log.path.read_text().splitlines()]
             self.assertEqual(events[6]["data"]["cost"], saved.cost.record())
+
+    def test_terminal_rounding_keeps_exact_amount_in_the_record(self):
+        charge = SessionCost(Decimal("0.0660253"), 1)
+        self.assertEqual(charge.display(), "$0.066025")
+        self.assertEqual(charge.record()["total_usd"], "0.0660253")
+        self.assertEqual(SessionCost(Decimal("0.0000003"), 1).display(), "<$0.000001")
 
     def test_compaction_start_survives_a_crash_and_settles_only_once(self):
         ledger, _ = CostLedger(started=START).advance("context.compaction_started", {}, STAMP)

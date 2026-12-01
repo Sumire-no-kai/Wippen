@@ -101,7 +101,7 @@ The line-based REPL was implemented in [PR #33](https://github.com/Sumire-no-kai
     - `DENY`: refuse, optionally with a reason given by the user;
   - when the user presses Esc or Ctrl+C it raises `KeyboardInterrupt`, and the turn is handled as interrupted;
   - already connected: the interactive session wires `repl.approve` to the tool registry's `approve_tool` callback, and does not ask when `--yes` is given;
-  - **one gap remains**: the registry's `ToolApproval` has no reason field, so the reason the user gives when refusing is only shown in the interface and not passed to the model. To add it, change the registry side so the reason goes into the error result returned to the model and into the log.
+  - when the user gives a reason for a denial, the registry records it in the approval event and passes it to the model in the tool result.
 - **Todo list**: `repl.todos = source`.
   - `source` returns a list of `TodoItem(text, status)`;
   - `status` is one of `pending`, `in_progress` and `completed`;
@@ -454,6 +454,7 @@ Added on 2026-12-01. The plan requires cost "calculated with the price for the c
 - A price table for the default models and preset models, taken from each provider's official pricing page, with the URL and the date checked next to every entry. Include the prices that apply to cached input and to native compaction where the provider lists them. Never guess a price.
 - Cost per model call is computed from its usage, including the usage of child sessions and of compaction, and accumulated per session.
 - The REPL status line, `/usage` and the non-interactive final JSON show the cost (a new field; existing fields stay). When a model has no price, or a call has no usage, show that the cost is unknown or incomplete, never zero.
+- **An optional cost limit per message** (added on 2026-12-01, after #66 was opened; its own PR): `--max-cost` in US dollars and a `max_cost` configuration key, unset by default like `--max-turns` and `--token-budget` (plan decision record). When the accumulated cost reaches it, stop the same way as at the token budget, with the stop reason `cost_limit`. When the cost is unknown or incomplete for the model in use, refuse to start with `--max-cost` rather than ignore the limit.
 - Document the new fields in `docs/session-format.md`, and remove the cost item from the known limits in [`trying-wippen.md`](trying-wippen.md).
 
 **Depends on**: nothing.

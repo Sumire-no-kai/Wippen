@@ -20,7 +20,7 @@ python3 -m venv .venv
 .venv/bin/wippen --fake "hello"
 ```
 
-The last command calls no model and prints a fixed JSON answer. Install with `-e '.[test]'` instead if you also want to run the tests.
+The last command runs the offline smoke test and prints a fixed JSON answer. You can run the same CLI through the interpreter with `.venv/bin/python -m wippen --fake "hello"`. Install with `-e '.[test]'` instead if you also want to run the tests.
 
 Put API keys in a `.env` file at the root of the Wippen checkout (copy `.env.example`), or export them in your shell. A variable already set in the environment wins over `.env`. Wippen reads `.env` only when it runs from an editable checkout like this one.
 
@@ -67,7 +67,7 @@ wippen --provider anthropic --workdir ~/code/my-project --resume 3f2a
 
 `--continue` opens the latest session for the same directory, protocol and model. `--resume` lists up to ten earlier sessions and asks for a number. `--resume ID` opens the session whose ID starts with `ID`. Inside a session, `/resume` does the same. Wippen rebuilds the conversation from the log and keeps writing to that log. One-shot runs can be continued too.
 
-Wippen resumes a session only if the next request would start exactly like the earlier ones: same directory, protocol, model, system prompt and tool list. Start with the same `--add-dir`, `--load-dir-config`, `--allow-project-mcp` and `--log-dir` flags as before. If `AGENTS.md`, your skills or your MCP servers changed, Wippen refuses with a short reason that names only the recorded setting, such as "a different system", and at startup opens a new session instead. A session that another Wippen process has open is not listed.
+Wippen resumes a session only if the next request would start exactly like the earlier ones: same directory, protocol, model, system prompt and tool list. Start with the same `--add-dir`, `--load-dir-config`, `--allow-project-mcp` and `--log-dir` flags as before. If the saved prompt or tool list differs, Wippen tells you which part to check. For example, a changed skill catalog points you to skill names and descriptions. Restore the original settings to resume, or start a new session with the current configuration. At startup a refused resume opens a new session. A session that another Wippen process has open is not listed.
 
 ## What the model can do, and what asks first
 
@@ -95,8 +95,8 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 ```
 
 - `y` runs this call.
-- `s` runs it and stops asking for the same tool with the same command, path or arguments until you quit Wippen. This still holds after `/new` and `/resume`.
-- `n` denies it. Wippen asks for a reason but does not pass it to the model. The model gets "Tool was not approved and was not executed." and may try something else.
+- `s` allows the same tool with the same command, path or arguments for the current session. After `/new` or a successful `/resume`, Wippen asks again, even when returning to a session you used earlier.
+- `n` denies it. You can type a reason for the model or press Enter to leave it blank. Wippen includes the reason in the tool error and the session log.
 - `esc` or Ctrl+C stops the turn before the call runs.
 
 `--yes` approves every such call without asking, in a session and in a one-shot run. No configuration key does this.
@@ -128,7 +128,7 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 
 The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. The duration and the timings that close each reply leave out time spent waiting for you to approve a tool call; that wait is shown on its own after them, as `approval wait`. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
 
-Each message may use 10 model turns and 100,000 tokens by default. On the last turn, tools are switched off and the model answers with what it has. Raise the limits with `--max-turns` and `--token-budget`, or in the configuration.
+By default a message has no turn or token limit: the model works until it answers, you press Ctrl+C, or the context window runs out (automatic compaction helps with the last). To bound a message, use `--max-turns` and `--token-budget`, or the matching configuration keys. With a turn limit, the last turn has tools switched off and the model answers with what it has.
 
 ## Configuration
 
@@ -193,7 +193,7 @@ A custom command is a Markdown file such as `commands/review.md`. `/review src/a
 - `{"transport": "stdio", "command": "...", "args": ["..."]}`: a local process started in `--workdir` with your permissions;
 - `{"transport": "streamable-http", "url": "http://localhost:8000/mcp"}`: a URL with no credentials, query or fragment.
 
-Servers from the user file and from `--mcp-server NAME=JSON` start without a flag. Project servers need `--allow-project-mcp NAME`. Wippen connects before the first request. A server that fails is reported on stderr, and the other tools still work. Every MCP call asks first, and a one-shot run needs `--yes` for it. Only text results are supported. On some models and endpoints, the model first sees a catalog of MCP tools and calls `load_tool` to get a tool's schema.
+Servers from the user file and from `--mcp-server NAME=JSON` start without a flag. Project servers need `--allow-project-mcp NAME`. Wippen connects before the first request. In the REPL, servers stay connected across session switches. Their shutdown events appear in the last active session’s log when you leave Wippen. A server that fails is reported on stderr, and the other tools still work. Every MCP call asks first, and a one-shot run needs `--yes` for it. Only text results are supported. On some models and endpoints, the model first sees a catalog of MCP tools and calls `load_tool` to get a tool's schema.
 
 ## Logs
 
@@ -206,6 +206,5 @@ The status line and `/usage` show the estimated session cost in USD, including n
 ## Known limits
 
 - No attachments or screenshots yet. `@` on an image or PDF passes only its path, and there is no `/screenshot`.
-- A reason you give when denying a tool call is not passed to the model.
 - `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions has no native compaction.
 - There is no sandbox or permission system yet. Both are planned for stage 3.

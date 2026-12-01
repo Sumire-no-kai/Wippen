@@ -40,12 +40,6 @@ HAIKU_OVER_100K = Rates("0.50", "2.50", "0.05", "0.625", "1.00")
 SOL = Rates("2", "10", "0.10", "2.50", "5")
 SOL_OVER_272K = Rates("4", "15", "0.20", "5", "10")
 
-# gemini-3.8-flash, standard paid tier, checked 2026-12-01. Google publishes
-# a promotional rate through December and a different rate from 2027-01-01.
-# https://aistudio.google.com/docs/models/gemini-3.8-flash#pricing
-GEMINI_FLASH_2026 = Rates("0.75", "3.75", "0.075")
-GEMINI_FLASH_2027 = Rates("1.50", "7.50", "0.15")
-
 # Kimi USD table, checked 2026-12-01. Write TTLs are 5 minutes and 1 hour.
 # https://platform.kimi.ai/docs/pricing/chat
 KIMI = {
@@ -217,19 +211,6 @@ def price_call(
             return _anthropic(usage, compaction=compaction)
         if provider == "openai" and origin == "https://api.openai.com" and model == "gpt-6.2-sol":
             return _responses(usage)
-        if provider == "gemini" and origin == "https://generativelanguage.googleapis.com" and model == "gemini-3.8-flash":
-            # Stateless Interactions reports visible output and thoughts separately.
-            # https://aistudio.google.com/docs/streaming
-            inputs = _count(usage, "total_input_tokens")
-            hits = _count(usage, "total_cached_tokens")
-            output = _count(usage, "total_output_tokens") + _count(usage, "total_thought_tokens", 0)
-            if _count(usage, "total_tokens") != inputs + output or _count(usage, "total_tool_use_tokens", 0):
-                return None
-            rate_change = date(2027, 1, 1)
-            if start.date() < rate_change <= end.date():
-                return None
-            rates = GEMINI_FLASH_2026 if end.date() < rate_change else GEMINI_FLASH_2027
-            return rates.cost(inputs - hits, output, hits)
         if provider == "chat-completions":
             if origin == "https://api.deepseek.com" and model in DEEPSEEK:
                 return _deepseek(model, usage, start, end)

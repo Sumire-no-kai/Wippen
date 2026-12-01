@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
+from itertools import count
 from pathlib import Path
 from time import monotonic_ns
 from typing import Protocol
@@ -62,8 +63,8 @@ def run(
     conversation: Conversation,
     first_turn: int = 1,
     context_limits: ContextLimits,
-    max_turns: int,
-    token_budget: int,
+    max_turns: int | None,
+    token_budget: int | None,
     on_text: Callable[[str], None],
     context_policy: ContextPolicy = ContextPolicy(),
     registry: ToolRegistry | None = None,
@@ -73,25 +74,29 @@ def run(
 ) -> RunResult:
     """Run admitted model turns and record model, tool, and control outcomes.
 
-    `max_turns` and `token_budget` apply to this run. Turns are numbered from
-    `first_turn`, so one log can hold several runs of the same session.
+    `max_turns` and `token_budget` apply to this run; None means no limit.
+    Turns are numbered from `first_turn`, so one log can hold several runs of
+    the same session.
     """
     if registry is None:
         registry = ToolRegistry((read_file_tool(workdir),))
     tokens = 0
-    stop_reason = "max_turns" if token_budget else "token_budget"
+    stop_reason = "token_budget" if token_budget == 0 else "max_turns"
     answer = ""
     turn = first_turn - 1
     tool_loading = getattr(session, "tool_loading", None)
 
-    turn_limit = max_turns if token_budget else 0
-    for next_turn in range(first_turn, first_turn + turn_limit):
+    def over_budget() -> bool:
+        return token_budget is not None and tokens >= token_budget
+
+    turns = count(first_turn) if max_turns is None else range(first_turn, first_turn + max_turns)
+    for next_turn in turns if token_budget != 0 else ():
         if should_cancel is not None and should_cancel():
             stop_reason = "cancelled"
             break
         turn = next_turn
         turn_started = monotonic_ns()
-        last_turn = turn == first_turn + max_turns - 1
+        last_turn = max_turns is not None and turn == first_turn + max_turns - 1
         log.append("turn.started", turn=turn, allow_tools=not last_turn)
         context_timing = _ContextTiming()
         prepared, conversation, context_stop, compaction_tokens = _prepare_turn(
@@ -101,7 +106,7 @@ def run(
         if compaction_tokens and on_usage is not None:
             on_usage(tokens)
         cancel_requested = should_cancel is not None and should_cancel()
-        if prepared is None or tokens >= token_budget or cancel_requested:
+        if prepared is None or over_budget() or cancel_requested:
             stop_reason = "cancelled" if cancel_requested else context_stop if prepared is None else "token_budget"
             _record_timing(log, turn, turn_started, context_timing)
             break
@@ -195,7 +200,7 @@ def run(
                 conversation = conversation.append(UserMessage(FINAL_TURN, kind="final_turn"))
             conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
-            if stop == "tool_use" and not last_turn and tokens < token_budget:
+            if stop == "tool_use" and not last_turn and not over_budget():
                 loaded_names = {definition.name for definition in conversation.loaded_tool_definitions()}
                 intercepted = {
                     call.id: tool_loading.resolve_call(call, loaded_names) for call in message.calls
@@ -206,7 +211,7 @@ def run(
 
                 batch = execute_tool_batch(
                     message.calls, registry, log, turn, approve=approve_tool, resolve=resolve,
-                    available_tokens=token_budget - tokens,
+                    available_tokens=None if token_budget is None else token_budget - tokens,
                 )
                 tool_ns = batch.elapsed_ns
                 approval_ns = batch.approval_ns
@@ -215,7 +220,7 @@ def run(
                     on_usage(tokens)
                 if batch.cancelled:
                     stop = "cancelled"
-                elif tokens >= token_budget:
+                elif over_budget():
                     stop = "token_budget"
                 # Results include interrupted and skipped calls even when a
                 # later user message resumes the conversation after cancellation.
