@@ -345,8 +345,8 @@ Implemented as in the plan's "Attachments and file references" section, with the
 - Images that are too large are shrunk and recompressed automatically. Size limits follow each provider's official documentation and live in the adapter or preset, not hard-coded in the core.
 - Each adapter and preset declares which inputs its models accept. **Check at the moment the attachment is added**, and when it is not supported, say so in plain words, for example "The current model does not support images. You can switch to model X, or remove this image."
 - For a model the user filled in themselves, whose capabilities are unknown, send as usual first; if refused, translate the error into plain words.
-- When a PDF is about to go to a model that does not support PDFs, first ask the user whether to extract its text and send that.
-- A PDF with many pages is not put in whole; the read-file tool reads it page by page: for PDFs over 10 pages, at most 20 pages at a time.
+- When a PDF is about to go to a model that does not support PDFs, say so in plain words and suggest a model that reads PDFs. *Changed on 2026-12-01: Wippen does not extract PDF text locally for now, so there is no consent step.*
+- *Deferred on 2026-12-01 together with local extraction, because splitting pages also needs a local PDF library:* reading a long PDF page by page (over 10 pages, at most 20 at a time). Until then a PDF within the 20 MB limit goes to the model whole when the model reads PDFs.
 
 **Screenshots**
 - `/screenshot`, macOS first: call the system's screenshot command and attach the result to the next message automatically.
