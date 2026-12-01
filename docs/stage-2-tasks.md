@@ -17,7 +17,7 @@ This list only states **what to do** and **what counts as done**. How to write t
 
 **Language**
 
-Everything of Wippen on GitHub is in English (the author's decision on 2026-12-01, see the plan's decision record): documentation, code comments, commit messages, issues and pull requests. The documentation was translated in #50 (2026-12-01). Open PRs that still contain Chinese, such as #21, which changes `docs/session-format.md` and now conflicts with master, are redone on top of the English `docs/session-format.md` in the latest `master`, entirely in English.
+Everything of Wippen on GitHub is in English (the author's decision on 2026-12-01, see the plan's decision record): documentation, code comments, commit messages, issues and pull requests. The documentation was translated in #50 (2026-12-01). #21 was redone in English on top of the translated `docs/session-format.md` the same day.
 
 **Remaining author-owned decisions.** Of the three decisions the author writes by hand, task 3's tool grouping and task 15's `/compact` retention rule are done. Only task 11's old-image clearing remains; its skeleton comes after #21 is approved and task 2 is implemented.
 
@@ -122,6 +122,23 @@ PR #45 connects every merged stage 2 feature to the interactive REPL (issue #43)
 All later tasks follow these two: always call `loop.run()` with `conversation=Conversation.start(task)` and `first_turn`; every call the tool execution layer did not actually finish leaves an error result in the conversation.
 
 **Open PRs have to be reworked onto the new master.** On 2026-12-01, #23 (tool registry), #27 (tool batch execution) and #33 (line-based REPL) were merged. Any PR opened before that which calls `run(task=...)` or changes `cli.py` has to sync with master and be updated to the conventions above before review, resolving every conflict in favour of master. At the time, the open ones were #19, #25, #30, #31 and #34–#38.
+
+## Remaining work, in order
+
+Updated on 2026-12-01. Merged so far: tasks 1, 3, 4, 5, 6, 7, 9, 10 and 15; task 8 except image results; task 11's `@` references; task 12's input capability declarations (#22); task 13's research (#20). The author decided task 13 on 2026-12-01: Gemini uses the native Interactions API in stateless mode, see task 16. The trial guide for task 14 is written by the interactive interface's session.
+
+Work through the steps below in order. Steps 2 to 4 do not depend on #21, so do them while #21 waits for the author's approval, and move to step 5 as soon as #21 is merged. The attachment work in steps 5 and 6 is what the author most wants from stage 2.
+
+1. **#21, the attachment format proposal.** Address the [follow-up review](https://github.com/Sumire-no-kai/Wippen/pull/21#issuecomment-7301278965): specify how an input the provider refuses is withdrawn from the conversation and the log. Push to the same PR and wait for the author's approval. Do not merge it.
+2. **Task 17, fixes from the first trial.** Five small, independent fixes, one PR each.
+3. **Task 18, cost.** A checked price table, and cost in the status line, `/usage` and the final JSON.
+4. **Task 16, the Gemini Interactions adapter**, text and tools first.
+5. **Task 2, implementation**, once #21 is merged: message types, log reading and writing, the attachment store, the withdrawal of refused inputs, and the encoding in every adapter, including Gemini's if task 16 has merged.
+6. **Task 11, the rest:** attachments, PDF, `/screenshot`, and the skeleton for the author's old-image clearing.
+7. **Task 19, image results from MCP tools**, in task 2's format.
+8. **Task 14, the gap inventory**, last, once everything above has merged.
+
+Real model calls for task 12 (DeepSeek and Kimi) and task 16 (Gemini) wait for the author, as the general rules say: list the commands in the PR. M2's daily use is done by the author.
 
 ## Tasks
 
@@ -347,6 +364,8 @@ Implemented as in the plan's "Attachments and file references" section, with the
   - what each option costs.
 - Write the conclusion as a short recommendation, with links and dates checked, for the author to decide. "Which format Gemini uses" in the plan is the author's decision; this task does not change the plan or write an adapter.
 
+**Progress:** the research merged in #20 as [`gemini-integration-research.md`](gemini-integration-research.md). On 2026-12-01 the author chose its recommendation, the native Interactions API in stateless mode (plan decision record); the adapter is task 16.
+
 ### Task 14: M2 acceptance and the first gap inventory
 
 - **M2**: the author really changes code in their own repositories with Wippen and starts using it daily. The development agent prepares a short guide to trying it out, covering installation, configuration and common commands. The daily use is done by the author.
@@ -395,3 +414,52 @@ When the user types `/compact` in the REPL, the conversation ends with the model
 - Verification with the real APIs is decided by the author as in the "General rules".
 
 **Depends on**: the interactive interface (merged). Do it before task 14.
+
+### Task 16: Gemini Interactions adapter
+
+Added on 2026-12-01 after the author's decision on task 13. Gemini gets a fourth adapter that uses the native Interactions API in stateless mode. Read [`gemini-integration-research.md`](gemini-integration-research.md) first; its links are the starting point, but check the documentation again and give the date checked.
+
+- **Transport.** Find out whether the official Google Gen AI Python SDK supports the Interactions API, and whether its automatic retries can be turned off, as every other adapter uses `max_retries=0`. If both hold, use it and pin the version. Otherwise send the HTTP requests directly with a client already in the dependency tree. Either way, explain the choice in the PR.
+- **Stateless.** Every request sets `store: false` and carries the full history from the core `Conversation`. Never send `previous_interaction_id`. The event log alone must rebuild each request, so resume and replay work as they do for the other adapters.
+- **Native content.** Thought steps, thought signatures and function call IDs are kept as the adapter's `NativeContent` and sent back exactly, in order. Conversations from another protocol raise `ModelError`, as for the other adapters.
+- **Tools.** Definitions keep a fixed order. Parallel calls are supported, and each result carries its call's ID. On the last turn under `max_turns`, the tool definitions stay and the function-calling mode is set to `none`.
+- **Usage and stop reasons.** Usage comes from the completion event and counts towards the token budget before any tool runs. Stop reasons map onto the core's normalized set, and context-window errors raise `ContextWindowError`.
+- **Context management.** Check the documentation for token counting and for native compaction. Where Gemini has no native compaction, `/compact` and the compaction flags say clearly that it is not supported, as on Chat Completions.
+- **Starting it.** A `gemini` provider that reads `GEMINI_API_KEY` (already in `.env.example`), with a default model and its context window taken from the documentation with dates. The base URL stays configurable.
+- **Documentation.** `docs/session-format.md` gets the new protocol value and native content before the code does. `docs/architecture.md`, the README and `docs/trying-wippen.md` describe the fourth adapter.
+- Attachments are encoded in task 2. If task 2 merges first, add the Gemini encoding in this task instead.
+
+**Acceptance**
+- Mocked tests cover stream assembly with argument deltas and thought signatures, a two-turn tool exchange where the start of request N+1 matches request N byte for byte, parallel calls, the last turn with mode `none`, usage, error mapping, and resume.
+- The PR lists the real calls for the author to run. They must show the four checks from the research: tool arguments assembled correctly, thought signatures returned unchanged, final usage present, and no tool calls on the last turn.
+
+**Depends on**: nothing in this list. Attachments depend on task 2.
+
+### Task 17: Fixes from the first trial
+
+Added on 2026-12-01. Writing the trial guide found these. Each is small and independent: one PR each, with a regression test.
+
+1. **The reason for a denial reaches the model.** In interactive mode, `n` asks for a reason, but the registry's `ToolApproval` has no field for it, so the model only sees a generic refusal. Add the reason to `ToolApproval`, put it into the error result returned to the model, and record it in `tool.approval`. Document the field in `docs/session-format.md`.
+2. **`python -m wippen` works.** It currently exits with status 0 and does nothing, because the package has no `__main__.py`. Add one that runs the same entry point as the `wippen` script.
+3. **"Allow for this session" ends with the session.** The REPL keeps these approvals in `Repl._allowed` for the whole process, so they still apply after `/new` and `/resume`. Clear them whenever a session opens.
+4. **MCP shutdown events are written.** In the REPL, MCP servers outlive sessions. When the process exits, their `mcp.server` `exited` or `exit_failed` events arrive after the last session's log has closed, and `CurrentLog` holds them forever. Close the MCP servers while the last session's log is still open, or record the shutdown another way, and say which in `docs/session-format.md`.
+5. **A refused resume says what changed.** "The session was started with a different system." does not tell the user that `AGENTS.md`, a skill, an MCP server or `--add-dir` changed. Name the part that differs and what the user can do, for example restore it or start a new session. The rule itself stays.
+
+**Depends on**: nothing.
+
+### Task 18: Cost in the status line and reports
+
+Added on 2026-12-01. The plan requires cost "calculated with the price for the corresponding model and date", and reports that show the gap when usage or a price is missing.
+
+- A price table for the default models and preset models, taken from each provider's official pricing page, with the URL and the date checked next to every entry. Include the prices that apply to cached input and to native compaction where the provider lists them. Never guess a price.
+- Cost per model call is computed from its usage, including the usage of child sessions and of compaction, and accumulated per session.
+- The REPL status line, `/usage` and the non-interactive final JSON show the cost (a new field; existing fields stay). When a model has no price, or a call has no usage, show that the cost is unknown or incomplete, never zero.
+- Document the new fields in `docs/session-format.md`.
+
+**Depends on**: nothing.
+
+### Task 19: Image results from MCP tools
+
+Added on 2026-12-01, split out of task 8. When an MCP tool returns an image, pass it to the model in task 2's format, checked against the model's input capabilities like an attachment. Until then, image content is replaced by a text note saying an image was left out.
+
+**Depends on**: tasks 2 and 8.
