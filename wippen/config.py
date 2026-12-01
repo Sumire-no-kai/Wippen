@@ -1,0 +1,295 @@
+"""Resolve user, project, and command-line settings for a session."""
+
+import json
+import os
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from .context import DEFAULT_OUTPUT_TOKENS
+from .presets import CHAT_PRESETS
+
+PROVIDERS = ("anthropic", "openai", "chat-completions")
+Source = Literal["default", "user", "project", "cli"]
+_RUN_DEFAULTS: dict[str, object] = {
+    "provider": None,
+    "preset": None,
+    "model": None,
+    "base_url": None,
+    "max_turns": 10,
+    "token_budget": 100_000,
+    "max_output_tokens": DEFAULT_OUTPUT_TOKENS,
+    "context_window": None,
+    "compact_after_turn": None,
+    "compact_at": None,
+    "clear_old_at": None,
+    "anthropic_prompt_cache": False,
+}
+_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+class ConfigError(ValueError):
+    """An invalid setting that is safe to report without its value."""
+
+
+@dataclass(frozen=True)
+class MCPServerConfig:
+    """One complete server definition and the scope that provided it."""
+
+    name: str
+    source: Source
+    transport: Literal["stdio", "streamable-http"]
+    command: str | None = None
+    args: tuple[str, ...] = ()
+    url: str | None = None
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    """Resolved run settings and the inputs available to extension discovery."""
+
+    options: dict[str, object]
+    sources: dict[str, Source]
+    user_base_url: str | None
+    mcp_servers: tuple[MCPServerConfig, ...]
+    skill_dirs: tuple[Path, ...]
+    command_dirs: tuple[Path, ...]
+
+    def allowed_mcp_servers(self, allowed_project: Sequence[str]) -> tuple[MCPServerConfig, ...]:
+        """Return servers eligible to start. Project definitions require per-run consent."""
+        return tuple(
+            server for server in self.mcp_servers
+            if server.source != "project" or server.name in allowed_project
+        )
+
+    def log_data(self, endpoint: str, allowed_project: Sequence[str]) -> dict[str, object]:
+        """Record settings and origins without copying commands or endpoint credentials."""
+        allowed = {server.name for server in self.allowed_mcp_servers(allowed_project)}
+        return {
+            "sources": self.sources,
+            "endpoint_origin": endpoint_origin(endpoint),
+            "skill_dirs": [str(directory) for directory in self.skill_dirs],
+            "command_dirs": [str(directory) for directory in self.command_dirs],
+            "mcp_servers": [
+                {
+                    "name": server.name, "source": server.source,
+                    "transport": server.transport, "eligible": server.name in allowed,
+                }
+                for server in self.mcp_servers
+            ],
+        }
+
+
+def endpoint_origin(url: str) -> str:
+    """Return an HTTP(S) origin, excluding its user info, path, and query."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+        hostname = parts.hostname
+        if parts.scheme not in {"http", "https"} or not hostname or any(
+            c.isspace() or ord(c) < 32 or c in "\\%" for c in hostname
+        ):
+            raise ValueError
+    except ValueError as exc:
+        raise ConfigError("Use an absolute HTTP or HTTPS endpoint URL.") from exc
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 443 if parts.scheme == "https" else 80
+    return f"{parts.scheme}://{host}" if port is None or port == default_port else f"{parts.scheme}://{host}:{port}"
+
+
+def _config_url(value: object) -> str:
+    """Validate a file-supplied endpoint without exposing its value in errors."""
+    if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 or c == "\\" for c in value):
+        raise ConfigError("Use an absolute HTTP or HTTPS endpoint URL.")
+    endpoint_origin(value)
+    parts = urlsplit(value)
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise ConfigError("Endpoint URLs in configuration cannot contain credentials, queries, or fragments.")
+    return value
+
+
+def _directory(path: str, relative_to: Path) -> Path:
+    """Resolve an extension directory relative to the layer that declared it."""
+    try:
+        item = Path(path).expanduser()
+        return (relative_to / item).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigError("Cannot resolve a configured extension directory.") from exc
+
+
+def _project_path(path: Path, workdir: Path) -> Path:
+    """Keep project-controlled configuration and discovery in the selected workspace."""
+    if not path.is_relative_to(workdir):
+        raise ConfigError("Project configuration and extension paths must stay inside the working directory.")
+    return path
+
+
+def _string_list(value: object, label: str, *, allow_empty_entries: bool = False) -> list[str]:
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and (allow_empty_entries or item.strip()) and "\0" not in item for item in value
+    ):
+        raise ConfigError(f"{label} must be a list of strings.")
+    return value
+
+
+def _mcp_server(name: str, item: object, source: Source) -> MCPServerConfig:
+    """Validate one transport and retain the definition's approval origin."""
+    if not _NAME.fullmatch(name):
+        raise ConfigError("MCP names may contain only letters, digits, hyphens, and underscores.")
+    if not isinstance(item, dict):
+        raise ConfigError(f"MCP server '{name}' must be an object.")
+    transport = item.get("transport")
+    if transport == "stdio":
+        if set(item) - {"transport", "command", "args"}:
+            raise ConfigError(f"MCP server '{name}' has unsupported stdio settings.")
+        command = item.get("command")
+        if not isinstance(command, str) or not command.strip() or "\0" in command:
+            raise ConfigError(f"MCP server '{name}' needs a nonempty command.")
+        args = _string_list(item.get("args", []), f"MCP args for '{name}'", allow_empty_entries=True)
+        return MCPServerConfig(name, source, "stdio", command=command, args=tuple(args))
+    if transport == "streamable-http":
+        if set(item) - {"transport", "url"}:
+            raise ConfigError(f"MCP server '{name}' has unsupported HTTP settings.")
+        return MCPServerConfig(name, source, "streamable-http", url=_config_url(item.get("url")))
+    raise ConfigError(f"MCP server '{name}' must use stdio or streamable-http.")
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    """Reject duplicates before JSON decoding can overwrite a definition."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ConfigError("Duplicate keys are not allowed in settings.")
+        result[key] = value
+    return result
+
+
+def _read_layer(path: Path) -> dict:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ConfigError(f"Cannot read a valid JSON configuration from {path}.") from exc
+    if not isinstance(payload, dict):
+        raise ConfigError(f"The configuration at {path} must be an object.")
+    return payload
+
+
+def _validate_run_options(layer: Mapping[str, object]) -> None:
+    if "provider" in layer and "preset" in layer:
+        raise ConfigError("Set either provider or preset within one configuration layer.")
+    for key in _RUN_DEFAULTS.keys() & layer.keys():
+        value = layer[key]
+        if key in {"provider", "preset", "model", "base_url"}:
+            if not isinstance(value, str) or not value.strip() or "\0" in value:
+                raise ConfigError(f"{key} must be a nonempty string.")
+            if key == "provider" and value not in PROVIDERS:
+                raise ConfigError("Unknown provider in configuration.")
+            if key == "preset" and value not in CHAT_PRESETS:
+                raise ConfigError("Unknown preset in configuration.")
+        elif key == "anthropic_prompt_cache":
+            if type(value) is not bool:
+                raise ConfigError(f"{key} must be a boolean.")
+        elif type(value) is not int:
+            raise ConfigError(f"{key} must be an integer.")
+
+
+def _user_directory() -> Path:
+    """Use the XDG config path when it is absolute, with a home directory fallback."""
+    xdg = os.getenv("XDG_CONFIG_HOME")
+    root = Path(xdg) if xdg else None
+    directory = root if root is not None and root.is_absolute() else Path.home() / ".config"
+    return directory / "wippen"
+
+
+def load_config(
+    workdir: Path,
+    overrides: Mapping[str, object],
+) -> RuntimeConfig:
+    """Resolve run settings and track MCP trust at the whole-definition boundary."""
+    workdir = workdir.resolve()
+    user = _user_directory()
+    project = workdir / ".wippen"
+    options = _RUN_DEFAULTS.copy()
+    sources: dict[str, Source] = dict.fromkeys((*_RUN_DEFAULTS, "skill_dirs", "command_dirs"), "default")
+    servers: dict[str, MCPServerConfig] = {}
+    skill_dirs = (user / "skills", project / "skills")
+    command_dirs = (user / "commands", project / "commands")
+    user_layer = _read_layer(user / "config.json")
+    user_base_url = None
+    project_config = _project_path((project / "config.json").resolve(), workdir)
+    layers: tuple[tuple[Source, Path, Mapping[str, object]], ...] = (
+        ("user", user, user_layer),
+        ("project", project, _read_layer(project_config)),
+        ("cli", workdir, overrides),
+    )
+    for source, directory, layer in layers:
+        extra = set(layer) - set(_RUN_DEFAULTS) - {"mcp_servers", "skill_dirs", "command_dirs"}
+        if extra:
+            raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
+        _validate_run_options(layer)
+        if source != "cli" and "base_url" in layer:
+            base_url = _config_url(layer["base_url"])
+            if source == "user":
+                user_base_url = base_url
+        for key, value in layer.items():
+            if key in _RUN_DEFAULTS:
+                options[key] = value
+                sources[key] = source
+            elif key == "mcp_servers":
+                if not isinstance(value, dict):
+                    raise ConfigError(f"mcp_servers in the {source} layer must be a mapping.")
+                servers.update({name: _mcp_server(name, spec, source) for name, spec in value.items()})
+            else:
+                dirs = tuple(_directory(path, directory) for path in _string_list(value, key))
+                if key == "skill_dirs":
+                    skill_dirs = dirs
+                else:
+                    command_dirs = dirs
+                sources[key] = source
+        for supplied, replaced in (("provider", "preset"), ("preset", "provider")):
+            if supplied in layer:
+                options[replaced] = None
+                sources[replaced] = source
+
+    if sources["skill_dirs"] == "project":
+        skill_dirs = tuple(_project_path(directory, workdir) for directory in skill_dirs)
+    if sources["command_dirs"] == "project":
+        command_dirs = tuple(_project_path(directory, workdir) for directory in command_dirs)
+
+    # An endpoint trusted for one credential scope cannot silently authorize
+    # another. Only an explicit CLI selection may pair an unscoped user URL.
+    user_protocol = (user_layer.get("provider"), user_layer.get("preset"))
+    effective_protocol = (options["provider"], options["preset"])
+    cli_selected = "cli" in (sources["provider"], sources["preset"])
+    if user_protocol != effective_protocol and not (user_protocol == (None, None) and cli_selected):
+        user_base_url = None
+        if sources["base_url"] == "user":
+            options["base_url"] = None
+            sources["base_url"] = "default"
+
+    return RuntimeConfig(options, sources, user_base_url, tuple(servers.values()), skill_dirs, command_dirs)
+
+
+def cli_overrides(values: Mapping[str, object], mcp_entries: Sequence[str]) -> dict[str, object]:
+    """Collect explicit CLI overrides and decode repeated NAME=JSON definitions."""
+    overrides = {
+        key: value for key, value in values.items()
+        if key in _RUN_DEFAULTS.keys() | {"skill_dirs", "command_dirs"} and value is not None
+    }
+    servers = {}
+    for entry in mcp_entries:
+        name, separator, body = entry.partition("=")
+        if not separator or not _NAME.fullmatch(name) or name in servers:
+            raise ConfigError("Use --mcp-server NAME=JSON once per server.")
+        try:
+            servers[name] = json.loads(body, object_pairs_hook=_unique_object)
+        except ValueError as exc:
+            raise ConfigError("Use a valid JSON object with --mcp-server.") from exc
+    if servers:
+        overrides["mcp_servers"] = servers
+    return overrides

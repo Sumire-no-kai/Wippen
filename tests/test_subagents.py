@@ -18,7 +18,7 @@ from wippen import cli
 from wippen.context import ContextLimits, InputCount, PreparedTurn
 from wippen.events import EventLog
 from wippen.loop import run
-from wippen.messages import AssistantMessage, ModelReply, ToolCall
+from wippen.messages import AssistantMessage, Conversation, ModelReply, ToolCall
 from wippen.subagents import SubagentTool
 from wippen.tool_batches import execute_tool_batch
 from wippen.tools import Tool, ToolContext, ToolDefinition, ToolRegistry, read_file_tool
@@ -128,8 +128,9 @@ class SubagentTests(unittest.TestCase):
             parent = Session(reply(calls=(call,), tokens=5), reply("Parent answer.", tokens=5))
             with EventLog(root / "logs") as parent_log:
                 result = run(
-                    parent, parent_log, root, task="Parent task.", max_turns=3, token_budget=100,
-                    context_limits=ContextLimits(100), on_text=lambda _: None, registry=ToolRegistry((tool,)),
+                    parent, parent_log, root, conversation=Conversation.start("Parent task."), first_turn=1,
+                    max_turns=3, token_budget=100, context_limits=ContextLimits(100), on_text=lambda _: None,
+                    registry=ToolRegistry((tool,)),
                 )
             parent_events = entries(parent_log.path)
             link = next(row["data"] for row in parent_events if row["event"] == "subagent.linked")
@@ -140,6 +141,8 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual((link["call_id"], link["turn"]), ("delegate", 1))
         self.assertEqual(child_events[0]["data"]["parent_session_id"], parent_log.session_id)
         self.assertEqual(child_events[0]["data"]["parent_call_id"], "delegate")
+        self.assertEqual([event["event"] for event in child_events].count("session.finished"), 1)
+        self.assertEqual(child_events[-1]["event"], "session.finished")
         self.assertEqual(child.conversations[0].messages[0].text, "Inspect the score.")
         child_results = child.conversations[1].messages[-1].results
         self.assertEqual([item.is_error for item in child_results], [False, False, True, True])
@@ -178,17 +181,22 @@ class SubagentTests(unittest.TestCase):
 
             tool = make_tool(root, factory)
             call = ToolCall("delegate", tool.definition.name, {"task": "Inspect this."})
+            second = ToolCall("skipped", tool.definition.name, {"task": "Never started."})
             with EventLog(root / "logs") as log:
                 result = run(
-                    Session(reply(calls=(call,))), log, root, task="Parent task.", max_turns=3,
-                    token_budget=100, context_limits=ContextLimits(100), on_text=lambda _: None,
+                    Session(reply(calls=(call, second))), log, root,
+                    conversation=Conversation.start("Parent task."), first_turn=1,
+                    max_turns=3, token_budget=100, context_limits=ContextLimits(100), on_text=lambda _: None,
                     registry=ToolRegistry((tool,)),
                 )
             log_entries = entries(log.path)
         self.assertEqual(result.stop_reason, "cancelled")
         self.assertTrue(any(row["event"] == "subagent.linked" for row in log_entries))
-        finished = next(row["data"] for row in log_entries if row["event"] == "tool.finished")
-        self.assertEqual(finished["status"], "interrupted")
+        finished = [row["data"] for row in log_entries if row["event"] == "tool.finished"]
+        self.assertEqual([row["status"] for row in finished], ["interrupted", "skipped"])
+        self.assertEqual([(item.call_id, item.is_error) for item in result.conversation.messages[-1].results], [
+            ("delegate", True), ("skipped", True),
+        ])
 
     def test_child_concurrency_limit_does_not_start_an_extra_session(self):
         with TemporaryDirectory() as tmp:
@@ -239,8 +247,9 @@ class SubagentTests(unittest.TestCase):
             calls = tuple(ToolCall(str(i), tool.definition.name, {"task": "Read."}) for i in range(4))
             with EventLog(root / "logs") as log:
                 result = run(
-                    Session(reply(calls=calls, tokens=9)), log, root, task="Parent task.", max_turns=3,
-                    token_budget=10, context_limits=ContextLimits(100), on_text=lambda _: None,
+                    Session(reply(calls=calls, tokens=9)), log, root,
+                    conversation=Conversation.start("Parent task."), first_turn=1,
+                    max_turns=3, token_budget=10, context_limits=ContextLimits(100), on_text=lambda _: None,
                     registry=ToolRegistry((tool,)),
                 )
             parent = entries(log.path)

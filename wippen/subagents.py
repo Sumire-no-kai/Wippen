@@ -10,7 +10,7 @@ from time import monotonic
 from .context import ContextLimits
 from .events import EventLog
 from .loop import ModelSession, run
-from .messages import ToolCall
+from .messages import Conversation, ToolCall
 from .tools import Capability, ToolContext, ToolDefinition, ToolError, ToolRegistry
 
 CHILD_TOOL = ToolDefinition(
@@ -123,10 +123,14 @@ class SubagentTool:
                     token_budget=token_budget, tools=list(session.tools), **self._log_configuration,
                 )
                 result = run(
-                    session, log, self._workdir, task=task, context_limits=self._context_limits,
+                    session, log, self._workdir, conversation=Conversation.start(task), first_turn=1,
+                    context_limits=self._context_limits,
                     max_turns=self._max_turns, token_budget=token_budget, on_text=lambda _: None,
                     registry=registry, should_cancel=cancelled,
                     on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
+                )
+                log.append(
+                    "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
                 )
 
         if parent.cancelled():

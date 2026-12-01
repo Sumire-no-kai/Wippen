@@ -54,6 +54,7 @@ def execute_tool_batch(
     calls: Sequence[ToolCall], registry: ToolRegistry, log: EventLog, turn: int, *,
     approve: Callable[[ToolCall], ToolApproval] | None = None,
     planner: Planner = plan_tool_groups,
+    resolve: Callable[[ToolCall], ToolResult | None] | None = None,
     available_tokens: int | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
@@ -83,7 +84,8 @@ def execute_tool_batch(
             invocation = _Invocation(call, monotonic_ns())
             context = ToolContext(log.session_id, turn, lambda: False, invocation.report_child, budget)
             try:
-                invocation.result = registry.execute(
+                intercepted = resolve(call) if resolve is not None else None
+                invocation.result = intercepted if intercepted is not None else registry.execute(
                     call, approve=approve,
                     on_approval=lambda decision: log.append(
                         "tool.approval", turn=turn, call_id=call.id, **asdict(decision),
@@ -98,7 +100,7 @@ def execute_tool_batch(
             invocations = [invocation]
         else:
             invocations, cancelled = _run_read_group(
-                [calls[index] for index in group], registry, log.session_id, turn, budget,
+                [calls[index] for index in group], registry, log.session_id, turn, budget, resolve,
             )
             # Workers can only perform eligible reads and never write the log.
             for invocation in sorted(invocations, key=lambda item: item.started_ns or 0):
@@ -119,7 +121,7 @@ def execute_tool_batch(
 
 def _run_read_group(
     calls: Sequence[ToolCall], registry: ToolRegistry, session_id: str, turn: int,
-    budget: ToolBudget | None,
+    budget: ToolBudget | None, resolve: Callable[[ToolCall], ToolResult | None] | None,
 ) -> tuple[list[_Invocation], bool]:
     """Collect read outcomes and freeze the exact started set when interrupted."""
     stop = Event()
@@ -139,7 +141,8 @@ def _run_read_group(
             invocation.started_ns = monotonic_ns()
         try:
             context = ToolContext(session_id, turn, stop.is_set, report_child, budget)
-            result = registry.execute(invocation.call, context=context)
+            intercepted = resolve(invocation.call) if resolve is not None else None
+            result = intercepted if intercepted is not None else registry.execute(invocation.call, context=context)
         except KeyboardInterrupt:
             stop.set()
             raise
