@@ -539,6 +539,7 @@ Added on 2026-12-01 from the architecture review. Move protocol details out of t
 - Move `before_edits` handling and the model limits table out of the core into the adapters and the provider catalog.
 - Each adapter maps its provider's context-overflow errors to `ContextWindowError`, citing the provider's documented signal.
 - The REPL's messages no longer name protocols.
+- The cost ledger in the core gets prices through the provider side instead of importing the price table (one of the two edges from `core/` into another subpackage left by task 21, issue #92).
 
 **Acceptance**: no module in the core branches on a protocol or provider name (a test can scan for it); existing behaviour unchanged for all four adapters.
 
@@ -565,7 +566,7 @@ Added on 2026-12-01 from the architecture review; retrying moves forward from st
 
 ### Task 27: One path to open a session
 
-Added on 2026-12-01 from the architecture review. One-shot runs, the REPL and child sessions each build the client, the adapter session, the event log with its `session.started` record, and the tool registry separately (three copies of most of it). Move this into one function all three call, as Codex and OpenCode do. No behaviour change.
+Added on 2026-12-01 from the architecture review. One-shot runs, the REPL and child sessions each build the client, the adapter session, the event log with its `session.started` record, and the tool registry separately (three copies of most of it). Move this into one function all three call, as Codex and OpenCode do. No behaviour change. Building the default read-file tool moves out of the core registry module into this path, removing the other edge from `core/` into `tools/` left by task 21 (issue #92).
 
 **Depends on**: task 21.
 
