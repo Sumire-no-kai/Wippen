@@ -12,7 +12,7 @@ from .context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedT
 from .media import INLINE_INPUTS, SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
 from .messages import (
-    FINAL_TURN, AssistantMessage, Conversation, ModelError, ModelReply, NativeContent,
+    FINAL_TURN, AssistantMessage, CompactionError, Conversation, ModelError, ModelReply, NativeContent,
     ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from .tool_loading import ToolLoading
@@ -115,7 +115,7 @@ class ResponsesSession(SessionMedia):
             # generation re-creates the same developer prefix in its own input.
             history = history[1:]
         closing = history[-1:] if request["tool_choice"] == "none" else []
-        replacement, usage, tokens = self._compact_items(history[:-1] if closing else history)
+        replacement, usage, tokens, tier = self._compact_items(history[:-1] if closing else history)
         # The standalone compact endpoint returns the entire next window.
         # Preserve its items and order, including any retained user messages.
         # The standalone summary omits the effect of earlier additional_tools
@@ -124,7 +124,10 @@ class ResponsesSession(SessionMedia):
         next_window = Conversation(
             task, (), NativeContent("openai", tuple(replacement)), restored_tools=loaded_tools,
         )
-        return CompactedTurn(self.prepare(next_window, allow_tools=not closing), next_window, usage, tokens, "compaction")
+        return CompactedTurn(
+            self.prepare(next_window, allow_tools=not closing), next_window, usage, tokens, "compaction",
+            service_tier=tier,
+        )
 
     def compact_window(self, conversation: Conversation, keep: int, reminder: str | None) -> CompactedTurn[ModelReply]:
         """Compact the whole window between two user inputs, for `/compact`.
@@ -135,14 +138,16 @@ class ResponsesSession(SessionMedia):
         the endpoint chooses what it retains and `keep` is not used here.
         """
         items = _encode_input(conversation, WireMedia(self), inline_tools=self.tool_loading.active)
-        replacement, usage, tokens = self._compact_items(items)
+        replacement, usage, tokens, tier = self._compact_items(items)
         next_window = Conversation(
             conversation.task, (UserMessage(reminder, kind="compaction_resume"),) if reminder else (),
             NativeContent("openai", tuple(replacement)), restored_tools=conversation.loaded_tool_definitions(),
         )
-        return CompactedTurn(self.prepare(next_window, allow_tools=True), next_window, usage, tokens, "compaction")
+        return CompactedTurn(
+            self.prepare(next_window, allow_tools=True), next_window, usage, tokens, "compaction", service_tier=tier,
+        )
 
-    def _compact_items(self, items: list[dict]) -> tuple[list[dict], dict, int]:
+    def _compact_items(self, items: list[dict]) -> tuple[list[dict], dict, int, str | None]:
         """Send items to the compact endpoint; return the native window, usage and billed tokens."""
         try:
             response = self._client.responses.with_raw_response.compact(
@@ -157,21 +162,32 @@ class ResponsesSession(SessionMedia):
         # Read the native JSON so that no retained item is coerced on replay.
         try:
             body = response.http_response.json()
-            # json.loads accepts NaN, Infinity and floats that overflow.
-            # Reject them before using the native objects for replay or logging.
-            json.dumps(body, allow_nan=False)
+            usage = body.get("usage") if isinstance(body, dict) else None
+            # A failure event can carry usage only if it is valid log JSON.
+            json.dumps(usage, allow_nan=False)
         except ValueError as exc:
             raise ModelError("OpenAI returned invalid compaction JSON.") from exc
-        replacement = body.get("output") if isinstance(body, dict) else None
-        if not isinstance(replacement, list) or not all(isinstance(item, dict) for item in replacement):
+        if not isinstance(body, dict):
             raise ModelError("OpenAI did not return a valid compaction window.")
-        if not any(item.get("type") == "compaction" and item.get("encrypted_content") for item in replacement):
-            raise ModelError("OpenAI did not return a complete encrypted compaction item.")
-        usage = body.get("usage")
         tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
         if type(tokens) is not int or tokens < 0:
             raise ModelError("OpenAI compaction did not report valid total token usage.")
-        return replacement, usage, tokens
+        # A completed call can still be billable when its window cannot be used.
+        tier = body.get("service_tier")
+        if tier is not None and not isinstance(tier, str):
+            tier = "unknown"
+        try:
+            # The decoder accepts nonfinite numbers; never replay or log them.
+            json.dumps(body, allow_nan=False)
+        except ValueError as exc:
+            raise CompactionError("invalid_window", usage, tokens, service_tier=tier) from exc
+        replacement = body.get("output")
+        if not isinstance(replacement, list) or not all(isinstance(item, dict) for item in replacement):
+            raise CompactionError("invalid_window", usage, tokens, service_tier=tier)
+        if not any(item.get("type") == "compaction" and isinstance(item.get("encrypted_content"), str)
+                   and item["encrypted_content"] for item in replacement):
+            raise CompactionError("missing_compaction_item", usage, tokens, service_tier=tier)
+        return replacement, usage, tokens, tier
 
     def _send(
         self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
@@ -256,6 +272,7 @@ class ResponsesSession(SessionMedia):
             ),
             stop_reason=stop,
             provider_stop_reason=status,
+            service_tier=response.service_tier,
             provider_detail=detail,
             usage=usage.to_dict() if usage is not None else None,
             tokens=usage.total_tokens if usage is not None else None,

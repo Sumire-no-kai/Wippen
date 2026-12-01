@@ -172,9 +172,12 @@ class ChatCompletionsSession(SessionMedia):
         fragments: dict[int, _CallFragments] = {}
         finish_reason = None
         usage = None
+        service_tier = None
         try:
             with self._client.chat.completions.create(**request) as stream:
                 for chunk in stream:
+                    if chunk.service_tier is not None:
+                        service_tier = chunk.service_tier
                     if not chunk.choices:
                         if finish_reason is not None and chunk.usage is not None:
                             usage = chunk.usage.to_dict()
@@ -254,7 +257,7 @@ class ChatCompletionsSession(SessionMedia):
             stop, detail = "error", "unexpected_finish_reason"
         return ModelReply(
             AssistantMessage(text, calls, NativeContent("chat-completions", (native,))),
-            stop, finish_reason, usage, tokens, provider_detail=detail,
+            stop, finish_reason, usage, tokens, provider_detail=detail, service_tier=service_tier,
         )
 
 

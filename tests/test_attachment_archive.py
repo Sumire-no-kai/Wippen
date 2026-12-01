@@ -4,6 +4,7 @@ import stat
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from wippen.attachments import AttachmentStore, ImageBlock, PdfBlock, TextBlock, decode_blocks
 from wippen.messages import Conversation, ToolMessage, ToolResult, UserMessage, message_record
@@ -51,7 +52,7 @@ class AttachmentArchiveTests(unittest.TestCase):
             record = store.write(ImageBlock(b"bytes", "image/png"))
             blob = root / "a.attachments" / "sha256" / record["sha256"]
             for override in ({"sha256": "../x"}, {"size_bytes": True}, {"size_bytes": 1}, {"type": "url"},
-                             {"path": "/tmp/data"}, {"name": "../private"}):
+                             {"name": "../private"}):
                 with self.subTest(override=override), self.assertRaises(ValueError):
                     store.read(record | override)
             with self.assertRaises(ValueError):
@@ -76,3 +77,45 @@ class AttachmentArchiveTests(unittest.TestCase):
             os.mkfifo(blob)
             with self.assertRaises(ValueError):
                 store.read(record)
+
+    def test_reads_known_fields_and_ignores_unknown_metadata(self):
+        with TemporaryDirectory() as directory:
+            store = AttachmentStore(Path(directory) / "session.jsonl")
+            image = ImageBlock(b"pixels", "image/png")
+            media = store.write(image) | {"detail": "high", "path": "/unused"}
+            text = {"type": "text", "text": "note", "revision": 2}
+            self.assertEqual(decode_blocks([text, media], "note", store), (TextBlock("note"), image))
+            for invalid in ({"type": "text"}, media | {"type": "audio"}, {"type": "image", "path": "/unused"}):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    decode_blocks([invalid], "", store)
+
+    def test_new_messages_and_results_omit_empty_text_but_keep_spaces(self):
+        image = ImageBlock(b"pixels", "image/png")
+        parts = (TextBlock(""), image, TextBlock(" "), TextBlock(""))
+        for message in (UserMessage.from_blocks(parts), ToolResult.from_blocks("c", parts)):
+            self.assertEqual(message.content_blocks, (image, TextBlock(" ")))
+            self.assertEqual(message.text, " ")
+
+    def test_reference_waits_for_directory_sync_even_after_a_failed_publication(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = AttachmentStore(root / "session.jsonl")
+            image = ImageBlock(b"pixels", "image/png")
+            leaf = root / "session.attachments" / "sha256"
+            original = os.fsync
+            synced = []
+
+            def fail_at_publication(fd):
+                synced.append(os.fstat(fd).st_ino)
+                if leaf.exists() and leaf.stat().st_ino == synced[-1]:
+                    raise OSError("directory sync failed")
+                original(fd)
+
+            with patch("os.fsync", side_effect=fail_at_publication):
+                with self.assertRaisesRegex(OSError, "directory sync failed"):
+                    store.write(image)
+                with self.assertRaisesRegex(OSError, "directory sync failed"):
+                    store.write(image)
+            self.assertIn(root.stat().st_ino, synced)
+            self.assertIn(leaf.parent.stat().st_ino, synced)
+            self.assertEqual(store.read(store.write(image)), image)

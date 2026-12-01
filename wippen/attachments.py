@@ -84,6 +84,8 @@ class AttachmentStore:
                         os.mkdir(component, 0o700, dir_fd=parent)
                     except FileExistsError:
                         pass
+                    # A previous writer may have created the entry without syncing it.
+                    os.fsync(parent)
                 parent = os.open(component, flags, dir_fd=parent)
                 stack.callback(os.close, parent)
             yield parent
@@ -99,13 +101,20 @@ class AttachmentStore:
             raise ValueError("The archived attachment does not match its digest.")
         return data
 
+    def _verify_existing(self, directory: int, digest: str, size: int) -> None:
+        # Here the metadata comes from the new bytes. A mismatch means the store on disk is damaged.
+        try:
+            self._read(directory, digest, size)
+        except ValueError as exc:
+            raise OSError("The existing attachment blob failed verification.") from exc
+
     def write(self, block: MediaBlock) -> dict:
         """Publish a private complete blob before returning a reference a writer may commit."""
         digest = hashlib.sha256(block.data).hexdigest()
         size = len(block.data)
         with self._directory(create=True) as directory:
             try:
-                self._read(directory, digest, size)
+                self._verify_existing(directory, digest, size)
             except FileNotFoundError:
                 temporary = ".pending-" + uuid4().hex
                 fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
@@ -117,9 +126,11 @@ class AttachmentStore:
                     try:
                         os.link(temporary, digest, src_dir_fd=directory, dst_dir_fd=directory)
                     except FileExistsError:
-                        self._read(directory, digest, size)
+                        self._verify_existing(directory, digest, size)
                 finally:
                     os.unlink(temporary, dir_fd=directory)
+            # Sync even on reuse: another writer may have linked the blob just now.
+            os.fsync(directory)
         record = {
             "type": "image" if isinstance(block, ImageBlock) else "pdf",
             "media_type": block.media_type, "size_bytes": size, "sha256": digest,
@@ -131,7 +142,7 @@ class AttachmentStore:
     def read(self, record: dict) -> MediaBlock:
         """Resolve only a validated digest, never a recorded display name or source path."""
         required = {"type", "media_type", "size_bytes", "sha256"}
-        if not required <= record.keys() or record.keys() - required - {"name"}:
+        if not required <= record.keys():
             raise ValueError("Malformed attachment reference.")
         digest, size = record["sha256"], record["size_bytes"]
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -156,8 +167,8 @@ def decode_blocks(records: object, text: str, store: AttachmentStore) -> tuple[C
     for record in records:
         if not isinstance(record, dict):
             raise ValueError("Malformed content block.")
-        if record.get("type") == "text" and record.keys() == {"type", "text"}:
-            blocks.append(TextBlock(record["text"]))
+        if record.get("type") == "text":
+            blocks.append(TextBlock(record.get("text")))
         else:
             blocks.append(store.read(record))
     result = tuple(blocks)

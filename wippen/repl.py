@@ -338,8 +338,11 @@ class Repl:
             return
         record = {"turn": self.turn, "covers_through_turn": self.turn, "trigger": "user", "kept_messages": plan.keep}
         started = monotonic_ns()
+        sent = False
         try:
             before = self._model.prepare(self.conversation, allow_tools=True).count_input().tokens
+            self._log.append("context.compaction_started", turn=self.turn, trigger="user")
+            sent = True
             compacted = compact_window(self.conversation, plan.keep, plan.reminder)
         except (KeyboardInterrupt, ModelError) as exc:
             billed = isinstance(exc, CompactionError)
@@ -348,7 +351,8 @@ class Repl:
             self._log.append(
                 "context.compacted", **record, status="cancelled" if isinstance(exc, KeyboardInterrupt) else "error",
                 elapsed_ns=monotonic_ns() - started, usage=exc.usage if billed else None,
-                tokens=exc.tokens if billed else None, error=str(exc),
+                tokens=exc.tokens if billed else None, error=str(exc), request_sent=sent,
+                **({"service_tier": exc.service_tier} if billed and exc.service_tier is not None else {}),
             )
             self.display.line()
             return
@@ -365,6 +369,7 @@ class Repl:
             # stays "ok" and the missing count is recorded as null.
             "context.compacted", **record, status="ok",
             input_tokens_before=before, input_tokens_after=after, elapsed_ns=elapsed, usage=compacted.usage,
+            **({"service_tier": compacted.service_tier} if compacted.service_tier is not None else {}),
             tokens=compacted.tokens, stop_reason=compacted.stop_reason,
             window={
                 "checkpoint": asdict(window.checkpoint) if window.checkpoint else None,
@@ -387,7 +392,7 @@ class Repl:
         """Ask before a tool with side effects runs. Raises KeyboardInterrupt to stop the turn."""
         key = (request.tool, request.subject)
         if key in self._allowed:
-            return Approval(ApprovalChoice.ALLOW_SESSION)
+            return Approval(ApprovalChoice.ALLOW_SESSION, remembered=True)
         self.display.approval(request)
         choice = self._choose()
         if choice == "stop":
@@ -411,7 +416,11 @@ class Repl:
         """Ask about a side effect and carry the user's denial reason into the tool result."""
         title, subject, effect = _approval_text(call)
         approval = self.approve(ApprovalRequest(call.id, call.name, title, subject, effect))
-        return ToolApproval(approval.choice is not ApprovalChoice.DENY, "user", approval.reason)
+        if approval.choice is ApprovalChoice.DENY:
+            return ToolApproval(False, "user", approval.reason)
+        if approval.choice is ApprovalChoice.ALLOW_ONCE:
+            return ToolApproval(True, "user", scope="once")
+        return ToolApproval(True, "user", scope="remembered_session" if approval.remembered else "session")
 
     def _choose(self) -> str:
         """Read one key: y, s, n, or esc and ctrl+c to stop the turn."""
@@ -443,7 +452,7 @@ class Repl:
         else:
             log = EventLog.reopen(
                 restored.path, restored.session_id, restored.sequence, restored.read_size,
-                listeners=[self._on_event], version=restored.version,
+                listeners=[self._on_event], version=restored.version, cost=restored.cost,
             )
         self._log = log.__enter__()
         self._allowed.clear()
@@ -559,6 +568,8 @@ class Repl:
             share = used * 100 // window
             parts.append(f"ctx {share}%" if share or not used else "ctx <1%")
         parts.append(f"{self.tokens:,} tok")
+        if self._log is not None:
+            parts.append(f"cost {self._log.cost.display()}")
         if self.last_timing is not None:
             parts.append(f"last {self.last_timing.total_ns / 1e9:.1f} s")
         todos = self.todos()
@@ -632,6 +643,7 @@ def _new(repl: Repl, args: str) -> None:
 
 def _usage(repl: Repl, args: str) -> None:
     repl.display.notice(f"session    {repl.tokens:,} tokens over {repl.turn} model turns")
+    repl.display.notice(f"cost       {repl._log.cost.display()}")
     if repl.context is not None:
         used, window = repl.context
         repl.display.notice(f"context    {used:,} of {window:,} tokens in the last request")

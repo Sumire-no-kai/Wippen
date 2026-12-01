@@ -12,6 +12,7 @@ from typing import TextIO
 from uuid import uuid4
 
 from .attachments import AttachmentStore
+from .cost import CostLedger, SessionCost
 
 LOG_VERSION = 1
 
@@ -82,6 +83,7 @@ class EventLog:
         self.session_id = uuid4().hex
         self.path = directory / f"{self.session_id}.jsonl"
         self.version = LOG_VERSION
+        self._costs = CostLedger()
         self._sequence = 0
         self._file: TextIO | None = None
         self._listeners = tuple(listeners)
@@ -91,6 +93,7 @@ class EventLog:
     def reopen(
         cls, path: Path, session_id: str, sequence: int, read_size: int,
         listeners: Sequence[Callable[[str, dict], None]] = (), *, version: int | None = None,
+        cost: SessionCost = SessionCost(),
     ) -> "EventLog":
         """Continue a session's own log after it was read up to `read_size` bytes."""
         log = cls(path.parent, listeners)
@@ -99,6 +102,7 @@ class EventLog:
         log.version = version
         log._sequence = sequence
         log._read_size = read_size
+        log._costs = CostLedger(total=cost)
         return log
 
     @property
@@ -146,22 +150,31 @@ class EventLog:
             self._file.close()
             self._file = None
 
+    @property
+    def cost(self) -> SessionCost:
+        return self._costs.cost
+
     def append(self, event: str, **data: object) -> None:
         """Flush one complete record and then advance the in-memory sequence."""
         if self._file is None:
             raise RuntimeError("Event log is not open")
         version = 2 if next(block_locations(event, data), None) is not None else self.version
+        now = datetime.now(timezone.utc)
+        costs, charge = self._costs.advance(event, data, now)
+        if charge is not None:
+            data["cost"] = charge.record()
         record = {
             "version": version,
             "session_id": self.session_id,
             "sequence": self._sequence + 1,
             "event": event,
-            "time": datetime.now(timezone.utc).isoformat(),
+            "time": now.isoformat(),
             "data": data,
         }
         self._file.write(json.dumps(record, allow_nan=False) + "\n")
         self._file.flush()
         self._sequence += 1
         self.version = version
+        self._costs = costs
         for listener in self._listeners:
             listener(event, data)

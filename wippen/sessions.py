@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .attachments import AttachmentStore, decode_blocks
+from .cost import CostLedger, SessionCost
 from .events import LOG_VERSION, block_locations, log_in_use
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
@@ -56,6 +57,7 @@ class RestoredSession:
     added_roots: tuple[dict, ...] = ()
     # Messages recorded before the first input, such as an added directory.
     pending: tuple[UserMessage, ...] = ()
+    cost: SessionCost = SessionCost()
     version: int = LOG_VERSION
 
 
@@ -170,8 +172,14 @@ def restore(path: Path, started: dict) -> RestoredSession:
     calls: tuple[ToolCall, ...] = ()
     results: dict[str, ToolResult] = {}
     loaded: tuple[ToolDefinition, ...] = ()
+    costs = CostLedger(started=first)
     for record in records[1:]:
         event, data = record["event"], record["data"]
+        try:
+            recorded_at = datetime.fromisoformat(record["time"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ResumeError(f"Invalid timestamp at sequence {record['sequence']}.") from exc
+        costs, _ = costs.advance(event, data, recorded_at)
         if event == "user.message":
             before = (conversation, list(pending))
             text = data["text"]
@@ -246,7 +254,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
     return RestoredSession(
         path, records[0]["session_id"], first, conversation, last_turn, tokens, answer,
         tuple((user, reply) for user, reply in exchanges), records[-1]["sequence"], len(raw),
-        tuple(todos), tuple(roots), tuple(pending), records[-1]["version"],
+        tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=records[-1]["version"],
     )
 
 
