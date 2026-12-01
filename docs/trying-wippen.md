@@ -95,7 +95,7 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 ```
 
 - `y` runs this call.
-- `s` runs it and stops asking for the same tool with the same command, path or arguments until you quit Wippen. This still holds after `/new` and `/resume`.
+- `s` allows the same tool with the same command, path or arguments for the current session. After `/new` or a successful `/resume`, Wippen asks again, even when returning to a session you used earlier.
 - `n` denies it. Wippen asks for a reason but does not pass it to the model. The model gets "Tool was not approved and was not executed." and may try something else.
 - `esc` or Ctrl+C stops the turn before the call runs.
 
