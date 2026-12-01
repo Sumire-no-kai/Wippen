@@ -75,7 +75,7 @@
 
 ### 交互界面的接口
 
-逐行 REPL 在 [PR #33](https://github.com/Sumire-no-kai/Wippen/pull/33) 里实现。写这一节时（2026-12-01）它还在等作者审阅，没有合并。下面是它提出的接口，以合并后 `wippen/interaction.py` 里的定义和 `docs/architecture.md`「交互界面」一节为准；审阅中有改动的，按合并后的代码来。
+逐行 REPL 在 [PR #33](https://github.com/Sumire-no-kai/Wippen/pull/33) 里实现，2026-12-01 已合并（master `65cf756`）。接口以 `wippen/interaction.py` 里的定义和 `docs/architecture.md`「交互界面」一节为准。
 
 - **斜杠命令**：`repl.add_command(Command(name, summary, run))`。
   - 处理函数的签名是 `run(repl, args)`；
@@ -92,19 +92,22 @@
     - `ALLOW_SESSION`：同一个工具、同一个 `subject`，本会话里不再问；
     - `DENY`：拒绝，可以带上用户给的理由；
   - 用户按 Esc 或 Ctrl+C 时抛出 `KeyboardInterrupt`，按中断处理这一轮；
-  - 任务 1 的交互模式审批调用它。
+  - 已经接通：交互会话把 `repl.approve` 接到了工具注册表的 `approve_tool` 回调上，加 `--yes` 时不询问；
+  - **还缺一处**：注册表的 `ToolApproval` 没有理由字段，用户拒绝时给的理由现在只在界面上显示，不交给模型。要补的话改注册表一侧，让理由进入交回模型的错误结果，并记进日志。
 - **待办**：`repl.todos = source`。
   - `source` 返回 `TodoItem(text, status)` 的列表；
   - `status` 是 `pending`、`in_progress`、`completed` 之一；
   - 任务 5 的待办清单通过它显示。
 - **粘贴图片**：要等任务 2 定下附件格式再接。
 
-**和任务 1、6 可能冲突的两处改动**
+**全项目统一的两处做法**
 
 - `loop.run()` 的参数从 `task` 改成了 `conversation` 加 `first_turn`。`RunResult` 多了 `conversation` 和 `last_turn` 两个字段。`session.finished` 改由命令行在运行结束后写。
-- 被中断或被跳过的工具调用，现在都会在对话里留下错误结果。改工具执行层时必须保留这一点。
+- 一批工具被中断时，所有调用的结果（完成、中断、跳过）都会写进对话；分批执行器本来就为每个调用返回结果。改工具执行层时必须保留这一点。
 
-这两处改动是全项目统一的做法，后面所有任务都照它来：调用 `loop.run()` 一律传 `conversation` 和 `first_turn`；工具执行层任何一条没有真正执行完的调用，都要在对话里留下错误结果。如果任务 1 或 6 在 PR #33 合并之前开工，就先按这个约定写；PR #33 合并后、提 PR 前同步 master，冲突一律按 PR #33 的版本解决。
+后面所有任务都照这两处来：调用 `loop.run()` 一律传 `conversation=Conversation.start(task)` 和 `first_turn`；工具执行层任何一条没有真正执行完的调用，都要在对话里留下错误结果。
+
+**还开着的 PR 要基于新的 master 重新整理。** 2026-12-01 合并了 #23（工具注册表）、#27（工具分批执行）和 #33（逐行 REPL）。在这之前开的 PR，凡是调用 `run(task=...)` 或改了 `cli.py` 的，都要同步 master、按上面的做法改过来再交审阅，冲突一律按 master 的版本解决。当时还开着的是 #19、#25、#30、#31、#34–#38。
 
 ## 任务
 
@@ -160,6 +163,8 @@
 - 按 Ctrl+C 时，已开始的调用记为 `interrupted`，没开始的记为 `skipped`。
 
 作者写完之前，执行层逐个串行执行，也就是现在的行为。
+
+**进度：** 执行层已在 #27 合并。调度决策还是占位实现，5 个契约测试处于跳过状态，由作者在 [issue #39](https://github.com/Sumire-no-kai/Wippen/issues/39) 里完成。
 
 **依赖**：任务 1。
 
