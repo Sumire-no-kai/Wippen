@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from .context import DEFAULT_OUTPUT_TOKENS
 from .presets import CHAT_PRESETS
+from .workspace import is_environment_path
 
 PROVIDERS = ("anthropic", "openai", "chat-completions")
 Source = Literal["default", "user", "project", "cli"]
@@ -127,8 +128,7 @@ def _project_path(path: str | Path, root: Path, label: str, *, relative_to: Path
     canonical = _directory(str(path), relative_to or root)
     if not canonical.is_relative_to(root):
         raise ConfigError(f"Project {label} must stay inside its working directory.")
-    name = canonical.name.casefold()
-    if name == ".env" or name.startswith(".env."):
+    if is_environment_path(Path(path)) or is_environment_path(canonical):
         raise ConfigError(f"Project {label} cannot use an environment file.")
     return canonical
 
@@ -263,7 +263,13 @@ def load_config(
                     raise ConfigError(f"mcp_servers in the {source} layer must be a mapping.")
                 servers.update({name: _mcp_server(name, spec, source) for name, spec in value.items()})
             elif source != "project" or directory == project:
-                extension_dirs[key] = tuple(_directory(path, directory) for path in _string_list(value, key))
+                paths = _string_list(value, key)
+                if source == "project":
+                    if key in overrides:
+                        continue
+                    extension_dirs[key] = tuple(_project_path(path, workdir, key, relative_to=directory) for path in paths)
+                else:
+                    extension_dirs[key] = tuple(_directory(path, directory) for path in paths)
                 sources[key] = source
         for supplied, replaced in (("provider", "preset"), ("preset", "provider")):
             if supplied in layer:

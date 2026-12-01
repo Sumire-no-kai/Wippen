@@ -184,7 +184,19 @@ class ExtensionTests(unittest.TestCase):
         (settings / "skills").symlink_to(self.project, target_is_directory=True)
         with self.assertRaisesRegex(ConfigError, "Project skill_dirs"):
             load_config(self.workdir, {}, additional_roots=(extra,))
+        (settings / "skills").unlink()
+        self.write(settings, "config.json", json.dumps({"command_dirs": [".env.local/commands"]}))
+        with self.assertRaisesRegex(ConfigError, "environment file"):
+            load_config(self.workdir, {}, additional_roots=(extra,))
         self.assertEqual(load_config(self.workdir, {}).skill_dirs[-1], self.project / "skills")
+
+    def test_project_extension_path_preserves_lexical_environment_protection(self):
+        actual = self.project / "ordinary"
+        actual.mkdir()
+        (self.project / ".env.alias").symlink_to(actual, target_is_directory=True)
+        self.write(self.project, "config.json", json.dumps({"command_dirs": [".env.alias/commands"]}))
+        with self.assertRaisesRegex(ConfigError, "environment file"):
+            load_config(self.workdir, {})
 
     def test_added_content_is_loaded_only_on_startup_opt_in(self):
         extra = self.root / "extra"
