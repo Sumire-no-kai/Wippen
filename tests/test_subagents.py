@@ -20,6 +20,7 @@ from wippen.events import EventLog
 from wippen.loop import run
 from wippen.messages import AssistantMessage, ModelReply, ToolCall
 from wippen.subagents import SubagentTool
+from wippen.tool_batches import execute_tool_batch
 from wippen.tools import Tool, ToolContext, ToolDefinition, ToolRegistry, read_file_tool
 
 
@@ -156,7 +157,7 @@ class SubagentTests(unittest.TestCase):
             reports = []
             result = ToolRegistry((tool,)).execute(
                 ToolCall("x", tool.definition.name, {"task": "Look it up."}),
-                context=ToolContext("parent", 1, lambda: False, lambda *data: reports.append(data)),
+                context=ToolContext("parent", 1, lambda: False, lambda *data: reports.append(data) or True),
             )
             self.assertIn("timed out", result.text)
             self.assertTrue(result.is_error)
@@ -210,7 +211,7 @@ class SubagentTests(unittest.TestCase):
             def invoke(index):
                 return registry.execute(
                     ToolCall(str(index), tool.definition.name, {"task": "Read."}),
-                    context=ToolContext("parent", 1, lambda: False, lambda *_: None),
+                    context=ToolContext("parent", 1, lambda: False, lambda *_: True),
                 )
 
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -223,3 +224,65 @@ class SubagentTests(unittest.TestCase):
                 finally:
                     release.set()
                 self.assertFalse(any(future.result().is_error for future in active))
+
+    def test_parent_budget_stops_sibling_calls_after_a_child_uses_the_allowance(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            starts = []
+
+            @contextmanager
+            def factory(_):
+                starts.append(1)
+                yield Session(reply("child", tokens=10))
+
+            tool = make_tool(root, factory)
+            calls = tuple(ToolCall(str(i), tool.definition.name, {"task": "Read."}) for i in range(4))
+            with EventLog(root / "logs") as log:
+                result = run(
+                    Session(reply(calls=calls, tokens=9)), log, root, task="Parent task.", max_turns=3,
+                    token_budget=10, context_limits=ContextLimits(100), on_text=lambda _: None,
+                    registry=ToolRegistry((tool,)),
+                )
+            parent = entries(log.path)
+            link = next(row["data"] for row in parent if row["event"] == "subagent.linked")
+            child = entries(root / "logs" / f"{link['child_session_id']}.jsonl")
+        self.assertEqual(len(starts), 1)
+        self.assertEqual((result.stop_reason, result.tokens), ("token_budget", 19))
+        self.assertEqual(child[0]["data"]["token_budget"], 1)
+        finished = [row["data"]["status"] for row in parent if row["event"] == "tool.finished"]
+        self.assertEqual(finished, ["completed", "skipped", "skipped", "skipped"])
+
+    def test_cancelled_parallel_start_cannot_write_an_unlinked_child_log(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            occupied = Barrier(3)
+            released = Event()
+            closed = Barrier(3)
+
+            @contextmanager
+            def factory(_):
+                occupied.wait(timeout=5)
+                released.wait(timeout=5)
+                try:
+                    yield Session()
+                finally:
+                    closed.wait(timeout=5)
+
+            def interrupt(_):
+                occupied.wait(timeout=5)
+                raise KeyboardInterrupt
+
+            tool = make_tool(root, factory)
+            calls = tuple(ToolCall(str(i), tool.definition.name, {"task": "Read."}) for i in range(2))
+            with EventLog(root / "logs") as log:
+                try:
+                    with patch("wippen.tool_batches.as_completed", side_effect=interrupt):
+                        batch = execute_tool_batch(
+                            calls, ToolRegistry((tool,)), log, 1, planner=lambda *_: ((0, 1),),
+                        )
+                finally:
+                    released.set()
+                closed.wait(timeout=5)
+            self.assertTrue(batch.cancelled)
+            paths = list((root / "logs").glob("*.jsonl"))
+            self.assertEqual(paths, [log.path])

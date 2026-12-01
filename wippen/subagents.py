@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from pathlib import Path
 from threading import BoundedSemaphore
 from time import monotonic
@@ -71,12 +72,26 @@ class SubagentTool:
             raise KeyboardInterrupt
         if not self._slots.acquire(blocking=False):
             raise ToolError("The child-session limit is reached. Retry after the other children finish.")
+        budget = context.budget
+        reserved = budget.reserve(self._token_budget) if budget is not None else self._token_budget
+        spent = 0
+
+        def report_child(session_id: str, tokens: int | None) -> bool:
+            nonlocal spent
+            if tokens is not None:
+                spent = tokens
+            return context.report_child(session_id, tokens)
+
         try:
-            return self._run_child(call, context)
+            if not reserved:
+                raise ToolError("No parent token budget remains for a child session.")
+            return self._run_child(call, replace(context, report_child=report_child), reserved)
         finally:
+            if budget is not None:
+                budget.settle(reserved, spent)
             self._slots.release()
 
-    def _run_child(self, call: ToolCall, parent: ToolContext) -> str:
+    def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
         registry = ToolRegistry(
@@ -91,26 +106,34 @@ class SubagentTool:
         def cancelled() -> bool:
             return parent.cancelled() or monotonic() >= deadline
 
-        with self._session_factory(registry.definitions) as session, EventLog(self._log_dir) as log:
-            log.append(
-                "session.started", task=task, workdir=str(self._workdir), provider=self._provider,
-                model=self._model, system=self._system, parent_session_id=parent.session_id,
-                parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
-                token_budget=self._token_budget, tools=list(session.tools), **self._log_configuration,
-            )
-            parent.report_child(log.session_id, None)
-            result = run(
-                session, log, self._workdir, task=task, context_limits=self._context_limits,
-                max_turns=self._max_turns, token_budget=self._token_budget, on_text=lambda _: None,
-                registry=registry, should_cancel=cancelled,
-                on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
-            )
-
-        if result.stop_reason == "cancelled":
+        with self._session_factory(registry.definitions) as session:
             if parent.cancelled():
                 raise ToolError("Child session was cancelled by its parent.")
-            if monotonic() >= deadline:
-                raise ToolError("Child session timed out.")
+            log = EventLog(self._log_dir)
+            # Register the ID with the session writer before creating a log.
+            # Parallel cancellation can freeze the parent's linkage while
+            # the client's startup is blocked.
+            if not parent.report_child(log.session_id, None):
+                raise ToolError("Child session was cancelled by its parent.")
+            with log:
+                log.append(
+                    "session.started", task=task, workdir=str(self._workdir), provider=self._provider,
+                    model=self._model, system=self._system, parent_session_id=parent.session_id,
+                    parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
+                    token_budget=token_budget, tools=list(session.tools), **self._log_configuration,
+                )
+                result = run(
+                    session, log, self._workdir, task=task, context_limits=self._context_limits,
+                    max_turns=self._max_turns, token_budget=token_budget, on_text=lambda _: None,
+                    registry=registry, should_cancel=cancelled,
+                    on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
+                )
+
+        if parent.cancelled():
+            raise ToolError("Child session was cancelled by its parent.")
+        if monotonic() >= deadline:
+            raise ToolError("Child session timed out.")
+        if result.stop_reason == "cancelled":
             # A real Ctrl+C on a serial child was caught by its loop. Relay
             # it to the parent's batch boundary after recording the child.
             raise KeyboardInterrupt

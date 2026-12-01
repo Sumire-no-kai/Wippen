@@ -177,7 +177,9 @@ def run(
             conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
             if stop == "tool_use" and not last_turn and tokens < token_budget:
-                batch = execute_tool_batch(message.calls, registry, log, turn, approve=approve_tool)
+                batch = execute_tool_batch(
+                    message.calls, registry, log, turn, approve=approve_tool, available_tokens=token_budget - tokens,
+                )
                 tool_ns = batch.elapsed_ns
                 tokens += batch.child_tokens
                 if batch.child_tokens and on_usage is not None:

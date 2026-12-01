@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Lock
 from typing import Literal, Protocol
 
 from .messages import ToolCall, ToolResult
@@ -32,7 +33,33 @@ class ToolContext:
     session_id: str
     turn: int
     cancelled: Callable[[], bool]
-    report_child: Callable[[str, int | None], None]
+    report_child: Callable[[str, int | None], bool]
+    budget: "ToolBudget | None" = None
+
+
+class ToolBudget:
+    """Reserve parent token budget across child calls in the same batch."""
+
+    def __init__(self, remaining: int):
+        self._remaining = remaining
+        self._lock = Lock()
+
+    def reserve(self, limit: int) -> int:
+        """Give a child at most the still-unreserved allowance."""
+        with self._lock:
+            reserved = max(0, min(self._remaining, limit))
+            self._remaining -= reserved
+            return reserved
+
+    def settle(self, reserved: int, spent: int) -> None:
+        """Release the reserved amount, charging the actual reported use."""
+        with self._lock:
+            self._remaining += reserved - spent
+
+    def exhausted(self) -> bool:
+        """Report that no further use should be started."""
+        with self._lock:
+            return self._remaining <= 0
 
 
 @dataclass(frozen=True)
