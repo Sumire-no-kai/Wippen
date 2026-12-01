@@ -127,13 +127,13 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 Updated on 2026-12-01, second batch. Merged since the first batch: task 17's five fixes (#57, #58, #61, #63, #64), the attachment format proposal (#21, approved by the author), and no turn or token limit by default (#69). In review with changes requested: #66 (task 18, cost) and #68 (task 16, Gemini). An architecture review with the author is in progress; its decisions will be written into the plan. Until then, keep changes to `wippen/sessions.py`, `wippen/loop.py` and `wippen/cli.py` within each task's scope, with no broader restructuring.
 
-Steps 1 to 3 are small and go first. Step 4 moves every module, so it waits until steps 1 to 3 have merged and no other code PR is open, and step 5 starts after it. Step 6 changes no code and can run alongside any of them.
+Step 4 moves every module, so it waits until every code PR open on 2026-12-01 has merged: #66, #68, task 20's (#77, #79, #82, #83, #86) and task 2's first four (#80, #85, #87, #89). Open no new code PR until task 21 has merged; the rest of task 2 continues on the new layout. Step 6 changes no code and can run alongside any of them.
 
 1. **Revise #68** as the [review](https://github.com/Sumire-no-kai/Wippen/pull/68) and the [live checks](https://github.com/Sumire-no-kai/Wippen/pull/68) on the PR ask. Most important: every `function_result` must carry the function's `name`; the live service rejects it otherwise.
 2. **Revise #66** as its review asks, then add the optional cost limit (`--max-cost`, task 18's last bullet) in its own PR after #66 merges.
 3. **Task 20, fixes from the architecture review.** Five small fixes, one PR each.
 4. **Task 21, split `wippen/` into subpackages (move only).** Propose the layout in an issue first; one PR that only moves files.
-5. **Task 2, implementation**, on the new layout. #21 is merged, so implement it right after task 21: message types, log reading and writing (v2), the attachment store, the withdrawal of refused inputs, and the encoding in every adapter, including Gemini's if #68 has merged. Split it into several PRs merged in sequence.
+5. **Task 2, implementation.** Its first four PRs are open; the remaining ones go on the new layout after task 21: message types, log reading and writing (v2), the attachment store, the withdrawal of refused inputs, and the encoding in every adapter, including Gemini's if #68 has merged. Split it into several PRs merged in sequence.
 6. **Task 14, the gap inventory: research now, final pass at M2.** The feature-by-harness research does not change code, so start it now. The Wippen column is filled in against `master` at the time of writing and checked again once tasks 2, 11 and 19 have merged.
 7. **Task 11, the rest** (attachments, PDF, `/screenshot`, the skeleton for the author's old-image clearing), after task 2.
 8. **Task 19, image results from MCP tools**, after tasks 2 and 8.
@@ -490,7 +490,7 @@ Added on 2026-12-01 by the author's decision. `wippen/` holds about thirty modul
 
 **Process**
 1. Open an issue that lists every current module with its destination and new name, and every import that would point from `core/` into another subpackage. Wait for the review on the issue before moving anything. Do not fix dependency-direction problems in this task; list them in the issue.
-2. Start only when #66, #68 and task 20 have merged and no other code PR is open, so nothing else conflicts.
+2. Start only when the code PRs open on 2026-12-01 have merged (#66, #68, #77, #79, #80, #82, #83, #85, #86, #87, #89) and no other code PR is open, so nothing else conflicts.
 3. One PR: `git mv` each file so history follows, update imports, the `wippen` entry point in `pyproject.toml`, test imports, and links to module paths in the docs (README, `docs/architecture.md`, `docs/core-walkthrough.md`, `docs/session-format.md`, `docs/trying-wippen.md`, `AGENTS.md`). No logic changes, and no renamed functions or classes.
 
 **Acceptance**
@@ -499,4 +499,4 @@ Added on 2026-12-01 by the author's decision. `wippen/` holds about thirty modul
 - `git log --follow` shows each moved module's history.
 - Every relative link to a moved module resolves.
 
-**Depends on**: #66, #68 and task 20 merged. Task 2 starts after it.
+**Depends on**: the code PRs listed in step 2 merged. Task 2's later PRs start after it.
