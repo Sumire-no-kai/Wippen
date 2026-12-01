@@ -146,7 +146,7 @@ flowchart TD
 
 CLI 在非交互运行开始时解析一次配置。命令行、主工作目录的 `.wippen/config.json`、用户的 `$XDG_CONFIG_HOME/wippen/config.json`（默认 `~/.config/wippen/config.json`）依次覆盖，最低层为内置默认。各层的协议选择由 `provider` 或 `preset` 之一表达。MCP 按名称合并，同名项的定义和来源一起替换。项目定义需在本次命令用 `--allow-project-mcp NAME` 明确授权，供 MCP 运行时筛选。
 
-项目提供生效的 API base URL 时，CLI 在发送模型请求前提示其 origin。若不同于用户配置、预设或提供方默认的可信 origin，需显式使用 `--allow-project-base-url`，也可以用 `--base-url` 选择地址。这避免刚打开的项目改走另一台服务器并带上现有凭据。凭据继续由环境和开发仓库的 `.env` 提供。`session.started` 会记录生效配置及来源，端点只记 origin，MCP 只记启动资格和传输信息。[事件字段](session-format.md#v1-事件)
+项目配置文件及其声明的扩展目录解析后必须位于选定的工作目录内。项目提供生效的 API base URL 时，CLI 在发送模型请求前提示其 origin。若不同于可信 origin，需显式使用 `--allow-project-base-url`，也可以用 `--base-url` 选择地址。用户级 URL 的信任范围跟随配置里的协议或平台预设，用户也可以在命令行明确选择协议，使用未指定协议的用户级 URL。凭据由环境和开发仓库的 `.env` 提供。`session.started` 会记录生效配置及来源，端点只记 origin，MCP 只记启动资格和传输信息。[事件字段](session-format.md#v1-事件)
 
 配置位置参考 OpenCode 的用户目录和项目 JSON，覆盖顺序参考 Claude Code 的用户、项目及命令行分层。用标准库 JSON，使 Python 3.10 无需引入 TOML 解析依赖。资料查阅于 2026-12-01。[OpenCode 配置](https://opencode.ai/docs/config/) · [Claude Code 设置](https://code.claude.com/docs/en/settings) · [XDG Base Directory](https://specifications.freedesktop.org/basedir/latest/) · [Python tomllib](https://docs.python.org/3/library/tomllib.html)
 

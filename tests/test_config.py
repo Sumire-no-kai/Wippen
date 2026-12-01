@@ -95,6 +95,46 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.command_dirs, (self.project / "project-commands",))
         self.assertEqual(config.sources["skill_dirs"], "cli")
 
+    def test_project_config_and_extension_paths_stay_in_the_selected_workspace(self):
+        self.write_layer(self.user, {"max_turns": 9})
+        project_config = self.project / "config.json"
+        project_config.symlink_to(self.user / "config.json")
+        with self.assertRaisesRegex(ConfigError, "working directory"):
+            load_config(self.workdir, {})
+        project_config.unlink()
+        (self.project / "outside").symlink_to(self.user, target_is_directory=True)
+        self.write_layer(self.project, {"skill_dirs": ["outside"]})
+        with self.assertRaisesRegex(ConfigError, "working directory"):
+            load_config(self.workdir, {})
+        effective = load_config(self.workdir, {"skill_dirs": [str(self.user)]})
+        self.assertEqual(effective.skill_dirs, (self.user,))
+
+    def test_project_provider_does_not_inherit_a_url_from_a_different_user_provider(self):
+        self.write_layer(self.user, {"preset": "deepseek", "base_url": "https://proxy.invalid/v1"})
+        self.write_layer(self.project, {"provider": "anthropic"})
+        client, started, _ = self.run_cli()
+        client.assert_called_once_with(base_url=None, max_retries=0, timeout=60)
+        self.assertEqual(started["configuration"]["endpoint_origin"], "https://api.anthropic.com")
+
+    def test_project_url_cannot_use_a_different_user_provider_as_its_trusted_origin(self):
+        self.write_layer(self.user, {"preset": "deepseek", "base_url": "https://proxy.invalid/v1"})
+        self.write_layer(self.project, {"provider": "anthropic", "base_url": "https://proxy.invalid/other"})
+        stderr = io.StringIO()
+        with (
+            patch("anthropic.Anthropic") as client,
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as exc,
+        ):
+            cli.main(["--workdir", str(self.workdir), "task"])
+        self.assertEqual(exc.exception.code, 2)
+        client.assert_not_called()
+        self.assertIn("--allow-project-base-url", stderr.getvalue())
+
+    def test_explicit_cli_provider_can_use_a_user_url_with_no_configured_provider(self):
+        self.write_layer(self.user, {"base_url": "https://proxy.invalid/v1"})
+        client, _, _ = self.run_cli("--provider", "anthropic")
+        client.assert_called_once_with(base_url="https://proxy.invalid/v1", max_retries=0, timeout=60)
+
     def test_config_credentials_are_rejected_without_echoing_input(self):
         for bad in (
             {"api_key": "private-embedded-value"},
