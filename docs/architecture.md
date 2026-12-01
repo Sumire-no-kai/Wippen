@@ -178,7 +178,7 @@ Other features plug in through the types in `wippen/interaction.py` and do not u
 
 Compaction usage counts toward the session's cumulative tokens, and the `trigger` of `context.compacted` is recorded as `user`.
 
-Not done yet: pasting images waits for task 2 to settle the message format for attachments. The status line does not show cost, which first needs a price table checked by model and date.
+Not done yet: pasting images waits for task 2 to settle the message format for attachments. The status line displays the session cost derived from dated provider rates, including known child and compaction charges.
 
 ## Where tools, safety and multiple agents plug in
 

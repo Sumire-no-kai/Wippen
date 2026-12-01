@@ -146,6 +146,7 @@ class ReplSessionTests(unittest.TestCase):
         mock = MockAnthropic(sse("end_turn", text="Hi."))
         shown, logs = self.drive(mock, "Hello.\r/usage\r/todo\r/nope\r/help\r/new\r/exit\rignored\r")
         self.assertIn("session    25 tokens over 1 model turns", shown)
+        self.assertIn("cost       unknown", shown)
         self.assertIn("No todo list yet.", shown)
         self.assertIn("Unknown command /nope.", shown)
         self.assertIn("/usage", shown)

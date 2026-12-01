@@ -68,6 +68,20 @@ A child session's `session.started` adds `parent_session_id`, `parent_turn` and 
 
 Sessions with MCP deferred loading enabled append `tool.loaded`, and the log version stays v1. After compaction, the active window records the kept definitions in `context.compacted.data.window.restored_tools`. Responses resends these definitions; Anthropic continues from the signed summary, which is kept as is. A kept tool batch can carry `loaded_tools`, the definitions added only after all its results were returned.
 
+### Estimated cost
+
+Each `model.finished` and submitted `context.compacted` event carries a `cost` object. The estimate uses the provider, endpoint origin, exact model, date and reported usage. A response's optional `service_tier` is recorded separately from the native usage. A manual compaction that fails before its request goes out records `request_sent: false` and contributes no charge.
+
+| Field | Meaning |
+|---|---|
+| `currency` | `USD` |
+| `total_usd` | Decimal string when every billable call was priced, otherwise `null` |
+| `known_usd` | Decimal string containing the subtotal for priced calls |
+| `priced_calls`, `unpriced_calls` | Counts of priced calls and gaps, including an unfinished attempt or child whose final cost is unavailable |
+| `status` | `complete`, `partial` (some charges known) or `unknown` (no charge could be priced) |
+
+`subagent.linked.cost` records the child's contribution once. `session.finished.cost` and the one-shot final JSON report the cumulative estimate. Resume sums the individual events, including native compaction and linked children, and ignores session and reply summaries to prevent double counting. Earlier logs without cost fields can be priced only when their timestamp, origin, model and usage match verified rates. A started generation without a completion is a gap. The optional v1 event `context.compaction_started` records the turn and trigger immediately before a compaction request. An unmatched start contributes one unpriced call on resume. The price table and its official sources are in [the pricing module](../wippen/pricing.py).
+
 ## How an interactive session continues
 
 In an interactive session, each message starts a run on the same `Conversation`, and turn numbers continue from the previous run, so `turn` never repeats within one log. `max_turns` and `token_budget` apply per message.

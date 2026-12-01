@@ -173,6 +173,7 @@ def run(
                 normalized_stop_reason=reply.stop_reason,
                 provider_detail=reply.provider_detail,
                 usage=reply.usage,
+                **({"service_tier": reply.service_tier} if reply.service_tier is not None else {}),
                 tokens=reported_tokens,
                 message=message_record(message),
                 context_edits=reply.context_edits,
@@ -283,6 +284,7 @@ def _prepare_turn(
             and isinstance(conversation.messages[-1], ToolMessage)
             and prepared.compact is not None
         ):
+            log.append("context.compaction_started", turn=turn, trigger=reason)
             compact_started = monotonic_ns()
             try:
                 try:
@@ -299,6 +301,7 @@ def _prepare_turn(
                     trigger=reason, status=stop, input_tokens_before=count.tokens,
                     elapsed_ns=timing.compact_ns, usage=exc.usage if billed else None,
                     tokens=exc.tokens if billed else None,
+                    **({"service_tier": exc.service_tier} if billed and exc.service_tier is not None else {}),
                     stop_reason=exc.stop_reason if billed else None, error=str(exc),
                 )
                 return None, conversation, stop, exc.tokens if billed else 0
@@ -316,6 +319,7 @@ def _prepare_turn(
                     input_tokens_before=count.tokens,
                     input_tokens_after=after.tokens if after is not None else None,
                     elapsed_ns=timing.compact_ns, usage=compacted.usage, tokens=spent,
+                    **({"service_tier": compacted.service_tier} if compacted.service_tier is not None else {}),
                     stop_reason=compacted.stop_reason,
                     window={
                         "checkpoint": asdict(compacted.conversation.checkpoint) if compacted.conversation.checkpoint else None,
