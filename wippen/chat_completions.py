@@ -1,7 +1,8 @@
 """Stream a compatible Chat Completions request through the shared loop."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -12,14 +13,8 @@ from .messages import (
     FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, validate_tool_arguments,
 )
-from .workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS
+from .tools import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
 
-READ_FILE = {
-    "type": "function",
-    "function": {
-        "name": READ_FILE_NAME, "description": READ_FILE_DESCRIPTION, "parameters": READ_FILE_PARAMETERS,
-    },
-}
 REQUEST_OPTIONS = {
     "max_tokens": DEFAULT_OUTPUT_TOKENS, "stream": True, "stream_options": {"include_usage": True},
 }
@@ -68,13 +63,20 @@ class ChatCompletionsSession:
 
     def __init__(
         self, client: openai.OpenAI, model: str, system: str,
-        output_tokens: int = DEFAULT_OUTPUT_TOKENS,
+        output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
+        tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
     ):
         """Keep the client, model, stable instructions and output reservation."""
         self._client = client
         self._model = model
         self._system = system
         self._output_tokens = output_tokens
+        self.tools = tuple(
+            {"type": "function", "function": {
+                "name": tool.name, "description": tool.description, "parameters": deepcopy(tool.parameters),
+            }}
+            for tool in tools
+        )
 
     def prepare(self, conversation: Conversation, *, allow_tools: bool) -> PreparedTurn[ModelReply]:
         """Bind one chat request, which has no portable token count or compaction endpoint."""
@@ -84,7 +86,7 @@ class ChatCompletionsSession:
         request = {
             **REQUEST_OPTIONS,
             "model": self._model, "max_tokens": self._output_tokens,
-            "messages": messages, "tools": [READ_FILE], "tool_choice": "auto" if allow_tools else "none",
+            "messages": messages, "tools": list(self.tools), "tool_choice": "auto" if allow_tools else "none",
         }
         return PreparedTurn(self._output_tokens, None, partial(self._send, request))
 

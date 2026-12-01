@@ -70,6 +70,8 @@ can lower a known model's window or specify it for a custom model. The
 forward the corresponding token-count endpoint. A large `read_file` result
 includes an offset for the next page, measured in decoded characters.
 The workspace's `AGENTS.md` must fit within 10,000 characters to load in full.
+Use `--yes` to explicitly authorize registered tools with side effects in a
+non-interactive run. Tool approvals are recorded in the event log.
 
 Use `--compact-after-turn 1 --max-turns 3` to request compaction after the
 first completed tool batch, or `--compact-at 50000` to trigger it automatically

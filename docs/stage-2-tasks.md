@@ -60,10 +60,10 @@
 
 - 不带任务参数启动时进入多轮会话；
 - 输入框、流式显示，按 Ctrl+C 中断当前这一轮；
-- 斜杠命令的分发框架，以及 `/help`、`/new`、`/compact`、`/usage`、`/todo` 这几条最基本的命令；
+- 斜杠命令的分发框架，以及 `/help`、`/new`、`/usage`、`/todo` 这几条最基本的命令。`/compact` 这次没做：它要在两条用户消息之间做原生压缩，而现在的压缩只发生在一批工具结果之后，留作以后；
 - 有副作用的工具执行前的询问界面；
 - 输入时的补全弹窗；
-- 底部一行状态，显示上下文用量、累计 token 和费用、每轮四项耗时和待办清单。
+- 底部一行状态，显示上下文用量、累计 token、每轮四项耗时和待办清单。费用要等有核对过的价格表再显示。
 
 本清单里需要界面的地方（`@` 补全、粘贴图片、`/add-dir`、`/screenshot`、自定义斜杠命令、待办清单的显示），只写内核和命令一侧的逻辑，通过交互界面提供的接口接进去。开工前先读交互界面已合并的代码，确认这些接口在不在：
 
@@ -72,6 +72,39 @@
 - 需要的接口交互界面没有提供的话，在 issue 里写清缺什么，由作者协调。
 
 不要另写一套界面。
+
+### 交互界面的接口
+
+逐行 REPL 在 [PR #33](https://github.com/Sumire-no-kai/Wippen/pull/33) 里实现。写这一节时（2026-12-01）它还在等作者审阅，没有合并。下面是它提出的接口，以合并后 `wippen/interaction.py` 里的定义和 `docs/architecture.md`「交互界面」一节为准；审阅中有改动的，按合并后的代码来。
+
+- **斜杠命令**：`repl.add_command(Command(name, summary, run))`。
+  - 处理函数的签名是 `run(repl, args)`；
+  - 名字重复会报错；
+  - 内置的有 `/help`、`/new`、`/usage`、`/todo`；
+  - `/add-dir`、`/screenshot` 和自定义斜杠命令都通过它接入。
+- **补全来源**：`repl.completion_sources.append(source)`。
+  - `source` 实现 `suggest(before_cursor) -> Iterable[Suggestion]`；
+  - `Suggestion(text, replace, display, meta)` 的意思是：用 `text` 替换光标前的 `replace` 个字符；
+  - 任务 11 的 `@` 文件补全接在这里。
+- **审批**：`repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval`。
+  - 返回的 `ApprovalChoice` 是三种之一：
+    - `ALLOW_ONCE`：只放行这一次；
+    - `ALLOW_SESSION`：同一个工具、同一个 `subject`，本会话里不再问；
+    - `DENY`：拒绝，可以带上用户给的理由；
+  - 用户按 Esc 或 Ctrl+C 时抛出 `KeyboardInterrupt`，按中断处理这一轮；
+  - 任务 1 的交互模式审批调用它。
+- **待办**：`repl.todos = source`。
+  - `source` 返回 `TodoItem(text, status)` 的列表；
+  - `status` 是 `pending`、`in_progress`、`completed` 之一；
+  - 任务 5 的待办清单通过它显示。
+- **粘贴图片**：要等任务 2 定下附件格式再接。
+
+**和任务 1、6 可能冲突的两处改动**
+
+- `loop.run()` 的参数从 `task` 改成了 `conversation` 加 `first_turn`。`RunResult` 多了 `conversation` 和 `last_turn` 两个字段。`session.finished` 改由命令行在运行结束后写。
+- 被中断或被跳过的工具调用，现在都会在对话里留下错误结果。改工具执行层时必须保留这一点。
+
+这两处改动是全项目统一的做法，后面所有任务都照它来：调用 `loop.run()` 一律传 `conversation` 和 `first_turn`；工具执行层任何一条没有真正执行完的调用，都要在对话里留下错误结果。如果任务 1 或 6 在 PR #33 合并之前开工，就先按这个约定写；PR #33 合并后、提 PR 前同步 master，冲突一律按 PR #33 的版本解决。
 
 ## 任务
 
