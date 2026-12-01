@@ -126,7 +126,7 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 
 `/add-dir` takes a path relative to `--workdir` and keeps the directory until you quit. It does not load that directory's `AGENTS.md` or configuration. For that, start with `--add-dir PATH --load-dir-config`.
 
-The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
+The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. The duration and the timings that close each reply leave out time spent waiting for you to approve a tool call; that wait is shown on its own after them, as `approval wait`. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
 
 Each message may use 10 model turns and 100,000 tokens by default. On the last turn, tools are switched off and the model answers with what it has. Raise the limits with `--max-turns` and `--token-budget`, or in the configuration.
 

@@ -52,7 +52,7 @@ class ApprovalTimingTests(unittest.TestCase):
         self.assertEqual(finished["approval_ns"], result.approval_ns)
         self.assertLess(finished["elapsed_ns"], 50_000_000)
 
-    def test_a_turn_counts_the_wait_as_its_own_part(self):
+    def test_a_turn_keeps_the_wait_out_of_its_four_parts(self):
         call = ToolCall("w", "write", {})
         replies = iter((
             ModelReply(AssistantMessage("", (call,), NativeContent("anthropic", ())), "tool_use", "tool_use", {}, 10),
@@ -81,8 +81,10 @@ class ApprovalTimingTests(unittest.TestCase):
         first = turns[0]
         self.assertGreaterEqual(first["approval_ns"], 50_000_000)
         self.assertLess(first["tool_ns"], 50_000_000)
-        parts = ("model_ns", "tool_ns", "context_ns", "approval_ns", "harness_ns")
+        # The approval wait stays out of the four parts and out of the total.
+        parts = ("model_ns", "tool_ns", "context_ns", "harness_ns")
         self.assertEqual(first["total_ns"], sum(first[part] for part in parts))
+        self.assertLess(first["total_ns"], first["approval_ns"])
         self.assertGreaterEqual(first["harness_ns"], 0)
 
 

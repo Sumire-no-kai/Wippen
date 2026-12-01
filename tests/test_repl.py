@@ -15,6 +15,7 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 from wippen import cli
 from wippen.anthropic_messages import AnthropicSession
 from wippen.context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
+from wippen.display import ReplyTiming
 from wippen.events import EventLog
 from wippen.interaction import Approval, ApprovalChoice, ApprovalRequest, Command
 from wippen.loop import run
@@ -310,6 +311,26 @@ class CliTests(unittest.TestCase):
         with patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):
             cli.main(["--fake"])
         self.assertIn("--fake needs a task", stderr.getvalue())
+
+
+class ReplyTimingTests(unittest.TestCase):
+    def turn(self, **extra):
+        return {"total_ns": 8_200_000_000, "model_ns": 6_000_000_000, "tool_ns": 2_000_000_000,
+                "context_ns": 0, "harness_ns": 200_000_000, **extra}
+
+    def test_the_approval_wait_follows_the_four_parts_on_its_own(self):
+        timing = ReplyTiming()
+        timing.add(self.turn(approval_ns=30_000_000_000))
+        self.assertEqual(
+            timing.describe(),
+            "8.2 s · model 6.0 · tools 2.0 · context 0.0 · harness 0.2 · approval wait 30.0 s",
+        )
+
+    def test_no_wait_and_older_logs_show_only_the_four_parts(self):
+        for turn in (self.turn(approval_ns=0), self.turn()):
+            timing = ReplyTiming()
+            timing.add(turn)
+            self.assertEqual(timing.describe(), "8.2 s · model 6.0 · tools 2.0 · context 0.0 · harness 0.2")
 
 
 if __name__ == "__main__":
