@@ -119,24 +119,27 @@ class ChatCompletionsSession(SessionMedia):
         self._validate_dimensions(images)
 
     def _validate_dimensions(self, images: list[ImageBlock]) -> None:
-        caps = self.input_capabilities
-        if not images or not caps or not caps.image_edge_limits:
+        edge = self._max_image_edge(len(images))
+        if edge is None:
             return
         # The bound applies to every image when a new submission crosses the
         # count threshold. Never resize or rewrite bytes already in history.
-        edge = min(limit for minimum, limit in caps.image_edge_limits if len(images) >= minimum)
         for block in images:
             problem = _image_limit_error(block, edge)
             if problem:
                 raise ModelError(problem)
 
+    def _max_image_edge(self, count: int) -> int | None:
+        if self.input_capabilities is None:
+            return None
+        return min((edge for threshold, edge in self.input_capabilities.image_edge_limits if count >= threshold),
+                   default=None)
+
     def normalize_tool_result(self, result: ToolResult) -> ToolResult:
         result = super().normalize_tool_result(result)
-        caps = self.input_capabilities
-        images = [part for part in result.content_blocks if isinstance(part, ImageBlock)]
-        if not images or not caps or not caps.image_edge_limits:
+        edge = self._max_image_edge(sum(isinstance(part, ImageBlock) for part in result.content_blocks))
+        if edge is None:
             return result
-        edge = min(limit for minimum, limit in caps.image_edge_limits if len(images) >= minimum)
         blocks = []
         for part in result.content_blocks:
             reason = _image_limit_error(part, edge) if isinstance(part, ImageBlock) else None
@@ -206,7 +209,8 @@ class ChatCompletionsSession(SessionMedia):
         except openai.APIStatusError as exc:
             if exc.code == "context_length_exceeded":
                 raise ContextWindowError("Chat Completions rejected the input context length.") from exc
-            raise (classify_media_rejection(exc, request, media.locations) or ModelError(f"Chat Completions returned HTTP {exc.status_code}.")) from exc
+            rejection = classify_media_rejection(exc, request, media.locations)
+            raise (rejection or ModelError(f"Chat Completions returned HTTP {exc.status_code}.")) from exc
         except openai.APIError as exc:
             raise ModelError(f"Chat Completions request failed ({type(exc).__name__}).") from exc
         except (TypeError, ValueError) as exc:

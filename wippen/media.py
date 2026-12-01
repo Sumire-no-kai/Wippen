@@ -8,10 +8,6 @@ from .messages import ModelError, ToolResult, UserMessage, omitted_tool_media
 from .presets import InputCapabilities, STANDARD_IMAGE_TYPES
 
 
-class PdfExtractionRequired(ModelError):
-    """Direct PDF input is unsupported. Local extraction needs the user's consent."""
-
-
 INLINE_INPUTS = InputCapabilities(
     image_media_types=STANDARD_IMAGE_TYPES, pdf_mode="inline",
     tool_image_media_types=STANDARD_IMAGE_TYPES, tool_pdf=True,
@@ -44,7 +40,7 @@ class SessionMedia:
             return
         for block in message.content_blocks:
             if isinstance(block, PdfBlock) and caps.pdf_mode != "inline":
-                raise PdfExtractionRequired("This endpoint cannot accept the PDF directly. Supply its text or switch models.")
+                raise ModelError("This endpoint cannot accept the PDF directly. Supply its text or switch to a model with native PDF support.")
             if isinstance(block, ImageBlock) and block.media_type not in caps.image_media_types:
                 raise ModelError(f"Remove the {block.media_type} attachment or switch to a model that accepts it.")
 

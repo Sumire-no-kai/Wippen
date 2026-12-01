@@ -102,16 +102,16 @@ class AnthropicSession(SessionMedia):
             request["betas"] = betas
         if self._prompt_cache:
             request["cache_control"] = {"type": "ephemeral"}
-        return self._prepared(request, media, conversation if isinstance(tail, ToolMessage) and results else None)
+        return self._prepared(request, conversation if isinstance(tail, ToolMessage) and results else None)
 
     def _prepared(
-        self, request: dict, media: WireMedia, source: Conversation | None = None,
+        self, request: dict, source: Conversation | None = None,
     ) -> PreparedTurn[ModelReply]:
         """Bind all context operations to the same ordered Messages payload."""
         return PreparedTurn(
             self._output_tokens,
-            partial(self._count_input, request, media),
-            partial(self._send, request, media),
+            partial(self._count_input, request),
+            partial(self._send, request),
             partial(self._compact, request, source) if source is not None else None,
         )
 
@@ -119,7 +119,7 @@ class AnthropicSession(SessionMedia):
         """Select the beta Messages resource only when the request uses a beta."""
         return self._client.beta.messages if request.get("betas") else self._client.messages
 
-    def _count_input(self, request: dict, media: WireMedia) -> InputCount:
+    def _count_input(self, request: dict) -> InputCount:
         """Forecast the input with the official Messages token count endpoint."""
         try:
             count = self._messages_api(request).count_tokens(**request)
@@ -207,7 +207,7 @@ class AnthropicSession(SessionMedia):
         return block, usage, tokens, reply.stop_reason
 
     def _send(
-        self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
+        self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
     ) -> ModelReply:
         """Read a terminal SDK response before committing any assistant blocks."""
         tool_input_fragments: dict[int, list[str]] = {}

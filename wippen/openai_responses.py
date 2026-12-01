@@ -100,7 +100,8 @@ class ResponsesSession(SessionMedia):
             count = self._client.responses.input_tokens.count(truncation="disabled", **request)
             return InputCount(count.input_tokens)
         except openai.APIStatusError as exc:
-            raise (classify_media_rejection(exc, request, media.locations) or ModelError(f"OpenAI token count returned HTTP {exc.status_code}.")) from exc
+            rejection = classify_media_rejection(exc, request, media.locations)
+            raise (rejection or ModelError(f"OpenAI token count returned HTTP {exc.status_code}.")) from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI token count failed ({type(exc).__name__}).") from exc
 
@@ -199,7 +200,8 @@ class ResponsesSession(SessionMedia):
                 else:
                     raise ModelError("OpenAI stream ended before a terminal response event.")
         except openai.APIStatusError as exc:
-            raise (classify_media_rejection(exc, request, media.locations) or ModelError(f"OpenAI returned HTTP {exc.status_code}.")) from exc
+            rejection = classify_media_rejection(exc, request, media.locations)
+            raise (rejection or ModelError(f"OpenAI returned HTTP {exc.status_code}.")) from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI request failed ({type(exc).__name__}).") from exc
         except ValueError as exc:

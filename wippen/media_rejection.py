@@ -7,8 +7,7 @@ import openai
 from .messages import MediaRejected
 
 
-# Checked 2026-12-01 against the pinned SDKs and the provider error references:
-# https://platform.claude.com/docs/en/api/errors
+# Checked 2026-12-01 against the pinned OpenAI SDK and the Responses API reference:
 # https://developers.openai.com/api/reference/resources/responses/methods/create
 # The OpenAI SDK unwraps the response envelope before exposing the error.
 _IMAGE_CODES = {

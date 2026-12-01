@@ -17,7 +17,6 @@ from test_repl_features import sse as messages_sse
 from wippen.anthropic_messages import AnthropicSession
 from wippen.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.chat_completions import ChatCompletionsSession
-from wippen.media import PdfExtractionRequired
 from wippen.messages import replace_tool_media
 from wippen.messages import Conversation, MediaRejected, ModelError, ToolMessage, ToolResult, UserMessage
 from wippen.openai_responses import ResponsesSession
@@ -139,7 +138,7 @@ class MediaAdapterTests(unittest.TestCase):
         session = self.session("chat-completions", calls.append, url="https://api.deepseek.com", model="deepseek-v4-pro")
         with self.assertRaisesRegex(ModelError, "switch"):
             session.prepare(Conversation.start(UserMessage.from_blocks((IMAGE,))), allow_tools=True)
-        with self.assertRaises(PdfExtractionRequired):
+        with self.assertRaisesRegex(ModelError, "model with native PDF support"):
             session.validate_input(UserMessage.from_blocks((PDF,)))
         self.assertEqual(calls, [])
         for protocol, origin, model in (("openai", "https://api.openai.com/v1", "gpt-6.2-sol"),
