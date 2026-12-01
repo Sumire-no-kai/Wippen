@@ -399,14 +399,10 @@ class Repl:
         return Approval(ApprovalChoice.DENY, reason or None)
 
     def _approve_tool(self, call: ToolCall) -> ToolApproval:
-        """Ask the user about a call the registry marks as having side effects.
-
-        The registry records approvals without a reason, so a reason given
-        with a denial is shown here but not yet passed to the model.
-        """
+        """Ask about a side effect and carry the user's denial reason into the tool result."""
         title, subject, effect = _approval_text(call)
         approval = self.approve(ApprovalRequest(call.id, call.name, title, subject, effect))
-        return ToolApproval(approval.choice is not ApprovalChoice.DENY, "user")
+        return ToolApproval(approval.choice is not ApprovalChoice.DENY, "user", approval.reason)
 
     def _choose(self) -> str:
         """Read one key: y, s, n, or esc and ctrl+c to stop the turn."""

@@ -96,7 +96,7 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 
 - `y` runs this call.
 - `s` allows the same tool with the same command, path or arguments for the current session. After `/new` or a successful `/resume`, Wippen asks again, even when returning to a session you used earlier.
-- `n` denies it. Wippen asks for a reason but does not pass it to the model. The model gets "Tool was not approved and was not executed." and may try something else.
+- `n` denies it. You can type a reason for the model or press Enter to leave it blank. Wippen includes the reason in the tool error and the session log.
 - `esc` or Ctrl+C stops the turn before the call runs.
 
 `--yes` approves every such call without asking, in a session and in a one-shot run. No configuration key does this.
@@ -205,6 +205,5 @@ A log holds the system prompt with `AGENTS.md`, every message as sent (including
 
 - No attachments or screenshots yet. `@` on an image or PDF passes only its path, and there is no `/screenshot`.
 - The status line and `/usage` show tokens, not cost.
-- A reason you give when denying a tool call is not passed to the model.
 - `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions has no native compaction.
 - There is no sandbox or permission system yet. Both are planned for stage 3.

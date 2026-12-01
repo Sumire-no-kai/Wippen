@@ -121,13 +121,19 @@ class FeatureRepl(unittest.TestCase):
         self.assertEqual((approval["approved"], approval["by"]), (True, "user"))
         self.assertEqual([e["data"]["items"] for e in events if e["event"] == "todo.updated"], [todo["items"]])
 
-    def test_a_denied_write_does_not_run(self):
-        self.run_repl(
-            "Make notes.\rn\r/exit\r",
+    def test_a_denied_write_returns_the_reason_to_the_model_and_log(self):
+        _, _, requests, _ = self.run_repl(
+            "Make notes.\rnKeep the workspace clean.\r/exit\r",
             sse("tool_use", tool=("w1", "write_file", {"path": "notes.txt", "text": "hi\n"})),
             sse("end_turn", text="Understood."),
         )
         self.assertFalse((self.root / "work" / "notes.txt").exists())
+        events = events_of(self.logs()[0])
+        approval, = [e["data"] for e in events if e["event"] == "tool.approval"]
+        self.assertEqual((approval["call_id"], approval["reason"]), ("w1", "Keep the workspace clean."))
+        result = requests[1]["messages"][-1]["content"][0]
+        self.assertEqual((result["tool_use_id"], result["is_error"]), ("w1", True))
+        self.assertIn("Keep the workspace clean.", result["content"])
 
     def test_references_directories_and_commands_survive_a_resume(self):
         first, space, requests, _ = self.run_repl(
