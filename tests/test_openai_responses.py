@@ -11,10 +11,7 @@ import httpx2
 from openai import OpenAI
 
 from wippen import cli, file_tools
-from wippen.context import ContextLimits
-from wippen.events import EventLog
-from wippen.loop import run
-from wippen.messages import FINAL_TURN, Conversation, ModelError, NativeContent, ToolMessage, ToolResult
+from wippen.messages import FINAL_TURN, Conversation, ModelError, ToolMessage, ToolResult
 from wippen.openai_responses import ResponsesSession
 
 
@@ -136,6 +133,11 @@ class OpenAIResponsesTests(unittest.TestCase):
             reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
 
     def test_foreign_checkpoint_is_an_encoding_error_before_count_or_generation(self):
+        from wippen.context import ContextLimits
+        from wippen.events import EventLog
+        from wippen.loop import run
+        from wippen.messages import NativeContent
+
         session, _, client = self.create_session()
         conversation = Conversation("Continue.", (), NativeContent("anthropic", ()))
         with TemporaryDirectory() as directory, patch.object(client, "request") as request:
