@@ -117,11 +117,23 @@ Chat Completions 用 OpenAI SDK 的模拟 HTTP 传输测试，覆盖完整读文
 
 本节待作者确认。当前实现仍使用上面定义的 v1 格式。
 
-### 消息与事件
+### 日志版本与恢复
 
-`UserMessage` 和每条 `ToolResult` 都可以增加有序的 `content_blocks`。文本块含 `type: "text"` 和 `text`。图片和 PDF 块分别用 `type: "image"` 和 `type: "pdf"`，记录 `media_type`、字节数 `size_bytes` 和小写十六进制 `sha256`。可选的 `name` 只保留文件名，用于需要文件名的编码。适配层按列表顺序编码；工具结果仍保留原调用 ID 和错误标志。
+纯文本会话的每条记录仍用 `version: 1`。首次提交带媒体引用的记录使用 `version: 2`，之后的记录一律使用 v2。非交互初始任务带媒体时，`session.started` 就使用 v2。已经写过文本的 REPL 会话可以在第一条带附件的 `user.message` 或 `tool.finished` 上切换，已有 v1 记录原样保留。序号和会话 ID 延续。恢复时接受 v1 全文，或从首条带媒体记录起使用 v2 的日志。重新打开日志沿用末条记录的版本。回退到 v1、未知版本或 v1 记录带媒体引用，都报 `ResumeError`。当前 v1 读取器在重建对话前检查每条记录，一旦遇到 v2 就拒绝恢复该会话。[恢复读取器](../wippen/sessions.py)
 
-下面是同一段会话中一条用户消息和一条工具结束事件的消息部分，哈希和大小为示例。
+恢复在重开日志或发出任何模型请求前验证全部已记录的附件引用，包括压缩前和中断输入里的引用。附件须存在、是会话存档内的普通文件，且实际长度和 SHA-256 都与引用一致。遇到未知块类型、缺失文件、存档路径不合法、大小或哈希不符时，报 `ResumeError` 并给出来源事件的序号。通过验证后，读取器用这些字节重建内存块，按原有规则处理未完成的交互输入和压缩窗口。
+
+### 内存类型与确定性序列化
+
+`UserMessage` 和 `ToolResult` 可持有一个不可变的 `tuple[TextBlock | ImageBlock | PdfBlock, ...]`。文本块持有 `text: str`。媒体块持有已校验的 `data: bytes`、`media_type: str` 和可选的 `name: str`，由最终字节计算 `size_bytes` 和 SHA-256。添加时读取源附件一次，尺寸调整或转换在提交消息前完成。适配层只从会话快照取字节，在编码时生成协议要求的 base64 或 data URL。
+
+只有至少一个图片或 PDF 块时才写 `content_blocks`。纯文本保留现有 `text` 字段和三个适配层的字符串路径。混合消息中，按顺序提取各文本块并用空字符串（`""`）连接，保留每块中的空白。媒体块不贡献文本；没有文本块时投影为 `""`。生成 `text` 时以块为准，恢复发现记录中的 `text` 与投影不同就报 `ResumeError`。`Conversation.task` 永远持有首条任务的文本投影，压缩提醒沿用纯文本消息。
+
+消息与工具结果用显式 JSON 序列化器，避免用 `asdict` 把媒体字节递归带入事件。文本块输出 `type: "text"` 和 `text`。媒体块输出 `type: "image"` 或 `"pdf"`、`media_type`、`size_bytes`、64 个小写十六进制字符组成的 `sha256` 和可选的 `name`。`data` 留在内存和二进制存档中。`message_record`、工具完成事件和压缩窗口共用块序列化规则。`ToolResult` 继续保留原调用 ID 和 `is_error`。
+
+非交互入口把初始任务的块记入 `session.started.data.task_blocks`，`task` 是其文本投影。交互入口的 `task` 仍为 `null`，每次输入的块记在 `user.message.data.content_blocks`。工具结果的块记在 `tool.finished.data.content_blocks`。在 `context.compacted.data.window.messages` 中，用户消息和工具批次中的每项结果各带自己的 `content_blocks`。
+
+下面是用户消息和工具结果的两个 JSON 片段，哈希和大小为示例。
 
 ```json
 {
@@ -129,9 +141,10 @@ Chat Completions 用 OpenAI SDK 的模拟 HTTP 传输测试，覆盖完整读文
   "kind": "input",
   "text": "对照截图检查报告",
   "content_blocks": [
-    {"type": "text", "text": "对照截图检查报告"},
+    {"type": "text", "text": "对照截图"},
     {"type": "image", "media_type": "image/png", "size_bytes": 1200, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-    {"type": "pdf", "media_type": "application/pdf", "size_bytes": 3800, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "report.pdf"}
+    {"type": "text", "text": "检查报告"},
+    {"type": "pdf", "media_type": "application/pdf", "size_bytes": 3800, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
   ]
 }
 ```
@@ -149,24 +162,45 @@ Chat Completions 用 OpenAI SDK 的模拟 HTTP 传输测试，覆盖完整读文
 }
 ```
 
-建议保留 `version: 1`。当前 `text`、`task`、`call_id` 和 `is_error` 字段继续可读；`content_blocks` 中的文本按顺序拼接为同样的可见正文。非交互入口把初始任务的块记入 `session.started.data.task_blocks`；交互入口的 `task` 仍为 `null`，每次输入把块记在对应的 `user.message.data.content_blocks`。压缩窗口中的消息也使用同样的块结构；`tool.finished.data.content_blocks` 只给实际产生内容的调用写入。两个可选字段缺失时使用原文本路径，纯文本会话继续输出既有 v1 形状。v1 的旧阅读器可继续展示文本。将来宣称精确回放的读取器必须识别内容块，遇到未知块类型、缺失文件或校验失败时在发请求前报错。
+### 能力检查与工具降级
 
-### 附件存档与回放
+Anthropic Messages 和 OpenAI Responses 分别在各自适配层维护按已核实的端点和准确模型 ID 查询的输入能力。Chat Completions 通过 `presets.py` 的预设声明已知模型能力。三者共用 `InputCapabilities`，区分用户输入和工具结果，记录支持的媒体类型与适用限制。未核实的模型或端点返回 `None`，表示能力未知。
 
-附件选定后读取一次。发送前若要缩小或转换，先完成转换，再保存最终发出的二进制字节。每份日志旁的 `<session_id>.attachments/sha256/<sha256>` 存一份这样的原始字节，同一会话内按内容去重。目录和文件只允许当前用户访问。写入临时文件后原子提交，再追加引用该文件的事件。回放从会话存档读取、核对长度和 SHA-256，确认后按 MIME 类型重新编码。把日志和附件目录一起保留或移动。用户文件后来被重命名、修改或删除，都不改变回放的数据。
+用户添加附件时就检查当前模型。例如已知纯文本的 `deepseek-v4-pro` 拒绝图片，并提示换支持图片的模型或移除附件。PDF 缺少当前可用的直传途径时，先取得用户同意，再由 Wippen 在本地提取文字，以普通文本提交。提取失败时保留可操作的错误提示。首个实现延后 DeepSeek 文档上传和 Kimi 的远端提取流程。未知 Chat 端点按标准发送用户图片的 `image_url` 和 PDF 的 `file`，由端点判断，拒绝时提示用户移除附件重试。适配层发现已提交内容无法按选定协议或已知能力编码时，在发请求前抛 `ModelError`。
 
-Wippen 增加的内容块只引用上述存档。由提供方生成的签名、加密 reasoning 和压缩 checkpoint 继续按既有规则原样保留。尤其是 Responses 的压缩窗口可能原样带回包含内联附件的输入，日志中的原生 checkpoint 因而可能重复携带这部分字节。不要为了减少日志体积重写原生项。
+工具结果由会话在写 `tool.finished` 和追加对话前规范化。每个不支持的媒体块在原位置替换成固定文本 `[Attachment omitted: <media_type> is unsupported in tool results on this endpoint.]`，并置 `is_error: true`。保留原调用 ID、原文本和可支持的媒体。若所有媒体都被替换，将文本投影提交为普通字符串。同一个规范化结果同时进入日志和对话，适配层只编码该结果。通用 Chat 工具角色按文本处理，已核实支持工具图片的端点可发送相应图片块。
 
 ### 适配层编码
 
-以下是请求格式依据，查阅于 2026-12-01。支持的 MIME 类型和大小以运行所选模型及端点的声明为准。
+请求格式依据查阅于 2026-12-01。Responses 和 Chat 的 PDF 文件名使用记录中的显式 `name`。省略 `name` 时固定为 `attachment-<sha256>.pdf`，使用完整的小写摘要。
 
 | 协议 | 用户消息 | 工具结果 |
 |---|---|---|
-| Anthropic Messages | `text`、base64 `image` 和 PDF `document` 块按顺序放入 user content，`source` 带 MIME 和 base64 字符串 | 块留在带 `tool_use_id` 和 `is_error` 的 `tool_result.content` 中，工具结果先于同条 user 消息里的其他块。[图片](https://platform.claude.com/docs/en/build-with-claude/vision) · [PDF](https://platform.claude.com/docs/en/build-with-claude/pdf-support) · [工具结果](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls) |
-| OpenAI Responses | 用 `input_text`、内联 data URL 的 `input_image`、带文件名和 data URL 的 `input_file`，放入 user message 的 `content` | 保留 `call_id`。有媒体时，`function_call_output.output` 可放相同种类的输入块。纯文本和错误仍走现有字符串编码；带媒体的错误要明确在文本块保留错误标识。[图片](https://developers.openai.com/api/docs/guides/images-vision) · [文件](https://developers.openai.com/api/docs/guides/file-inputs) · [工具结果](https://developers.openai.com/api/docs/guides/function-calling#formatting-results) |
-| Chat Completions | 兼容格式的 user content 可用 `text` 和 `image_url`。通用规范有 PDF `file` 块，但兼容端点可另有要求。DeepSeek 的文档解析要先上传取得 `file_id`，Kimi 的 PDF 流程先提取文本 | 通用 `role: "tool"` 只支持文本。可为已核实的 DeepSeek 视觉模型使用其图片块扩展。其他端点返回带调用 ID 的错误结果，说明哪些媒体无法交给模型，并保留可用文字。工具产出的附件仍留作日志证据。[Chat Completions schema](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) · [DeepSeek chat](https://api-docs.deepseek.com/api/create-chat-completion/) · [DeepSeek 文档解析](https://api-docs.deepseek.com/guides/document_parsing/) · [Kimi chat](https://platform.kimi.ai/docs/api/chat) · [Kimi 文档提取](https://platform.kimi.ai/docs/guide/use-kimi-api-for-file-based-qa) |
+| Anthropic Messages | 混合内容依序编码为 `text`、base64 `image` 和 PDF `document`，媒体 `source` 带 MIME 和 base64。 | 块依序留在带 `tool_use_id` 和 `is_error` 的 `tool_result.content` 中。工具结果放在同条用户消息的其他块之前。[图片](https://platform.claude.com/docs/en/build-with-claude/vision) · [PDF](https://platform.claude.com/docs/en/build-with-claude/pdf-support) · [工具结果](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls) |
+| OpenAI Responses | 混合内容依序编码为 `input_text`、内联 data URL 的 `input_image`、带确定文件名和 data URL 的 `input_file`。 | 保留 `call_id`。纯文本仍用 `ToolResult.as_text()` 的字符串。有媒体的成功结果在 `function_call_output.output` 放同类输入块。带媒体的错误结果首块固定为 `{"type":"input_text","text": ToolResult.as_text()}`，后面只按原相对顺序追加媒体。原文本已在首块中投影一次。[图片](https://developers.openai.com/api/docs/guides/images-vision) · [文件](https://developers.openai.com/api/docs/guides/file-inputs) · [工具结果](https://developers.openai.com/api/docs/guides/function-calling#formatting-results) |
+| Chat Completions | 使用 `text` 和内联 `image_url`。支持标准 PDF 输入或能力未知时，使用 `file` 块，内含 `file_data` 和确定的 `filename`。 | 通用 `role: "tool"` 用 `ToolResult.as_text()` 字符串并保留 `tool_call_id`。已核实的 DeepSeek 视觉端点可用 `text` 和 `image_url` 块，带媒体的错误结果用首个 `text` 块承载 `ToolResult.as_text()`，后续块为原顺序的图片。[Chat schema](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) · [DeepSeek 视觉](https://api-docs.deepseek.com/guides/vision/) · [DeepSeek 文档解析](https://api-docs.deepseek.com/guides/document_parsing/) · [Kimi 文档提取](https://platform.kimi.ai/docs/guide/use-kimi-api-for-file-based-qa) |
 
-已知模型无法直接使用 PDF 时，遵守计划中的用户确认流程，得到同意后才把提取文本加入对话。供应商上传会产生独立的远端文件，提案的首个实现可先采用内联附件加已确认的文本提取。依赖上传的路径需要另行验证文件 ID 生命周期和回放策略，再启用。
+### 压缩窗口与旧图片清理
 
-实现验收以模拟传输为主。给三个适配层各造一条文本加图片的输入，核对编码和第 N+1 次请求的完整旧前缀。另覆盖 v1 纯文本形状、用户文件变化后按存档回放、存档丢失或篡改后的显式错误，以及不支持媒体的工具结果仍能按调用 ID 闭合。
+任务 11 的作者决策函数选择候选图片。占位块固定为 `{"type":"text","text":"[Image omitted from this context.]"}`。替换只可发生在适配层确认支持的独立压缩请求副本，或已建立的新窗口中由 Wippen 控制的部分。普通续接始终原样编码旧历史，原存档字节和事件保留。作者完成选择函数前，超限时报告 `context_limit`。
+
+实际发出含替换的压缩请求，或成功提交含占位的新窗口时，在对应 `context.compacted.data.media_replacements` 记录有序列表。每项含 `target`（`"compaction_input"` 或 `"window"`）、原活跃窗口中从 0 起计的 `message_index`、该消息或结果中从 0 起计的 `block_index`、原图 `sha256` 和字面 `replacement` 块。工具结果还带 `call_id`，以区分同一工具批次中的各项。只有实际提交的新窗口中的占位随该窗口恢复。压缩请求失败时照样记录本次发出的输入替换，活跃窗口继续沿用原版本。
+
+- **Anthropic Messages**。带签名依赖的摘要输入、签名摘要和保留的消息尾部都原样编码，保留尾部包括完整工具调用、结果和附加定义。当前按需压缩路径使用原内容生成摘要。若后续验证能在新窗口标明已省略的图片，只在保留尾部之后的合法位置追加占位，避开会折叠进原工具结果的编码路径。[按需压缩](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) · [保留最近几轮](https://platform.claude.com/docs/en/build-with-claude/compaction-keep-recent-turns)
+- **OpenAI Responses**。将 `/responses/compact` 返回的整个窗口按原顺序续接。文档说明它可能包含原窗口保留项。媒体保留行为仍待验证，只有能确认原图未被带回且存在合法追加位置时才提交新窗口占位。[独立压缩接口](https://developers.openai.com/api/docs/guides/compaction#standalone-compact-endpoint)
+- **Chat Completions**。当前适配层没有可用的原生压缩。上下文超限时明确报告 `context_limit`，原消息保留。
+
+### 附件存档与清理
+
+每份日志旁的 `<session_id>.attachments/sha256/<sha256>` 保存规范化后的二进制字节，同会话按摘要去重。按事件日志的权限创建目录（`0700`）和文件（`0600`），临时文件使用同样的文件权限。先在同目录写临时文件并原子落盘，再追加第一条引用它的事件。两步都成功后才提交对应的会话快照并发送给模型。恢复时校验摘要格式，路径从会话 ID 和摘要构造，存档目录和附件均拒绝符号链接。失败中断可能留下无引用的文件，仍由会话一起保留和清理。用户源文件之后被改动或删除时，恢复使用会话存档。
+
+默认省略附件元数据中的 `name`。只有用户明确提供的显示名才记录，提交前限制为安全的单个文件名，不含路径分隔符或控制字符。显式输入中的路径仍可能出现在原有的用户文本或工具参数里。父会话采用子会话或 MCP 返回的媒体时，先将采用的字节写入父会话自己的存档，再记录父会话的引用。父会话在恢复时只需要自己的日志和存档。
+
+附件元数据只保存二进制引用。原生签名、加密 reasoning 和 checkpoint 继续原样保存。Responses 压缩窗口可能带回内联原始附件，JSONL 可能包含 base64 字节，该行为仍待媒体实测。JSONL 和存档都按私有会话数据保留或迁移。清理时取得已关闭会话的独占锁，先删除该会话的 JSONL，再删除配套的附件目录。清理中断最多留下无引用目录。压缩或占位不会触发单个附件删除。
+
+### 后续实现验收
+
+- 测试纯文本 v1 形状、首次媒体在首条或晚于首条时的 v2 记录、恢复后继续写 v2、旧读取器拒绝混合版本日志。覆盖未完成输入和已压缩历史里的缺失、大小错误和篡改引用。
+- 给三个适配层各测试混合输入、第 N+1 次请求保持旧前缀，以及错误降级后日志和请求对应。覆盖无名 PDF、未知 Chat 端点、已知纯文本模型的添加拒绝和本地 PDF 提取确认。
+- 模拟压缩成功、失败与原生返回项保留媒体，检查占位定位、历史留存和签名或 checkpoint 原样续接。媒体实测需作者授权。
+- 检查存档权限、父会话独立持有媒体，以及清理子会话后父会话仍能恢复。
