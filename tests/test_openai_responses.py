@@ -192,7 +192,11 @@ class OpenAIResponsesTests(unittest.TestCase):
                     session.prepare(conversation, allow_tools=True).compact()
 
     def test_cli_read_only_chain_and_tool_interrupt(self):
-        second_call = {**CALL, "id": "fc_other", "call_id": "call_other"}
+        # A write waits for the read before it, so an interrupted read skips it.
+        second_call = {
+            **CALL, "id": "fc_other", "call_id": "call_other", "name": "write_file",
+            "arguments": '{"path":"out.txt","text":"unexpected"}',
+        }
         for cancelled in (False, True):
             with self.subTest(cancelled=cancelled), TemporaryDirectory() as directory:
                 root = Path(directory)

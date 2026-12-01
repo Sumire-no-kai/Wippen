@@ -7,9 +7,10 @@ redrawn. Other features extend the session through `wippen.interaction`.
 
 import json
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from time import monotonic_ns
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import Application
@@ -23,15 +24,45 @@ from prompt_toolkit.layout import Dimension, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import Output, create_output
 
+from . import manual_compaction
 from .context import ContextLimits, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
-from .events import EventLog
+from .events import EventLog, LogUnavailable
 from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
 from .loop import ModelSession, run
-from .messages import Conversation, ToolCall, UserMessage
+from .messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, message_record
+from .sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
 from .tools import ToolApproval, ToolRegistry
+
+
+class CurrentLog:
+    """The log of whichever session the REPL has open.
+
+    Tools are created once per process but write events, such as todo updates
+    and MCP server status, into the session that is open when they happen.
+    Events from before the first session opens are written after its start.
+    """
+
+    def __init__(self) -> None:
+        self.log: EventLog | None = None
+        self._waiting: list[tuple[str, dict]] = []
+
+    def append(self, event: str, **data: object) -> None:
+        """Write to the open session, or hold the event until one opens."""
+        if self.log is None:
+            self._waiting.append((event, data))
+        else:
+            self.log.append(event, **data)
+
+    def attach(self, log: EventLog | None) -> None:
+        """Point at a newly opened session, writing the held events first."""
+        self.log = log
+        if log is not None:
+            waiting, self._waiting = self._waiting, []
+            for event, data in waiting:
+                log.append(event, **data)
 
 
 @dataclass(frozen=True)
@@ -52,6 +83,10 @@ class ReplSettings:
     registry: ToolRegistry
     # Set by --yes: approve every side-effecting call without asking.
     approve_all: Callable[[ToolCall], ToolApproval] | None = None
+    # Shared with tools that write to the session log.
+    current_log: CurrentLog | None = None
+    # Turns typed input into the message sent, for example by expanding @ references.
+    prepare_input: Callable[[str], str] | None = None
 
 
 class SlashCommands:
@@ -106,7 +141,10 @@ class Repl:
             self.add_command(command)
         self.completion_sources: list[CompletionSource] = [SlashCommands(self.commands)]
         self.todos: TodoSource = lambda: ()
+        # Called after a session opens, with the restored session or None for a new one.
+        self.session_hooks: list[Callable[["Repl", RestoredSession | None], None]] = []
         self._allowed: set[tuple[str, str]] = set()
+        self._pending: list[Message] = []
         bindings = KeyBindings()
 
         @bindings.add("escape", "enter")
@@ -117,7 +155,7 @@ class Repl:
         self._prompt = PromptSession(
             input=input, output=output, key_bindings=bindings, style=STYLE,
             include_default_pygments_style=False, completer=_Completer(self.completion_sources),
-            complete_while_typing=True, reserve_space_for_menu=0,
+            complete_while_typing=True, complete_in_thread=True, reserve_space_for_menu=0,
         )
         # prompt_toolkit lets the input grow to the bottom of the terminal,
         # which pushes the status line there. Keep the status under the input,
@@ -128,17 +166,43 @@ class Repl:
         self._log: EventLog | None = None
         self._quit = False
 
+    @property
+    def log(self) -> EventLog:
+        """The open session's log."""
+        if self._log is None:
+            raise RuntimeError("No session is open.")
+        return self._log
+
+    def add_message(self, message: Message) -> None:
+        """Add a message from a command to the conversation, or before the first input."""
+        if self.conversation is None:
+            self._pending.append(message)
+        else:
+            self.conversation = self.conversation.append(message)
+
     def add_command(self, command: Command) -> None:
         """Register a slash command; names are unique."""
         if command.name in self.commands:
             raise ValueError(f"/{command.name} is already registered.")
         self.commands[command.name] = command
 
-    def run(self) -> int:
-        """Read messages until ctrl+d, then close the log."""
-        self._open_session()
+    def run(self, resume: str | None = None) -> int:
+        """Read messages until /exit or ctrl+d, then close the log.
+
+        `resume` is None for a new session, "latest" for the newest earlier
+        session here, "pick" to choose from a list, or the start of a session ID.
+        """
+        restored = self._restore_at_start(resume) if resume is not None else None
+        try:
+            self._open_session(restored)
+        except LogUnavailable as exc:
+            self.display.error(f"{exc} Starting a new session.")
+            restored = None
+            self._open_session()
         try:
             self.display.banner(self._banner(), self._columns())
+            if restored is not None:
+                self.display.recap(restored.session_id, restored.exchanges)
             while True:
                 try:
                     text = self._prompt.prompt(
@@ -162,11 +226,22 @@ class Repl:
             self._close_session()
         return 0
 
-    def send(self, text: str) -> None:
-        """Add a message to the conversation and run the loop until it stops."""
-        previous = self.conversation
-        conversation = Conversation.start(text) if previous is None else previous.append(UserMessage(text))
-        self._log.append("user.message", turn=self.turn + 1, text=text)
+    def send(self, typed: str, *, expanded: str | None = None) -> None:
+        """Add a message to the conversation and run the loop until it stops.
+
+        `expanded` replaces what was typed, for example a custom command's
+        template; the log keeps both.
+        """
+        source = typed if expanded is None else expanded
+        text = source if self.settings.prepare_input is None else self.settings.prepare_input(source)
+        previous, pending = self.conversation, list(self._pending)
+        if previous is None:
+            conversation = Conversation(text, (*pending, UserMessage(text)))
+        else:
+            conversation = previous.append(UserMessage(text))
+        self._pending = []
+        # The log keeps what was sent, so a resumed session sends it again.
+        self._log.append("user.message", turn=self.turn + 1, text=text, **({"typed": typed} if typed != text else {}))
         self._timing = ReplyTiming()
         self.display.begin_reply()
         try:
@@ -182,6 +257,7 @@ class Repl:
             # that lands elsewhere leaves this run's state unknown, so the
             # conversation stays as it was before the message.
             self.turn = self._logged_turn
+            self._pending = pending
             self._log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
             self.display.after_interrupt()
             self.display.notice("─ stopped with ctrl+c; this message was not added to the conversation")
@@ -207,6 +283,89 @@ class Repl:
     def quit(self) -> None:
         """Leave after the current command; the log is closed as with ctrl+d."""
         self._quit = True
+
+    def resume(self, reference: str | None = None) -> None:
+        """Switch to an earlier session: by ID prefix, or chosen from a list."""
+        current = self._log.session_id if self._log is not None else None
+        try:
+            if reference:
+                summary = find_session(self.settings.log_dir, self.settings.started, reference, exclude=current)
+            else:
+                summary = self._pick("enter keeps this session", exclude=current)
+                if summary is None:
+                    return
+            restored = restore(summary.path, self.settings.started)
+        except ResumeError as exc:
+            self.display.error(str(exc))
+            return
+        self._close_session()
+        try:
+            self._open_session(restored)
+        except LogUnavailable as exc:
+            self._open_session()
+            self.display.error(f"{exc} Started a new session instead.")
+            return
+        self.display.recap(restored.session_id, restored.exchanges)
+
+    def compact(self) -> None:
+        """Summarize the conversation between two inputs, keeping what the author's rule chooses."""
+        if self.conversation is None or not self.conversation.messages:
+            self.display.notice("There is nothing new to compact yet.")
+            return
+        compact_window = getattr(self._model, "compact_window", None)
+        if compact_window is None:
+            self.display.error("This protocol has no native compaction, so /compact is not available.")
+            return
+        messages = self.conversation.messages
+        try:
+            plan = manual_compaction.plan_manual_compaction(messages)
+        except NotImplementedError:
+            self.display.notice("Compacting between messages is not supported yet.")
+            return
+        try:
+            manual_compaction.check_plan(messages, plan)
+        except ValueError as exc:
+            self.display.error(f"The /compact plan cannot be used: {exc}")
+            return
+        record = {"turn": self.turn, "covers_through_turn": self.turn, "trigger": "user", "kept_messages": plan.keep}
+        started = monotonic_ns()
+        try:
+            before = self._model.prepare(self.conversation, allow_tools=True).count_input().tokens
+            compacted = compact_window(self.conversation, plan.keep, plan.reminder)
+        except (KeyboardInterrupt, ModelError) as exc:
+            billed = isinstance(exc, CompactionError)
+            if billed:
+                self.tokens += exc.tokens
+            self._log.append(
+                "context.compacted", **record, status="cancelled" if isinstance(exc, KeyboardInterrupt) else "error",
+                elapsed_ns=monotonic_ns() - started, usage=exc.usage if billed else None,
+                tokens=exc.tokens if billed else None, error=str(exc),
+            )
+            self.display.line()
+            return
+        elapsed = monotonic_ns() - started
+        try:
+            after = compacted.prepared.count_input().tokens
+        except ModelError:
+            after = None
+        self.tokens += compacted.tokens
+        self.conversation = compacted.conversation
+        window = compacted.conversation
+        self._log.append(
+            # The window is used even if the recount fails, so the status
+            # stays "ok" and the missing count is recorded as null.
+            "context.compacted", **record, status="ok",
+            input_tokens_before=before, input_tokens_after=after, elapsed_ns=elapsed, usage=compacted.usage,
+            tokens=compacted.tokens, stop_reason=compacted.stop_reason,
+            window={
+                "checkpoint": asdict(window.checkpoint) if window.checkpoint else None,
+                "messages": [message_record(message) for message in window.messages],
+                **({"restored_tools": [asdict(tool) for tool in window.restored_tools]} if window.restored_tools else {}),
+            },
+        )
+        if after is not None:
+            self.context = (after, self.settings.limits.window_tokens)
+        self.display.line()
 
     def new_session(self) -> None:
         """Close the current log and start an empty conversation with a new one."""
@@ -245,10 +404,8 @@ class Repl:
         The registry records approvals without a reason, so a reason given
         with a denial is shown here but not yet passed to the model.
         """
-        approval = self.approve(ApprovalRequest(
-            call.id, call.name, f"Allow {call.name}?", _describe_call(call.arguments),
-            "this tool can change files or run commands",
-        ))
+        title, subject, effect = _approval_text(call)
+        approval = self.approve(ApprovalRequest(call.id, call.name, title, subject, effect))
         return ToolApproval(approval.choice is not ApprovalChoice.DENY, "user")
 
     def _choose(self) -> str:
@@ -270,25 +427,86 @@ class Repl:
         )
         return application.run()
 
-    def _open_session(self) -> None:
-        """Start an empty conversation, a fresh model session and a new log."""
-        self.conversation: Conversation | None = None
-        self.turn = 0
-        self.tokens = 0
-        self.answer = ""
+    def _open_session(self, restored: RestoredSession | None = None) -> None:
+        """Start a fresh model session with an empty conversation and a new log, or continue a restored one.
+
+        A restored session appends to its own log. Raises LogUnavailable when
+        another process holds that log or it changed after it was read.
+        """
+        if restored is None:
+            log = EventLog(self.settings.log_dir, listeners=[self._on_event])
+        else:
+            log = EventLog.reopen(
+                restored.path, restored.session_id, restored.sequence, restored.read_size,
+                listeners=[self._on_event],
+            )
+        self._log = log.__enter__()
+        self.conversation: Conversation | None = restored.conversation if restored else None
+        self.turn = restored.last_turn if restored else 0
+        self.tokens = restored.tokens if restored else 0
+        self.answer = restored.answer if restored else ""
         self.last_timing: ReplyTiming | None = None
         self.context: tuple[int, int] | None = None
-        self._logged_turn = 0
+        self._logged_turn = self.turn
         self._timing = ReplyTiming()
         self._model = self.settings.new_session()
-        log = EventLog(self.settings.log_dir, listeners=[self._on_event])
-        self._log = log.__enter__()
-        self._log.append("session.started", task=None, interactive=True, **self.settings.started)
+        self._pending = list(restored.pending) if restored else []
+        if restored is None:
+            self._log.append("session.started", task=None, interactive=True, **self.settings.started)
+        else:
+            self._log.append("session.resumed", after_sequence=restored.sequence, **self.settings.started)
+        if self.settings.current_log is not None:
+            self.settings.current_log.attach(self._log)
+        for hook in self.session_hooks:
+            hook(self, restored)
+
+    def _restore_at_start(self, resume: str) -> RestoredSession | None:
+        """Find and rebuild the session to continue, or explain why a new one starts."""
+        try:
+            if resume == "pick":
+                summary = self._pick("enter starts a new session")
+                if summary is None:
+                    return None
+            else:
+                summary = find_session(self.settings.log_dir, self.settings.started, resume)
+            return restore(summary.path, self.settings.started)
+        except ResumeError as exc:
+            self.display.error(f"{exc} Starting a new session.")
+            return None
+
+    def _pick(self, cancel: str, *, exclude: str | None = None) -> SessionSummary | None:
+        """List up to ten earlier sessions and read the number of one."""
+        sessions = list_sessions(self.settings.log_dir, self.settings.started, exclude=exclude)[:10]
+        if not sessions:
+            self.display.notice("No earlier sessions for this directory and model.")
+            return None
+        for number, session in enumerate(sessions, 1):
+            title = session.title.strip().splitlines()[0] if session.title.strip() else "(empty)"
+            count = f"{session.inputs} message" + ("" if session.inputs == 1 else "s")
+            self.display.line([
+                ("", f"    {number:>2}  {session.updated:%m-%d %H:%M}  {_fit(title, 48)}"),
+                ("class:dim", "  · "), ("", count),
+            ])
+        try:
+            answer = PromptSession(input=self._input, output=self._output).prompt(
+                FormattedText([("", f"    number to resume ({cancel}): ")]), style=STYLE,
+                include_default_pygments_style=False,
+            ).strip()
+        except (KeyboardInterrupt, EOFError):
+            return None
+        if not answer:
+            return None
+        if not answer.isdigit() or not 1 <= int(answer) <= len(sessions):
+            self.display.error("No session with that number.")
+            return None
+        return sessions[int(answer) - 1]
 
     def _close_session(self) -> None:
         if self._log is None:
             return
         log, self._log = self._log, None
+        if self.settings.current_log is not None:
+            self.settings.current_log.attach(None)
         try:
             log.append("session.finished", answer=self.answer, stop_reason="exit", tokens=self.tokens)
         finally:
@@ -351,6 +569,25 @@ class Repl:
         return FormattedText([*fragments, ("", " " * gap), ("class:dim", right)])
 
 
+def _approval_text(call: ToolCall) -> tuple[str, str, str]:
+    """Title, subject and effect of an approval, in the terms of the tool being called."""
+    arguments = call.arguments if isinstance(call.arguments, dict) else {}
+    if call.name == "run_command" and isinstance(arguments.get("command"), str):
+        where = f" in {arguments['cwd']}" if isinstance(arguments.get("cwd"), str) else ""
+        return "Run a shell command?", arguments["command"], f"runs{where} with your permissions; there is no sandbox yet"
+    if call.name == "edit_file" and isinstance(arguments.get("path"), str):
+        old, new = (len(str(arguments.get(key, "")).splitlines()) for key in ("old_text", "new_text"))
+        return "Edit a file?", arguments["path"], f"replaces {_lines(old)} with {_lines(new)}"
+    if call.name == "write_file" and isinstance(arguments.get("path"), str):
+        count = len(str(arguments.get("text", "")).splitlines())
+        return "Write a file?", arguments["path"], f"creates or replaces the whole file with {_lines(count)}"
+    return f"Allow {call.name}?", _describe_call(call.arguments), "this tool can change files or run commands"
+
+
+def _lines(count: int) -> str:
+    return f"{count} line" if count == 1 else f"{count} lines"
+
+
 def _describe_call(arguments: object) -> str:
     """Show the call's arguments as one line of JSON."""
     return json.dumps(arguments, ensure_ascii=False, separators=(", ", ": "))
@@ -379,6 +616,10 @@ def _exit(repl: Repl, args: str) -> None:
     repl.quit()
 
 
+def _resume(repl: Repl, args: str) -> None:
+    repl.resume(args or None)
+
+
 def _new(repl: Repl, args: str) -> None:
     repl.new_session()
 
@@ -394,6 +635,10 @@ def _usage(repl: Repl, args: str) -> None:
     repl.display.line()
 
 
+def _compact(repl: Repl, args: str) -> None:
+    repl.compact()
+
+
 def _todo(repl: Repl, args: str) -> None:
     items: list[TodoItem] = list(repl.todos())
     if not items:
@@ -406,9 +651,11 @@ def _todo(repl: Repl, args: str) -> None:
 
 
 BUILTIN_COMMANDS = (
+    Command("compact", "summarize the conversation so far to free context", _compact),
     Command("exit", "quit Wippen", _exit),
     Command("help", "list commands and keys", _help),
     Command("new", "start a new session with an empty conversation", _new),
+    Command("resume", "continue an earlier session in this directory", _resume),
     Command("usage", "tokens, context and the last reply's timings", _usage),
     Command("todo", "show the task list", _todo),
 )

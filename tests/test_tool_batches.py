@@ -38,14 +38,17 @@ class ToolBatchTests(unittest.TestCase):
             events = [json.loads(line) for line in log.path.read_text().splitlines()]
         return result, events
 
-    def test_default_serial_fallback_uses_original_order(self):
+    def test_unimplemented_planner_falls_back_to_serial_original_order(self):
         def read(arguments):
             self.assertEqual(get_ident(), owner)
             return arguments["value"]
 
+        def unimplemented(calls, eligible):
+            raise NotImplementedError
+
         owner = get_ident()
         calls = [ToolCall(str(i), "fixture", {"value": str(i)}) for i in range(3)]
-        result, events = self.run_batch(calls, (tool("fixture", read),))
+        result, events = self.run_batch(calls, (tool("fixture", read),), planner=unimplemented)
         self.assertEqual([item.text for item in result.results], ["0", "1", "2"])
         self.assertEqual([row["event"] for row in events], ["tool.started", "tool.finished"] * 3)
         self.assertFalse(result.cancelled)

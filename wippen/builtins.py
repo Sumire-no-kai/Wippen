@@ -32,6 +32,10 @@ class SessionTodos:
         """Return an independent JSON value suitable for the CLI or event log."""
         return [{"text": item.text, "status": item.status} for item in self._items]
 
+    def restore(self, items: list[dict]) -> None:
+        """Set the list from a log or clear it, without recording a new update."""
+        self._items = tuple(Todo(item["text"], item["status"]) for item in items)
+
     def update(self, arguments: dict) -> str:
         """Replace the list only after its new value is recorded."""
         items = tuple(Todo(item["text"], item["status"]) for item in arguments["items"])

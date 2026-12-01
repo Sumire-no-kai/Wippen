@@ -17,9 +17,21 @@ Planner = Callable[[Sequence[ToolCall], Sequence[bool]], ToolSchedule]
 
 def plan_tool_groups(calls: Sequence[ToolCall], read_only: Sequence[bool]) -> ToolSchedule:
     """Group call indices in order. A group may share workers only if all flags are true."""
-    # TODO: the author chooses the grouping policy. The executor runs
-    # single-call groups until this hook has an implementation.
-    raise NotImplementedError("Tool grouping is reserved for the author.")
+    if len(calls) != len(read_only):
+        raise ValueError("calls and read_only must have the same length.")
+    groups: list[tuple[int, ...]] = []
+    current_reads: list[int] = []
+    for index, is_read_only in enumerate(read_only):
+        if is_read_only:
+            current_reads.append(index)
+            continue
+        if current_reads:
+            groups.append(tuple(current_reads))
+            current_reads.clear()
+        groups.append((index,))
+    if current_reads:
+        groups.append(tuple(current_reads))
+    return tuple(groups)
 
 
 @dataclass(frozen=True)

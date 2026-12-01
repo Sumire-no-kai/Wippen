@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable, Sequence
 from copy import deepcopy
+from dataclasses import replace
 from functools import partial
 
 import anthropic
@@ -123,10 +124,51 @@ class AnthropicSession:
         # On-demand compaction is a separate native request. The model's
         # latest tool call and its result stay together after the summary.
         # Preserve the exact adjacent suffix so signed thinking stays valid.
+        block, usage, tokens, stop_reason = self._summarize(source, request["tools"])
+        replacement = Conversation(
+            conversation.task,
+            (*conversation.messages[-2:], UserMessage(
+                "Resume the original task below from the signed conversation summary. "
+                "Completed tool calls described there already happened. "
+                "Keep the original requirements and give the answer when the available evidence is sufficient."
+                f"\n\nOriginal task:\n{conversation.task}",
+                kind="compaction_resume",
+            )),
+            NativeContent("anthropic", (block,)),
+            restored_tools=_restored_tools(conversation, block),
+        )
+        return CompactedTurn(
+            self.prepare(replacement, allow_tools=not closing), replacement, usage, tokens,
+            stop_reason, retained_tool_batch=True,
+        )
+
+    def compact_window(self, conversation: Conversation, keep: int, reminder: str | None) -> CompactedTurn[ModelReply]:
+        """Summarize all but the last `keep` messages between two user inputs, for `/compact`.
+
+        On-demand compaction (checked 2026-12-01) accepts messages that end
+        with the model's answer. The signed block goes first in the next
+        request and the kept messages follow it unchanged, so their thinking
+        stays valid. `manual_compaction.check_plan` has already placed the cut.
+        """
+        cut = len(conversation.messages) - keep
+        head = replace(conversation, messages=conversation.messages[:cut])
+        source = _encode_messages(head, inline_tools=self.tool_loading.active)
+        block, usage, tokens, stop_reason = self._summarize(source, list(self.tools))
+        kept = conversation.messages[cut:]
+        replacement = Conversation(
+            conversation.task,
+            (*kept, UserMessage(reminder, kind="compaction_resume")) if reminder else kept,
+            NativeContent("anthropic", (block,)),
+            restored_tools=_restored_tools(conversation, block),
+        )
+        return CompactedTurn(self.prepare(replacement, allow_tools=True), replacement, usage, tokens, stop_reason)
+
+    def _summarize(self, messages: list[dict], tools: list[dict]) -> tuple[dict, dict, int, str]:
+        """Ask for a signed summary of `messages`; return the block, usage, billed tokens and stop reason."""
         try:
             reply = self._client.beta.messages.create(
                 model=self._model, max_tokens=self._output_tokens,
-                system=self._system, tools=request["tools"], messages=source,
+                system=self._system, tools=tools, messages=messages,
                 betas=[COMPACTION_BETA, *([INLINE_TOOLS_BETA] if self.tool_loading.active else [])],
                 compaction={"type": "summarize"},
             )
@@ -143,29 +185,7 @@ class AnthropicSession:
         block = reply.content[0].to_dict()
         if block.get("type") != "compaction" or not block.get("signature"):
             raise CompactionError("invalid_signature", usage, tokens)
-        compacted_tool_names = {
-            change["tool"]["definition"]["name"] for change in (block.get("tool_changes") or ())
-            if change["type"] == "tool_addition" and change["tool"]["type"] == "tool_definition"
-        }
-        replacement = Conversation(
-            conversation.task,
-            (*conversation.messages[-2:], UserMessage(
-                "Resume the original task below from the signed conversation summary. "
-                "Completed tool calls described there already happened. "
-                "Keep the original requirements and give the answer when the available evidence is sufficient."
-                f"\n\nOriginal task:\n{conversation.task}",
-                kind="compaction_resume",
-            )),
-            NativeContent("anthropic", (block,)),
-            restored_tools=tuple(
-                definition for definition in conversation.loaded_tool_definitions()
-                if definition.name in compacted_tool_names
-            ),
-        )
-        return CompactedTurn(
-            self.prepare(replacement, allow_tools=not closing), replacement, usage, tokens,
-            reply.stop_reason, retained_tool_batch=True,
-        )
+        return block, usage, tokens, reply.stop_reason
 
     def _send(
         self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
@@ -236,6 +256,18 @@ class AnthropicSession:
             tokens=_usage_tokens(usage_data),
             context_edits=edits.to_dict() if edits is not None else None,
         )
+
+
+def _restored_tools(conversation: Conversation, block: dict) -> tuple[ToolDefinition, ...]:
+    """The loaded tool definitions the signed summary says it carries forward."""
+    compacted_tool_names = {
+        change["tool"]["definition"]["name"] for change in (block.get("tool_changes") or ())
+        if change["type"] == "tool_addition" and change["tool"]["type"] == "tool_definition"
+    }
+    return tuple(
+        definition for definition in conversation.loaded_tool_definitions()
+        if definition.name in compacted_tool_names
+    )
 
 
 def _encode_tool(tool: ToolDefinition) -> dict:

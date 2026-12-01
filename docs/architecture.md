@@ -151,8 +151,11 @@ flowchart TD
 
 - **显示层只读事件。** `TerminalDisplay` 只靠事件日志写出的事件（`EventLog` 的 `listeners`）和流式文本来显示，不读循环内部的状态。以后要加别的显示方式，再写一个读同样事件的显示层即可。
 - **一个会话一个日志。** 每条消息在同一份对话上开始一次运行；`/new` 关闭当前日志，开始新的会话。续接时对话必须满足的条件见[消息与事件日志](session-format.md#交互会话怎样续接)。
+- **恢复会话。** `--continue` 接着这个目录里最近的会话，`--resume` 和 `/resume` 从列表里选。对话从日志重建，接着写原来的日志；配置不同、日志不完整或会话正被别的进程打开时拒绝。规则见[恢复会话](session-format.md#恢复会话)。
 - **Ctrl+C。** 运行中按 Ctrl+C，循环把它记成 `cancelled`，会话继续等下一条消息；输入时按 Ctrl+C 清空输入，Ctrl+D 退出。
 - **颜色。** 只用标准 ANSI 色，按[品牌规范](brand/README.md)映射：黄色只用在开机标志中间那根琴键和等待确认的 `?`，绿和红只表示成败，次要文字用亮黑。
+
+交互会话和一次性运行用同一套工具：读、搜索、编辑、写文件、运行命令、待办清单、只读子会话、skills 和允许的 MCP 服务器，在进程启动时建一次。这些工具通过 `CurrentLog` 把事件写进当前打开的会话。有副作用的调用在执行前询问。输入里的 `@` 引用在发送前展开，`/add-dir` 加入的目录在 `/new` 和 `/resume` 后会告诉新的对话，自定义命令注册成同名的斜杠命令。接线在 `wippen/repl_features.py`。
 
 其他功能通过 `wippen/interaction.py` 里的类型接进来，不直接使用 prompt_toolkit：
 
@@ -162,14 +165,25 @@ flowchart TD
 | `repl.completion_sources.append(source)` | 补全来源，实现 `suggest(before_cursor) -> Iterable[Suggestion]`。`Suggestion(text, replace, display, meta)` 用 `text` 替换光标前的 `replace` 个字符。`@` 文件补全接在这里 |
 | `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | 有副作用的工具执行前询问。返回 `ALLOW_ONCE`、`ALLOW_SESSION`（同一工具、同一 `subject` 在本会话里不再询问）或 `DENY`（可带用户给的理由）。用户按 esc 或 Ctrl+C 时抛出 `KeyboardInterrupt`，按中断处理这一轮。交互会话把它接到工具注册表的审批回调上，`--yes` 时不询问；注册表的审批结果还没有理由字段，所以拒绝的理由现在只显示，不交给模型 |
 | `repl.todos = source` | 待办清单来源，返回 `TodoItem(text, status)` 的列表。状态行显示完成数，`/todo` 列出全部 |
+| `repl.add_message(message)` | 命令往对话里加一条消息；还没有输入时，先排到第一条输入前面 |
+| `repl.session_hooks.append(hook)` | 会话打开后调用 `hook(repl, restored)`，`restored` 是恢复的会话或 `None`。用来让进程里的状态（待办、加入的目录）跟上当前会话 |
+| `ReplSettings.prepare_input` | 把输入变成实际发送的内容，例如展开 `@` 引用 |
 
-还没有做的：`/compact` 需要在两条消息之间做原生压缩，现在的压缩只发生在一批工具结果之后；粘贴图片要等任务 2 定下附件的消息格式；状态行不显示费用，要先有按模型和日期核对过的价格表。
+`/compact` 在两次输入之间压缩（任务 15）。压缩后原样保留哪几条消息、追加什么提醒，由作者写的 `manual_compaction.plan_manual_compaction` 决定；作者写完之前，它只提示还不支持，不发请求。`check_plan` 在发请求前拒绝协议不接受的切法：至少要摘要一条消息，工具调用和它的结果不能分到切点两边。两家的做法按 2026-12-01 查的文档：
+
+- Anthropic 按需压缩允许被摘要的消息以模型的回答结尾；签名摘要放在下一次请求的最前面，保留的消息原样跟在后面，中间不插入也不跳过消息，所以它们的 thinking 仍然有效。[按需压缩](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) · [保留最近几轮](https://platform.claude.com/docs/en/build-with-claude/compaction-keep-recent-turns)
+- OpenAI 的独立压缩接口返回的窗口要原样作为下一次请求的开头，文档只说可以在后面追加新输入，没有说能不能把没送去压缩的旧消息接在后面。所以这里把整个窗口送去压缩，保留什么由接口决定，作者决策里的保留条数不生效，提醒仍然加在返回的窗口后面。[压缩指南](https://developers.openai.com/api/docs/guides/compaction)
+- Chat Completions 没有原生压缩，`/compact` 直接说明不可用，不删历史。
+
+压缩用量计入会话的累计 token，`context.compacted` 的 `trigger` 记为 `user`。
+
+还没有做的：粘贴图片要等任务 2 定下附件的消息格式；状态行不显示费用，要先有按模型和日期核对过的价格表；等待用户批准的时间现在算在工具耗时里。
 
 ## 工具、安全和多 agent 在哪里接进来
 
 会话启动时，`ToolRegistry` 对能力按名字排序并保存参数 schema。适配层分别编码这份声明供模型使用。工具层先校验参数，再检查副作用审批，最后执行处理函数。非交互模式的显式授权通过 `--yes` 传入，交互入口接同一个审批回调。审批在处理函数前落日志，预期失败返回带调用 ID 的结果。JSON Schema 用固定版本的 `jsonschema` 校验，空的引用注册表允许本地片段引用，避免工具 schema 引发外部读取。查阅于 2026-12-01。[JSON Schema 引用配置](https://python-jsonschema.readthedocs.io/en/stable/referencing/)
 
-`tool_batches.plan_tool_groups` 是作者要补的调度决策。输入为原请求批次和允许进线程的只读标记，输出为连续有序的下标分组。暂时按单调用分组串行执行。执行器会先验证每个调用只出现一次，副作用或需要单线程的调用单独成组。单组的工具区间取并集，各组依次运行。并行工作线程只返回结果和执行区间，会话线程合并记录和处理取消。
+`tool_batches.plan_tool_groups` 是作者写的调度决策。输入为原请求批次和允许进线程的只读标记，输出为连续有序的下标分组：相邻的只读、可并行调用放在同一组并行执行，其余每个调用单独成组，成为前后读取之间的屏障，所以「读、写、读」的顺序不会乱。分组函数没有实现时，执行器退回到每个调用单独成组、依次执行。执行器会先验证每个调用只出现一次，副作用或需要单线程的调用单独成组。单组的工具区间取并集，各组依次运行。并行工作线程只返回结果和执行区间，会话线程合并记录和处理取消。
 
 只读子会话由 `run_readonly_subagent` 创建。每个子会话独立创建模型客户端、原生历史、事件日志和读文件、搜索处理函数。创建子日志前先登记父子关联，父会话累计已报告的子用量。阶段 2 的临时上限是每个父会话并发 2 个、每个子会话 4 轮、10,000 token 和 120 秒。每个子会话从父会话的剩余预算先预留、用后结算，同批并发不能重复占用预算。单次模型请求的用量仍在收到响应时确认。取消会传给请求准备和流式回调。线程在阻塞 I/O 时要等下一次可检查的边界，提供方客户端仍有请求超时。作者补上调度函数前，默认串行派出子会话。
 

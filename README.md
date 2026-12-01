@@ -151,8 +151,22 @@ Each message continues the same conversation and event log. Replies, tool
 calls and per-reply timings print into the terminal's scrollback; only the
 input line and the status line below it are redrawn. Press Enter to send,
 Esc then Enter or Ctrl+J for a new line, Ctrl+C to stop the current turn,
-and Ctrl+D to quit. `/help` lists the commands. `--max-turns` and
-`--token-budget` apply to each message.
+and Ctrl+D or `/exit` to quit. `/help` lists the commands. `--max-turns`
+and `--token-budget` apply to each message.
+
+The session has the same tools as a one-shot run: reading, searching,
+editing and writing files, running commands, a todo list, read-only child
+sessions, skills and allowed MCP servers. Edits, writes and commands ask
+before they run, unless you pass `--yes`. Type `@` to complete a workspace
+path and include that file in the message, `/add-dir PATH` to give the model
+another directory, `/todo` to see the model's task list, and `/compact` to
+summarize the conversation so far. Custom commands
+from your command directories appear as slash commands.
+
+To pick up where you left off, `--continue` opens the latest session for the
+same directory and model, `--resume` lists earlier sessions to choose from, and
+`/resume` switches sessions from inside the REPL. The conversation is rebuilt
+from the session's event log, and new events are appended to the same log.
 
 ## Layered configuration
 

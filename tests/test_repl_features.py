@@ -1,0 +1,184 @@
+import io
+import json
+import os
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import anthropic
+import httpx2
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
+
+from test_repl import events_of, workspace
+from wippen import cli
+from wippen.anthropic_messages import AnthropicSession
+from wippen.builtins import builtin_registry
+from wippen.context import ContextLimits, ContextPolicy
+from wippen.extensions import CommandCatalog
+from wippen.messages import FINAL_TURN
+from wippen.references import expand_references
+from wippen.repl import CurrentLog, Repl, ReplSettings
+from wippen.repl_features import ReferenceSource, connect_features
+from wippen.sessions import restore
+from wippen.workspace import Workspace
+
+
+def sse(stop_reason, *, text=None, tool=None):
+    """One Anthropic stream with a text block or a call to any tool."""
+    if tool is None:
+        block, delta = {"type": "text", "text": ""}, {"type": "text_delta", "text": text}
+    else:
+        call_id, name, arguments = tool
+        block = {"type": "tool_use", "id": call_id, "name": name, "input": {}}
+        delta = {"type": "input_json_delta", "partial_json": json.dumps(arguments)}
+    events = [
+        {"type": "message_start", "message": {
+            "id": "msg", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "content": [],
+            "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 20, "output_tokens": 0},
+        }},
+        {"type": "content_block_start", "index": 0, "content_block": block},
+        {"type": "content_block_delta", "index": 0, "delta": delta},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+         "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    ]
+    body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+
+class FeatureRepl(unittest.TestCase):
+    """Builds the REPL the way the CLI does, with built-in tools and a mocked provider."""
+
+    def setUp(self):
+        directory, self.root = workspace()
+        self.addCleanup(directory.cleanup)
+        (self.root / "commands").mkdir()
+        (self.root / "commands" / "greet.md").write_text("Say hello to $ARGUMENTS.", encoding="utf-8")
+        (self.root / "extra").mkdir()
+        (self.root / "extra" / "notes.md").write_text("Extra notes.", encoding="utf-8")
+
+    def run_repl(self, keys, *responses, resume=None):
+        requests = []
+        queue = iter(responses)
+
+        def reply(request):
+            if request.url.path == "/v1/messages/count_tokens":
+                return httpx2.Response(200, json={"input_tokens": 250})
+            requests.append(json.loads(request.content))
+            return next(queue)
+
+        client = anthropic.Anthropic(
+            api_key="test-key", base_url="http://tapedeck.test", max_retries=0,
+            http_client=httpx2.Client(transport=httpx2.MockTransport(reply)),
+        )
+        space = Workspace(self.root / "work")
+        current = CurrentLog()
+        registry, todos = builtin_registry(space, current)
+
+        def new_session():
+            return AnthropicSession(client, "claude-haiku-5-5", "Answer briefly.", 4096, tools=registry.definitions)
+
+        started = {
+            "workdir": str(space.primary), "provider": "anthropic", "preset": None, "model": "claude-haiku-5-5",
+            "system": "Answer briefly.", "tools": list(new_session().tools), "final_turn_prompt": FINAL_TURN,
+        }
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            keyboard.send_text(keys)
+            repl = Repl(
+                ReplSettings(
+                    new_session=new_session, log_dir=self.root / "logs", workdir=space.primary, started=started,
+                    limits=ContextLimits(1_000_000), max_turns=4, token_budget=100_000, policy=ContextPolicy(),
+                    model="claude-haiku-5-5", protocol="anthropic", instructions="none", registry=registry,
+                    current_log=current, prepare_input=lambda text: expand_references(space, text),
+                ),
+                input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(shown),
+            )
+            connect_features(repl, workspace=space, todos=todos, commands=CommandCatalog([self.root / "commands"]))
+            self.assertEqual(repl.run(resume=resume), 0)
+        return repl, space, requests, shown.getvalue()
+
+    def logs(self):
+        return sorted((self.root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
+
+    def test_tools_ask_before_writing_and_keep_the_todo_list(self):
+        todo = {"items": [{"text": "write the notes", "status": "completed"}]}
+        repl, _, _, shown = self.run_repl(
+            "Make notes.\ry/todo\r/exit\r",
+            sse("tool_use", tool=("t1", "update_todos", todo)),
+            sse("tool_use", tool=("w1", "write_file", {"path": "notes.txt", "text": "hi\n"})),
+            sse("end_turn", text="Done."),
+        )
+        self.assertEqual((self.root / "work" / "notes.txt").read_text(encoding="utf-8"), "hi\n")
+        self.assertIn("? Write a file?", shown)
+        self.assertIn("creates or replaces the whole file with 1 line", shown)
+        self.assertIn("✓ write the notes", shown)
+        events = events_of(self.logs()[0])
+        approval, = [e["data"] for e in events if e["event"] == "tool.approval"]
+        self.assertEqual((approval["approved"], approval["by"]), (True, "user"))
+        self.assertEqual([e["data"]["items"] for e in events if e["event"] == "todo.updated"], [todo["items"]])
+
+    def test_a_denied_write_does_not_run(self):
+        self.run_repl(
+            "Make notes.\rn\r/exit\r",
+            sse("tool_use", tool=("w1", "write_file", {"path": "notes.txt", "text": "hi\n"})),
+            sse("end_turn", text="Understood."),
+        )
+        self.assertFalse((self.root / "work" / "notes.txt").exists())
+
+    def test_references_directories_and_commands_survive_a_resume(self):
+        first, space, requests, _ = self.run_repl(
+            "/add-dir ../extra\rRead @scores.csv\r/greet Bob\r/exit\r",
+            sse("end_turn", text="78.75."), sse("end_turn", text="Hello, Bob."),
+        )
+        self.assertIn(self.root / "extra", [root.path for root in space.roots])
+        sent = requests[0]["messages"]
+        self.assertIn("Additional workspace directory approved", sent[0]["content"])
+        self.assertTrue(sent[1]["content"].startswith("Read @scores.csv"))
+        self.assertIn("a,78.75", sent[1]["content"])
+        self.assertEqual(requests[1]["messages"][-1], {"role": "user", "content": "Say hello to Bob."})
+        log, = self.logs()
+        typed = [e["data"].get("typed") for e in events_of(log) if e["event"] == "user.message"]
+        self.assertEqual(typed, ["Read @scores.csv", "/greet Bob"])
+
+        restored = restore(log, first.settings.started)
+        self.assertEqual(restored.conversation, first.conversation)
+        resumed, space, requests, shown = self.run_repl("Again.\r/exit\r", sse("end_turn", text="Again."),
+                                                        resume="latest")
+        self.assertIn(self.root / "extra", [root.path for root in space.roots])
+        self.assertEqual(requests[0]["messages"][:len(sent)], sent)
+        self.assertIn(" ›  /greet Bob", shown)
+
+    def test_reference_completion(self):
+        source = ReferenceSource(Workspace(self.root / "work"))
+        self.assertEqual([(s.text, s.replace) for s in source.suggest("look at @sco")], [("@scores.csv", 4)])
+        self.assertEqual(list(source.suggest("mail@sco")), [])
+        self.assertEqual(list(source.suggest("@scores.csv ")), [])
+
+
+class CliWiringTests(unittest.TestCase):
+    def test_the_interactive_cli_gets_the_same_tools_as_one_shot_runs(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        seen = []
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root / "config")}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch.object(Repl, "run", lambda repl, resume=None: seen.append(repl) or 0),
+            patch("wippen.repl.PromptSession"),
+        ):
+            self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
+                                       "--log-dir", str(root / "logs")]), 0)
+        repl, = seen
+        names = {definition.name for definition in repl.settings.registry.definitions}
+        self.assertTrue({"read_file", "search_files", "edit_file", "write_file", "run_command", "update_todos"} <= names)
+        self.assertIn("add-dir", repl.commands)
+        self.assertTrue(any(isinstance(source, ReferenceSource) for source in repl.completion_sources))
+        self.assertEqual([tool["name"] for tool in repl.settings.started["tools"]], sorted(names))
+
+
+if __name__ == "__main__":
+    unittest.main()
