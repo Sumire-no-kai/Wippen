@@ -58,6 +58,7 @@ class CompactedTurn(Generic[Reply]):
     tokens: int
     stop_reason: str
     retained_tool_batch: bool = False
+    service_tier: str | None = None
 
 
 @dataclass(frozen=True)
