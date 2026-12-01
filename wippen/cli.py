@@ -11,7 +11,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from . import _fake_adapter
-from .builtins import builtin_registry, workspace_read_tools
+from .builtins import SessionTodos, builtin_registry, workspace_read_tools
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
 from .context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
 from .events import EventLog
@@ -348,8 +348,7 @@ def _run_provider(
                     message = prepare_user_media(message, session)
                 except ModelError as exc:
                     print(f"wippen: {exc}", file=sys.stderr)
-                    print(json.dumps({"answer": "", "stop_reason": "input_refused", "tokens": 0,
-                                      "session_id": None, "event_log": None, "todos": todos.items}))
+                    print(_one_shot_json(log, todos, "", "input_refused", 0))
                     return 1
                 resources.enter_context(log)
                 log.append("session.started", task=message.text, **content_fields(message, log.attachments, key="task_blocks"),
@@ -375,10 +374,7 @@ def _run_provider(
     except KeyboardInterrupt:
         return 130
 
-    print(json.dumps({
-        "answer": result.answer, "stop_reason": result.stop_reason, "tokens": result.tokens,
-        "session_id": log.session_id, "event_log": str(log.path), "todos": todos.items,
-    }))
+    print(_one_shot_json(log, todos, result.answer, result.stop_reason, result.tokens))
     if result.stop_reason == "cancelled":
         return 130
     if result.stop_reason == "input_refused":
@@ -391,6 +387,15 @@ def _run_provider(
         print(f"wippen: {result.stop_reason}. See {log.path} for details.", file=sys.stderr)
         return 1
     return 0
+
+
+def _one_shot_json(log: EventLog, todos: SessionTodos, answer: str, stop_reason: str, tokens: int) -> str:
+    """Serialize the same public fields whether or not the first input was admitted."""
+    return json.dumps({
+        "answer": answer, "stop_reason": stop_reason, "tokens": tokens,
+        "session_id": log.session_id if log.sequence else None,
+        "event_log": str(log.path) if log.sequence else None, "todos": todos.items,
+    })
 
 
 def _resolve_endpoint(args: argparse.Namespace, config: RuntimeConfig) -> tuple[str | None, str]:
