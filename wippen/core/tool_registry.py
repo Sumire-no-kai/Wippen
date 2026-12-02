@@ -125,6 +125,10 @@ class ToolRegistry:
         """Give the adapter an independent, consistently ordered declaration snapshot."""
         return tuple(deepcopy(item) for item in self._definitions.values())
 
+    def restrict(self, names: set[str]) -> "ToolRegistry":
+        """Keep only the live handlers advertised by a resumed session."""
+        return ToolRegistry(tool for name, tool in self._tools.items() if name in names)
+
     def is_read_only(self, name: str) -> bool:
         """Treat an unregistered capability as ineligible for parallel execution."""
         definition = self._definitions.get(name)

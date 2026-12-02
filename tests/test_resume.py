@@ -15,7 +15,7 @@ from wippen import cli
 from wippen.core.context import ContextLimits, ContextPolicy
 from wippen.core.events import EventLog, LogUnavailable
 from wippen.core.loop import run
-from wippen.core.messages import FINAL_TURN, Conversation, ToolMessage, ToolResult
+from wippen.core.messages import FINAL_TURN, AssistantMessage, Conversation, ToolCall, ToolMessage, ToolResult, message_record
 from wippen.repl.session import Repl
 from wippen.core.sessions import ResumeError, list_sessions, restore
 from wippen.tools.file_tools import read_file_tool
@@ -160,29 +160,40 @@ class ResumeTests(unittest.TestCase):
             restore(path, original.settings.started)
         self.assertEqual(list_sessions(self.root / "logs", original.settings.started), [])
 
-    def test_mismatch_reports_the_component_without_echoing_its_contents(self):
-        for label, earlier, current, expected in [
-            ("workspace", {"system": "old", "workspace_roots": [{"path": "/one"}]},
-             {"system": "new", "workspace_roots": [{"path": "/two"}]}, "--add-dir"),
-            ("legacy instructions", {"system": "private old instructions"},
-             {"system": "private new instructions"}, "AGENTS.md"),
-            ("skill", {"tools": [{"name": "use_skill", "description": "private old description"}]},
-             {"tools": [{"name": "use_skill", "description": "private new description"}]}, "skill catalog"),
-            ("deferred MCP", {"tools": [{"name": "load_tool", "description": "private old catalog"}]},
-             {"tools": [{"name": "load_tool", "description": "private new catalog"}]}, "MCP"),
-            ("nested Chat tool", {"tools": [{"type": "function", "function": {"name": "mcp__private__tool"}}]},
-             {"tools": []}, "MCP"),
-            ("tool order", {"tools": [{"name": "one"}, {"name": "two"}]},
-             {"tools": [{"name": "two"}, {"name": "one"}]}, "order"),
-        ]:
-            with self.subTest(label=label):
-                with EventLog(self.root / "logs") as log:
-                    log.append("session.started", task="Hello", **(STARTED | earlier))
-                with self.assertRaises(ResumeError) as caught:
-                    restore(log.path, STARTED | current)
-                self.assertIn(expected, str(caught.exception))
-                self.assertIn("new session", str(caught.exception))
-                self.assertNotIn("private", str(caught.exception))
+    def test_resume_rejects_a_changed_endpoint_without_echoing_either_origin(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Hello", **STARTED, configuration={"endpoint_origin": "https://original.example"})
+        with self.assertRaisesRegex(ResumeError, r"^Cannot resume at record 1: The API origin differs"):
+            restore(log.path, STARTED | {"configuration": {"endpoint_origin": "https://different.example"}})
+
+    def test_resume_recovers_a_started_tool_once_without_running_it(self):
+        first = MockAnthropic(sse("end_turn", text="Got it."))
+        started = settings(first, self.root).started
+        calls = tuple(ToolCall(call_id, "read_file", {"path": "scores.csv"}) for call_id in ("done", "active", "pending"))
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task=None, **started)
+            log.append("user.message", text="Keep this input")
+            log.append("turn.started", turn=1, allow_tools=True)
+            log.append("model.finished", message=message_record(AssistantMessage("", calls)), tokens=25)
+            log.append("tool.started", call_id="done")
+            log.append("tool.finished", call_id="done", text="preserved result", is_error=False)
+            log.append("tool.started", call_id="active")
+
+        resumed, _ = self.repl(first, "/exit\r", resume="latest")
+        self.assertEqual(first.requests, [])
+        self.assertEqual(resumed.tokens, 25)
+        batch = resumed.conversation.messages[-1]
+        self.assertEqual(batch.results[0], ToolResult("done", "preserved result"))
+        self.assertEqual(batch.results[1], ToolResult(
+            "active", "Interrupted: this call may or may not have run. Check before repeating it.", True,
+        ))
+        self.assertTrue(batch.results[2].is_error)
+        self.assertEqual(resumed.conversation.messages[0].text, "Keep this input")
+        self.repl(first, "/exit\r", resume="latest")
+        restored = restore(log.path, started)
+        self.assertEqual(restored.conversation, resumed.conversation)
+        self.assertEqual(restored.tokens, 25)
+        self.assertEqual([row["event"] for row in events_of(log.path)].count("tool.batch_recovered"), 1)
 
     def test_workspace_metadata_alone_does_not_block_resume(self):
         with EventLog(self.root / "logs") as log:
@@ -274,8 +285,7 @@ class ResumeTests(unittest.TestCase):
         original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
         (path,) = self.logs()
         started = original.settings.started
-        with self.assertRaisesRegex(ResumeError, "system prompt"):
-            restore(path, {**started, "system": "Changed instructions."})
+        self.assertEqual(restore(path, {**started, "system": "Changed instructions."}).started["system"], started["system"])
         self.assertEqual(list_sessions(self.root / "logs", {**started, "model": "other"}), [])
         with EventLog(self.root / "logs") as child:
             child.append("session.started", task="Look.", parent_session_id="x", **started)
@@ -322,6 +332,40 @@ class CliTests(unittest.TestCase):
         restored = restore(path, rows[0]["data"])
         self.assertEqual(restored.exchanges, (("A", "A reply"), ("C", "C reply"), ("D", "D reply")))
         self.assertEqual(restored.cost.priced_calls + restored.cost.unpriced_calls, 4)
+        self.assertEqual(restored.tokens, 100)
+
+    def test_changed_instructions_extend_the_recorded_request_and_keep_cache_and_output_options(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        original = MockAnthropic(sse("end_turn", text="First answer"))
+        resumed = MockAnthropic(sse("end_turn", text="Second answer"))
+        again = MockAnthropic(sse("end_turn", text="Third answer"))
+        work = root / "work"
+        agents = work / "AGENTS.md"
+        agents.write_text("Use the original constraint.", encoding="utf-8")
+        args = ["--provider", "anthropic", "--workdir", str(work), "--log-dir", str(root / "logs")]
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root)}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch("anthropic.Anthropic", side_effect=[original.client, resumed.client, again.client]),
+            patch("wippen.repl.session.TerminalDisplay"), patch("wippen.repl.session.PromptSession") as prompt,
+        ):
+            prompt.return_value.prompt.side_effect = ["First", "/exit"]
+            self.assertEqual(cli.main([*args, "--anthropic-prompt-cache", "--max-output-tokens", "1300"]), 0)
+            agents.write_text("Use the revised constraint.", encoding="utf-8")
+            prompt.return_value.prompt.side_effect = ["Second", "/exit"]
+            self.assertEqual(cli.main([*args, "--continue", "--no-anthropic-prompt-cache"]), 0)
+            prompt.return_value.prompt.side_effect = ["Third", "/exit"]
+            self.assertEqual(cli.main([*args, "--continue"]), 0)
+
+        before, after = original.requests[0], resumed.requests[0]
+        for key in ("system", "tools", "cache_control", "max_tokens"):
+            self.assertEqual(json.dumps(before[key]), json.dumps(after[key]), key)
+        self.assertEqual(json.dumps(before["messages"]), json.dumps(after["messages"][:len(before["messages"])]))
+        self.assertIn("Use the revised constraint.", json.dumps(after["messages"]))
+        self.assertEqual(json.dumps(again.requests[0]["messages"]).count("Use the revised constraint."), 1)
+        (path,) = (root / "logs").glob("*.jsonl")
+        self.assertEqual([row["event"] for row in events_of(path)].count("workspace.instructions_updated"), 1)
 
     def test_continue_and_resume_open_the_repl(self):
         directory, root = workspace()

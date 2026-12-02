@@ -56,7 +56,7 @@ class GeminiSession(SessionMedia):
 
     def __init__(
         self, client: httpx2.Client, model: str, system: str, output_tokens: int = DEFAULT_OUTPUT_TOKENS,
-        *, tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
+        *, tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS, final_turn_prompt: str = FINAL_TURN,
     ):
         endpoint = str(client.base_url).rstrip("/")
         official_flash = endpoint == "https://generativelanguage.googleapis.com/v1beta" and model == "gemini-3.8-flash"
@@ -65,6 +65,7 @@ class GeminiSession(SessionMedia):
         self._model = model
         self._system = system
         self._output_tokens = output_tokens
+        self._final_turn_prompt = final_turn_prompt
         self.tool_loading = ToolLoading(tools, enabled=False)
         self.tools = tuple({
             "type": "function", "name": tool.name, "description": tool.description,
@@ -101,7 +102,7 @@ class GeminiSession(SessionMedia):
                 steps.extend(message.native.for_protocol("gemini"))
                 call_names = {call.id: call.name for call in message.calls}
         if not allow_tools:
-            steps.append(_user_input(FINAL_TURN))
+            steps.append(_user_input(self._final_turn_prompt))
         request = {
             **REQUEST_OPTIONS, "model": self._model, "system_instruction": self._system,
             "input": steps, "tools": self.tools,

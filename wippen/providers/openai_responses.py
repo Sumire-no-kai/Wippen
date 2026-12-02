@@ -46,6 +46,7 @@ class ResponsesSession(SessionMedia):
         self, client: openai.OpenAI, model: str, system: str,
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
+        final_turn_prompt: str = FINAL_TURN, request_options: dict | None = None,
     ):
         """Save the client, model, stable instructions and output reservation."""
         endpoint = str(getattr(client, "base_url", "")).rstrip("/")
@@ -54,6 +55,8 @@ class ResponsesSession(SessionMedia):
         self._model = model
         self._system = system
         self._output_tokens = output_tokens
+        self._final_turn_prompt = final_turn_prompt
+        self._request_options = REQUEST_OPTIONS | (request_options or {})
         self.tool_loading = ToolLoading(
             tools, enabled=model in INLINE_TOOL_MODELS
             and str(getattr(client, "base_url", "")).rstrip("/") == "https://api.openai.com/v1",
@@ -70,11 +73,11 @@ class ResponsesSession(SessionMedia):
         media = WireMedia(self)
         items = _encode_input(conversation, media, inline_tools=self.tool_loading.active)
         if not allow_tools:
-            items.append({"role": "developer", "content": FINAL_TURN})
+            items.append({"role": "developer", "content": self._final_turn_prompt})
 
         request = {
             "model": self._model, "input": items, "tools": list(self.tools),
-            "tool_choice": "auto" if allow_tools else "none", "reasoning": REQUEST_OPTIONS["reasoning"],
+            "tool_choice": "auto" if allow_tools else "none", "reasoning": self._request_options["reasoning"],
         }
         if self.tool_loading.active:
             # GPT-6.2 renders the top-level instructions after input. Keep
@@ -197,7 +200,7 @@ class ResponsesSession(SessionMedia):
         try:
             with self._client.responses.create(
                 stream=True, truncation="disabled", max_output_tokens=self._output_tokens,
-                store=REQUEST_OPTIONS["store"], include=REQUEST_OPTIONS["include"], **request,
+                store=False, include=self._request_options["include"], **request,
             ) as stream:
                 for event in stream:
                     if event.type in TERMINAL_EVENTS:
