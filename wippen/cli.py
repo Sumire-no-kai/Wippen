@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 
 from .providers import _fake_adapter
 from .tools.builtins import SessionTodos, builtin_registry, workspace_read_tools
-from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
+from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config, parse_cost_limit
 from .core.context import DEFAULT_OUTPUT_TOKENS, ContextLimits, ContextPolicy
 from .core.events import EventLog
 from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
@@ -21,9 +21,8 @@ from .core.media_submission import validate_user_media
 from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage
 from .core.session_open import CurrentLog, open_session, startup_fields
 from .providers.limits import MODEL_LIMITS
-from .providers.pricing import price_call
+from .providers.pricing import configure_model_catalog, price_call, price_is_known
 from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
-from .providers.pricing import configure_model_catalog
 from .tools.references import expand_references
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
@@ -62,6 +61,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-turns", type=int, help="Stop each message after this many turns (default: no limit)")
     parser.add_argument("--token-budget", type=int,
                         help="Stop each message before another call after this many tokens (default: no limit)")
+    parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD", help="Set a billed cost limit per message in USD")
     parser.add_argument("--max-output-tokens", type=int,
                         help="Reserve this many tokens for each response")
     parser.add_argument("--context-window", type=int, help="Set a lower context window or declare one for a custom model")
@@ -174,6 +174,8 @@ def _run_provider(
     snapshot = configure_model_catalog(refresh=args.model_catalog_refresh)
     if snapshot:
         print(f"wippen: using the bundled models.dev prices from {snapshot}.", file=sys.stderr)
+    if args.max_cost is not None and not price_is_known(args.provider, endpoint_origin(endpoint), model):
+        parser.error("--max-cost requires catalog pricing for the selected official endpoint and model.")
     if args.provider == "anthropic":
         from anthropic import Anthropic as Client
 
@@ -235,6 +237,7 @@ def _run_provider(
         },
         "context_window_tokens": limits.window_tokens, "max_input_tokens": limits.max_input_tokens,
         "max_turns": args.max_turns, "token_budget": args.token_budget,
+        "max_cost": str(args.max_cost) if args.max_cost is not None else None,
         "compact_after_turn": args.compact_after_turn, "compact_at": args.compact_at,
         "configuration": config.log_data(endpoint, args.allow_project_mcp),
         "workspace_roots": [root.record() for root in workspace.roots],
@@ -363,7 +366,7 @@ def _run_provider(
                     registry=registry, approve_all=approve_yes, current_log=current_log,
                     close_extensions=close_extensions,
                     prepare_input=lambda text: expand_references(workspace, text),
-                    resume_session=resume_session, price=price_call,
+                    resume_session=resume_session, price=price_call, max_cost=args.max_cost,
                 ))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
                 return repl.run(resume="latest" if args.continue_session else args.resume)
@@ -409,7 +412,7 @@ def _run_provider(
                     opening.model, log, workdir, conversation=conversation, first_turn=1, input_sequence=1,
                     context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
                     on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
-                    registry=opening.registry, approve_tool=approve_yes, context_prefix=started["system"],
+                    registry=opening.registry, approve_tool=approve_yes, context_prefix=started["system"], max_cost=args.max_cost,
                 )
             log.append(
                 "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,

@@ -355,12 +355,12 @@ class CliTests(unittest.TestCase):
             patch("wippen.repl.session.TerminalDisplay"), patch("wippen.repl.session.PromptSession") as prompt,
         ):
             prompt.return_value.prompt.side_effect = ["First", "/exit"]
-            self.assertEqual(cli.main([*args, "--anthropic-prompt-cache", "--max-output-tokens", "1300"]), 0)
+            self.assertEqual(cli_main([*args, "--anthropic-prompt-cache", "--max-output-tokens", "1300"]), 0)
             agents.write_text("Use the revised constraint.", encoding="utf-8")
             prompt.return_value.prompt.side_effect = ["Second", "/exit"]
-            self.assertEqual(cli.main([*args, "--continue", "--no-anthropic-prompt-cache"]), 0)
+            self.assertEqual(cli_main([*args, "--continue", "--no-anthropic-prompt-cache"]), 0)
             prompt.return_value.prompt.side_effect = ["Third", "/exit"]
-            self.assertEqual(cli.main([*args, "--continue"]), 0)
+            self.assertEqual(cli_main([*args, "--continue"]), 0)
 
         before, after = original.requests[0], resumed.requests[0]
         for key in ("system", "tools", "cache_control", "max_tokens"):

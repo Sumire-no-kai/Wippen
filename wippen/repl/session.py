@@ -9,6 +9,7 @@ import json
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -66,6 +67,7 @@ class ReplSettings:
     close_extensions: Callable[[], None] | None = None
     # CLI adapters reconstruct the request prefix from the original record.
     price: PriceCall | None = None
+    max_cost: Decimal | None = None
     resume_session: Callable[[RestoredSession], tuple[ModelSession, ToolRegistry, dict]] | None = None
 
 
@@ -253,6 +255,7 @@ class Repl:
                 registry=self._registry, approve_tool=self.settings.approve_all or self._approve_tool,
                 final_turn_prompt=self._final_turn_prompt,
                 context_meter=self._context_meter, context_prefix=self._context_prefix,
+                max_cost=self.settings.max_cost,
             )
         except KeyboardInterrupt:
             # Outside the loop's normal cancellation path, the log determines
@@ -345,6 +348,9 @@ class Repl:
         """Compact the active window without spending outside the message budget."""
         if self.conversation is None or not self.conversation.messages:
             self.display.notice("There is nothing new to compact yet.")
+            return
+        if self.settings.max_cost == 0:
+            self.display.error("The USD budget prevents compaction.")
             return
         try:
             prepared = self._model.prepare(self.conversation, allow_tools=True)

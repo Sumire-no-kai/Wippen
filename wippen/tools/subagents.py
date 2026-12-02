@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from threading import BoundedSemaphore
 from time import monotonic
@@ -79,7 +80,10 @@ class SubagentTool:
             raise ToolError("The child-session limit is reached. Retry after the other children finish.")
         budget = context.budget
         reserved = budget.reserve(self._token_budget) if budget is not None else self._token_budget
+        cost_allowance = context.cost_allowance
+        reserved_cost = cost_allowance.reserve() if cost_allowance is not None else None
         spent = 0
+        cost = SessionCost()
 
         def report_child(session_id: str, tokens: int | None) -> bool:
             nonlocal spent
@@ -87,16 +91,28 @@ class SubagentTool:
                 spent = tokens
             return context.report_child(session_id, tokens)
 
+        def report_cost(reported: SessionCost) -> None:
+            nonlocal cost
+            cost = reported
+            if context.report_child_cost is not None:
+                context.report_child_cost(reported)
+
         try:
             if not reserved:
                 raise ToolError("No parent token budget remains for a child session.")
-            return self._run_child(call, replace(context, report_child=report_child), reserved)
+            if reserved_cost == 0:
+                raise ToolError("No USD budget is available for a child session.")
+            return self._run_child(
+                call, replace(context, report_child=report_child, report_child_cost=report_cost), reserved, reserved_cost,
+            )
         finally:
             if budget is not None:
                 budget.settle(reserved, spent)
+            if cost_allowance is not None and reserved_cost is not None:
+                cost_allowance.settle(reserved_cost, cost)
             self._slots.release()
 
-    def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int) -> str:
+    def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int, max_cost: Decimal | None) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
         tools = tuple(
@@ -136,12 +152,13 @@ class SubagentTool:
                 workdir=str(self._workdir), provider=self._provider,
                 model=self._model, system=self._system, parent_session_id=parent.session_id,
                 parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
-                token_budget=token_budget, **self._log_configuration(),
+                token_budget=token_budget, max_cost=str(max_cost) if max_cost is not None else None,
+                **self._log_configuration(),
             ), message=message)
             result = run(
                 opening.model, log, self._workdir, conversation=Conversation.start(message), first_turn=1,
                 context_limits=self._context_limits,
-                max_turns=self._max_turns, token_budget=token_budget, on_text=lambda _: None,
+                max_turns=self._max_turns, token_budget=token_budget, max_cost=max_cost, on_text=lambda _: None,
                 registry=opening.registry, should_cancel=cancelled,
                 on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
             )
