@@ -94,8 +94,11 @@ In a session, a tool that asks first shows what it is about to do and waits for 
     ? Run a shell command?
       pytest -q
       runs with your permissions; there is no sandbox yet
+      Text typed before this prompt was discarded.
       y allow once · s allow for this session · n deny · esc stop the turn
 ```
+
+Wait until the choices appear before pressing an approval key. The prompt clears both decoded type-ahead and unread terminal input at the boundary. The referenced terminal input implementation also drains both sources before accepting protected input and checks for partial control sequences. [Pinned implementation](https://github.com/openai/codex/blob/258e04a50ad3a60f37d3c300fc12dc1a87256842/codex-rs/tui/src/tui/input_boundary.rs#L28-L67)
 
 - `y` runs this call.
 - `s` allows the same tool with the same command, path or arguments for the current session. After `/new` or a successful `/resume`, Wippen asks again, even when returning to a session you used earlier.
