@@ -68,7 +68,7 @@ wippen --provider anthropic --workdir ~/code/my-project --resume
 wippen --provider anthropic --workdir ~/code/my-project --resume 3f2a
 ```
 
-`--continue` opens the latest session for the same directory, protocol and model. `--resume` lists up to ten earlier sessions and asks for a number. `--resume ID` opens the session whose ID starts with `ID`. Inside a session, `/resume` does the same. Wippen rebuilds the conversation from the log and keeps writing to that log. One-shot runs can be continued too.
+`--continue` opens the latest session for the same directory, protocol and model. `--resume` lists up to ten earlier sessions for the current directory. `--resume ID` finds the ID across directories in the selected log store and starts in the saved directory. Inside a session, `/resume` stays in the current directory. Wippen rebuilds the conversation from the log and keeps writing to that log. One-shot runs can be continued too.
 
 Wippen resumes a session only if the next request would start exactly like the earlier ones: same directory, protocol, model, system prompt and tool list. Start with the same `--add-dir`, `--load-dir-config`, `--allow-project-mcp` and `--log-dir` flags as before. If the saved prompt or tool list differs, Wippen tells you which part to check. For example, a changed skill catalog points you to skill names and descriptions. Restore the original settings to resume, or start a new session with the current configuration. At startup a refused resume opens a new session. A session that another Wippen process has open is not listed.
 
@@ -131,7 +131,9 @@ In the REPL, paste or drop a supported path from the workspace, or enter the pat
 
 Each sent attachment fits within 20 MB. Wippen recompresses oversized still images before sending. In the REPL it also resizes newly attached still images to the model's declared edge limit. Resize oversized animated images yourself to preserve their frames. If the provider rejects the first request and cannot identify the attachment, the REPL asks whether to drop the new attachments and return to the text draft.
 
-`/add-dir` takes a path relative to `--workdir` and keeps the directory until you quit. It does not load that directory's `AGENTS.md` or configuration. For that, start with `--add-dir PATH --load-dir-config`.
+`/add-dir` takes a path relative to `--workdir` and keeps the directory in the current session. `/new` resets access to the startup folders, and a resumed session restores its own grants. `/add-dir` gives file access. To opt into another directory's instructions and configuration at startup, use `--add-dir PATH --load-dir-config`.
+
+Use `workspace_dirs` in user or project configuration for fixed file-access folders, with relative paths resolved against the configuration file's directory. Project folders require terminal consent or `--allow-project-folder PATH` on the command line. The approval applies to the current invocation.
 
 The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. The duration and the timings that close each reply leave out time spent waiting for you to approve a tool call; that wait is shown on its own after them, as `approval wait`. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
 

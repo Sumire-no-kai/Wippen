@@ -63,6 +63,7 @@ class RuntimeConfig:
     mcp_servers: tuple[MCPServerConfig, ...]
     skill_dirs: tuple[Path, ...]
     command_dirs: tuple[Path, ...]
+    workspace_dirs: tuple[tuple[Path, Source], ...] = ()
 
     def allowed_mcp_servers(self, allowed_project: Sequence[str]) -> tuple[MCPServerConfig, ...]:
         """Return servers eligible to start. Project definitions require per-run consent."""
@@ -248,6 +249,7 @@ def load_config(
     }
     attached_dirs: dict[str, list[Path]] = {key: [] for key in _EXTENSION_FOLDERS}
     user_base_url = None
+    workspace_dirs: list[tuple[Path, Source]] = []
     user_layer = _read_layer(user / "config.json")
     layers: list[tuple[Source, Path, Mapping[str, object]]] = [("user", user, user_layer)]
     attached = dict.fromkeys(_directory(str(root), Path.cwd()) for root in additional_roots)
@@ -263,7 +265,7 @@ def load_config(
                     attached_dirs[key].extend(_project_path(path, root, key, relative_to=directory) for path in paths)
     layers.append(("cli", workdir, overrides))
     for source, directory, layer in layers:
-        extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {"mcp_servers"}
+        extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {"mcp_servers", "workspace_dirs"}
         if extra:
             raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
         _validate_run_options(layer)
@@ -279,6 +281,8 @@ def load_config(
                 if not isinstance(value, dict):
                     raise ConfigError(f"mcp_servers in the {source} layer must be a mapping.")
                 servers.update({name: _mcp_server(name, spec, source) for name, spec in value.items()})
+            elif key == "workspace_dirs":
+                workspace_dirs.extend((directory / Path(path).expanduser(), source) for path in _string_list(value, key))
             elif source != "project" or directory == project:
                 paths = _string_list(value, key)
                 if source == "project":
@@ -315,7 +319,7 @@ def load_config(
 
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
-        extension_dirs["command_dirs"],
+        extension_dirs["command_dirs"], tuple(workspace_dirs),
     )
 
 

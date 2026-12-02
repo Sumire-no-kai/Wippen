@@ -39,6 +39,20 @@ class ConfigTests(unittest.TestCase):
     def write_layer(self, directory, data):
         (directory / "config.json").write_text(json.dumps(data), encoding="utf-8")
 
+    def test_configured_workspace_folders_are_granted_by_scope(self):
+        user_folder = self.workdir / "user-folder"
+        project_folder = self.workdir / "project-folder"
+        user_folder.mkdir()
+        project_folder.mkdir()
+        self.write_layer(self.user, {"workspace_dirs": [str(user_folder)]})
+        self.write_layer(self.project, {"workspace_dirs": ["../project-folder"]})
+        _, standard, _ = self.run_cli("--provider", "anthropic")
+        roots = standard["workspace_roots"]
+        self.assertEqual([root["path"] for root in roots], [str(self.workdir), str(user_folder)])
+        _, allowed, _ = self.run_cli("--provider", "anthropic", "--allow-project-folder", str(project_folder))
+        roots = allowed["workspace_roots"]
+        self.assertEqual([root["path"] for root in roots], [str(self.workdir), str(user_folder), str(project_folder)])
+
     def run_cli(self, *flags):
         stdout = io.StringIO()
         stderr = io.StringIO()

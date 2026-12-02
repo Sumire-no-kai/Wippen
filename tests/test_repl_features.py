@@ -270,6 +270,16 @@ class FeatureRepl(unittest.TestCase):
         self.assertEqual(list(source.suggest("mail@sco")), [])
         self.assertEqual(list(source.suggest("@scores.csv ")), [])
 
+    def test_new_session_drops_dynamic_folders_and_resume_restores_them(self):
+        repl, space, requests, _ = self.run_repl(
+            "/add-dir ../extra\rRead @../extra/notes.md\r/new\rRead @../extra/notes.md\r/resume\r1\rRead @../extra/notes.md\r/exit\r",
+            sse("end_turn", text="Old."), sse("end_turn", text="New."), sse("end_turn", text="Restored."),
+        )
+        self.assertIn("Extra notes.", requests[0]["messages"][-1]["content"])
+        self.assertNotIn("Extra notes.", requests[1]["messages"][-1]["content"])
+        self.assertIn("Extra notes.", requests[2]["messages"][-1]["content"])
+        self.assertIn(self.root / "extra", [root.path for root in space.roots])
+
 
 class CliWiringTests(unittest.TestCase):
     def test_each_child_records_the_directories_it_can_read_at_start(self):

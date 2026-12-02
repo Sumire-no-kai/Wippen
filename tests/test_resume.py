@@ -325,6 +325,27 @@ class ResumeTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_explicit_resume_from_another_directory_uses_saved_workspace(self):
+        temporary, root = workspace()
+        self.addCleanup(temporary.cleanup)
+        original = MockAnthropic(sse("end_turn", text="First."))
+        resumed = MockAnthropic(sse("end_turn", text="Second."))
+        args = ["--log-dir", str(root / "logs")]
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root)}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch("anthropic.Anthropic", side_effect=[original.client, resumed.client]),
+            patch("wippen.repl.session.TerminalDisplay"), patch("wippen.repl.session.PromptSession") as prompt,
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            prompt.return_value.prompt.side_effect = ["First request", "/exit"]
+            self.assertEqual(cli.main([*args, "--provider", "anthropic", "--workdir", str(root / "work")]), 0)
+            (path,) = (root / "logs").glob("*.jsonl")
+            prompt.return_value.prompt.side_effect = ["Second request", "/exit"]
+            self.assertEqual(cli.main([*args, "--workdir", str(root), "--resume", path.stem[:8]]), 0)
+        self.assertIn("resuming in", stderr.getvalue())
+        self.assertEqual(resumed.requests[0]["messages"][:1], original.requests[0]["messages"])
+        self.assertEqual({row["session_id"] for row in events_of(path)}, {path.stem})
     def test_double_resume_sends_the_committed_prefix_after_an_abandoned_input(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
