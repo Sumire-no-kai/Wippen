@@ -108,7 +108,14 @@ class Workspace:
 
 def is_environment_path(path: Path) -> bool:
     """Block environment files and path components such as an environment directory."""
-    return any(part.casefold() == ".env" or part.casefold().startswith(".env.") for part in path.parts)
+    templates = {".env.example", ".env.sample", ".env.template", ".env.dist"}
+    for index, component in enumerate(path.parts):
+        name = component.casefold()
+        if name == ".env":
+            return True
+        if name.startswith(".env.") and (index != len(path.parts) - 1 or name not in templates):
+            return True
+    return False
 
 
 def read_text(
