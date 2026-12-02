@@ -204,6 +204,7 @@ class ModelReply:
     provider_detail: str | None = None
     context_edits: dict[str, object] | None = None
     service_tier: str | None = None
+    input_tokens: int | None = None
 
 
 def content_fields(message: UserMessage | ToolResult, store: AttachmentStore | None, *, key: str = "content_blocks") -> dict:

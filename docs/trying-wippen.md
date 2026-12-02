@@ -217,5 +217,5 @@ Wippen reads [models.dev](https://models.dev/) prices for official Anthropic, Op
 ## Known limits
 
 - The `--image` flag and old-image cleanup are still pending. One-shot references reject images that exceed a model's edge limit.
-- `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions has no native compaction.
+- Chat Completions and Gemini use a same-model handoff for compaction. Their input estimates are approximate, and very large attachments can trigger provider limits that the local estimate cannot predict.
 - There is no sandbox or permission system yet. Both are planned for stage 3.

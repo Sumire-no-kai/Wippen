@@ -221,9 +221,11 @@ class TerminalDisplay:
             self._tool_finished(data)
         elif name == "context.compacted":
             if data.get("status") == "ok":
-                self.notice(
-                    f"─ context compacted: {data['input_tokens_before']:,} → {data['input_tokens_after']:,} tokens"
-                )
+                before, after = data.get("input_tokens_before"), data.get("input_tokens_after")
+                if before is not None and after is not None:
+                    self.notice(f"─ context compacted: {before:,} → {after:,} tokens")
+                else:
+                    self.notice("─ context compacted")
             else:
                 self.error(f"compaction failed ({data.get('status')})")
         elif name == "context.checked" and data.get("status") not in ("ok", "unavailable"):

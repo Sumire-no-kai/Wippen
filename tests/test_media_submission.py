@@ -22,7 +22,7 @@ from wippen.core.loop import ModelSession
 from wippen.providers.media import INLINE_INPUTS, SessionMedia
 from wippen.core.media_submission import omit_unhandled_tool_media, validate_user_media
 from wippen.core.messages import (
-    AssistantMessage, Conversation, MediaRejected, ModelError, ModelReply, ToolCall, ToolResult, UserMessage,
+    AssistantMessage, ContextWindowError, Conversation, MediaRejected, ModelError, ModelReply, ToolCall, ToolResult, UserMessage,
 )
 from wippen.providers.presets import CHAT_PRESETS
 from wippen.repl.session import Repl
@@ -98,6 +98,51 @@ class MediaSubmissionTests(unittest.TestCase):
         self.assertEqual(started["version"], 2)
         self.assertEqual(model.requests[0].messages[0].content_blocks[1], PdfBlock(b"%PDF-1.4\nfixture", name="notes.pdf"))
         self.assertEqual(restore(path, started["data"]).conversation.messages[0], model.requests[0].messages[0])
+
+    def test_overflow_retries_once_and_withdraws_only_the_unaccepted_input(self):
+        for still_overflows in (False, True):
+            with self.subTest(still_overflows=still_overflows):
+                class OverflowSession(ModelSession):
+                    attempts = []
+
+                    def prepare(self, conversation, *, allow_tools):
+                        def send(mark, show):
+                            if conversation.task.startswith("Write a handoff"):
+                                self.attempts.append("summary")
+                                self.assert_no_tools(allow_tools)
+                                return answer("Keep the earlier answer.")
+                            self.attempts.append(conversation.messages[-1].text)
+                            if conversation.messages[-1].text == "new input" and (
+                                still_overflows or self.attempts.count("new input") == 1
+                            ):
+                                raise ContextWindowError("The input is too large.")
+                            return answer("model answer")
+
+                        return PreparedTurn(32, None, send)
+
+                    @staticmethod
+                    def assert_no_tools(allow_tools):
+                        if allow_tools:
+                            raise AssertionError("The handoff requested tools.")
+
+                model = OverflowSession()
+                repl = self.repl(model, lambda text: text)
+                repl._open_session()
+                try:
+                    repl.send("first input")
+                    before = repl.conversation
+                    repl.send("new input")
+                    self.assertEqual(model.attempts, ["first input", "new input", "summary", "new input"])
+                    rows = events_of(repl.log.path)
+                    terminal = [row["data"] for row in rows if row["event"] == "reply.finished"][-1]
+                    self.assertEqual(terminal.get("input_disposition"), "withdrawn" if still_overflows else None)
+                    if still_overflows:
+                        self.assertEqual(repl.conversation, before)
+                    restored = restore(repl.log.path, repl.settings.started)
+                    self.assertEqual((restored.conversation, restored.tokens), (repl.conversation, repl.tokens))
+                    self.assertEqual(repl.tokens, 14 if still_overflows else 21)
+                finally:
+                    repl._close_session()
 
     def repl(self, model, prepare=lambda _: MIXED, registry=None, max_turns=4):
         config = replace(settings(SimpleNamespace(session=lambda: model), self.root, max_turns=max_turns), prepare_input=prepare)
@@ -352,7 +397,11 @@ class MediaSubmissionTests(unittest.TestCase):
                 repl = self.repl(model, lambda text: text, registry, max_turns=2)
                 repl._open_session()
                 try:
-                    repl.send("preview")
+                    if preflight:
+                        with patch("wippen.core.context.ContextMeter.estimate", return_value=repl.settings.limits.window_tokens):
+                            repl.send("preview")
+                    else:
+                        repl.send("preview")
                     self.assertEqual(model.tool_policies, [True, False, False, False])
                     preview.assert_called_once()
                     rows = events_of(repl.log.path)

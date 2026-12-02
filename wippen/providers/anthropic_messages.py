@@ -285,6 +285,9 @@ class AnthropicSession(SessionMedia):
             provider_stop_reason=reason,
             usage=usage_data,
             tokens=_usage_tokens(usage_data),
+            input_tokens=sum(usage_data.get(key) or 0 for key in (
+                "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+            )),
             context_edits=edits.to_dict() if edits is not None else None,
         )
 

@@ -281,6 +281,7 @@ class ChatCompletionsSession(SessionMedia):
         return ModelReply(
             AssistantMessage(text, calls, NativeContent("chat-completions", (native,))),
             stop, finish_reason, usage, tokens, provider_detail=detail, service_tier=service_tier,
+            input_tokens=usage.get("prompt_tokens") if usage is not None else None,
         )
 
 

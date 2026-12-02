@@ -120,9 +120,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--compact-after-turn must leave a subsequent generation turn.")
     if args.provider != "anthropic" and (args.clear_old_at is not None or args.anthropic_prompt_cache):
         parser.error("--clear-old-at and --anthropic-prompt-cache require --provider anthropic.")
-    if args.provider in ("chat-completions", "gemini"):
-        if args.compact_at is not None or args.compact_after_turn is not None:
-            parser.error("Native compaction requires --provider anthropic or --provider openai.")
     if args.provider == "chat-completions":
         if not args.model or args.context_window is None:
             parser.error("Chat Completions requires --model and --context-window.")
@@ -409,11 +406,11 @@ def _run_provider(
                     opening.model, log, workdir, conversation=conversation, first_turn=1, input_sequence=1,
                     context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
                     on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
-                    registry=opening.registry, approve_tool=approve_yes,
+                    registry=opening.registry, approve_tool=approve_yes, context_prefix=started["system"],
                 )
             log.append(
                 "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
-                **({"input_disposition": "withdrawn", "input_sequence": 1} if result.stop_reason == "input_refused" else {}),
+                **({"input_disposition": "withdrawn", "input_sequence": 1} if result.input_withdrawn else {}),
             )
         if displayed:
             print(file=sys.stderr)
@@ -426,8 +423,9 @@ def _run_provider(
     print(_one_shot_json(log, todos, result.answer, result.stop_reason, result.tokens))
     if result.stop_reason == "cancelled":
         return 130
-    if result.stop_reason == "input_refused":
-        print(f"wippen: {result.input_error} Remove the attachment and retry.", file=sys.stderr)
+    if result.input_withdrawn:
+        advice = "Remove the attachment and retry." if result.stop_reason == "input_refused" else "Shorten the input and retry."
+        print(f"wippen: {result.input_error} {advice}", file=sys.stderr)
         return 1
     if result.stop_reason == "error":
         reason = result.model_error or "Model call failed"

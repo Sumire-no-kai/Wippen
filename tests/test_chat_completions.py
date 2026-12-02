@@ -134,7 +134,8 @@ class ChatCompletionsTests(unittest.TestCase):
             {"role": "user", "content": FINAL_TURN},
         ])
         self.assertEqual((events[4]["data"]["stop_reason"], events[4]["data"]["usage"]), ("tool_calls", USAGE))
-        self.assertEqual((events[2]["data"]["status"], events[2]["data"]["input_tokens"]), ("unavailable", None))
+        self.assertEqual(events[2]["data"]["source"], "estimate")
+        self.assertGreater(events[2]["data"]["input_tokens"], 0)
         self.assertEqual(events[7]["data"]["count_ns"], 0)
 
     def test_usage_on_the_finishing_chunk_counts_for_a_tool_turn(self):

@@ -40,7 +40,7 @@ class ScriptedSession(ModelSession):
         message = AssistantMessage("", (ToolCall("read-1", "read_file", {"path": "file.txt"}),))
         if self.missing_usage:
             return ModelReply(message, "tool_use", "tool_use", None, None)
-        return ModelReply(message, "tool_use", "tool_use", {"input": 80}, 80)
+        return ModelReply(message, "tool_use", "tool_use", {"input": 80}, 80, input_tokens=self.raw_count - 75)
 
     def complete(self, on_output, on_text):
         self.sent.append("second")
@@ -95,6 +95,22 @@ class CompactionTests(unittest.TestCase):
         self.assertGreater(timing["compact_ns"], 0)
         self.assertEqual(timing["context_ns"], timing["count_ns"] + timing["compact_ns"])
 
+    def test_turn_trigger_is_relative_to_each_input(self):
+        session = ScriptedSession()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "file.txt").write_text("fixture")
+            with EventLog(root / "logs") as log:
+                result = run(
+                    session, log, root, conversation=Conversation.start("Read file.txt."),
+                    first_turn=8, context_limits=ContextLimits(1000), max_turns=2,
+                    token_budget=None, on_text=lambda _: None, context_policy=ContextPolicy(compact_after_turn=1),
+                    registry=ToolRegistry((read_file_tool(root),)),
+                )
+            rows = [json.loads(line) for line in log.path.read_text().splitlines()]
+        compacted, = [row["data"] for row in rows if row["event"] == "context.compacted"]
+        self.assertEqual((compacted["turn"], compacted["trigger"], result.last_turn), (9, "manual", 9))
+
     def test_automatic_threshold_uses_count_after_provider_clearing(self):
         session = ScriptedSession(cleared_count=400)
         result, events = self.exercise(ContextPolicy(compact_at=700), session)
@@ -131,7 +147,7 @@ class CompactionTests(unittest.TestCase):
         result, events = self.exercise(ContextPolicy(compact_after_turn=1), session)
         self.assertEqual((result.stop_reason, result.tokens, session.sent), ("context_count_error", 1280, ["first"]))
         compacted, = [event["data"] for event in events if event["event"] == "context.compacted"]
-        self.assertEqual((compacted["status"], compacted["usage"]["output"]), ("recount_unavailable", 250))
+        self.assertEqual((compacted["status"], compacted["input_tokens_after"], compacted["usage"]["output"]), ("ok", None, 250))
 
     def test_compaction_budget_prevents_a_subsequent_generation(self):
         session = ScriptedSession()

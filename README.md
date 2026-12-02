@@ -102,9 +102,11 @@ An approved shell command runs with the current user's OS permissions. Stage 2
 has no process sandbox. Commands have a timeout and their output is bounded, and
 provider API key environment variables are removed from the child environment.
 
-Use `--compact-after-turn 1 --max-turns 3` to request compaction after the
-first completed tool batch, or `--compact-at 50000` to trigger it automatically
-at a chosen input count. The next request is counted again. Anthropic also
+Automatic compaction starts at 90% of usable input by default. Use
+`--compact-at 50000` for an absolute threshold or
+`--compact-after-turn 1 --max-turns 3` after the first tool batch of an input.
+Wippen estimates input growth and calls the provider's counter near the limit.
+Anthropic also
 supports `--clear-old-at 50000` for server-side tool-result clearing and
 `--anthropic-prompt-cache` for automatic prefix caching. OpenAI uses its
 automatic cache and its native compaction window to retire older history.
@@ -134,11 +136,11 @@ set `DEEPSEEK_MODEL` and `DEEPSEEK_CONTEXT_WINDOW` in your shell and run:
   "Read scores.csv with read_file and report the average score."
 ```
 
-This adapter uses the provider's context enforcement and reports preflight
-counting as unavailable. Compatible endpoints need streaming function calls,
+This adapter estimates input size locally. Compatible endpoints need streaming function calls,
 streamed token usage, and `tool_choice: "none"`. Wippen stops before dispatching
-tools if the response cannot be accounted against the token budget. Native
-compaction is supported on the Anthropic Messages and OpenAI Responses adapters.
+tools if the response cannot be accounted against the token budget. Anthropic
+Messages and OpenAI Responses have native compaction. Other adapters use the
+same model to write a summary when compaction is needed.
 
 The log breaks down each turn into model, tool, context API, and local harness time.
 Context API time includes counting, recounting, and standalone compaction.
