@@ -2,6 +2,7 @@
 
 import re
 
+import anthropic
 import openai
 
 from ..core.messages import MediaRejected
@@ -76,4 +77,36 @@ def classify_media_rejection(
         return None
     noun = "image" if image else "PDF"
     return MediaRejected(f"The provider rejected this {noun} attachment.",
+                         message_index=message_index, block_index=block_index, call_id=call_id)
+
+
+# Observed on 2026-12-02. The error's base64 label is the API's field
+# description; the request names the actual base64 string source.data.
+_MESSAGES_IMAGE_PATH = re.compile(
+    r"(messages\.[0-9]+\.content\.[0-9]+(?:(?:\.tool_result)?\.content\.[0-9]+)?)"
+    r"\.image\.source\.base64: "
+)
+
+
+def classify_messages_media_rejection(
+    exc: anthropic.APIStatusError, request: dict, locations: dict[int, tuple[int, int, str | None]],
+) -> MediaRejected | None:
+    """Attribute a Messages validation diagnostic only to a registered base64 image."""
+    if not locations or exc.status_code != 400 or not isinstance(exc.body, dict):
+        return None
+    detail = exc.body.get("error", exc.body)
+    if not isinstance(detail, dict) or detail.get("type") != "invalid_request_error":
+        return None
+    message = detail.get("message")
+    match = _MESSAGES_IMAGE_PATH.match(message) if isinstance(message, str) else None
+    if match is None:
+        return None
+    wire_path = match[1].replace(".tool_result.content.", ".content.")
+    target = _at_path(request, wire_path + ".source.data", locations)
+    if target is None:
+        return None
+    part, (message_index, block_index, call_id) = target
+    if part["type"] != "image" or part["source"]["type"] != "base64":
+        return None
+    return MediaRejected("The provider rejected this image attachment (HTTP 400).",
                          message_index=message_index, block_index=block_index, call_id=call_id)

@@ -27,7 +27,7 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import Output, create_output
 
 from ..core.attachments import MediaBlock, TextBlock
-from ..core.compaction import compact_context
+from ..core.compaction import compact_context, without_trailing_reminder
 from ..core.cost import PriceCall
 from ..core.context import ContextLimits, ContextMeter, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
@@ -36,8 +36,12 @@ from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
 from ..core.loop import ModelSession, run
+from ..core.manual_compaction import plan_manual_compaction
 from ..core.media_submission import UnreadyAttachmentInput, validate_user_media
-from ..core.messages import FINAL_TURN, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
+from ..core.messages import (
+    FINAL_TURN, Conversation, MediaRejected, Message, ModelError, ToolCall, UserMessage, content_fields, message_record,
+)
+from ..core.old_images import ImagePosition, old_images
 from ..core.session_open import CurrentLog, open_session
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
 from ..core.tool_registry import ToolApproval, ToolRegistry
@@ -344,9 +348,42 @@ class Repl:
         self.answer = result.answer or self.answer
         self.last_timing = self._timing
         self._log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+        recovery = ""
+        if result.rejected_media is not None or self._refused_turn == result.last_turn:
+            recovery = self._image_recovery_hint(result.rejected_media)
         if result.model_error:
-            self.display.error(result.model_error)
+            self.display.error(result.model_error + recovery)
+        elif recovery:
+            self.display.notice(recovery.strip())
         self.display.reply_end(result.stop_reason, result.tokens, self._timing)
+
+    def _image_recovery_hint(self, rejection: MediaRejected | None) -> str:
+        """Offer handoff only when it would remove every possible rejected image."""
+        window = without_trailing_reminder(self.conversation)
+        candidates = [image.position for image in old_images(window)]
+        if rejection is not None:
+            position = ImagePosition(rejection.message_index, rejection.block_index, rejection.call_id)
+            candidates = [position] if position in candidates else []
+        if not candidates:
+            return ""
+
+        start_over = " Use /new to continue without the attachments."
+        if self._model.compact_window is not None or self.settings.max_cost == 0 or self.settings.token_budget == 0:
+            return start_over
+        try:
+            plan = plan_manual_compaction(window.messages)
+            self._model.check_compaction_plan(window.messages, plan)
+            cut = len(window.messages) - plan.keep
+            if any(position.message_index >= cut for position in candidates):
+                return start_over
+            before, allowed = self._manual_compaction_budget()
+        except (ValueError, NotImplementedError, ModelError):
+            return start_over
+        # While the old-image policy is unimplemented, an over-budget handoff
+        # cannot remove these images. Do not send the user back to that command.
+        if before > allowed:
+            return start_over
+        return " Try /compact to drop the images involved, or use /new to start a fresh session."
 
     def _prepare_attachment_message(self, message: UserMessage) -> tuple[UserMessage, Conversation]:
         """Validate and resize the new input before writing either its log or media."""
@@ -430,6 +467,13 @@ class Repl:
             return
         self.display.recap(restored.session_id, restored.exchanges)
 
+    def _manual_compaction_budget(self) -> tuple[int, int]:
+        prepared = self._model.prepare(self.conversation, allow_tools=True)
+        limits = self.settings.limits
+        output = limits.reserve(prepared.output_tokens) if prepared.send_at_limit else prepared.output_tokens
+        before = self._context_meter.estimate(self.conversation, tuple(self._model.tools), self._context_prefix)
+        return before, limits.allowed_input(output)
+
     def compact(self) -> None:
         """Compact the active window without spending outside the message budget."""
         if self.conversation is None or not self.conversation.messages:
@@ -439,18 +483,16 @@ class Repl:
             self.display.error("The USD budget prevents compaction.")
             return
         try:
-            prepared = self._model.prepare(self.conversation, allow_tools=True)
+            before, allowed = self._manual_compaction_budget()
         except ModelError as exc:
             self.display.error(str(exc))
             return
         estimate = lambda window: self._context_meter.estimate(window, tuple(self._model.tools), self._context_prefix)
-        before = estimate(self.conversation)
         replacement = compact_context(
             self._model, self.conversation, self.log, turn=self.turn, trigger="user",
             before=before, raw_input=before, estimate=estimate,
             hard_input_limit=self.settings.limits.hard_input_limit(), limits=self.settings.limits,
-            allowed_input=self.settings.limits.allowed_input(
-                self.settings.limits.reserve(prepared.output_tokens) if prepared.send_at_limit else prepared.output_tokens),
+            allowed_input=allowed,
             allow_tools=True, budget=self.settings.token_budget,
         )
         self.tokens += replacement.tokens
@@ -463,7 +505,8 @@ class Repl:
         elif replacement.status == "token_budget":
             self.display.error("The token budget prevents compaction.")
         elif replacement.error:
-            self.display.error(replacement.error)
+            hint = " Use /new to start a fresh session." if replacement.status == "context_limit" else ""
+            self.display.error(replacement.error + hint)
         self.display.line()
 
     def new_session(self) -> None:

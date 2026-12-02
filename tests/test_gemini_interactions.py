@@ -211,6 +211,18 @@ class GeminiInteractionsTests(unittest.TestCase):
         ])
         self.assertEqual(replay, following)
 
+    def test_official_flash_rejects_image_payload_above_conservative_inline_budget(self):
+        endpoint = "https://generativelanguage.googleapis.com/v1beta"
+        # Exactly 15,000,000 raw bytes use 20 MB of base64; a single extra
+        # source byte requires a further four encoded bytes.
+        image = ImageBlock(b"x" * 15_000_000, "image/png")
+        larger = ImageBlock(image.data + b"x", image.media_type)
+        with CLIENT(base_url=endpoint, transport=httpx2.MockTransport(lambda _: self.fail("Unexpected request"))) as client:
+            model = GeminiSession(client, MODEL, "fixture")
+            model.validate_input(UserMessage.from_blocks((image,)))
+            with self.assertRaisesRegex(ModelError, "inline size limit"):
+                model.validate_input(UserMessage.from_blocks((larger,)))
+
     def test_unattributed_media_errors_do_not_select_a_part_for_withdrawal(self):
         image = ImageBlock(b"fixture", "image/png")
         conv = Conversation.start(UserMessage.from_blocks((image, image)))

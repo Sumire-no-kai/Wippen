@@ -47,6 +47,15 @@ class CompactionResult:
     measured: bool = False
 
 
+def without_trailing_reminder(conversation: Conversation) -> Conversation:
+    """Remove a transient reminder, keeping the summary from a prior local handoff."""
+    if conversation.messages and isinstance(tail := conversation.messages[-1], UserMessage) and (
+        tail.kind == "compaction_resume" and not tail.text.startswith("Earlier session handoff:\n\n")
+    ):
+        return replace(conversation, messages=conversation.messages[:-1])
+    return conversation
+
+
 def compact_context(
     session: "ModelSession", conversation: Conversation, log: EventLog, *,
     turn: int, trigger: str, before: int | None, allowed_input: int,
@@ -69,10 +78,9 @@ def compact_context(
     retained_input = protected if conversation.messages[-1] is protected else None
     if retained_input is not None:
         target = replace(conversation, messages=conversation.messages[:-1])
-    if target.messages and isinstance(tail := target.messages[-1], UserMessage) and (
-        tail.kind == "compaction_resume" and not tail.text.startswith("Earlier session handoff:\n\n")
-    ):
-        target = replace(target, messages=target.messages[:-1])
+    without_reminder = without_trailing_reminder(target)
+    if without_reminder is not target:
+        target = without_reminder
         operation = None  # The bound native operation includes the old reminder.
     native_input = (raw_input if raw_input is not None else before) if target is conversation else (estimate(target) if estimate else None)
     uses_native = operation is not None or session.compact_window is not None
@@ -114,11 +122,11 @@ def compact_context(
                         candidates, cut=cut, input_tokens=before, allowed_input=allowed_input,
                     )
                 except NotImplementedError:
-                    if trigger == "overflow" or (before is not None and before > allowed_input):
+                    too_large = trigger == "overflow" or (before is not None and before > allowed_input)
+                    if too_large and any(image.position.message_index < cut for image in candidates):
                         return CompactionResult(
                             conversation, 0, "context_limit",
-                            error="The context is over its limit and contains images that cannot yet be cleared. "
-                                  "Use /compact after reducing the input, or start a fresh session with /new.",
+                            error="The context is over its limit and contains images that cannot yet be cleared.",
                         )
                 retained_positions = {image.position for image in candidates if image.position.message_index >= cut}
                 if not set(selected_images) <= retained_positions:

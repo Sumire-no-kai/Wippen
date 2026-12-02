@@ -75,8 +75,19 @@ class OldImageTests(unittest.TestCase):
                 result = compact_context(session, conversation, log, turn=2, trigger=trigger,
                                          before=1001, allowed_input=1000, allow_tools=True, budget=None)
                 self.assertEqual((result.status, session.requests), ("context_limit", 0))
-                self.assertIn("/new", result.error)
-                self.assertIn("/compact", result.error)
+                self.assertIn("images that cannot yet be cleared", result.error)
+
+    def test_over_limit_can_compact_when_images_are_all_kept(self):
+        recent = UserMessage.from_blocks((TextBlock("Recent"), IMAGE))
+        conversation = Conversation("First", (UserMessage("First"), AssistantMessage("First answer"),
+                                             recent, AssistantMessage("Second answer")))
+        for trigger in ("automatic", "user", "overflow"):
+            with self.subTest(trigger=trigger), TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+                session = SummarySession()
+                result = compact_context(session, conversation, log, turn=2, trigger=trigger,
+                                         before=1001, allowed_input=1000, allow_tools=True, budget=None)
+                self.assertEqual((result.status, session.requests), ("ok", 1))
+                self.assertIs(result.conversation.messages[1], recent)
 
     def test_rejects_selector_position_before_cut(self):
         conversation = Conversation("First", (UserMessage.from_blocks((IMAGE,)), AssistantMessage("First answer"),
@@ -93,9 +104,9 @@ class OldImageTests(unittest.TestCase):
     def test_author_selector_returns_only_effective_positions(self):
         conversation = Conversation("First", (UserMessage.from_blocks((IMAGE,)), UserMessage.from_blocks((IMAGE,))))
         candidates = old_images(conversation)
-        picked = select_old_images(candidates, cut=1, input_tokens=1001, allowed_input=1000)
-        self.assertIsInstance(picked, tuple)
-        self.assertLessEqual(set(picked), {candidates[1].position})
+        # The remaining image accounts for the entire 2,048-token excess.
+        picked = select_old_images(candidates, cut=1, input_tokens=2148, allowed_input=100)
+        self.assertEqual(picked, (candidates[1].position,))
 
     @unittest.skip("Enable when the author supplies the old-image selection policy.")
     def test_author_selector_cannot_choose_a_summarized_image(self):

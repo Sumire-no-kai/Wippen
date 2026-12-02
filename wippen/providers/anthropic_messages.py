@@ -14,6 +14,7 @@ from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
 from .retries import http_retry, stream_retry, transport_retry
 from .media import MESSAGES_INPUTS, SessionMedia, WireMedia
+from .media_rejection import classify_messages_media_rejection
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
@@ -112,25 +113,25 @@ class AnthropicSession(SessionMedia):
             request["betas"] = betas
         if self._prompt_cache:
             request["cache_control"] = {"type": "ephemeral"}
-        return self._prepared(request, conversation if isinstance(tail, ToolMessage) and results else None)
+        return self._prepared(request, media, conversation if isinstance(tail, ToolMessage) and results else None)
 
     def _prepared(
-        self, request: dict, source: Conversation | None = None,
+        self, request: dict, media: WireMedia, source: Conversation | None = None,
     ) -> PreparedTurn[ModelReply]:
         """Bind all context operations to the same ordered Messages payload."""
         return PreparedTurn(
             self._output_tokens,
-            partial(self._count_input, request),
-            partial(self._send, request),
+            partial(self._count_input, request, media),
+            partial(self._send, request, media),
             partial(self._compact, request, source) if source is not None else None,
-            send_at_limit=lambda limit, mark, show: self._send(request, mark, show, output_tokens=limit),
+            send_at_limit=lambda limit, mark, show: self._send(request, media, mark, show, output_tokens=limit),
         )
 
     def _messages_api(self, request: dict):
         """Select the beta Messages resource only when the request uses a beta."""
         return self._client.beta.messages if request.get("betas") else self._client.messages
 
-    def _count_input(self, request: dict) -> InputCount:
+    def _count_input(self, request: dict, media: WireMedia) -> InputCount:
         """Forecast the input with the official Messages token count endpoint."""
         try:
             count = self._messages_api(request).count_tokens(**request)
@@ -140,11 +141,8 @@ class AnthropicSession(SessionMedia):
             return InputCount(count.input_tokens, original, {"input_tokens_before_edits": original})
         except anthropic.APIStatusError as exc:
             retry = http_retry(exc.status_code, exc.response.headers, operation="token count")
-            if retry is not None:
-                raise retry from exc
-            # The documented InvalidRequestError has no verified media locator. Leave
-            # the input pending rather than deriving a rollback index from free text.
-            raise _status_error(exc, "token count").rejected_http() from exc
+            rejection = classify_messages_media_rejection(exc, request, media.locations)
+            raise (retry or rejection or _status_error(exc, "token count").rejected_http()) from exc
         except anthropic.APIConnectionError as exc:
             raise transport_retry(timeout=isinstance(exc, anthropic.APITimeoutError)) from exc
         except anthropic.APIError as exc:
@@ -232,7 +230,7 @@ class AnthropicSession(SessionMedia):
         return block, usage, tokens, reply.stop_reason
 
     def _send(
-        self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
+        self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
         *, output_tokens: int | None = None,
     ) -> ModelReply:
         """Read a terminal SDK response before committing any assistant blocks."""
@@ -262,7 +260,8 @@ class AnthropicSession(SessionMedia):
                 retry = stream_retry(code if isinstance(code, str) else None)
                 raise (retry or ModelError("Anthropic returned an error in the message stream.")) from exc
             retry = http_retry(exc.status_code, exc.response.headers)
-            raise (retry or _status_error(exc, "generation").rejected_http()) from exc
+            rejection = classify_messages_media_rejection(exc, request, media.locations)
+            raise (retry or rejection or _status_error(exc, "generation").rejected_http()) from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
             raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
         except anthropic.APIConnectionError as exc:
