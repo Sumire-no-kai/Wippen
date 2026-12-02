@@ -9,8 +9,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..core.attachments import ImageBlock, MediaBlock
-from ..core.messages import Conversation, ModelError, ToolMessage, UserMessage
-from ..tools.attachments import ATTACHMENT_SUFFIXES, image_from_bytes, read_attachment, shrink_image
+from ..core.messages import ModelError
+from ..tools.attachments import ATTACHMENT_SUFFIXES, image_from_bytes, read_attachment
 from ..tools.workspace import ReadError, Workspace
 
 
@@ -75,27 +75,6 @@ def screenshot() -> MediaBlock:
         if result.returncode or not path.is_file():
             raise ModelError("No screenshot was captured. If you did not cancel, check Screen Recording permission for your terminal.")
         return read_attachment(path)
-
-
-def resize_new_images(message: UserMessage, previous: Conversation | None, session) -> UserMessage:
-    """Select the bound for this window but change only the uncommitted input."""
-    caps = getattr(session, "input_capabilities", None)
-    if caps is None or not caps.image_edge_limits:
-        return message
-    count = sum(isinstance(part, ImageBlock) for part in message.content_blocks)
-    if not count:
-        return message
-    for earlier in previous.messages if previous is not None else ():
-        if isinstance(earlier, UserMessage):
-            count += sum(isinstance(part, ImageBlock) for part in earlier.content_blocks)
-        elif isinstance(earlier, ToolMessage):
-            count += sum(isinstance(part, ImageBlock) for result in earlier.results for part in result.content_blocks)
-    edge = caps.image_edge_limit(count)
-    if edge is None:
-        return message
-    return UserMessage.from_blocks(tuple(
-        shrink_image(part, edge) if isinstance(part, ImageBlock) else part for part in message.content_blocks
-    ))
 
 
 def is_request_refusal(name: str, data: dict) -> bool:

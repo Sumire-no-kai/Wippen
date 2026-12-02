@@ -131,6 +131,8 @@ In the REPL, paste or drop a supported path from the workspace, or enter the pat
 
 Each sent attachment fits within 20 MB. Wippen recompresses oversized still images before sending. In the REPL it also resizes newly attached still images to the model's declared edge limit. Resize oversized animated images yourself to preserve their frames. If the provider rejects the first request and cannot identify the attachment, the REPL asks whether to drop the new attachments and return to the text draft.
 
+On a one-shot task, repeat `--image PATH` to send images in the given order. Paths resolve relative to `--workdir` and must be inside the workspace or an added directory. Use an `@` reference for PDFs. One-shot and REPL input use the same image size and provider capability checks.
+
 `/add-dir` takes a path relative to `--workdir` and keeps the directory in the current session. `/new` resets access to the startup folders, and a resumed session restores its own grants. `/add-dir` gives file access. To opt into another directory's instructions and configuration at startup, use `--add-dir PATH --load-dir-config`.
 
 Use `workspace_dirs` in user or project configuration for fixed file-access folders, with relative paths resolved against the configuration file's directory. Project folders require terminal consent or `--allow-project-folder PATH` on the command line. The approval applies to the current invocation.
@@ -222,6 +224,6 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
 
 ## Known limits
 
-- The `--image` flag and old-image cleanup are still pending. One-shot references reject images that exceed a model's edge limit.
+- Old-image cleanup is still pending.
 - Chat Completions and Gemini use a same-model handoff for compaction. Their input estimates are approximate, and very large attachments can trigger provider limits that the local estimate cannot predict.
 - There is no sandbox or permission system yet. Both are planned for stage 3.

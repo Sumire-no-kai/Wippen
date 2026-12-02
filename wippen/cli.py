@@ -13,11 +13,12 @@ from dotenv import load_dotenv
 from .providers import _fake_adapter
 from .tools.builtins import SessionTodos, builtin_registry, workspace_read_tools
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config, parse_cost_limit
+from .core.attachments import ImageBlock, TextBlock
 from .core.context import DEFAULT_OUTPUT_TOKENS, ContextLimits, ContextPolicy
 from .core.events import EventLog
 from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .core.loop import run
-from .core.media_submission import validate_user_media
+from .core.media_submission import UnreadyAttachmentInput, validate_user_media
 from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage
 from .core.session_open import CurrentLog, open_session, startup_fields
 from .providers.limits import MODEL_LIMITS
@@ -25,6 +26,7 @@ from .providers.pricing import configure_model_catalog, model_limits, price_call
 from .core.sessions import ResumeError, SessionNotFound, find_session, session_start
 from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
+from .tools.attachments import read_attachment, resize_new_images
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
 from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructions
@@ -58,6 +60,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--add-dir", type=Path, action="append", default=[], help="Add a workspace directory")
     parser.add_argument("--allow-project-folder", type=Path, action="append", default=[], metavar="PATH",
                         help="Approve a workspace directory declared by project configuration")
+    parser.add_argument("--image", type=Path, action="append", default=[], metavar="PATH",
+                        help="Attach an image to a one-shot task (repeatable)")
     parser.add_argument("--load-dir-config", action="store_true", help="Allow configuration from added directories")
     parser.add_argument("--log-dir", type=Path, help="Directory for session JSONL files")
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
@@ -87,6 +91,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--command-dir", dest="command_dirs", action="append", metavar="PATH",
                         help="Override slash command directories; repeat to set several")
     args = parser.parse_args(argv)
+    if args.image and (args.task is None or args.fake):
+        parser.error("--image requires a one-shot task with a model provider.")
     saved = None
     if not args.fake:
         if args.resume not in (None, "pick", "latest") and args.task is None:
@@ -427,6 +433,18 @@ def _run_provider(
     task = expand_references(workspace, args.task if expanded is None else expanded)
 
     message = task if isinstance(task, UserMessage) else UserMessage(task)
+    if args.image and not isinstance(message, UnreadyAttachmentInput):
+        try:
+            images = []
+            for path in args.image:
+                image = read_attachment(workspace.resolve(str(path.expanduser())))
+                if not isinstance(image, ImageBlock):
+                    raise ModelError("--image accepts images. Use an @ reference to attach a PDF.")
+                images.append(image)
+        except (ModelError, ReadError) as exc:
+            parser.error(f"Cannot attach --image: {exc}")
+        blocks = message.content_blocks or (TextBlock(message.text),)
+        message = UserMessage.from_blocks((*blocks, *images))
     displayed = False
 
     def display(text: str) -> None:
@@ -445,8 +463,10 @@ def _run_provider(
                     price=price_call,
                 ))
                 log = opening.log
-                conversation = Conversation.start(message)
                 try:
+                    if not isinstance(message, UnreadyAttachmentInput):
+                        message = resize_new_images(message, None, opening.model)
+                    conversation = Conversation.start(message)
                     validate_user_media(message, opening.model, conversation)
                 except ModelError as exc:
                     print(f"wippen: {exc}", file=sys.stderr)

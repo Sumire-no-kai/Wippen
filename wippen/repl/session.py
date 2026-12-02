@@ -41,9 +41,9 @@ from ..core.messages import FINAL_TURN, Conversation, Message, ModelError, ToolC
 from ..core.session_open import CurrentLog, open_session
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
 from ..core.tool_registry import ToolApproval, ToolRegistry
-from ..tools.attachments import read_attachment
+from ..tools.attachments import read_attachment, resize_new_images
 from ..tools.workspace import Workspace
-from .attachments import attachment_paths, clipboard_image, is_request_refusal, resize_new_images
+from .attachments import attachment_paths, clipboard_image, is_request_refusal
 
 
 @dataclass(frozen=True)
