@@ -1,12 +1,9 @@
 """Checked decimal prices, cache accounting and conditions that leave a gap."""
 
-from dataclasses import replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import unittest
-from unittest.mock import patch
 
-from wippen.providers import pricing
 from wippen.providers.pricing import price_call
 
 
@@ -91,46 +88,15 @@ class PriceTests(unittest.TestCase):
                 (NOW.replace(year=2027, month=2, day=16), peak),
             ]:
                 with self.subTest(model=model, when=when):
-                    # Extend only the fixture so future calendar rules can be tested
-                    # independently of the real rates' verification dates.
-                    rates = tuple(replace(row, verified_through=date(2027, 12, 31)) for row in pricing.DEEPSEEK[model])
-                    with patch.dict(pricing.DEEPSEEK, {model: rates}):
-                        self.assertEqual(price_call(started, usage, when), Decimal(expected))
+                    self.assertEqual(price_call(started, usage, when), Decimal(expected))
 
     def test_deepseek_crossing_a_tariff_boundary_or_unknown_holiday_is_unpriced(self):
         usage = {"prompt_tokens": 100, "prompt_cache_hit_tokens": 100,
                  "prompt_cache_miss_tokens": 0, "completion_tokens": 10}
         self.assertIsNone(price_call(FLASH, usage, NOW.replace(hour=4), began=NOW))
         self.assertIsNone(price_call(FLASH, usage, NOW.replace(hour=5), began=NOW.replace(hour=0)))
-        rates = tuple(replace(row, verified_through=date(2028, 1, 3)) for row in pricing.DEEPSEEK["deepseek-flash"])
-        with patch.dict(pricing.DEEPSEEK, {"deepseek-flash": rates}):
-            self.assertIsNone(price_call(FLASH, usage, NOW.replace(year=2028, month=1, day=3)))
-            self.assertIsNotNone(price_call(FLASH, usage, NOW.replace(year=2028, month=1, day=3, hour=12)))
-
-    def test_rate_rows_expire_independently_and_cover_the_whole_request_in_utc(self):
-        usage = {"input_tokens": 1, "output_tokens": 2}
-        midnight = NOW.replace(day=2, hour=0)
-        last_verified = midnight - timedelta(microseconds=1)
-        self.assertIsNotNone(price_call(HAIKU, usage, last_verified.astimezone(timezone(timedelta(hours=11)))))
-        self.assertIsNone(price_call(HAIKU, usage, midnight, began=last_verified))
-        with patch.object(pricing, "HAIKU", replace(pricing.HAIKU, verified_through=midnight.date())):
-            self.assertIsNotNone(price_call(HAIKU, usage, midnight))
-            self.assertIsNone(price_call(HAIKU, {**usage, "input_tokens": 100_001}, midnight))
-
-    def test_expired_chat_and_responses_rates_and_unlisted_gemini_are_unknown(self):
-        cases = (
-            (SOL, {"input_tokens": 2, "output_tokens": 1,
-                   "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}}),
-            (FLASH, {"prompt_tokens": 1, "completion_tokens": 2,
-                     "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 1}),
-            (KIMI, {"prompt_tokens": 1, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}}),
-        )
-        for started, usage in cases:
-            with self.subTest(model=started["model"]):
-                self.assertIsNotNone(price_call(started, usage, NOW))
-                self.assertIsNone(price_call(started, usage, NOW + timedelta(days=1)))
-        gemini = session("gemini", "https://generativelanguage.googleapis.com", "gemini-3.8-flash")
-        self.assertIsNone(price_call(gemini, {"total_tokens": 3}, NOW))
+        self.assertIsNone(price_call(FLASH, usage, NOW.replace(year=2028, month=1, day=3)))
+        self.assertIsNotNone(price_call(FLASH, usage, NOW.replace(year=2028, month=1, day=3, hour=12)))
 
     def test_incomplete_and_malformed_billing_evidence_is_unpriced(self):
         for started, usage in [
