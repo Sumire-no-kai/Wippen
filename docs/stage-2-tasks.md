@@ -128,7 +128,7 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 **Status at the end of 2026-12-02.** Every coding task on this list is on `master`. The six batches below landed through `integration/stage-2` in #158, followed by #159 and #160, which make a failed or invalid approval prompt report its cause. What remains for M2:
 
 - **The author's live checks**: #111 needs `DEEPSEEK_API_KEY`; #115 needs one successful screenshot selection; Kimi's `tool_choice: "none"` needs `MOONSHOT_API_KEY` (task 12); and Gemini's request limit stays at 20 MB until a live check settles it (sixth batch).
-- **Task 14**: the author's daily use, and the final pass of the [gap inventory](m2-gap-inventory.md). Its Wippen column was checked at `c486a93` on 2026-12-01, before retries, the cost limit and handoff compaction landed, so it is checked again against current `master` before the author decides item by item.
+- **Task 14**: the author's daily use and decisions on the [gap inventory](m2-gap-inventory.md). The stage 2 comparison was rechecked on 2026-12-02 and updated for the final old-image rule at `5979967` on 2026-12-03. The author decides which gaps to adopt, defer or decline.
 
 The batches below are kept as the record of how the work was divided.
 
