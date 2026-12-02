@@ -1,6 +1,6 @@
 # M2 feature gap inventory
 
-Wippen was rechecked on **2026-12-02** at [`9fdc208`](https://github.com/Sumire-no-kai/Wippen/tree/9fdc208bd92aa021450f615d72fcab650824cc1d), after the stage 2 integration and approval fixes merged. The other harnesses are compared at the source revisions and documentation date checked on **2026-12-01**. See [Source revisions](#source-revisions) for those pins.
+Wippen's stage 2 capabilities were rechecked on **2026-12-02**. The sources are pinned to [`5979967`](https://github.com/Sumire-no-kai/Wippen/tree/59799677c5a036ea6ed389a11e767bf5a12edf51), which includes the final old-image selection rule verified on **2026-12-03**. The other harnesses are compared at the source revisions and documentation date checked on **2026-12-01**. See [Source revisions](#source-revisions) for those pins.
 
 Each linked cell names the behavior its source establishes. **Gap** identifies a Wippen feature missing at the pinned revision. **Partial** or a narrower description identifies the part that exists. A **?** means that comparable behavior could not be confirmed in the reviewed sources. The comparison covers the named CLI or harness and its own optional components. Provider support, profile, platform and feature flags can change what is available in an installed copy. This is a source review. It contains no comparative measurements.
 
@@ -16,7 +16,7 @@ Each linked cell names the behavior its source establishes. **Gap** identifies a
 | Usage and cache accounting | [Provider counters in event log][w-arch] | [Input, cached, output, reasoning][codex-stats] | [Cache reads and writes][open-usage] | [Cached content tokens][gem-rec] | [Cached tokens in stats][qwen-stats] | [Per-attempt cache buckets][ds-usage] | [Token and cache counters][aider-core] | [Cache reads and writes][claude-cache] |
 | Session cost in money | [Estimated USD in the status line, /usage and JSON][w-guide] · [Catalog prices for supported official routes, including Gemini][w-price] | ? | [Provider cost or catalog estimate][open-usage] | [Usage stats, USD unverified][gem-stats] | [Estimated USD when priced][qwen-stats] | ? | [Message and session USD][aider-core] | [Usage and cost reporting][claude-cost] |
 | Context compression | [Manual and automatic compaction][w-manual] · [Native on Messages and Responses, same-model handoff on Chat Completions and Gemini][w-compact] | [Automatic and explicit][codex-compact] | [Automatic, overflow, manual][open-compact] | [Threshold][gem-compact] + [/compress][gem-cmd] | [Threshold][qwen-compact] + [/compress][qwen-cmd] | [Engine][ds-compact] + [command][ds-command] | [History summaries][aider-hist] | [Automatic and /compact][claude-context] |
-| Old tool output and old images | [Partial · Messages can clear old tool results][w-clear] · [Local handoff supports image placeholders; selection rule pending][w-old-images] | [Retained-media budgeting][codex-media] | [Summarizes older context][open-compact] | [Collapses older function responses][gem-compact] | [Tool-image overflow trigger][qwen-compact] | [Tool result pruning][ds-prune] + [image offload][ds-media] | [General history summaries][aider-hist] | ? |
+| Old tool output and old images | [Partial · Messages can clear old tool results][w-clear] · [After generating its summary, a local handoff replaces the oldest retained images with placeholders if the new window estimate exceeds budget. Native compaction bypasses this selector.][w-old-images] | [Retained-media budgeting][codex-media] | [Summarizes older context][open-compact] | [Collapses older function responses][gem-compact] | [Tool-image overflow trigger][qwen-compact] | [Tool result pruning][ds-prune] + [image offload][ds-media] | [General history summaries][aider-hist] | ? |
 | Layered configuration | [User, project and CLI settings][w-cfg] | [Config layers and trust][codex-layers] | [Global and project discovery][open-cfgfiles] | [User, workspace and system][gem-settings] | [User and workspace settings][qwen-settings] | [Bundles, profile and launcher layers][ds-boot] | [Home, Git root and cwd][aider-entry] | [User, project and managed settings][claude-settings] |
 | Project instruction files | [AGENTS.md in workdir, added roots opt in][w-guide] | [AGENTS.md ancestor walk][codex-inst] | [Instruction discovery with global fallback][open-inst2] | [Hierarchical context files][gem-cli] | [Hierarchical context files][qwen-cli] | [Scoped instruction discovery][ds-instruct] | [Explicit read-only context][aider-cmd] | [CLAUDE.md and scoped rules][claude-memory] |
 | Reference local files or directories in a prompt | [Text, line ranges and one-level directory listings. Image and PDF paths attach media][w-refs] | [File search][codex-refs] | [File argument][open-std] | [@ path or glob][gem-refs] | [@ path or MCP resource][qwen-refs] | [Agent-scoped @ discovery][ds-ref] | [/add and /read-only][aider-cmd] | [@ file references][claude-flow] |
@@ -60,7 +60,7 @@ The same-model task suite, held-out fault injection and comparison of measured o
 ## How to use the gaps at M2
 
 - **Task 2 — attachment replay.** The merged reader restores mixed text, images and PDFs from recorded bytes. Tests exercise the version transition, failed or interrupted submissions, missing or corrupted blobs, and the request built after replay. [Attachment log][w-attachment-log] · [Submission and recovery][w-media-submission]
-- **Task 11 — user media.** The CLI and REPL attach media through the paths in the table. Intake tests cover file order, size handling, clipboard behavior and screenshot staging with a stubbed capture command. The author still has the live macOS selection and the old-image policy to complete. [Intake tests][w-intake] · [Old-image contract][w-old-images]
+- **Task 11 — user media.** The CLI and REPL attach media through the paths in the table. Intake tests cover file order, size handling, clipboard behavior and screenshot staging with a stubbed capture command. The old-image tests cover estimated sizing after the handoff summary, retained-image selection and replay with the original image blobs still archived. [Intake tests][w-intake] · [Old-image contract][w-old-images]
 - **Task 19 — MCP images.** Tests follow the image through a supported request, log and replay, and cover the text error returned by an unsupported route. The stage 2 record also reports live image checks on Messages, Responses and Gemini. [MCP tests][w-mcp-images] · [Stage 2 live checks][w-stage2]
 - **Other changes from the baseline.** The Wippen column now includes the merged retry policy, catalog pricing, the USD limit and local handoff compaction. The author can record **adopt**, **defer** or **decline** and a reason for each gap before updating the plan. Daily use in the author's repositories remains the M2 acceptance check. [Trial guide][w-guide] · [Milestones][w-plan]
 
@@ -264,34 +264,34 @@ The linked cells point to implementation files, upstream tests, or Wippen's docu
 [qwen-transport]: https://github.com/QwenLM/qwen-code/blob/a1903ea1e4fb572494e2da151a25d593a66e950a/packages/core/src/tools/mcp-client.ts
 [qwen-url]: https://github.com/QwenLM/qwen-code/blob/a1903ea1e4fb572494e2da151a25d593a66e950a/packages/core/src/tools/web-fetch.ts
 [qwen-web]: https://github.com/QwenLM/qwen-code/blob/a1903ea1e4fb572494e2da151a25d593a66e950a/packages/browser-use/src/playwright/screenshot.ts
-[w-arch]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/docs/architecture.md
-[w-attachment-log]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_attachment_log.py
-[w-batch]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_tool_batches.py
-[w-built]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/wippen/tools/builtins.py
-[w-cfg]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/wippen/config.py
-[w-child]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_subagents.py
-[w-clear]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/wippen/providers/anthropic_messages.py
-[w-compact]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/wippen/core/compaction.py
-[w-cost]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_cost_limit.py
-[w-ext]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/wippen/tools/extensions.py
-[w-fmt]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/docs/session-format.md#attachment-storage-and-deletion
-[w-guide]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/docs/trying-wippen.md
-[w-intake]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_attachment_intake.py
-[w-limit]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_loop_limits.py
-[w-load]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_tool_loading.py
-[w-log]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/wippen/core/events.py
-[w-manual]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_manual_compaction.py
-[w-mcp-images]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_mcp_tools.py
-[w-mcp]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/wippen/tools/mcp_tools.py
-[w-media-submission]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_media_submission.py
-[w-media]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/docs/session-format.md#capability-checks-and-tool-fallbacks
-[w-old-images]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_old_images.py
-[w-plan]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/docs/plan.md
-[w-price]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_pricing.py
-[w-refs]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_references.py
-[w-resume]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/tests/test_resume.py
-[w-retry]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/docs/architecture.md#decisions-from-the-2026-12-01-architecture-review
-[w-safe]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/wippen/tools/shell_tool.py
-[w-session]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/docs/session-format.md#v1-events
-[w-stage2]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/docs/stage-2-tasks.md#remaining-work-in-order
-[w-version]: https://github.com/Sumire-no-kai/Wippen/blob/9fdc208bd92aa021450f615d72fcab650824cc1d/docs/session-format.md#log-versions-and-resume
+[w-arch]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/docs/architecture.md
+[w-attachment-log]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_attachment_log.py
+[w-batch]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_tool_batches.py
+[w-built]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/wippen/tools/builtins.py
+[w-cfg]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/wippen/config.py
+[w-child]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_subagents.py
+[w-clear]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/wippen/providers/anthropic_messages.py
+[w-compact]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/wippen/core/compaction.py
+[w-cost]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_cost_limit.py
+[w-ext]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/wippen/tools/extensions.py
+[w-fmt]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/docs/session-format.md#attachment-storage-and-deletion
+[w-guide]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/docs/trying-wippen.md
+[w-intake]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_attachment_intake.py
+[w-limit]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_loop_limits.py
+[w-load]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_tool_loading.py
+[w-log]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/wippen/core/events.py
+[w-manual]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_manual_compaction.py
+[w-mcp-images]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_mcp_tools.py
+[w-mcp]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/wippen/tools/mcp_tools.py
+[w-media-submission]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_media_submission.py
+[w-media]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/docs/session-format.md#capability-checks-and-tool-fallbacks
+[w-old-images]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_old_images.py
+[w-plan]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/docs/plan.md
+[w-price]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_pricing.py
+[w-refs]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_references.py
+[w-resume]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/tests/test_resume.py
+[w-retry]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/docs/architecture.md#decisions-from-the-2026-12-01-architecture-review
+[w-safe]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/wippen/tools/shell_tool.py
+[w-session]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/docs/session-format.md#v1-events
+[w-stage2]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/docs/stage-2-tasks.md#remaining-work-in-order
+[w-version]: https://github.com/Sumire-no-kai/Wippen/blob/59799677c5a036ea6ed389a11e767bf5a12edf51/docs/session-format.md#log-versions-and-resume
