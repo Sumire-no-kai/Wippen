@@ -135,9 +135,14 @@ Updated on 2026-12-02. Everything from the first two batches has merged, includi
 4. **Task 11**, except the `--image` flag, which changes `wippen/cli.py` and waits for task 27, and the old-image clearing, which waits for task 25. That leaves `@` references to images and PDFs, adding attachments in the REPL (pasting, dragging, a path), `/screenshot` on macOS, size checks and automatic shrinking, and the explicit choice after an unattributed refusal.
 5. **Task 19**, image results from MCP tools.
 
-Until the main development session's core tasks below have merged, the development agent leaves these files alone: `wippen/cli.py`, `wippen/core/loop.py`, `wippen/core/context.py`, `wippen/core/sessions.py` (after #94), `wippen/tools/subagents.py`, and the protocol adapters other than the Chat tool-argument fix in `wippen/providers/chat_completions.py`.
+**Second batch for the development agent (2026-12-02):**
 
-**The main development session**, in order: task 27 → 22 → 24 → 25 → 26, then task 28, task 29, the optional cost limit from task 18, task 31's output limits, and task 11's `--image` flag and old-image clearing skeleton.
+6. **Run the pending live checks** listed in #111, #115 and #117 (real model calls, the system screenshot and the clipboard) on the author's machine, and post the results on each PR.
+7. **The core chain, one at a time in this order: task 27 → 22 → 24 → 25 → 26.** Each starts after the previous one merges, because they change the same core files. Task 25's summary prompt goes to the author for approval in its PR.
+8. **Gemini prices** (issue #71), after #113 merges.
+9. **Stage 3 research, docs only**: how Codex, OpenCode and Claude Code implement sandboxing (macOS Seatbelt, Linux bubblewrap or Landlock), permission rules and modes, hooks, and the environment passed to commands, each claim with a commit SHA or a dated documentation link. Write it as `docs/stage-3-research.md` for the author's stage 3 decisions; it decides nothing. Start from the stage 3 items in [stage-3-6-candidates.md](stage-3-6-candidates.md) and verify them.
+
+**The main development session** reviews and merges these PRs, resolves conflicts, and afterwards takes task 28, task 29, the optional cost limit from task 18, task 31's output limits, and task 11's `--image` flag and old-image clearing skeleton.
 
 **Later**: task 14's final pass at M2.
 
