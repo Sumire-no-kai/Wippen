@@ -379,14 +379,12 @@ class Repl:
             plan = plan_manual_compaction(window.messages)
             self._model.check_compaction_plan(window.messages, plan)
             cut = len(window.messages) - plan.keep
-            if any(position.message_index >= cut for position in candidates):
-                return start_over
-            before, allowed = self._manual_compaction_budget()
         except (ValueError, NotImplementedError, ModelError):
             return start_over
-        # While the old-image policy is unimplemented, an over-budget handoff
-        # cannot remove these images. Do not send the user back to that command.
-        if before > allowed:
+        # A handoff drops images in the summarized prefix. It replaces a
+        # retained image only if the new window is still over budget, which
+        # depends on the summary and is not what a media rejection reports.
+        if any(position.message_index >= cut for position in candidates):
             return start_over
         return " Try /compact to drop the images involved, or use /new to start a fresh session."
 

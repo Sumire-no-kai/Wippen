@@ -542,6 +542,8 @@ class MediaSubmissionTests(unittest.TestCase):
                         repl.send("Again")
                     terminal = repl.display.output.stdout.getvalue()
                     self.assertIn("/new to", terminal)
+                    # A retained image is replaced only if the new window is
+                    # over budget, which the hint cannot know before the summary.
                     self.assertEqual("Try /compact" in terminal, not retained)
                 finally:
                     repl._close_session()
@@ -564,14 +566,13 @@ class MediaSubmissionTests(unittest.TestCase):
         self.assertNotIn("/compact", stderr.getvalue())
 
     def test_manual_compaction_refusal_suggests_a_fresh_session_once(self):
-        repl = self.repl(Endpoint(answer()))
+        repl = self.repl(Endpoint(answer(), answer(), ContextWindowError("The handoff request exceeds the context limit.")))
         repl._open_session()
         try:
             repl.send("Preview")
-            with patch.object(repl, "_manual_compaction_budget", return_value=(1001, 1000)):
-                repl.compact()
+            repl.compact()
             terminal = repl.display.output.stdout.getvalue()
-            self.assertIn("images that cannot yet be cleared", terminal)
+            self.assertIn("The handoff request exceeds the context limit.", terminal)
             self.assertIn("Use /new", terminal)
             self.assertNotIn("/compact", terminal)
         finally:
