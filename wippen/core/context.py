@@ -2,13 +2,17 @@
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Generic, TypeVar
 
 from .messages import AssistantMessage, Conversation, ToolMessage, UserMessage, message_record
 
 Reply = TypeVar("Reply")
 DEFAULT_OUTPUT_TOKENS = 4096
+UNKNOWN_MODEL_OUTPUT = 32_000
+MAX_DEFAULT_OUTPUT = 256_000
+OUTPUT_RESERVE = 1_024
 
 
 @dataclass(frozen=True)
@@ -24,6 +28,16 @@ class ContextLimits:
         """Reserve the full generation allowance before admitting any input."""
         remaining = self.window_tokens - output_tokens
         return remaining if self.max_input_tokens is None else min(remaining, self.max_input_tokens)
+
+    def reserve(self, output_cap: int) -> int:
+        """Keep a small generation allowance at admission on every turn."""
+        return min(OUTPUT_RESERVE, output_cap, self.window_tokens - 1)
+
+    def fit_output(self, output_cap: int, input_tokens: int, *, measured: bool) -> int:
+        """Apply a 1% window margin and 15% margin on estimated input."""
+        input_with_margin = input_tokens if measured else (input_tokens * 115 + 99) // 100
+        room = self.window_tokens * 99 // 100 - input_with_margin
+        return min(output_cap, max(self.reserve(output_cap), room))
 
     def hard_input_limit(self) -> int:
         """Return the native ceiling before reserving generation output or applying a test window."""
@@ -48,6 +62,12 @@ class PreparedTurn(Generic[Reply]):
     count_input: Callable[[], InputCount] | None
     send: Callable[[Callable[[], None], Callable[[str], None]], Reply]
     compact: Callable[[], "CompactedTurn[Reply]"] | None = None
+    send_at_limit: Callable[[int, Callable[[], None], Callable[[str], None]], Reply] | None = None
+
+    def with_output_limit(self, tokens: int) -> "PreparedTurn[Reply]":
+        if self.send_at_limit is None:
+            return self
+        return replace(self, output_tokens=tokens, send=partial(self.send_at_limit, tokens))
 
 
 @dataclass(frozen=True)
@@ -92,6 +112,12 @@ class ContextMeter:
     def __init__(self) -> None:
         self._anchor: Conversation | None = None
         self._input_tokens: int = 0
+        self.last_compaction_tokens: int | None = None
+
+    def compacted(self, conversation: Conversation, tokens: int | None) -> None:
+        """Retain the post-compaction anchor and the independent cooldown baseline."""
+        self.last_compaction_tokens = tokens
+        self.observe(conversation, tokens)
 
     def observe(self, conversation: Conversation, tokens: int | None) -> None:
         if type(tokens) is int and tokens >= 0:

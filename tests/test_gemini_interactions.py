@@ -110,6 +110,25 @@ class GeminiInteractionsTests(unittest.TestCase):
         self.assertEqual((code, json.loads(raw)["answer"]), (0, "Done."))
         self.assertEqual(self.requests[0]["generation_config"]["max_output_tokens"], 65_536)
 
+    def test_transient_stream_error_retries_and_handoff_omits_final_turn_note(self):
+        self.responses.extend([
+            stream(event("error", error={"code": "resource_exhausted"})),
+            answer("Done."),
+        ])
+        with patch("wippen.core.loop.sleep") as wait:
+            code, raw = self.run_cli("Check the fixture.")
+        self.assertEqual((code, json.loads(raw)["answer"]), (0, "Done."))
+        self.assertEqual(self.requests[0], self.requests[1])
+        wait.assert_called_once_with(1.0)
+
+        self.responses.append(answer("Summary."))
+        with CLIENT(base_url=BASE_URL, transport=httpx2.MockTransport(self.handle)) as client:
+            session = GeminiSession(client, MODEL, "Stable instructions.", 512, tools=(READ_FILE_DEFINITION,))
+            session.prepare_handoff(Conversation.start("Summarize it.")).send(lambda: None, lambda _: None)
+        sent = self.requests[-1]
+        self.assertEqual(sent["generation_config"]["tool_choice"], "none")
+        self.assertEqual(len(sent["input"]), 1)
+
     def run_cli(self, *args):
         def local_client(**options):
             self.assertEqual(options["headers"]["x-goog-api-key"], "local-test-key")

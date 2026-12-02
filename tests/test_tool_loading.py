@@ -164,6 +164,22 @@ class DeferredLoadingTests(unittest.TestCase):
             "parameters": MCP_TOOL.parameters, "strict": False,
         }]})
 
+    def test_kimi_redeclares_restored_tools_in_a_handoff_window(self):
+        requests = []
+
+        def handle(request):
+            requests.append(json.loads(request.content))
+            return chat_stream(chat_chunk({"content": "Done"}, finish="stop"), chat_chunk(usage=CHAT_USAGE))
+
+        client, session = self.kimi_session(httpx2.Client(transport=httpx2.MockTransport(handle)), (MCP_TOOL,))
+        with client:
+            window = Conversation("Original", (UserMessage("Handoff", kind="compaction_resume"),),
+                                  restored_tools=(MCP_TOOL,))
+            session.prepare(window, allow_tools=True).send(lambda: None, lambda _: None)
+        declaration = requests[0]["messages"][1]
+        self.assertEqual(declaration["role"], "system")
+        self.assertEqual(declaration["tools"][0]["function"]["name"], MCP_NAME)
+
     def test_kimi_keeps_same_batch_calls_ineligible_and_deduplicates_loading(self):
         requests, events, _ = self.run_fixture(self.kimi_session, [
             chat_stream(chat_chunk({"tool_calls": [
@@ -312,7 +328,8 @@ class DeferredLoadingTests(unittest.TestCase):
             sse(terminal([response_call("use", MCP_NAME, {"query": "the record"})])),
             sse(terminal([ANSWER])),
         ], context_policy=ContextPolicy(compact_at=100), compact={"output": [checkpoint], "usage": USAGE})
-        self.assertEqual(len(compactions), 2)
+        # The second turn grew by less than the 10% cooldown.
+        self.assertEqual(len(compactions), 1)
         self.assertEqual(compactions[0][0]["input"][-1]["type"], "additional_tools")
         self.assertEqual(requests[1][0]["input"][1], checkpoint)
         self.assertEqual(requests[1][0]["input"][2], compactions[0][0]["input"][-1])

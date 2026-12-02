@@ -143,14 +143,15 @@ class MediaCompactionTests(unittest.TestCase):
         self.assertEqual(before[-1]["output"][1]["image_url"], "data:image/png;base64," + b64encode(TOOL_IMAGE.data).decode())
         self.assertEqual(compactions, [before])
         self.assertEqual(compacted["window"]["checkpoint"], {"protocol": "openai", "items": window})
-        self.assertEqual(after, window)
-        self.assertEqual(generations, [window])
-        self.assertEqual(resumed, [*window, responses.ANSWER, {"role": "user", "content": "Next."}])
+        reminded = [*window, {"role": "user", "content": "Continue the latest request:\nCompare."}]
+        self.assertEqual(after, reminded)
+        self.assertEqual(generations, [reminded])
+        self.assertEqual(resumed, [*reminded, responses.ANSWER, {"role": "user", "content": "Next."}])
 
     def test_failed_compaction_preserves_original_window_for_resume(self):
         for protocol in ("anthropic", "openai"):
             with self.subTest(protocol=protocol):
-                reply = httpx2.Response(503, json={"error": {"message": "Unavailable"}})
+                reply = httpx2.Response(503, headers={"Retry-After": "121"}, json={"error": {"message": "Unavailable"}})
                 compacted, counts, compactions, generations = self.exercise(protocol, reply)
                 self.assertEqual(compacted["status"], "compaction_error")
                 self.assertNotIn("window", compacted)

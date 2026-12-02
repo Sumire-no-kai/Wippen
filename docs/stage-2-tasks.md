@@ -621,7 +621,7 @@ Added on 2026-12-01 from the architecture review. Move protocol details out of t
 
 **Depends on**: task 22.
 
-### Task 25: Context management
+### Task 25: Context management (done)
 
 Added on 2026-12-01 from the architecture review.
 
@@ -634,7 +634,7 @@ Added on 2026-12-01 from the architecture review.
 
 **Depends on**: task 24.
 
-### Task 26: Retries
+### Task 26: Retries (done)
 
 Added on 2026-12-01 from the architecture review; retrying moves forward from stage 4. Retry transient errors (HTTP 429, 5xx, connection failures, timeouts) up to 4 times with exponential backoff, honouring `Retry-After`, and only when no output has arrived yet. Adapters classify the errors; the loop owns the retry. Write each retry as an event with the error class and the wait. The wait counts as model time in the four-part timing. SDK retries stay off (`max_retries=0`).
 

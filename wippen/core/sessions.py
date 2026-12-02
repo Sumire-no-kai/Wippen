@@ -311,6 +311,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                     _native(_field(window, "checkpoint", dict, NoneType)),
                     tuple(_definition(item) for item in _field(window, "restored_tools", list, default=[])),
                 )
+                meter.compacted(conversation, _field(data, "input_tokens_after", int, NoneType, default=None))
                 if recovery is not None:
                     recovery = conversation
             elif event == "model.finished":

@@ -277,6 +277,15 @@ class ResumeTests(unittest.TestCase):
                         with self.assertRaisesRegex(ResumeError, "Invalid interrupted tool batch"):
                             restore(log.path, STARTED)
 
+    def test_replay_anchors_meter_to_logged_compaction_count(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Read", **STARTED)
+            log.append("context.compacted", status="ok", trigger="user", tokens=3, input_tokens_after=44,
+                       window={"checkpoint": None, "messages": [message_record(AssistantMessage("Summary"))]})
+        restored = restore(log.path, STARTED)
+        self.assertEqual(restored.context_meter.last_compaction_tokens, 44)
+        self.assertEqual(restored.context_meter.estimate(restored.conversation, (), ""), 44)
+
     def test_workspace_metadata_alone_does_not_block_resume(self):
         with EventLog(self.root / "logs") as log:
             log.append("session.started", task="Hello", **STARTED, workspace_roots=[])

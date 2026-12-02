@@ -12,7 +12,7 @@ import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
-from .retries import http_retry, transport_retry
+from .retries import http_retry, stream_retry, transport_retry
 from .media import INLINE_INPUTS, SessionMedia, WireMedia
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError,
@@ -66,11 +66,15 @@ class AnthropicSession(SessionMedia):
         )
         self.tools = tuple(_encode_tool(tool) for tool in self.tool_loading.startup_tools)
 
+    def prepare_handoff(self, conversation: Conversation):
+        return self.prepare(conversation, allow_tools=False, final_turn_note=False)
+
     def prepare(
         self,
         conversation: Conversation,
         *,
         allow_tools: bool,
+        final_turn_note: bool = True,
     ) -> PreparedTurn[ModelReply]:
         """Encode the core's snapshot once, including any retained signed summary."""
         media = WireMedia(self)
@@ -81,7 +85,7 @@ class AnthropicSession(SessionMedia):
             # The appended reminder still belongs to the retained tool batch.
             latest_batch = conversation.messages[-2] if len(conversation.messages) > 1 else None
         results = latest_batch.results if isinstance(latest_batch, ToolMessage) else ()
-        if not allow_tools:
+        if not allow_tools and final_turn_note:
             messages.append({"role": "system", "content": self._final_turn_prompt})
 
         request = {
@@ -118,6 +122,7 @@ class AnthropicSession(SessionMedia):
             partial(self._count_input, request),
             partial(self._send, request),
             partial(self._compact, request, source) if source is not None else None,
+            send_at_limit=lambda limit, mark, show: self._send(request, mark, show, output_tokens=limit),
         )
 
     def _messages_api(self, request: dict):
@@ -133,9 +138,14 @@ class AnthropicSession(SessionMedia):
             # Standalone compaction receives the history before generation edits.
             return InputCount(count.input_tokens, original, {"input_tokens_before_edits": original})
         except anthropic.APIStatusError as exc:
+            retry = http_retry(exc.status_code, exc.response.headers, operation="token count")
+            if retry is not None:
+                raise retry from exc
             # The documented InvalidRequestError has no verified media locator. Leave
             # the input pending rather than deriving a rollback index from free text.
-            raise _status_error(exc, "token count") from exc
+            raise _status_error(exc, "token count").rejected_http() from exc
+        except anthropic.APIConnectionError as exc:
+            raise transport_retry(timeout=isinstance(exc, anthropic.APITimeoutError)) from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic token count failed ({type(exc).__name__}).") from exc
 
@@ -151,13 +161,14 @@ class AnthropicSession(SessionMedia):
         # latest tool call and its result stay together after the summary.
         # Preserve the exact adjacent suffix so signed thinking stays valid.
         block, usage, tokens, stop_reason = self._summarize(source, request["tools"])
+        latest = conversation.latest_input()
         replacement = Conversation(
             conversation.task,
             (*conversation.messages[-2:], UserMessage(
                 "Resume the original task below from the signed conversation summary. "
                 "Completed tool calls described there already happened. "
-                "Keep the original requirements and give the answer when the available evidence is sufficient."
-                f"\n\nOriginal task:\n{conversation.task}",
+                "Keep earlier constraints and continue the latest request."
+                + (f"\n\nLatest request:\n{latest[:300]}" if latest else ""),
                 kind="compaction_resume",
             )),
             NativeContent("anthropic", (block,)),
@@ -199,7 +210,10 @@ class AnthropicSession(SessionMedia):
                 compaction={"type": "summarize"},
             )
         except anthropic.APIStatusError as exc:
-            raise _status_error(exc, "compaction") from exc
+            retry = http_retry(exc.status_code, exc.response.headers, operation="compaction")
+            raise (retry or _status_error(exc, "compaction").rejected_http()) from exc
+        except anthropic.APIConnectionError as exc:
+            raise transport_retry(timeout=isinstance(exc, anthropic.APITimeoutError)) from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic compaction failed ({type(exc).__name__}).") from exc
         usage = reply.usage.to_dict()
@@ -218,11 +232,12 @@ class AnthropicSession(SessionMedia):
 
     def _send(
         self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None],
+        *, output_tokens: int | None = None,
     ) -> ModelReply:
         """Read a terminal SDK response before committing any assistant blocks."""
         tool_input_fragments: dict[int, list[str]] = {}
         try:
-            with self._messages_api(request).stream(max_tokens=self._output_tokens, **request) as stream:
+            with self._messages_api(request).stream(max_tokens=output_tokens or self._output_tokens, **request) as stream:
                 for event in stream:
                     if event.type == "message_stop":
                         message = getattr(event, "message", None)
@@ -240,10 +255,13 @@ class AnthropicSession(SessionMedia):
                 else:
                     raise transport_retry(timeout=False, message="Anthropic stream ended before message_stop.")
         except anthropic.APIStatusError as exc:
+            if 200 <= exc.status_code < 300:
+                body = exc.body.get("error", exc.body) if isinstance(exc.body, dict) else {}
+                code = body.get("type") if isinstance(body, dict) else None
+                retry = stream_retry(code if isinstance(code, str) else None)
+                raise (retry or ModelError("Anthropic returned an error in the message stream.")) from exc
             retry = http_retry(exc.status_code, exc.response.headers)
-            if retry is not None:
-                raise retry from exc
-            raise _status_error(exc, "generation") from exc
+            raise (retry or _status_error(exc, "generation").rejected_http()) from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
             raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
         except anthropic.APIConnectionError as exc:

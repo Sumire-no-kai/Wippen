@@ -444,16 +444,20 @@ class Repl:
         except ModelError as exc:
             self.display.error(str(exc))
             return
+        estimate = lambda window: self._context_meter.estimate(window, tuple(self._model.tools), self._context_prefix)
+        before = estimate(self.conversation)
         replacement = compact_context(
             self._model, self.conversation, self.log, turn=self.turn, trigger="user",
-            before=self._context_meter.estimate(self.conversation, tuple(self._model.tools), self._context_prefix),
-            allowed_input=self.settings.limits.allowed_input(prepared.output_tokens),
+            before=before, raw_input=before, estimate=estimate,
+            hard_input_limit=self.settings.limits.hard_input_limit(), limits=self.settings.limits,
+            allowed_input=self.settings.limits.allowed_input(
+                self.settings.limits.reserve(prepared.output_tokens) if prepared.send_at_limit else prepared.output_tokens),
             allow_tools=True, budget=self.settings.token_budget,
         )
         self.tokens += replacement.tokens
         self.conversation = replacement.conversation
         if replacement.input_tokens is not None:
-            self._context_meter.observe(self.conversation, replacement.input_tokens)
+            self._context_meter.compacted(self.conversation, replacement.input_tokens)
             self.context = (replacement.input_tokens, self.settings.limits.window_tokens)
         if replacement.status == "unavailable":
             self.display.notice("Compacting between messages is not supported yet.")

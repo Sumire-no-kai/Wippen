@@ -61,6 +61,14 @@ def replace_tool_media(result: ToolResult, block_index: int) -> ToolResult:
 class ModelError(Exception):
     """A model operation could not produce a usable response."""
 
+    # A transport error or a status embedded in a successful stream is
+    # different from an actual HTTP rejection.
+    http_rejected = False
+
+    def rejected_http(self) -> "ModelError":
+        self.http_rejected = True
+        return self
+
 
 class MediaRejected(ModelError):
     """A structured provider diagnostic identified a particular encoded media part."""
@@ -195,6 +203,11 @@ class Conversation:
         """Seed a new run with the same task later used by a compaction reminder."""
         message = task if isinstance(task, UserMessage) else UserMessage(task)
         return cls(message.text, (message,))
+
+    def latest_input(self) -> str | None:
+        """Return the most recent actual user message still in the window."""
+        return next((message.text for message in reversed(self.messages)
+                     if isinstance(message, UserMessage) and message.kind == "input"), None)
 
     def append(self, message: Message) -> "Conversation":
         """Create a snapshot without mutating history bound to a prepared request."""
