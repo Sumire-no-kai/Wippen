@@ -68,7 +68,9 @@ set. The token budget is checked after each response, so the last call can
 exceed it.
 
 Before generation with Anthropic Messages or OpenAI Responses, Wippen asks the provider to count the prepared input.
-`--max-output-tokens` reserves space for the response. `--context-window`
+`--max-output-tokens` can reduce the model's default output allowance. Wippen
+uses the catalog cap when it fits and reserves a smaller allowance for a
+reduced context window or a model with no usable published cap. `--context-window`
 can lower a known model's window or specify it for a custom model. The
 `context.checked` event records the decision and timing. Proxies need to
 forward the corresponding token-count endpoint. A large `read_file` result

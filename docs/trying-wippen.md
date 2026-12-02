@@ -45,13 +45,13 @@ alias wippen="$HOME/path/to/Wippen/.venv/bin/wippen"
 wippen --provider anthropic --workdir ~/code/my-project
 ```
 
-Without `--workdir`, Wippen works in the current directory. The default model is `claude-haiku-5-5` for `anthropic`, `gpt-6.2-sol` for `openai` and `gemini-3.8-flash` for `gemini`. Wippen knows the context windows of these default models, so any other `--model` also needs `--context-window`.
+Without `--workdir`, Wippen works in the current directory. The default model is `claude-haiku-5-5` for `anthropic`, `gpt-6.2-sol` for `openai` and `gemini-3.8-flash` for `gemini`. Wippen uses the catalog's context and output limits. Provide `--context-window` for a model the catalog and offline table do not cover.
 
 If the directory has an `AGENTS.md`, Wippen adds it to the system prompt. It must be at most 10,000 characters, or Wippen refuses to start. Wippen does not read other instruction files such as `CLAUDE.md`.
 
 Gemini Interactions uses the full local history for each request. Its stateless mode has no native compaction.
 
-A Chat Completions preset needs the model ID and its context window, because Wippen does not choose them for you. `--provider chat-completions` needs `--base-url` as well.
+A Chat Completions preset needs the model ID. `--provider chat-completions` needs `--base-url` as well. For a custom origin, specify its context window.
 
 ```bash
 wippen --preset deepseek --model "$DEEPSEEK_MODEL" \

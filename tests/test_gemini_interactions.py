@@ -104,6 +104,12 @@ class GeminiInteractionsTests(unittest.TestCase):
                 self.assertEqual(name, call_names.pop(step["call_id"]))
         return self.responses.pop(0)
 
+    def test_cli_accepts_compaction_flags_and_uses_the_catalog_output_allowance(self):
+        self.responses.append(answer("Done."))
+        code, raw = self.run_cli("--compact-at", "100000", "--compact-after-turn", "1", "Check the fixture.")
+        self.assertEqual((code, json.loads(raw)["answer"]), (0, "Done."))
+        self.assertEqual(self.requests[0]["generation_config"]["max_output_tokens"], 65_536)
+
     def run_cli(self, *args):
         def local_client(**options):
             self.assertEqual(options["headers"]["x-goog-api-key"], "local-test-key")

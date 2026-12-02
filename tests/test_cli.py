@@ -103,7 +103,7 @@ class CliTests(unittest.TestCase):
     def test_chat_configuration_requires_compatible_settings(self):
         base = ["--model", "example", "--context-window", "16000"]
         cases = (
-            (["--preset", "deepseek"], "requires --model and --context-window"),
+            (["--preset", "deepseek"], "requires --model"),
             (["--provider", "chat-completions", *base], "Use --base-url"),
         )
         for flags, message in cases:

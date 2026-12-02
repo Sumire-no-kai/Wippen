@@ -21,7 +21,7 @@ from .core.media_submission import validate_user_media
 from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage
 from .core.session_open import CurrentLog, open_session, startup_fields
 from .providers.limits import MODEL_LIMITS
-from .providers.pricing import configure_model_catalog, price_call, price_is_known
+from .providers.pricing import configure_model_catalog, model_limits, price_call, price_is_known
 from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.subagents import SubagentTool
@@ -110,7 +110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--continue and --resume open an interactive session; leave out the task.")
     if any(limit is not None and limit < 0 for limit in (args.max_turns, args.token_budget)):
         parser.error("--max-turns and --token-budget must be nonnegative.")
-    if args.max_output_tokens < 1 or (args.context_window is not None and args.context_window < 1):
+    if any(value is not None and value < 1 for value in (args.max_output_tokens, args.context_window)):
         parser.error("--max-output-tokens and --context-window must be positive.")
     for field in ("compact_after_turn", "compact_at", "clear_old_at"):
         value = getattr(args, field)
@@ -121,8 +121,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.provider != "anthropic" and (args.clear_old_at is not None or args.anthropic_prompt_cache):
         parser.error("--clear-old-at and --anthropic-prompt-cache require --provider anthropic.")
     if args.provider == "chat-completions":
-        if not args.model or args.context_window is None:
-            parser.error("Chat Completions requires --model and --context-window.")
+        if not args.model:
+            parser.error("Chat Completions requires --model.")
         if not args.preset and not args.base_url:
             parser.error("Use --base-url with --provider chat-completions, or select a --preset.")
 
@@ -146,10 +146,8 @@ def _run_provider(
     model = args.model or DEFAULT_MODELS[args.provider]
     if chat:
         key_name = preset.key_env if preset else CUSTOM_CHAT_KEY
-        limits = ContextLimits(args.context_window)
     else:
         key_name = f"{args.provider.upper()}_API_KEY"
-        limits = _resolve_limits(model, args.context_window)
     try:
         base_url, endpoint = _resolve_endpoint(args, config)
     except ConfigError as exc:
@@ -162,16 +160,27 @@ def _run_provider(
               file=sys.stderr)
     if not os.getenv(key_name):
         parser.error(f"--provider {args.provider} requires {key_name}.")
+    snapshot = configure_model_catalog(refresh=args.model_catalog_refresh)
+    if snapshot:
+        print(f"wippen: using the bundled models.dev prices from {snapshot}.", file=sys.stderr)
+    origin = endpoint_origin(endpoint)
+    known = model_limits(args.provider, origin, model) or MODEL_LIMITS.get((args.provider, model))
+    limits = _resolve_limits(known, args.context_window)
     if limits is None:
         parser.error("Use --context-window for a model whose context limit is unknown.")
+    if args.max_output_tokens is None:
+        proposed = limits.max_output_tokens
+        if proposed is not None and limits.allowed_input(proposed) > 0:
+            args.max_output_tokens = proposed
+        else:
+            # A reduced test window or a catalog row whose output equals its
+            # total window still needs useful room for an input.
+            args.max_output_tokens = max(1, min(DEFAULT_OUTPUT_TOKENS, limits.window_tokens - 1))
     if limits.allowed_input(args.max_output_tokens) < 1:
         parser.error("The context window must leave room for input after the output reservation.")
     if limits.max_output_tokens is not None and args.max_output_tokens > limits.max_output_tokens:
         parser.error(f"--max-output-tokens exceeds the model's cap of {limits.max_output_tokens}.")
-    snapshot = configure_model_catalog(refresh=args.model_catalog_refresh)
-    if snapshot:
-        print(f"wippen: using the bundled models.dev prices from {snapshot}.", file=sys.stderr)
-    if args.max_cost is not None and not price_is_known(args.provider, endpoint_origin(endpoint), model):
+    if args.max_cost is not None and not price_is_known(args.provider, origin, model):
         parser.error("--max-cost requires catalog pricing for the selected official endpoint and model.")
     if args.provider == "anthropic":
         from anthropic import Anthropic as Client
@@ -500,9 +509,8 @@ def _resolve_endpoint(args: argparse.Namespace, config: RuntimeConfig) -> tuple[
     return args.base_url or (preset.base_url if preset else None), endpoint
 
 
-def _resolve_limits(model: str, requested_window: int | None) -> ContextLimits | None:
+def _resolve_limits(known: ContextLimits | None, requested_window: int | None) -> ContextLimits | None:
     """Allow smaller test windows while retaining a known model's input cap."""
-    known = MODEL_LIMITS.get(model)
     if requested_window is None:
         return known
     if known is None:
