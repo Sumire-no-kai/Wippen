@@ -16,6 +16,10 @@ from ..tools.workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_P
 class ToolError(Exception):
     """An actionable tool failure whose message is safe to show to the model."""
 
+    def __init__(self, message: str, *, content_blocks: tuple[ContentBlock, ...] = ()):
+        super().__init__(message)
+        self.content_blocks = content_blocks
+
 
 @dataclass(frozen=True)
 class ToolDefinition:
@@ -193,6 +197,8 @@ class ToolRegistry:
             if not isinstance(text, str):
                 raise TypeError("tool result is not text")
         except ToolError as exc:
+            if exc.content_blocks:
+                return ToolResult.from_blocks(call.id, exc.content_blocks, is_error=True)
             return ToolResult(call.id, str(exc), True)
         except Exception as exc:
             # Arbitrary handler messages can include credentials or data that
