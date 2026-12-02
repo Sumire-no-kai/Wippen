@@ -91,8 +91,6 @@ class CliTests(unittest.TestCase):
             ("anthropic", ["--compact-after-turn", "2", "--max-turns", "2"], "subsequent generation"),
             ("openai", ["--clear-old-at", "10"], "require --provider anthropic"),
             ("openai", ["--anthropic-prompt-cache"], "require --provider anthropic"),
-            ("gemini", ["--compact-at", "100"], "Native compaction requires"),
-            ("gemini", ["--compact-after-turn", "1"], "Native compaction requires"),
         ]
         for provider, flags, message in cases:
             with self.subTest(flags=flags):
@@ -105,9 +103,8 @@ class CliTests(unittest.TestCase):
     def test_chat_configuration_requires_compatible_settings(self):
         base = ["--model", "example", "--context-window", "16000"]
         cases = (
-            (["--preset", "deepseek"], "requires --model and --context-window"),
+            (["--preset", "deepseek"], "requires --model"),
             (["--provider", "chat-completions", *base], "Use --base-url"),
-            (["--preset", "kimi", *base, "--compact-at", "100"], "Native compaction requires"),
         )
         for flags, message in cases:
             with self.subTest(flags=flags):

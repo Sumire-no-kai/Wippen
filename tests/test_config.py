@@ -57,6 +57,16 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual([event["event"] for event in events], ["session.started", "session.finished"])
         return client, events[0]["data"], stderr.getvalue()
 
+    def test_catalog_output_default_preserves_explicit_overrides_and_small_windows(self):
+        for flags, expected in (
+            ((), 128_000),
+            (("--max-output-tokens", "6000"), 6000),
+            (("--context-window", "4300"), 4096),
+        ):
+            with self.subTest(flags=flags):
+                _, data, _ = self.run_cli("--provider", "anthropic", *flags)
+                self.assertEqual(data["request_options"]["max_tokens"], expected)
+
     def test_interactive_uses_the_same_effective_settings_and_startup_approval(self):
         self.write_layer(self.user, {"max_turns": 10})
         self.write_layer(self.project, {

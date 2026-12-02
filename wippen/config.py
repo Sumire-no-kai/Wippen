@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from .core.context import DEFAULT_OUTPUT_TOKENS
 from .providers.presets import CHAT_PRESETS
 from .tools.workspace import is_environment_path
 
@@ -26,7 +25,7 @@ _RUN_DEFAULTS: dict[str, object] = {
     "max_turns": None,
     "token_budget": None,
     "max_cost": None,
-    "max_output_tokens": DEFAULT_OUTPUT_TOKENS,
+    "max_output_tokens": None,
     "context_window": None,
     "compact_after_turn": None,
     "compact_at": None,
