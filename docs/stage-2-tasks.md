@@ -125,7 +125,7 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 ## Remaining work, in order
 
-Updated on 2026-12-02. Everything from the first two batches has merged, including task 2 (#80, #85, #87, #89), task 20 and task 21 (#98). Two developers work in parallel today, each on their own files, so their PRs do not conflict.
+Updated on 2026-12-02 (evening). Everything from the first two batches has merged, including task 2 (#80, #85, #87, #89), task 20 and task 21 (#98). Two developers work in parallel today, each on their own files, so their PRs do not conflict.
 
 **The development agent**, one PR each, in this order where it matters:
 
@@ -148,6 +148,30 @@ Updated on 2026-12-02. Everything from the first two batches has merged, includi
 11. **The rest of the core chain, stacked**: task 22 on #122, task 24 on task 22, task 25 on task 24, task 26 on task 25.
 12. **Task 32** (prices from models.dev) from `master`, which now has #113.
 13. **Then, stacked where they touch the same files**: task 28 and task 29 (on #122), the optional cost limit from task 18, task 31's output limits (on tasks 24 and 32), and task 11's `--image` flag (on #122) and old-image clearing skeleton (on task 25; the author writes the decision function).
+
+**Fourth batch for the development agent (2026-12-02, evening).** Every coding task on this list is now in an open PR (#103 to #146). This batch checks that work and prepares the author's stage 3 decisions. It starts no stage 3 code: stage 3 begins with those decisions.
+
+14. **Check the whole stack together.**
+    - In a local integration branch that you do not push, merge every open PR, the bottom of each stack first, and run `.venv/bin/python -m unittest discover -s tests` and the offline commands in [trying-wippen.md](trying-wippen.md).
+    - Fix a failure or a wrong behaviour in the PR that introduced it: push a new commit to that branch, then merge that branch into each PR stacked on it. No rebase and no force push.
+    - Leave conflicts between PRs that do not stack on each other (for example #136, #138 and #144, all on #122) for the main session to resolve when merging. Comment on the later PR with each conflicting file and the resolution you suggest.
+    - Comment on each PR you changed with what changed and why.
+15. **Live checks for the new PRs**, on the author's machine with the keys already set (Anthropic, OpenAI, Gemini). Post the commands and results on each PR:
+    - resuming after an interrupted tool batch (#126);
+    - automatic compaction in a long session, and resuming after it (#130);
+    - catalog prices against a hand calculation for `claude-haiku-5-5` and `gpt-6.2-sol` (#134);
+    - the cost limit stopping a message (#140);
+    - `--image` on the Messages, Responses and Gemini routes (#144);
+    - workspace folders after `/resume` (#136).
+    Retries (#132) stay covered by the fake-adapter tests. Never print `.env`.
+16. **Stage 3 sandbox experiments on macOS, docs only**: a new `docs/stage-3-experiments.md`, stacked on #123. On this Mac, using `sandbox-exec` with a Seatbelt profile written for the experiment, check:
+    - whether a command can write only inside the working directories and the temporary directory;
+    - whether a decoy secret directory is unreadable. Create a fake `.ssh` under a temporary home; never touch the real `~/.ssh`, `.env` or the keychain;
+    - whether network access can be cut off entirely, or allowed only to one localhost port standing in for a proxy, and what Seatbelt cannot express (allowing by domain name);
+    - whether everyday commands still work inside: `git status` and `git commit` in a temporary repository, `python -m unittest`, `rg`;
+    - how much time `sandbox-exec` adds per command (the median of 20 runs of `true`, with and without it).
+
+    Record the macOS version, the date, the exact profiles, the commands and the outputs, and mark what was measured and what is inferred. Compare the profile with Codex's Seatbelt policy at the commit used in #123. The document decides nothing; the author's stage 3 decisions draw on it. Linux bubblewrap is out of scope on this machine.
 
 **The author** runs the two remaining live checks when convenient: #111 needs `DEEPSEEK_API_KEY`, and #115 needs one successful screenshot selection.
 
