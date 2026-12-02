@@ -104,6 +104,36 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertIn("more than once", result.text)
         self.assertEqual(path.read_bytes(), original)
 
+    def test_edit_accepts_a_unique_exact_crlf_match_in_a_mixed_file(self):
+        path = self.project / "sample.txt"
+        path.write_bytes(b"a\r\nb\na\nb")
+        result = self.call("edit_file", {"path": path.name, "old_text": "a\r\nb", "new_text": "updated"})
+        self.assertFalse(result.is_error)
+        self.assertEqual(path.read_bytes(), b"updated\na\nb")
+
+    def test_edit_adds_a_bom_only_to_files_without_one(self):
+        path = self.project / "sample.txt"
+        path.write_bytes(b"hello\n")
+        result = self.call("edit_file", {"path": path.name, "old_text": "hello", "new_text": "\ufeffhello"})
+        self.assertFalse(result.is_error)
+        self.assertEqual(path.read_bytes(), b"\xef\xbb\xbfhello\n")
+
+    def test_edit_says_when_only_line_endings_were_requested(self):
+        path = self.project / "sample.txt"
+        path.write_bytes(b"a\r\nb\r\n")
+        result = self.call("edit_file", {"path": path.name, "old_text": "a\r\nb\r\n", "new_text": "a\nb\n"})
+        self.assertIn("write_file", result.text)
+        self.assertEqual(path.read_bytes(), b"a\r\nb\r\n")
+
+    def test_edit_rejects_a_fifo_before_opening_it(self):
+        path = self.project / "pipe"
+        os.mkfifo(path)
+        with patch("wippen.tools.file_tools.os.open") as opened:
+            result = self.call("edit_file", {"path": path.name, "old_text": "a", "new_text": "b"})
+        self.assertTrue(result.is_error)
+        self.assertIn("regular file", result.text)
+        opened.assert_not_called()
+
     def test_edit_keeps_only_one_bom_when_both_arguments_include_it(self):
         path = self.project / "sample.txt"
         path.write_bytes(b"\xef\xbb\xbfvalue\r\nvalue\r\n")
@@ -187,6 +217,13 @@ class BuiltinToolsTests(unittest.TestCase):
             + "\n[Omitted 2004 output bytes from the middle. Run a more specific command to see them.]\n"
             + "\u20ac" * 1666 + "<",
         )
+
+    def test_shell_keeps_a_binary_tail_made_of_continuation_bytes(self):
+        script = shlex.quote(f"import os; os.write(1, b'a' * {TEXT_LIMIT} + bytes([0x80]) * {TEXT_LIMIT})")
+        result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
+        tail = result.text.split("the middle. Run a more specific command to see them.]\n")[1]
+        # At most three bytes can belong to a split character; the rest stays visible.
+        self.assertEqual(tail, "\ufffd" * (TEXT_LIMIT - TEXT_LIMIT // 2 - 3))
 
     def test_search_respects_nested_gitignores_workspace_boundaries_and_limits(self):
         (self.project / ".gitignore").write_text("*.txt\nprivate/\n")

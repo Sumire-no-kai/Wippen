@@ -78,7 +78,7 @@ In Anthropic Messages, a call is a `tool_use`, the result goes in the user messa
 | `chat_completions._encode_messages` | Keeps the assistant's raw message and reasoning fields, and pairs results by `tool_call_id`. |
 | `gemini_interactions.GeminiSession.prepare` | Replays signed Interactions steps and pairs each result with the call ID and function name. Every request uses `store: false`. |
 | `gemini_interactions.GeminiSession._send` | Assembles indexed SSE steps and takes usage from the terminal interaction. A truncated argument cannot become a runnable call. |
-| `messages.validate_tool_arguments` | All four adapters decode first, then check that the value is a JSON object that can be serialized. Invalid arguments are rejected. |
+| `messages.validate_tool_arguments` | All four adapters decode first, then check that the value is a JSON object that can be serialized. Anthropic, Responses and Gemini reject invalid arguments as a failed model call. Chat Completions keeps the call with `arguments: None`, replays the original string, and the registry returns a paired error result before approval or execution. |
 
 When tools are disabled on the last turn, each protocol still sends the original tool definitions. Keeping the model stream separate from tool dispatch also matters. For example, if "I'll read the file first" has been shown and part of a call's arguments has arrived when the stream breaks, the adapter reports a failed model call, and the execution layer receives no runnable call. If a tool item in a complete OpenAI reply is still marked incomplete, the core also receives an error result with the native diagnostic data. [Anthropic adapter](../wippen/providers/anthropic_messages.py) · [OpenAI adapter](../wippen/providers/openai_responses.py)
 

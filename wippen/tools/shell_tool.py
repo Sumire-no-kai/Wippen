@@ -81,9 +81,11 @@ def run_command(workspace: Workspace, args: dict) -> str:
         decoder = getincrementaldecoder("utf-8")(errors="replace")
         prefix = decoder.decode(head, final=False)
         omitted += len(decoder.getstate()[0])
-        # A retained tail may start partway through the preceding code point.
+        # A retained tail may start partway through the preceding code point,
+        # which leaves at most three continuation bytes. Binary output can hold
+        # longer runs, so stop there and let the decoder replace the rest.
         start = 0
-        while start < len(tail) and tail[start] & 0b11000000 == 0b10000000:
+        while start < min(3, len(tail)) and tail[start] & 0b11000000 == 0b10000000:
             start += 1
         omitted += start
         text = (

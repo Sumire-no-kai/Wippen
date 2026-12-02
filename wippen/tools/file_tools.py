@@ -28,22 +28,30 @@ def _edit_text(content: str, old: str, new: str) -> str:
     # bytes. Using original offsets leaves every untouched line ending alone.
     newline_pattern = f"(?:{_NEWLINE.pattern})"
     pattern = re.compile(newline_pattern.join(re.escape(part) for part in _NEWLINE.split(old)))
-    match = None
-    if old:
-        # An explicitly copied BOM describes the beginning of the file.
-        match = pattern.match(content) if includes_bom else pattern.search(content)
-    if match is None:
-        raise ToolError("The original text occurs zero times. Read the file and specify exact text.")
-    if not includes_bom and pattern.search(content, match.start() + 1) is not None:
-        raise ToolError("The original text occurs more than once. Include more surrounding text.")
-    if match.start() == 0:
+    # Text that keeps a carriage return was copied byte for byte from read_file,
+    # so a unique exact span wins over spans that only match after normalizing.
+    # Text with bare LFs may have lost its CRs and still needs a unique span.
+    first = content.find(old) if "\r" in old and not includes_bom else -1
+    if first >= 0 and content.find(old, first + 1) < 0:
+        start, end = first, first + len(old)
+    else:
+        match = None
+        if old:
+            # An explicitly copied BOM describes the beginning of the file.
+            match = pattern.match(content) if includes_bom else pattern.search(content)
+        if match is None:
+            raise ToolError("The original text occurs zero times. Read the file and specify exact text.")
+        if not includes_bom and pattern.search(content, match.start() + 1) is not None:
+            raise ToolError("The original text occurs more than once. Include more surrounding text.")
+        start, end = match.span()
+    if bom and start == 0:
         new = new.lstrip("\ufeff")
-    line_end = _NEWLINE.search(content, match.start(), match.end()) or _NEWLINE.search(content, match.end())
+    line_end = _NEWLINE.search(content, start, end) or _NEWLINE.search(content, end)
     if line_end is None:
         line_end = _NEWLINE.search(content)
     if line_end is not None:
         new = _NEWLINE.sub(lambda _: line_end.group(), new)
-    return bom + content[:match.start()] + new + content[match.end():]
+    return bom + content[:start] + new + content[end:]
 
 
 def _version(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -125,6 +133,9 @@ class FileTools:
                 content = stream.read()
             updated = _edit_text(content, args["old_text"], args["new_text"])
             if updated == content:
+                if args["old_text"] != args["new_text"]:
+                    return ("No changes were made: edit_file keeps the file's line endings and byte order mark. "
+                            "Use write_file to change them.")
                 return "No changes were needed."
             _replace_file(self._workspace, target, updated, version)
         except ReadError as exc:

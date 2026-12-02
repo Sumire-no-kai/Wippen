@@ -62,7 +62,9 @@ class _CallFragments:
             raise ModelError("Chat Completions finished with an incomplete tool call.")
         arguments = "".join(self.arguments)
         try:
-            parsed = validate_tool_arguments(json.loads(arguments))
+            # An empty string is how some servers stream a call without
+            # parameters; the Anthropic adapter treats an empty input the same way.
+            parsed = validate_tool_arguments(json.loads(arguments or "{}"))
         except (ValueError, RecursionError):
             # A complete call still owns its ID. The registry rejects non-object
             # arguments before approval or execution and returns a paired error.
