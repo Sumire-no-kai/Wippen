@@ -19,6 +19,8 @@ REPLAY_EVENTS_V3 = frozenset({"tool.batch_recovered", "workspace.instructions_up
 
 def event_log_version(version: int, event: str, has_media: bool) -> int:
     """Promote at the first record an older reader cannot safely replay."""
+    if event == "input.tool_progress_retained":
+        return max(version, 4)
     required = 3 if event in REPLAY_EVENTS_V3 else 2 if has_media else LOG_VERSION
     return max(version, required)
 
