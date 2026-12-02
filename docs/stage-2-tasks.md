@@ -646,7 +646,7 @@ Added on 2026-12-01 from the architecture review. One-shot runs, the REPL and ch
 
 **Depends on**: task 21.
 
-### Task 28: Projects and folders
+### Task 28: Projects and folders (done)
 
 Added on 2026-12-01 from the architecture review. A project is the start directory; there is no project entity.
 
@@ -656,7 +656,7 @@ Added on 2026-12-01 from the architecture review. A project is the start directo
 
 **Depends on**: task 21.
 
-### Task 29: Child session limits
+### Task 29: Child session limits (done)
 
 Added on 2026-12-01 from the architecture review. Remove the fixed defaults of 4 turns, 10,000 tokens and the 120-second timeout from child sessions; they follow the same rule as the main session (no limit unless set) and can be configured. Keep at most two children at once and children cannot start children. When the parent has a token budget, children draw from it as now.
 

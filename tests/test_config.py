@@ -53,6 +53,29 @@ class ConfigTests(unittest.TestCase):
         roots = allowed["workspace_roots"]
         self.assertEqual([root["path"] for root in roots], [str(self.workdir), str(user_folder), str(project_folder)])
 
+    def test_missing_config_folder_warns_and_relative_approval_uses_invocation_directory(self):
+        present = self.workdir / "allowed"
+        present.mkdir()
+        deleted = self.workdir / "deleted"
+        self.write_layer(self.project, {"workspace_dirs": ["../allowed", "../deleted"]})
+        _, saved, stderr = self.run_cli("--provider", "anthropic", "--allow-project-folder", os.path.relpath(present))
+        self.assertIn(str(deleted), stderr)
+        self.assertEqual([root["path"] for root in saved["workspace_roots"]], [str(self.workdir), str(present)])
+        self.assertEqual([entry["source"] for entry in saved["configuration"]["workspace_dirs"]], ["project", "project"])
+
+    def test_undeclared_project_approval_and_zero_child_turns_are_errors(self):
+        for flags, expected in (
+            (("--allow-project-folder", str(self.workdir)), "folder declared by the project"),
+            (("--child-max-turns", "0"), "must be at least 1"),
+        ):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as stop:
+                cli_main(["--provider", "anthropic", "--workdir", str(self.workdir), *flags, "task"])
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn(expected, error.getvalue())
+        self.write_layer(self.user, {"child_max_turns": 0})
+        with self.assertRaisesRegex(ConfigError, "must be at least 1"):
+            load_config(self.workdir, {})
+
     def run_cli(self, *flags):
         stdout = io.StringIO()
         stderr = io.StringIO()

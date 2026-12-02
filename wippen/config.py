@@ -15,7 +15,7 @@ from .providers.presets import CHAT_PRESETS
 from .tools.workspace import is_environment_path
 
 PROVIDERS = ("anthropic", "openai", "chat-completions", "gemini")
-Source = Literal["default", "user", "project", "cli"]
+Source = Literal["default", "user", "project", "cli", "session"]
 _RUN_DEFAULTS: dict[str, object] = {
     "provider": None,
     "preset": None,
@@ -83,6 +83,7 @@ class RuntimeConfig:
             "endpoint_origin": endpoint_origin(endpoint),
             "skill_dirs": [str(directory) for directory in self.skill_dirs],
             "command_dirs": [str(directory) for directory in self.command_dirs],
+            "workspace_dirs": [{"path": str(path), "source": source} for path, source in self.workspace_dirs],
             "mcp_servers": [
                 {
                     "name": server.name, "source": server.source,
@@ -213,6 +214,8 @@ def _validate_run_options(layer: Mapping[str, object]) -> None:
             parse_cost_limit(value)
         elif type(value) is not int:
             raise ConfigError(f"{key} must be an integer.")
+        elif key == "child_max_turns" and value < 1:
+            raise ConfigError("child_max_turns (--child-max-turns) must be at least 1.")
 
 
 def parse_cost_limit(value: object) -> Decimal:

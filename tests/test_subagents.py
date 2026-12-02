@@ -117,16 +117,21 @@ class SubagentTests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
+            settings = root / "config" / "wippen"
+            settings.mkdir(parents=True)
+            (settings / "config.json").write_text(json.dumps({
+                "child_max_turns": 2, "child_token_budget": 400, "child_timeout": 30,
+            }))
             stdout = io.StringIO()
             with (
-                patch.dict(os.environ, {"WIPPEN_CHAT_API_KEY": "fixture-key"}, clear=True),
+                patch.dict(os.environ, {"WIPPEN_CHAT_API_KEY": "fixture-key", "XDG_CONFIG_HOME": str(settings.parent)}, clear=True),
                 patch.object(cli, "load_dotenv"), patch("openai.OpenAI", side_effect=client) as constructor,
                 redirect_stdout(stdout), redirect_stderr(io.StringIO()),
             ):
                 code = cli_main([
                     "--provider", "chat-completions", "--base-url", "http://test.invalid/v1",
                     "--model", "fixture-model", "--context-window", "16000", "--max-turns", "3",
-                    "--workdir", tmp, "--log-dir", str(root / "logs"), "Parent task.",
+                    "--workdir", tmp, "--log-dir", str(root / "logs"), "--child-max-turns", "1", "Parent task.",
                 ])
             output = json.loads(stdout.getvalue())
             self.assertEqual((code, output["answer"], output["tokens"]), (0, "Parent result", 135))
@@ -134,9 +139,16 @@ class SubagentTests(unittest.TestCase):
             self.assertEqual(constructor.call_count, 2)
             child_request = requests[1]
             self.assertEqual(child_request["model"], requests[0]["model"])
-            self.assertEqual(child_request["messages"][-1]["content"], "Inspect the fixture.")
+            self.assertEqual(child_request["messages"][-2]["content"], "Inspect the fixture.")
             self.assertEqual([item["function"]["name"] for item in child_request["tools"]], ["read_file", "search_files"])
             self.assertEqual(requests[-1]["messages"][-1]["content"], "Child result")
+            self.assertEqual(child_request["tool_choice"], "none")
+            child_started, = [
+                rows[0]["data"] for path in (root / "logs").glob("*.jsonl")
+                if "parent_session_id" in (rows := entries(path))[0]["data"]
+            ]
+            self.assertEqual(tuple(child_started[key] for key in ("max_turns", "token_budget", "session_timeout_seconds")),
+                             (1, 400, 30))
 
     @patch("wippen.core.events.datetime")
     def test_child_has_isolated_history_allowlisted_tools_links_and_parent_usage(self, clock):
