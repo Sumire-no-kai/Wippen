@@ -129,7 +129,7 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 - **The author's decision function**: the old-image clearing rule, `select_old_images` in `wippen/core/old_images.py` (task 11). Its two contract tests in `tests/test_old_images.py` are skipped until it is written. Until then, a handoff compaction refuses a window that is over its limit and has images before the cut, and keeps images in the retained suffix verbatim.
 - **The author's live checks**: #111 needs `DEEPSEEK_API_KEY`; #115 needs one successful screenshot selection; Kimi's `tool_choice: "none"` needs `MOONSHOT_API_KEY` (task 12); and Gemini's request limit stays at 20 MB until a live check settles it (sixth batch).
-- **Task 14**: the author's daily use, and the final pass of the [gap inventory](m2-gap-inventory.md). Its Wippen column was checked at `c486a93` on 2026-12-01, before retries, the cost limit and handoff compaction landed, so it is checked again against current `master` before the author decides item by item.
+- **Task 14**: the author's daily use and decisions on the [gap inventory](m2-gap-inventory.md). The Wippen column was rechecked at `9fdc208` on 2026-12-02 after the stage 2 integration. The author decides which gaps to adopt, defer or decline.
 
 The batches below are kept as the record of how the work was divided.
 
