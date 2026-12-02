@@ -97,6 +97,7 @@ class RunResult:
     input_error: str | None = None
     model_error: str | None = None
     input_withdrawn: bool = False
+    rejected_media: MediaRejected | None = None
 
 
 def run(
@@ -139,6 +140,7 @@ def run(
     new_user = protected_input if input_sequence is not None else None
     active_input = conversation.latest_input()
     model_error = None
+    rejected_media = None
     tool_loading = session.tool_loading
     meter = context_meter if context_meter is not None else ContextMeter()
     overflow_retried = False
@@ -230,7 +232,8 @@ def run(
             if stop_reason == "input_refused":
                 input_error = str(exc)
             elif stop_reason == "error":
-                model_error = f"{exc} Try /compact, or use /new to continue without the rejected attachment."
+                model_error = str(exc)
+                rejected_media = exc
             if stop_reason == "retry_tool_media":
                 continue
             break
@@ -339,7 +342,8 @@ def run(
                 if stop == "input_refused":
                     input_error = str(exc)
                 elif stop == "error":
-                    model_error = f"{exc} Try /compact, or use /new to continue without the rejected attachment."
+                    model_error = str(exc)
+                    rejected_media = exc
 
             stop_reason = stop
             if first_output_ns is not None:
@@ -473,7 +477,7 @@ def run(
     withdrawn = stop_reason == "input_refused" or (stop_reason == "context_limit" and new_user is not None)
     if withdrawn and stop_reason == "context_limit":
         input_error = input_error or model_error or "This input does not fit in the model's context window after checking for compaction."
-    return RunResult(answer, stop_reason, tokens, conversation, turn, input_error, model_error, withdrawn)
+    return RunResult(answer, stop_reason, tokens, conversation, turn, input_error, model_error, withdrawn, rejected_media)
 
 
 def _prepare_turn(

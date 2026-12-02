@@ -114,6 +114,13 @@ class AttachmentIntakeTests(unittest.TestCase):
         with Image.open(BytesIO(data)) as image:
             self.assertEqual(image.format, "MPO")
         self.assertEqual(image_from_bytes(data).media_type, "image/jpeg")
+        source = image_from_bytes(data)
+        session = SimpleNamespace(input_capabilities=InputCapabilities(image_edge_limits=((1, 2),)))
+        resized, = resize_new_images(UserMessage.from_blocks((source,)), None, session).content_blocks
+        self.assertEqual(resized.media_type, "image/jpeg")
+        with Image.open(BytesIO(resized.data)) as image:
+            self.assertEqual((image.size, image.format), ((2, 2), "JPEG"))
+            self.assertEqual(image.getpixel((0, 0)), (0, 0, 0))
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "multi.mpo"
             path.write_bytes(data)
@@ -129,6 +136,9 @@ class AttachmentIntakeTests(unittest.TestCase):
             (root / "@literal.png").write_bytes(png((2, 2)))
             self.assertIsNone(attachment_paths(Workspace(root), "@literal.png @another.png"))
             self.assertIsNone(attachment_paths(Workspace(root), "@literal.png"))
+            (root / "a.png").write_bytes(png((2, 2)))
+            (root / "a.png @literal.png").write_bytes(png((2, 2)))
+            self.assertIsNone(attachment_paths(Workspace(root), "a.png @literal.png"))
 
     def test_clipboard_handles_missing_backend_and_resizes_large_still(self):
         with patch("PIL.ImageGrab.grabclipboard", side_effect=NotImplementedError):

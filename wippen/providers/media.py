@@ -8,7 +8,9 @@ from hashlib import sha256
 from ..core.attachments import ContentBlock, ImageBlock, MediaBlock, PdfBlock, TextBlock, text_projection
 from ..core.loop import ModelSession
 from ..core.messages import Conversation, ModelError, ToolResult, UserMessage, omitted_tool_media
-from ..tools.attachments import encoded_image_bytes, image_size, shrink_image, window_images
+from ..tools.attachments import (
+    ATTACHMENT_LIMIT, MIN_BUDGET_IMAGE_EDGE, encoded_image_bytes, image_size, shrink_image, window_images,
+)
 from .presets import InputCapabilities, STANDARD_IMAGE_TYPES
 
 
@@ -25,8 +27,9 @@ MESSAGES_INPUTS = replace(
     INLINE_INPUTS, image_edge_limits=((1, 8000), (21, 3000)), image_bytes=7_500_000,
     image_request_bytes=128_000_000, max_images=600,
 )
-# 2026-12-02. The published dimension constraint is a patch budget after
-# model-specific resizing. There is no uniform hard edge in this guide.
+# 2026-12-02. Patch-based families have a 30,000-patch rejection limit
+# after model-specific resizing. The configured gpt-6.2-sol's sizing rule
+# is unverified, so there is no local edge or patch limit for that model.
 # https://developers.openai.com/api/docs/guides/images-vision#image-input-requirements
 RESPONSES_INPUTS = replace(INLINE_INPUTS, image_request_bytes=512_000_000, max_images=1500)
 
@@ -78,17 +81,17 @@ class SessionMedia(ModelSession):
     def _validate_images(images: list[ImageBlock], caps: InputCapabilities) -> None:
         count = len(images)
         if caps.max_images is not None and count > caps.max_images:
-            raise ModelError(f"This endpoint accepts at most {caps.max_images} images in one request. Use /compact or /new.")
+            raise ModelError(f"This endpoint accepts at most {caps.max_images} images in one request.")
         if caps.image_request_bytes is not None and encoded_image_bytes(images) > caps.image_request_bytes:
-            raise ModelError("The images in this request exceed its inline size limit. Use /compact or /new.")
+            raise ModelError("The images in this request exceed its inline size limit.")
         if caps.image_bytes is not None and any(len(image.data) > caps.image_bytes for image in images):
-            raise ModelError("An image exceeds the endpoint's per-image byte limit. Use /compact or /new.")
+            raise ModelError("An image exceeds the endpoint's per-image byte limit.")
         edge = caps.image_edge_limit(count)
         if edge is not None:
             for image in images:
                 width, height = image_size(image)
                 if max(width, height) > edge:
-                    raise ModelError(f"This request allows at most {edge} pixels per image edge. Use /compact or /new.")
+                    raise ModelError(f"This request allows at most {edge} pixels per image edge.")
 
     def normalize_tool_result(self, result: ToolResult) -> ToolResult:
         return self._normalize_result(result, [])
@@ -106,6 +109,17 @@ class SessionMedia(ModelSession):
 
     def _normalize_result(self, result: ToolResult, committed: list[ImageBlock]) -> ToolResult:
         caps = self.input_capabilities
+        # Both images in a new result can be resized before either is committed.
+        # Pick their edge together so the first cannot make the second invalid.
+        planned = len(committed) + sum(
+            isinstance(part, ImageBlock) and self._accepts_tool_media(part) for part in result.content_blocks
+        )
+        if caps is not None and caps.max_images is not None:
+            planned = min(planned, caps.max_images)
+        crop_edge = caps.image_edge_limit(planned) if caps is not None else None
+        short = None
+        if caps is not None and crop_edge is None and caps.preferred_image_size is not None:
+            crop_edge, short = caps.preferred_image_size
         blocks = []
         rejected = False
         used_image_bytes = encoded_image_bytes(committed) if caps is not None and caps.image_request_bytes is not None else 0
@@ -119,15 +133,17 @@ class SessionMedia(ModelSession):
                     if caps.max_images is not None and count > caps.max_images:
                         raise ModelError(f"This request accepts at most {caps.max_images} images.")
                     edge = caps.image_edge_limit(count)
-                    crop_edge, short = edge, None
-                    if edge is None and caps.preferred_image_size is not None:
-                        crop_edge, short = caps.preferred_image_size
                     max_bytes = caps.image_bytes
+                    min_budget_edge = 1
                     if caps.image_request_bytes is not None:
                         remaining = 3 * ((caps.image_request_bytes - used_image_bytes) // 4)
-                        max_bytes = remaining if max_bytes is None else min(max_bytes, remaining)
+                        if remaining < min(ATTACHMENT_LIMIT, max_bytes or ATTACHMENT_LIMIT):
+                            max_bytes = remaining
+                            min_budget_edge = MIN_BUDGET_IMAGE_EDGE
                     if crop_edge is not None or (max_bytes is not None and len(part.data) > max_bytes):
-                        part = shrink_image(part, crop_edge, max_bytes=max_bytes, short_edge=short)
+                        part = shrink_image(
+                            part, crop_edge, max_bytes=max_bytes, short_edge=short, min_budget_edge=min_budget_edge,
+                        )
                     # Crossing a many-image threshold must never invalidate a
                     # previously admitted image.
                     previous_edge = caps.image_edge_limit(count - 1)

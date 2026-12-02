@@ -4,7 +4,7 @@ import anthropic
 import httpx2
 import openai
 
-from wippen.providers.media_rejection import classify_media_rejection
+from wippen.providers.media_rejection import classify_media_rejection, classify_messages_media_rejection
 
 
 def http_error(sdk, status, detail):
@@ -79,5 +79,22 @@ class MediaRejectionTests(unittest.TestCase):
         ):
             detail = {"type": "invalid_request_error", "message": message}
             with self.subTest(message=message):
-                self.assertIsNone(classify_media_rejection(http_error(anthropic, 400, detail), request,
+                self.assertIsNone(classify_messages_media_rejection(http_error(anthropic, 400, detail), request,
                                                           {id(image): (0, 0, None)}))
+
+    def test_messages_locator_uses_exact_registered_image_in_a_tool_result(self):
+        image = {"type": "image", "source": {"type": "base64", "data": "private bytes"}}
+        request = {"messages": [{"content": [
+            {"type": "tool_result", "content": [dict(image), image]},
+        ]}]}
+        locations = {id(image): (3, 4, "preview")}
+        for index, expected in ((0, None), (1, (3, 4, "preview")), (2, None)):
+            detail = {"type": "invalid_request_error",
+                      "message": f"messages.0.content.0.tool_result.content.{index}.image.source.base64: private"}
+            rejection = classify_messages_media_rejection(http_error(anthropic, 400, detail), request, locations)
+            with self.subTest(index=index):
+                if expected is None:
+                    self.assertIsNone(rejection)
+                else:
+                    self.assertEqual((rejection.message_index, rejection.block_index, rejection.call_id), expected)
+                    self.assertNotIn("private", str(rejection))

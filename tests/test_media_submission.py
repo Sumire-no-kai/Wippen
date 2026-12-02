@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import random
+import struct
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -8,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from PIL import Image
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
@@ -489,6 +492,88 @@ class MediaSubmissionTests(unittest.TestCase):
                              (result.call_id, result.text, True))
             self.assertTrue(all(row["version"] == 1 for row in records))
             self.assertFalse(repl.log.path.with_suffix(".attachments").exists())
+        finally:
+            repl._close_session()
+
+    def test_tool_image_budget_and_corrupt_exif_still_commit_paired_results(self):
+        pixels = random.Random(0).randbytes(256 * 256 * 3)
+        stream = io.BytesIO()
+        with Image.frombytes("RGB", (256, 256), pixels) as picture:
+            picture.save(stream, format="PNG")
+        image = ImageBlock(stream.getvalue(), "image/png")
+        cases = (("remaining image payload", None), ("invalid EXIF", struct.error), ("invalid EXIF", TypeError))
+        for reason, exif_error in cases:
+            with self.subTest(exif_error=exif_error):
+                tool = Mock(return_value=(TextBlock("preview"), image))
+                registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}), tool),))
+                model = Endpoint(answer("", (ToolCall("p", "preview", {}),)), answer())
+                model.input_capabilities = replace(INLINE_INPUTS, image_request_bytes=1000)
+                repl = self.repl(model, lambda text: text, registry)
+                repl._open_session()
+                try:
+                    if exif_error is None:
+                        repl.send("Preview")
+                    else:
+                        with patch("PIL.ImageOps.exif_transpose", side_effect=exif_error):
+                            repl.send("Preview")
+                    tool.assert_called_once()
+                    result, = model.requests[1].messages[-1].results
+                    logged, = [row["data"] for row in events_of(repl.log.path) if row["event"] == "tool.finished"]
+                    self.assertEqual((logged["call_id"], logged["text"], logged["is_error"]), ("p", result.text, True))
+                    self.assertTrue(result.is_error)
+                    self.assertIn(reason, result.text)
+                    self.assertFalse(any(isinstance(part, ImageBlock) for part in result.content_blocks))
+                finally:
+                    repl._close_session()
+
+    def test_unattributed_refusal_only_suggests_handoff_if_it_would_drop_the_image(self):
+        registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}),
+                                      lambda _: (TextBlock("preview"), IMAGE)),))
+        for retained in (False, True):
+            with self.subTest(retained=retained):
+                refusal = ModelError("Provider rejected the request (HTTP 400).").rejected_http()
+                first = answer("", (ToolCall("p", "preview", {}),)) if retained else answer()
+                model = Endpoint(first, refusal, answer())
+                repl = self.repl(model, lambda text: text if retained or text == "Again" else MIXED, registry)
+                repl._open_session()
+                try:
+                    repl.send("Preview")
+                    if not retained:
+                        repl.send("Again")
+                    terminal = repl.display.output.stdout.getvalue()
+                    self.assertIn("/new to", terminal)
+                    self.assertEqual("Try /compact" in terminal, not retained)
+                finally:
+                    repl._close_session()
+
+    def test_one_shot_old_image_rejection_has_no_interactive_commands(self):
+        call = ToolCall("p", "read_file", {"path": "scores.csv"})
+        model = Endpoint(answer("", (call,)), denied())
+        stderr = io.StringIO()
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "offline"}, clear=True),
+            patch.object(cli, "load_dotenv"), patch.object(cli, "expand_references", return_value=MIXED),
+            patch("wippen.providers.openai_responses.ResponsesSession", return_value=model),
+            redirect_stdout(io.StringIO()), redirect_stderr(stderr),
+        ):
+            status = cli_main(["--provider", "openai", "--workdir", str(self.root / "work"),
+                               "--log-dir", str(self.root / "logs"), "Preview"])
+        self.assertEqual(status, 1)
+        self.assertIn("Unsupported image", stderr.getvalue())
+        self.assertNotIn("/new", stderr.getvalue())
+        self.assertNotIn("/compact", stderr.getvalue())
+
+    def test_manual_compaction_refusal_suggests_a_fresh_session_once(self):
+        repl = self.repl(Endpoint(answer()))
+        repl._open_session()
+        try:
+            repl.send("Preview")
+            with patch.object(repl, "_manual_compaction_budget", return_value=(1001, 1000)):
+                repl.compact()
+            terminal = repl.display.output.stdout.getvalue()
+            self.assertIn("images that cannot yet be cleared", terminal)
+            self.assertIn("Use /new", terminal)
+            self.assertNotIn("/compact", terminal)
         finally:
             repl._close_session()
 

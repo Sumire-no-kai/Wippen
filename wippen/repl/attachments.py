@@ -22,7 +22,13 @@ _REQUEST_REFUSAL = re.compile(r"\bHTTP (?:400|413|415|422)\b")
 def attachment_paths(workspace: Workspace, text: str) -> tuple[Path, ...] | None:
     """Recognize prompts made entirely of paths, including escaped terminal drops."""
     text = text.strip()
-    if not text or text.startswith("@"):
+    if not text:
+        return None
+    try:
+        paths = shlex.split(text)
+    except ValueError:
+        paths = []
+    if any(token.startswith("@") for token in (paths or text.split())):
         return None
     # A single unquoted path from a clipboard can contain spaces.
     if Path(text).suffix.casefold() in ATTACHMENT_SUFFIXES:
@@ -33,10 +39,6 @@ def attachment_paths(workspace: Workspace, text: str) -> tuple[Path, ...] | None
         else:
             if direct.is_file() and direct.suffix.casefold() in ATTACHMENT_SUFFIXES:
                 return (direct,)
-    try:
-        paths = shlex.split(text)
-    except ValueError:
-        return None
     if not paths or any(Path(path).suffix.casefold() not in ATTACHMENT_SUFFIXES for path in paths):
         return None
     try:

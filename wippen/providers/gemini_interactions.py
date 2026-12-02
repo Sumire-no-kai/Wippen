@@ -32,14 +32,16 @@ REQUEST_OPTIONS = {"store": False, "stream": True}
 _LOG = logging.getLogger(__name__)
 
 
-# Checked 2026-12-02. The API documents count and inline payload, with no hard pixel edge.
-# https://aistudio.google.com/docs/file-input-methods#method-comparison The function-result route has a narrower image MIME list.
+# Checked 2026-12-02. Use the conservative 20 MB inline request allowance pending a live check.
+# https://aistudio.google.com/docs/image-understanding#pass-image-data-inline
+# https://aistudio.google.com/docs/file-input-methods#method-comparison
+# The function-result route has a narrower image MIME list.
 # https://aistudio.google.com/docs/image-understanding#supported-formats
 # https://aistudio.google.com/docs/function-calling#multimodal
 _TOOL_IMAGES = frozenset({"image/png", "image/jpeg", "image/webp"})
 _FLASH_INPUTS = InputCapabilities(
     image_media_types=_TOOL_IMAGES | {"image/heic", "image/heif"}, pdf_mode="inline",
-    tool_image_media_types=_TOOL_IMAGES, tool_pdf=True, image_request_bytes=100_000_000, max_images=3600,
+    tool_image_media_types=_TOOL_IMAGES, tool_pdf=True, image_request_bytes=20_000_000, max_images=3600,
 )
 
 
