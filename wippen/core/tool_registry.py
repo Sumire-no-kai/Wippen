@@ -50,10 +50,10 @@ class ToolBudget:
         self._remaining = remaining
         self._lock = Lock()
 
-    def reserve(self, limit: int) -> int:
+    def reserve(self, limit: int | None) -> int:
         """Give a child at most the still-unreserved allowance."""
         with self._lock:
-            reserved = max(0, min(self._remaining, limit))
+            reserved = max(0, self._remaining if limit is None else min(self._remaining, limit))
             self._remaining -= reserved
             return reserved
 
