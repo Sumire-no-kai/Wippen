@@ -214,6 +214,8 @@ The status line and `/usage` show the estimated session cost in USD, including n
 
 Wippen reads [models.dev](https://models.dev/) prices for official Anthropic, OpenAI, Gemini, DeepSeek and Kimi endpoints. With no cache, it reports the bundled snapshot date. A cache older than 24 hours is refreshed in the background for the next invocation. Set `"model_catalog_refresh": false` in your configuration to use the cache or bundled data offline.
 
+Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen checks the recorded charge before further generation, compaction, or child work. A single in-flight request can cross the limit because its exact usage arrives at completion. An unsupported model or origin cannot start with a USD limit. If submitted usage cannot be priced, the message stops before making another provider call.
+
 ## Known limits
 
 - The `--image` flag and old-image cleanup are still pending. One-shot references reject images that exceed a model's edge limit.

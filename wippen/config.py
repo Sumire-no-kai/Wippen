@@ -6,6 +6,7 @@ import re
 import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -24,6 +25,7 @@ _RUN_DEFAULTS: dict[str, object] = {
     # No limit unless a layer sets one (author's decision, 2026-12-01).
     "max_turns": None,
     "token_budget": None,
+    "max_cost": None,
     "max_output_tokens": DEFAULT_OUTPUT_TOKENS,
     "context_window": None,
     "compact_after_turn": None,
@@ -204,8 +206,21 @@ def _validate_run_options(layer: Mapping[str, object]) -> None:
         elif key in {"anthropic_prompt_cache", "model_catalog_refresh"}:
             if type(value) is not bool:
                 raise ConfigError(f"{key} must be a boolean.")
+        elif key == "max_cost":
+            parse_cost_limit(value)
         elif type(value) is not int:
             raise ConfigError(f"{key} must be an integer.")
+
+
+def parse_cost_limit(value: object) -> Decimal:
+    """Accept a finite nonnegative USD amount from CLI or JSON settings."""
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ConfigError("max_cost must be a nonnegative USD amount.") from exc
+    if not amount.is_finite() or amount < 0:
+        raise ConfigError("max_cost must be a nonnegative USD amount.")
+    return amount
 
 
 def _user_directory() -> Path:
@@ -259,7 +274,7 @@ def load_config(
                 user_base_url = base_url
         for key, value in layer.items():
             if key in _RUN_DEFAULTS:
-                options[key] = value
+                options[key] = parse_cost_limit(value) if key == "max_cost" else value
                 sources[key] = source
             elif key == "mcp_servers":
                 if not isinstance(value, dict):

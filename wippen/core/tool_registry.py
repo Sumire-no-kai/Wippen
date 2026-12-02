@@ -7,7 +7,7 @@ from threading import Lock
 from typing import Literal, Protocol
 
 from .attachments import ContentBlock
-from .cost import SessionCost
+from .cost import SessionCost, SharedCostAllowance
 from .messages import ToolCall, ToolResult
 
 
@@ -40,6 +40,7 @@ class ToolContext:
     report_child: Callable[[str, int | None], bool]
     budget: "ToolBudget | None" = None
     report_child_cost: Callable[[SessionCost], None] | None = None
+    cost_allowance: SharedCostAllowance | None = None
 
 
 class ToolBudget:

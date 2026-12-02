@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
+from threading import Lock
 from typing import Protocol
 
 
@@ -54,6 +55,29 @@ class SessionCost:
         if self.known_usd and amount == "$0.000000":
             amount = "<$0.000001"
         return amount + (" + unknown" if self.unpriced_calls else "")
+
+
+class SharedCostAllowance:
+    """Reserve a caller's remaining USD allowance while a child is using it."""
+
+    def __init__(self, remaining: Decimal) -> None:
+        self._remaining = remaining
+        self._unknown = False
+        self._lock = Lock()
+
+    def reserve(self) -> Decimal:
+        with self._lock:
+            amount = max(Decimal(0), self._remaining)
+            self._remaining -= amount
+            return amount
+
+    def settle(self, reserved: Decimal, cost: SessionCost) -> None:
+        with self._lock:
+            self._unknown = self._unknown or cost.unpriced_calls > 0
+            if self._unknown:
+                self._remaining = Decimal(0)
+            else:
+                self._remaining += reserved - cost.known_usd
 
 
 @dataclass(frozen=True)

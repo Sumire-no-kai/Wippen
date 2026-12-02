@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from itertools import count
 from pathlib import Path
 from time import monotonic_ns, sleep
@@ -9,6 +10,7 @@ from typing import Protocol
 
 from .context import CompactedTurn, ContextLimits, ContextMeter, ContextPolicy, InputCount, PreparedTurn
 from .compaction import compact_context
+from .cost import SharedCostAllowance
 from .events import EventLog
 from .manual_compaction import ManualCompaction, check_plan
 from .media_submission import omit_unhandled_tool_media, recover_rejected_media
@@ -103,6 +105,7 @@ def run(
     context_limits: ContextLimits,
     max_turns: int | None,
     token_budget: int | None,
+    max_cost: Decimal | None = None,
     on_text: Callable[[str], None],
     context_policy: ContextPolicy = ContextPolicy(),
     registry: ToolRegistry,
@@ -134,14 +137,27 @@ def run(
     meter = context_meter if context_meter is not None else ContextMeter()
     overflow_retried = False
     overflow_turn = None
+    start_cost = log.cost
 
     def over_budget() -> bool:
         return token_budget is not None and tokens >= token_budget
 
+    def cost_stop() -> str | None:
+        nonlocal model_error
+        if max_cost is None:
+            return None
+        current = log.cost
+        if current.unpriced_calls > start_cost.unpriced_calls:
+            model_error = "The cost of a call in this message is unknown. The USD budget cannot be enforced."
+            return "error"
+        if current.known_usd - start_cost.known_usd >= max_cost:
+            return "cost_limit"
+        return None
+
     def recover_overflow(allow_tools: bool, current: PreparedTurn[ModelReply] | None) -> bool:
         """One bounded recovery per input, while no rejected output has been admitted."""
         nonlocal conversation, tokens, overflow_retried, overflow_turn, model_error
-        if overflow_retried or over_budget() or current is None:
+        if overflow_retried or over_budget() or cost_stop() or current is None:
             return False
         overflow_retried = True
         overflow_turn = logical_turn
@@ -162,12 +178,15 @@ def run(
         context_timing.count_ns += compacted.count_ns
         conversation = compacted.conversation
         model_error = compacted.error or model_error
-        return compacted.status == "ok" and not over_budget()
+        return compacted.status == "ok" and not over_budget() and cost_stop() is None
 
     # A metadata-attributed rejection did not produce a model decision. Give its
     # corrected continuation a distinct audit turn, with the same tool/limit policy.
     logical_turn = 1
     for next_turn in count(first_turn):
+        if (limit := cost_stop()) is not None:
+            stop_reason = limit
+            break
         if token_budget == 0 or (max_turns is not None and logical_turn > max_turns):
             break
         if should_cancel is not None and should_cancel():
@@ -199,13 +218,14 @@ def run(
         if compaction_tokens and on_usage is not None:
             on_usage(tokens)
         cancel_requested = should_cancel is not None and should_cancel()
-        if context_stop != "ok" or over_budget() or cancel_requested:
-            stop_reason = "cancelled" if cancel_requested else "token_budget" if over_budget() else context_stop
+        limit = cost_stop()
+        if context_stop != "ok" or over_budget() or cancel_requested or limit:
+            stop_reason = "cancelled" if cancel_requested else limit or ("token_budget" if over_budget() else context_stop)
             if stop_reason == "context_limit" and recover_overflow(not last_turn, prepared):
                 _record_timing(log, turn, turn_started, context_timing)
                 continue
-            if stop_reason == "context_limit" and over_budget():
-                stop_reason = "token_budget"
+            if stop_reason == "context_limit":
+                stop_reason = cost_stop() or ("token_budget" if over_budget() else stop_reason)
             _record_timing(log, turn, turn_started, context_timing)
             break
 
@@ -262,6 +282,8 @@ def run(
                         elapsed_ns=monotonic_ns() - attempt_started, first_output_ns=None, first_text_ns=None,
                     )
                     attempt_open = False
+                    if cost_stop():
+                        raise ModelError(model_error or "The cost limit was reached.") from exc
                     delay = max(2 ** (attempt - 1), exc.retry_after or 0)
                     log.append("model.retry", turn=turn, attempt=attempt + 1, error_class=exc.kind, delay_seconds=delay)
                     if should_cancel is None:
@@ -300,8 +322,8 @@ def run(
             if stop_reason == "context_limit" and first_output_ns is None and recover_overflow(not last_turn, prepared):
                 _record_timing(log, turn, turn_started, context_timing, model_ns=model_ns)
                 continue
-            if stop_reason == "context_limit" and over_budget():
-                stop_reason = "token_budget"
+            if stop_reason == "context_limit":
+                stop_reason = cost_stop() or ("token_budget" if over_budget() else stop_reason)
         else:
             meter.observe(conversation, reply.input_tokens)
             model_ns = monotonic_ns() - model_started - display_ns
@@ -336,8 +358,7 @@ def run(
             if rejected:
                 stop_reason = "context_limit"
                 recovered = recover_overflow(not last_turn, prepared)
-                if over_budget():
-                    stop_reason = "token_budget"
+                stop_reason = cost_stop() or ("token_budget" if over_budget() else stop_reason)
                 _record_timing(log, turn, turn_started, context_timing, model_ns=model_ns)
                 if recovered:
                     continue
@@ -362,6 +383,7 @@ def run(
                 conversation = conversation.append(UserMessage(final_turn_prompt, kind="final_turn"))
             conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
+            stop = cost_stop() or stop
             if stop == "tool_use" and not last_turn and not over_budget():
                 loaded_names = {definition.name for definition in conversation.loaded_tool_definitions()}
                 intercepted = {
@@ -374,10 +396,12 @@ def run(
                 def normalize(result: ToolResult, earlier: Sequence[ToolResult]) -> ToolResult:
                     return session.normalize_tool_result_in_window(result, conversation, earlier)
 
+                allowance = SharedCostAllowance(max_cost - (log.cost.known_usd - start_cost.known_usd)) if max_cost is not None else None
                 batch = execute_tool_batch(
                     message.calls, registry, log, turn, approve=approve_tool, resolve=resolve,
                     normalize_result=normalize,
                     available_tokens=None if token_budget is None else token_budget - tokens,
+                    cost_allowance=allowance,
                 )
                 new_results = batch.media_sequences
                 tool_ns = batch.elapsed_ns
@@ -387,8 +411,8 @@ def run(
                     on_usage(tokens)
                 if batch.cancelled:
                     stop = "cancelled"
-                elif over_budget():
-                    stop = "token_budget"
+                else:
+                    stop = cost_stop() or ("token_budget" if over_budget() else stop)
                 # Results include interrupted and skipped calls even when a
                 # later user message resumes the conversation after cancellation.
                 definitions = {}

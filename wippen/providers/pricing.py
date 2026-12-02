@@ -29,6 +29,20 @@ def model_limits(provider: str, origin: str, model: str):
     return (_catalog or _bundled_catalog()).limits(provider, origin, model)
 
 
+def price_is_known(provider: str, origin: str, model: str) -> bool:
+    """Check whether a standard-service budget can start on this endpoint."""
+    entry = (_catalog or _bundled_catalog()).lookup(provider, origin, model) or {}
+    rates = entry.get("cost")
+    if not isinstance(rates, Mapping):
+        return False
+    try:
+        _rate(rates.get("input"))
+        _rate(rates.get("output"))
+    except ValueError:
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class Usage:
     """Billable categories sent to models.dev pricing, without overlapping counts."""
