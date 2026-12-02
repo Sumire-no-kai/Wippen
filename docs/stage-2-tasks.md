@@ -19,7 +19,7 @@ This list only states **what to do** and **what counts as done**. How to write t
 
 Everything of Wippen on GitHub is in English (the author's decision on 2026-12-01, see the plan's decision record): documentation, code comments, commit messages, issues and pull requests. The documentation was translated in #50 (2026-12-01). #21 was redone in English on top of the translated `docs/session-format.md` the same day.
 
-**Remaining author-owned decisions.** Of the three decisions the author writes by hand, task 3's tool grouping and task 15's `/compact` retention rule are done. Only task 11's old-image clearing remains; its skeleton comes after #21 is approved and task 2 is implemented.
+**Remaining author-owned decisions.** Of the three decisions the author writes by hand, task 3's tool grouping and task 15's `/compact` retention rule are done. Only task 11's old-image clearing remains; its skeleton is `select_old_images` in `wippen/core/old_images.py`.
 
 **Self-review (required for every PR)**
 
@@ -124,6 +124,14 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 **Open PRs have to be reworked onto the new master.** On 2026-12-01, #23 (tool registry), #27 (tool batch execution) and #33 (line-based REPL) were merged. Any PR opened before that which calls `run(task=...)` or changes `cli.py` has to sync with master and be updated to the conventions above before review, resolving every conflict in favour of master. At the time, the open ones were #19, #25, #30, #31 and #34–#38.
 
 ## Remaining work, in order
+
+**Status at the end of 2026-12-02.** Every coding task on this list is on `master`. The six batches below landed through `integration/stage-2` in #158, followed by #159 and #160, which make a failed or invalid approval prompt report its cause. What remains for M2:
+
+- **The author's decision function**: the old-image clearing rule, `select_old_images` in `wippen/core/old_images.py` (task 11). Its two contract tests in `tests/test_old_images.py` are skipped until it is written. Until then, a handoff compaction refuses a window that is over its limit and has images before the cut, and keeps images in the retained suffix verbatim.
+- **The author's live checks**: #111 needs `DEEPSEEK_API_KEY`; #115 needs one successful screenshot selection; Kimi's `tool_choice: "none"` needs `MOONSHOT_API_KEY` (task 12); and Gemini's request limit stays at 20 MB until a live check settles it (sixth batch).
+- **Task 14**: the author's daily use, and the final pass of the [gap inventory](m2-gap-inventory.md). Its Wippen column was checked at `c486a93` on 2026-12-01, before retries, the cost limit and handoff compaction landed, so it is checked again against current `master` before the author decides item by item.
+
+The batches below are kept as the record of how the work was divided.
 
 Updated on 2026-12-02 (night). Everything from the first two batches has merged, including task 2 (#80, #85, #87, #89), task 20 and task 21 (#98). Two developers work in parallel today, each on their own files, so their PRs do not conflict.
 
