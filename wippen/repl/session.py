@@ -312,6 +312,7 @@ class Repl:
             self.display.notice("─ " + notice)
             self.display.line()
             return
+        attributed = result.input_withdrawn
         # The attachment can only be withdrawn before the first attempt added
         # anything to this conversation. Later failures keep the accepted prefix.
         ambiguous = (
@@ -319,8 +320,8 @@ class Repl:
             and result.stop_reason in {"error", "context_count_error"}
             and result.last_turn == self.turn + 1 == self._refused_turn
         )
-        if result.input_withdrawn or (ambiguous and self._confirm_attachment_retry()):
-            stop_reason = result.stop_reason if result.input_withdrawn else "input_refused"
+        if attributed or (ambiguous and self._confirm_attachment_retry()):
+            stop_reason = result.stop_reason if attributed else "input_refused"
             self.log.append("reply.finished", answer=None, stop_reason=stop_reason, tokens=result.tokens,
                             input_disposition="withdrawn", input_sequence=input_sequence)
             self._pending = pending
