@@ -135,9 +135,23 @@ Updated on 2026-12-02. Everything from the first two batches has merged, includi
 4. **Task 11**, except the `--image` flag, which changes `wippen/cli.py` and waits for task 27, and the old-image clearing, which waits for task 25. That leaves `@` references to images and PDFs, adding attachments in the REPL (pasting, dragging, a path), `/screenshot` on macOS, size checks and automatic shrinking, and the explicit choice after an unattributed refusal.
 5. **Task 19**, image results from MCP tools.
 
-Until the main development session's core tasks below have merged, the development agent leaves these files alone: `wippen/cli.py`, `wippen/core/loop.py`, `wippen/core/context.py`, `wippen/core/sessions.py` (after #94), `wippen/tools/subagents.py`, and the protocol adapters other than the Chat tool-argument fix in `wippen/providers/chat_completions.py`.
+**Second batch for the development agent (2026-12-02):**
 
-**The main development session**, in order: task 27 → 22 → 24 → 25 → 26, then task 28, task 29, the optional cost limit from task 18, task 31's output limits, and task 11's `--image` flag and old-image clearing skeleton.
+6. **Run the pending live checks** listed in #111, #115 and #117 (real model calls, the system screenshot and the clipboard) on the author's machine, and post the results on each PR.
+7. **The core chain, one at a time in this order: task 27 → 22 → 24 → 25 → 26.** Each starts after the previous one merges, because they change the same core files. Task 25's summary prompt goes to the author for approval in its PR.
+8. **Task 32, prices and model limits from an online catalog**, after #113 merges (it replaces the Gemini prices of issue #71).
+9. **Stage 3 research, docs only**: how Codex, OpenCode and Claude Code implement sandboxing (macOS Seatbelt, Linux bubblewrap or Landlock), permission rules and modes, hooks, and the environment passed to commands, each claim with a commit SHA or a dated documentation link. Write it as `docs/stage-3-research.md` for the author's stage 3 decisions; it decides nothing. Start from the stage 3 items in [stage-3-6-candidates.md](stage-3-6-candidates.md) and verify them.
+
+**Third batch for the development agent (2026-12-02, afternoon).** To avoid waiting on merges, each task branches from the PR it depends on and states its base in the description; the main development session reviews the whole stack at the end and merges it from the bottom up.
+
+10. **Address the open reviews first**: #103 (keep task 5's history note, comment the file-type checks), #105 (the doubled byte order mark and the `edit_file` description), #109 (cut on UTF-8 character boundaries, the trial guide).
+11. **The rest of the core chain, stacked**: task 22 on #122, task 24 on task 22, task 25 on task 24, task 26 on task 25.
+12. **Task 32** (prices from models.dev) from `master`, which now has #113.
+13. **Then, stacked where they touch the same files**: task 28 and task 29 (on #122), the optional cost limit from task 18, task 31's output limits (on tasks 24 and 32), and task 11's `--image` flag (on #122) and old-image clearing skeleton (on task 25; the author writes the decision function).
+
+**The author** runs the two remaining live checks when convenient: #111 needs `DEEPSEEK_API_KEY`, and #115 needs one successful screenshot selection.
+
+**The main development session** reviews everything at the end of the batch and merges in dependency order, resolving conflicts.
 
 **Later**: task 14's final pass at M2.
 
@@ -226,7 +240,7 @@ Every tool gives the model a clear description and, on error, returns informatio
   - PDF reading is connected in task 11.
 - **Edit file**: exact replacement.
   - The text to be replaced must appear exactly once in the file; zero or several occurrences return an error explaining which;
-  - the edit checks that the file has not changed between reading its contents and replacing it;
+  - following Claude Code: the file must have been read earlier in this session; if it was changed externally after being read, the edit is refused and the model is told to read it again. *Superseded on 2026-12-01: task 23 removes this rule.*
   - It is a side-effecting tool.
 - **Write file**: create a new file or overwrite one entirely.
   - Writes are atomic: write a temporary file, then rename it;
@@ -534,7 +548,7 @@ Added on 2026-12-01 from the architecture review. Move protocol details out of t
 
 - Declare the optional capabilities on the session interface instead of probing with `getattr`: token counting, native compaction, manual compaction (`compact_window`), deferred tool loading, and the compaction cut rules that `manual_compaction.check_plan` now applies to every protocol.
 - Adapters map every provider stop reason onto the core's closed set, including context-window stops such as Anthropic's `model_context_window_exceeded`, which the loop now matches by name. An unknown value is an error whose note shows the raw value; in one-shot mode it exits non-zero.
-- Move `before_edits` handling and the model limits table out of the core into the adapters and the provider catalog.
+- Move `before_edits` handling and the model limits table out of the core into the adapters and the provider catalog. Once task 32 has merged, the context and output limits come from the same online catalog as prices, with the current table as the fallback for models it lacks.
 - Each adapter maps its provider's context-overflow errors to `ContextWindowError`, citing the provider's documented signal.
 - The REPL's messages no longer name protocols.
 - The cost ledger in the core gets prices through the provider side instead of importing the price table (one of the two edges from `core/` into another subpackage left by task 21, issue #92).
@@ -588,7 +602,7 @@ Added on 2026-12-01 from the architecture review. Remove the fixed defaults of 4
 
 Added on 2026-12-01. Small items left from #66 and #68:
 
-- Give the price table a "verified through" date per entry and report cost as unknown after it, so a later price change is never applied silently.
+- ~~Give the price table a "verified through" date per entry and report cost as unknown after it.~~ *Dropped on 2026-12-02: prices do not expire; task 32 takes them from an online catalog instead.*
 - `docs/session-format.md`'s attachment section still says "all three adapters"; there are four.
 - Say in the docs that Gemini cost shows as unknown until its prices are added (issue #71).
 
@@ -606,3 +620,18 @@ Added on 2026-12-01. An external research draft (not checked into the repository
    - When a Chat Completions model returns tool arguments that are not valid JSON, the run stops with `error`. Return an error result for that call instead, so the model can correct itself; this is not a new stop condition.
 
 **Depends on**: task 21.
+
+### Task 32: Prices and model limits from an online catalog
+
+Added on 2026-12-02 by the author's decision, following OpenCode. The hand-checked price table goes stale and needed rechecking; instead, take prices from the open models.dev catalog, as OpenCode does (`anomalyco/opencode` 43a85e8, `packages/core/src/models-dev.ts`). Prices do not expire: a model's price is the catalog's price.
+
+- **Source**: `https://models.dev/api.json` from `anomalyco/models.dev` (MIT; checked 2026-12-02). It covers every model Wippen uses, with `cost` (per million tokens: `input`, `output`, `cache_read`, `cache_write`, sometimes `reasoning`, and context `tiers`) and `limit` (`context`, optional `input`, `output`). Check the schema in that repository and cite it; do not guess fields.
+- **Fetching**: keep a cached copy under `$XDG_CACHE_HOME/wippen/` (or `~/.cache/wippen/`). At start, refresh it in the background when it is more than 24 hours old, without delaying the session. Ship a trimmed snapshot of the providers Wippen supports inside the package for first use offline. When neither the network nor the cache is available, use the snapshot and say once which date the prices come from. Allow turning fetching off in the configuration.
+- **Computing cost**: base prices, cache reads and writes, context tiers (the tier whose size the call's input exceeds), and a separate reasoning price where the catalog has one. A model that is not in the catalog, or a call without usage, shows cost as unknown, never zero. The rule that only official endpoint origins are priced stays.
+- **Mapping**: map each Wippen provider and preset to its catalog provider ID (Anthropic, OpenAI, Google for Gemini, DeepSeek, Moonshot for Kimi) in one place, and say in the docs which ones were checked.
+- **Known differences**, written into the docs: the catalog has one price per model, so DeepSeek's peak and off-peak hours, cache-write durations (Anthropic's 5 minutes and 1 hour, OpenAI's 30 minutes and 12 hours) and dated price changes such as Gemini's are not represented.
+- **Remove** the hand-written price table and its "verified through" logic once the catalog path works; the tests use a fixed catalog fixture, never the network.
+
+**Acceptance**: tests for each cost rule against a fixture (including a context tier and a cache read), the offline fallback, the background refresh not blocking the start, an unknown model, and the existing session cost totals unchanged for the fixture's prices.
+
+**Depends on**: #113. Task 24 then takes the model limits from the same catalog.

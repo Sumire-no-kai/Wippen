@@ -100,10 +100,12 @@ class FileTools:
         """Replace a single exact occurrence in the current file."""
         try:
             target = self._write_target(args["path"])
+            # A FIFO can block during open, before we can inspect its descriptor.
             if not stat.S_ISREG(target.stat().st_mode):
                 raise ToolError("Path must name a regular file.")
             with target.open(encoding="utf-8", newline="") as stream:
                 version = os.fstat(stream.fileno())
+                # The path could have changed since the initial check.
                 if not stat.S_ISREG(version.st_mode):
                     raise ToolError("Path must name a regular file.")
                 content = stream.read()
