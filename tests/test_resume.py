@@ -474,7 +474,7 @@ class CliTests(unittest.TestCase):
         restored = restore(path, rows[0]["data"])
         self.assertEqual(restored.exchanges, (("A", "A reply"), ("C", "C reply"), ("D", "D reply")))
         self.assertEqual(restored.cost.priced_calls + restored.cost.unpriced_calls, 4)
-        self.assertEqual(restored.tokens, 75)  # v1 rolls back billed tokens from B, but not its cost.
+        self.assertEqual(restored.tokens, 100)  # B is rolled back, but its billed tokens still count.
 
     def test_changed_instructions_extend_the_recorded_request_and_keep_cache_and_output_options(self):
         directory, root = workspace()

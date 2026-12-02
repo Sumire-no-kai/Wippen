@@ -263,14 +263,14 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
             if event == "session.resumed" and (open_input or legacy_recovery is not None):
                 # The first resume applied the end-of-log recovery below. Replay
                 # that same boundary before consuming records from the new process.
+                # Billed usage counts even when the input is rolled back, so
+                # tokens and cost cover the same calls in every log version.
+                tokens += reply_tokens
                 if legacy_recovery is not None:
                     conversation = legacy_recovery
-                    tokens += reply_tokens
                 else:
                     conversation, pending = before
                     exchanges.pop()
-                    if record["version"] >= 3:
-                        tokens += reply_tokens
                 open_input, recovery, withdrawable = False, None, None
                 legacy_recovery = None
                 calls, results, loaded = (), {}, ()
@@ -422,14 +422,12 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 spent = _field(data, "tokens", int, NoneType)
                 if reply is None and spent is None:
                     # The REPL kept the conversation from before an interrupted message.
+                    tokens += reply_tokens
                     if legacy_recovery is None:
                         conversation, pending = before
                         exchanges.pop()
-                        if record["version"] >= 3:
-                            tokens += reply_tokens
                     else:
                         conversation = legacy_recovery
-                        tokens += reply_tokens
                 else:
                     if spent is None:
                         raise ResumeError("Missing token count for the reply.")
@@ -454,16 +452,14 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
         conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
         tokens += reply_tokens
     elif open_input:
+        tokens += reply_tokens
         if recovery is not None:
             conversation = recovery
-            tokens += reply_tokens
             if recovery is not legacy_recovery:
                 retained_tool_turn = completed_tool_turn
         else:
             conversation, pending = before
             exchanges.pop()
-            if records[-1]["version"] >= 3:
-                tokens += reply_tokens
     elif legacy_recovery is not None and one_shot_open:
         conversation = legacy_recovery
         tokens += reply_tokens
