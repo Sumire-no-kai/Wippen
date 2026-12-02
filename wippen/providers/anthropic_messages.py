@@ -8,9 +8,11 @@ from dataclasses import replace
 from functools import partial
 
 import anthropic
+import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
+from .retries import http_retry, transport_retry
 from .media import INLINE_INPUTS, SessionMedia, WireMedia
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError,
@@ -233,12 +235,19 @@ class AnthropicSession(SessionMedia):
                             on_text(event.delta.text)
                         elif event.delta.type == "input_json_delta":
                             tool_input_fragments.setdefault(event.index, []).append(event.delta.partial_json)
-                    elif event.type == "content_block_start" and event.content_block.type == "tool_use":
+                    elif event.type == "content_block_start":
                         on_output()
                 else:
-                    raise ModelError("Anthropic stream ended before message_stop.")
+                    raise transport_retry(timeout=False, message="Anthropic stream ended before message_stop.")
         except anthropic.APIStatusError as exc:
+            retry = http_retry(exc.status_code, exc.response.headers)
+            if retry is not None:
+                raise retry from exc
             raise _status_error(exc, "generation") from exc
+        except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
+            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+        except anthropic.APIConnectionError as exc:
+            raise transport_retry(timeout=isinstance(exc, anthropic.APITimeoutError)) from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic request failed ({type(exc).__name__}).") from exc
         except (ValueError, IndexError) as exc:

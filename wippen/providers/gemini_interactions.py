@@ -17,6 +17,7 @@ import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
+from .retries import http_retry, transport_retry
 from .media import SessionMedia, WireMedia
 from .presets import InputCapabilities
 from ..core.messages import (
@@ -120,6 +121,9 @@ class GeminiSession(SessionMedia):
                 "POST", "interactions", json=request, headers={"Accept": "text/event-stream"}, follow_redirects=False,
             ) as response:
                 if not response.is_success:
+                    retry = http_retry(response.status_code, response.headers)
+                    if retry is not None:
+                        raise retry
                     response.read()
                     try:
                         body = response.json()
@@ -161,7 +165,7 @@ class GeminiSession(SessionMedia):
                         if item["type"] == "model_output":
                             for part in _output_content(item):
                                 on_text(part["text"])
-                        elif item["type"] == "function_call":
+                        else:
                             on_output()
                     elif index not in steps or steps[index].closed:
                         raise ModelError("Gemini returned data outside an open step.")
@@ -170,9 +174,11 @@ class GeminiSession(SessionMedia):
                     else:
                         # Decode at completion, when we know whether truncation is expected.
                         steps[index].closed = True
+        except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
+            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
         except httpx2.HTTPError as exc:
             raise ModelError(f"Gemini request failed ({type(exc).__name__}).") from exc
-        raise ModelError("Gemini stream ended before the completion event.")
+        raise transport_retry(timeout=False, message="Gemini stream ended before the completion event.")
 
 
 def _user_input(content: str | list[dict]) -> dict:

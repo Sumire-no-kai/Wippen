@@ -52,6 +52,33 @@ def stream(block, stop_reason, *, finished=True, path="scores.csv", partial_json
 
 
 class AnthropicRunTests(unittest.TestCase):
+    def test_transient_errors_reuse_the_exact_request_and_record_each_retry(self):
+        failures = [
+            httpx2.Response(429, headers={"Retry-After": "3"}, json={"error": {"message": "Throttled"}}),
+            httpx2.Response(503, json={"error": {"message": "Unavailable"}}),
+        ]
+        success = stream({"type": "text", "text": ""}, "end_turn")
+        with patch("wippen.core.loop.sleep") as sleep:
+            code, output, requests, events, _ = self.run_cli([*failures, success])
+        self.assertEqual((code, output["answer"]), (0, "78.75"))
+        self.assertEqual(requests, [requests[0]] * 3)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(3.0,), (2,)])
+        retries = [row["data"] for row in events if row["event"] == "model.retry"]
+        self.assertEqual([(r["attempt"], r["error_class"], r["delay_seconds"]) for r in retries],
+                         [(2, "rate_limit", 3.0), (3, "server_error", 2)])
+        for name in ("model.started", "model.finished"):
+            self.assertEqual([row["data"]["attempt"] for row in events if row["event"] == name], [1, 2, 3])
+
+    def test_four_retries_is_the_limit_and_partial_output_is_never_retried(self):
+        failures = [httpx2.Response(503, json={"error": {"message": "Unavailable"}}) for _ in range(5)]
+        with patch("wippen.core.loop.sleep") as sleep:
+            code, _, requests, _, _ = self.run_cli(failures)
+        self.assertEqual((code, len(requests), sleep.call_count), (1, 5, 4))
+        incomplete = stream({"type": "text", "text": ""}, "end_turn", finished=False)
+        with patch("wippen.core.loop.sleep") as sleep:
+            code, _, requests, _, _ = self.run_cli([incomplete])
+        self.assertEqual((code, len(requests), sleep.call_count), (1, 1, 0))
+
     def test_unknown_provider_stop_is_a_one_shot_error(self):
         code, output, _, events, stderr = self.run_cli([stream({"type": "text", "text": ""}, "future_stop")])
         self.assertEqual((code, output["stop_reason"]), (1, "error"))

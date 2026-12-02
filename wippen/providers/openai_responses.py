@@ -6,9 +6,11 @@ from copy import deepcopy
 from functools import partial
 
 import openai
+import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
+from .retries import http_retry, transport_retry
 from .media import INLINE_INPUTS, SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
 from ..core.messages import (
@@ -219,17 +221,22 @@ class ResponsesSession(SessionMedia):
                         raise ModelError(f"OpenAI sent an error in the response stream{detail}.")
                     if event.type == "response.output_text.delta":
                         on_text(event.delta)
-                    elif event.type.endswith(".delta") or (
-                        event.type == "response.output_item.added" and event.item.type == "function_call"
-                    ):
+                    elif event.type.endswith(".delta") or event.type == "response.output_item.added":
                         on_output()
                 else:
-                    raise ModelError("OpenAI stream ended before a terminal response event.")
+                    raise transport_retry(timeout=False, message="OpenAI stream ended before a terminal response event.")
         except openai.APIStatusError as exc:
+            retry = http_retry(exc.status_code, exc.response.headers)
+            if retry is not None:
+                raise retry from exc
             if exc.code == "context_length_exceeded":
                 raise ContextWindowError("The request exceeded the model's input context window.") from exc
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"OpenAI returned HTTP {exc.status_code}.")) from exc
+        except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
+            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+        except openai.APIConnectionError as exc:
+            raise transport_retry(timeout=isinstance(exc, openai.APITimeoutError)) from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI request failed ({type(exc).__name__}).") from exc
         except ValueError as exc:
