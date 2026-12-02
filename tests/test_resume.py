@@ -339,10 +339,10 @@ class CliTests(unittest.TestCase):
             patch("sys.stderr", new_callable=io.StringIO) as stderr,
         ):
             prompt.return_value.prompt.side_effect = ["First request", "/exit"]
-            self.assertEqual(cli.main([*args, "--provider", "anthropic", "--workdir", str(root / "work")]), 0)
+            self.assertEqual(cli_main([*args, "--provider", "anthropic", "--workdir", str(root / "work")]), 0)
             (path,) = (root / "logs").glob("*.jsonl")
             prompt.return_value.prompt.side_effect = ["Second request", "/exit"]
-            self.assertEqual(cli.main([*args, "--workdir", str(root), "--resume", path.stem[:8]]), 0)
+            self.assertEqual(cli_main([*args, "--workdir", str(root), "--resume", path.stem[:8]]), 0)
         self.assertIn("resuming in", stderr.getvalue())
         self.assertEqual(resumed.requests[0]["messages"][:1], original.requests[0]["messages"])
         self.assertEqual({row["session_id"] for row in events_of(path)}, {path.stem})

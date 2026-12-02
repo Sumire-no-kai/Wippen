@@ -14,6 +14,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from test_repl import MockAnthropic, events_of, sse
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.attachments import TextBlock
 from wippen.core.messages import Conversation, ModelError, UserMessage
@@ -42,7 +43,7 @@ class AttachmentIntakeTests(unittest.TestCase):
                 patch.object(cli, "load_dotenv"), patch("anthropic.Anthropic", return_value=mock.client),
                 redirect_stdout(output), redirect_stderr(io.StringIO()),
             ):
-                code = cli.main([
+                code = cli_main([
                     "--provider", "anthropic", "--workdir", tmp, "--log-dir", str(root / "logs"),
                     "--image", "b.png", "--image", "a.png", "Compare these images.",
                 ])
@@ -67,7 +68,7 @@ class AttachmentIntakeTests(unittest.TestCase):
                     patch.object(cli, "load_dotenv"), patch("anthropic.Anthropic") as client,
                     redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit),
                 ):
-                    cli.main(["--provider", "anthropic", "--workdir", str(work), "--image", path, "Check."])
+                    cli_main(["--provider", "anthropic", "--workdir", str(work), "--image", path, "Check."])
                 self.assertIn(expected, stderr.getvalue())
                 client.assert_not_called()
     def test_byte_limit_shrinks_still_images_but_rejects_oversize_pdfs(self):

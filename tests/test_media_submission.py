@@ -90,7 +90,7 @@ class MediaSubmissionTests(unittest.TestCase):
             patch("wippen.providers.openai_responses.ResponsesSession", return_value=model),
             redirect_stdout(stdout), redirect_stderr(io.StringIO()),
         ):
-            status = cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
+            status = cli_main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                "--log-dir", str(self.root / "logs"), "Review @notes.pdf."])
         self.assertEqual(status, 0)
         path = Path(json.loads(stdout.getvalue())["event_log"])
