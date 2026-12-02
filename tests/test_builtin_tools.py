@@ -60,6 +60,22 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertFalse(result.is_error)
         self.assertEqual(path.read_bytes(), b"before\r\ndone\r\nafter\r\n")
 
+    def test_edit_validates_the_open_file_before_reading(self):
+        path = self.project / "sample.txt"
+        path.write_text("before")
+        real_open = os.open
+
+        def open_device(target, flags):
+            self.assertTrue(flags & os.O_NONBLOCK)
+            self.assertTrue(flags & os.O_NOFOLLOW)
+            return real_open(os.devnull, flags)
+
+        with patch("wippen.tools.file_tools.os.open", side_effect=open_device):
+            result = self.call("edit_file", {"path": path.name, "old_text": "before", "new_text": "after"})
+        self.assertTrue(result.is_error)
+        self.assertIn("regular file", result.text)
+        self.assertEqual(path.read_text(), "before")
+
     def test_edit_does_not_overwrite_a_concurrent_change(self):
         path = self.project / "sample.txt"
         path.write_text("original")

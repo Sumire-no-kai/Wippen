@@ -108,12 +108,15 @@ class FileTools:
         """Replace one occurrence after normalizing newlines and a leading BOM."""
         try:
             target = self._write_target(args["path"])
-            # A FIFO can block during open, before we can inspect its descriptor.
-            if not stat.S_ISREG(target.stat().st_mode):
+            # Reject known devices before opening them. An entry can still change afterwards.
+            if not stat.S_ISREG(target.lstat().st_mode):
                 raise ToolError("Path must name a regular file.")
-            with target.open(encoding="utf-8", newline="") as stream:
+            # Workspace resolution returns the canonical path. Refuse a new leaf
+            # symlink and open nonblocking so even a substituted FIFO reaches fstat.
+            descriptor = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, encoding="utf-8", newline="") as stream:
                 version = os.fstat(stream.fileno())
-                # The path could have changed since the initial check.
+                # Only read after checking the object we actually opened.
                 if not stat.S_ISREG(version.st_mode):
                     raise ToolError("Path must name a regular file.")
                 content = stream.read()
