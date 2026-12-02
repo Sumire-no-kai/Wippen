@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from .attachments import ContentBlock, ImageBlock, TextBlock, text_projection
+from .context import ESTIMATED_MEDIA_TOKENS
 from .messages import Conversation, ToolMessage, UserMessage
 
 PLACEHOLDER = "[Image omitted from this context.]"
@@ -31,15 +32,32 @@ class OldImage:
 def select_old_images(
     images: Sequence[OldImage], *, cut: int, input_tokens: int | None, allowed_input: int,
 ) -> tuple[ImagePosition, ...]:
-    """Choose additional substitutions for the retained suffix of a local handoff.
+    """Choose which retained images to replace with placeholders in a local handoff.
 
-    Positions use the original window's message and block indexes. Only
-    images at or after the cut can be substituted. Earlier images are already
-    outside the retained suffix. An empty tuple clears no retained images.
-    The current input count can be unknown. The allowed input is the usable budget.
+    The caller supplies images in the original replay order and uses
+    zero-based positions from that window. The cut is the first message
+    that stays after the summary. Images before it already leave the window.
+
+    The input count is from before compaction and may be unknown. The
+    allowed input is the budget after reserving room for the reply. Use the
+    context meter's flat media estimate as the savings per selected image.
+    The actual savings depend on the model and the new window's contents.
     """
-    # TODO: The author decides which old images to clear.
-    raise NotImplementedError
+    if input_tokens is None or input_tokens <= allowed_input:
+        return ()
+
+    remaining = input_tokens - allowed_input
+    selected = []
+    for image in images:
+        if image.position.message_index < cut:
+            continue
+        # Replay order makes the oldest eligible images come first, so the
+        # most recent ones stay available if they fit the estimated budget.
+        selected.append(image.position)
+        remaining -= ESTIMATED_MEDIA_TOKENS
+        if remaining <= 0:
+            break
+    return tuple(selected)
 
 
 def old_images(conversation: Conversation) -> tuple[OldImage, ...]:

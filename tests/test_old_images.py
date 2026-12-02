@@ -1,4 +1,4 @@
-"""Test the safe application and replay boundaries with a fixture selection rule."""
+"""Test selection, replacement and replay of images in a local handoff."""
 
 import json
 import unittest
@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.core.compaction import compact_context
-from wippen.core.context import PreparedTurn
+from wippen.core.context import ContextMeter, ESTIMATED_MEDIA_TOKENS, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession
 from wippen.core.messages import (
@@ -53,39 +53,34 @@ class OldImageTests(unittest.TestCase):
         self.assertEqual(audit[0]["call_id"], "look")
         self.assertEqual(audit[0]["sha256"], sha256(IMAGE.data).hexdigest())
         self.assertEqual(audit[0]["message_index"], 2)
+        meter = ContextMeter()
+        placeholder_tokens = (len(PLACEHOLDER.encode("utf-8")) + 2) // 3
+        self.assertEqual(meter.estimate(new_window, (), "") - meter.estimate(changed, (), ""),
+                         ESTIMATED_MEDIA_TOKENS - placeholder_tokens)
 
         native = Conversation("start", (call, tool), NativeContent("native", ({"opaque": True},)))
         self.assertEqual(replace_in_managed_window(original, native, (candidate.position,)), (native, ()))
 
-    def test_default_overflow_with_old_images_keeps_original_window(self):
+    def test_handoff_drops_images_before_the_cut_even_when_over_budget(self):
         conversation = Conversation.start(UserMessage.from_blocks((IMAGE,))).append(AssistantMessage("Past answer."))
-        session = SummarySession()
-        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
-            result = compact_context(session, conversation, log, turn=2, trigger="overflow",
-                                     before=None, allowed_input=1000, allow_tools=True, budget=None)
-            self.assertEqual(log.sequence, 0)
-        self.assertEqual((result.status, session.requests), ("context_limit", 0))
-        self.assertIs(result.conversation, conversation)
-
-    def test_above_limit_manual_or_automatic_compaction_refuses_when_policy_is_missing(self):
-        conversation = Conversation.start(UserMessage.from_blocks((IMAGE,))).append(AssistantMessage("Past answer."))
-        for trigger in ("automatic", "user"):
+        for trigger, before in (("automatic", 1001), ("user", 1001), ("overflow", None)):
             with self.subTest(trigger=trigger), TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
                 session = SummarySession()
                 result = compact_context(session, conversation, log, turn=2, trigger=trigger,
-                                         before=1001, allowed_input=1000, allow_tools=True, budget=None)
-                self.assertEqual((result.status, session.requests), ("context_limit", 0))
-                self.assertIn("images that cannot yet be cleared", result.error)
+                                         before=before, allowed_input=1000, allow_tools=True, budget=None)
+                self.assertEqual((result.status, session.requests), ("ok", 1))
+                self.assertEqual(old_images(result.conversation), ())
+                self.assertNotIn("media_replacements", log.path.read_text())
 
-    def test_over_limit_can_compact_when_images_are_all_kept(self):
+    def test_compaction_preserves_retained_images_within_budget_or_unknown_count(self):
         recent = UserMessage.from_blocks((TextBlock("Recent"), IMAGE))
         conversation = Conversation("First", (UserMessage("First"), AssistantMessage("First answer"),
                                              recent, AssistantMessage("Second answer")))
-        for trigger in ("automatic", "user", "overflow"):
+        for trigger, before in (("automatic", 999), ("user", 1000), ("overflow", None)):
             with self.subTest(trigger=trigger), TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
                 session = SummarySession()
                 result = compact_context(session, conversation, log, turn=2, trigger=trigger,
-                                         before=1001, allowed_input=1000, allow_tools=True, budget=None)
+                                         before=before, allowed_input=1000, allow_tools=True, budget=None)
                 self.assertEqual((result.status, session.requests), ("ok", 1))
                 self.assertIs(result.conversation.messages[1], recent)
 
@@ -100,7 +95,6 @@ class OldImageTests(unittest.TestCase):
         self.assertEqual(result.status, "compaction_error")
         self.assertIn("retained suffix", result.error)
 
-    @unittest.skip("Enable when the author supplies the old-image selection policy.")
     def test_author_selector_returns_only_effective_positions(self):
         conversation = Conversation("First", (UserMessage.from_blocks((IMAGE,)), UserMessage.from_blocks((IMAGE,))))
         candidates = old_images(conversation)
@@ -108,10 +102,18 @@ class OldImageTests(unittest.TestCase):
         picked = select_old_images(candidates, cut=1, input_tokens=2148, allowed_input=100)
         self.assertEqual(picked, (candidates[1].position,))
 
-    @unittest.skip("Enable when the author supplies the old-image selection policy.")
     def test_author_selector_cannot_choose_a_summarized_image(self):
         conversation = Conversation.start(UserMessage.from_blocks((IMAGE,)))
         self.assertEqual(select_old_images(old_images(conversation), cut=1, input_tokens=1001, allowed_input=1000), ())
+
+    def test_selector_takes_oldest_retained_images_until_the_overage_is_covered(self):
+        conversation = Conversation("First", (UserMessage.from_blocks((IMAGE,)),) * 4)
+        candidates = old_images(conversation)
+        cases = ((None, ()), (1000, ()), (1001, (1,)), (3048, (1,)), (3049, (1, 2)), (10_000, (1, 2, 3)))
+        for tokens, indexes in cases:
+            with self.subTest(tokens=tokens):
+                expected = tuple(candidates[index].position for index in indexes)
+                self.assertEqual(select_old_images(candidates, cut=1, input_tokens=tokens, allowed_input=1000), expected)
 
     def test_managed_substitution_is_durable_and_keeps_the_original_blob(self):
         first = UserMessage("First")
@@ -126,10 +128,12 @@ class OldImageTests(unittest.TestCase):
                 log.append("turn.started", turn=turn, allow_tools=True)
                 log.append("model.finished", message=message_record(reply, log.attachments))
                 log.append("reply.finished", answer=reply.text, tokens=0)
-            with patch("wippen.core.old_images.select_old_images", return_value=(ImagePosition(2, 1),)) as select:
-                result = compact_context(SummarySession(), conversation, log, turn=2, trigger="user",
-                                         before=250, allowed_input=1000, allow_tools=True, budget=None)
-            select.assert_called_once_with(old_images(conversation), cut=2, input_tokens=250, allowed_input=1000)
+            meter = ContextMeter()
+            result = compact_context(SummarySession(), conversation, log, turn=2, trigger="user",
+                                     before=3048, allowed_input=1000, allow_tools=True, budget=None,
+                                     estimate=lambda window: meter.estimate(window, (), ""))
+            self.assertEqual(result.status, "ok")
+            self.assertLessEqual(result.input_tokens, 1000)
             last = json.loads(log.path.read_text().splitlines()[-1])["data"]
             self.assertEqual(last["media_replacements"][0]["message_index"], 2)
             self.assertEqual(last["media_replacements"][0]["block_index"], 1)

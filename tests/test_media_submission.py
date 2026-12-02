@@ -529,20 +529,21 @@ class MediaSubmissionTests(unittest.TestCase):
     def test_unattributed_refusal_only_suggests_handoff_if_it_would_drop_the_image(self):
         registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}),
                                       lambda _: (TextBlock("preview"), IMAGE)),))
-        for retained in (False, True):
-            with self.subTest(retained=retained):
+        for retained, before, suggests_compaction in ((False, 999, True), (True, 999, False), (True, 1001, True)):
+            with self.subTest(retained=retained, before=before):
                 refusal = ModelError("Provider rejected the request (HTTP 400).").rejected_http()
                 first = answer("", (ToolCall("p", "preview", {}),)) if retained else answer()
                 model = Endpoint(first, refusal, answer())
                 repl = self.repl(model, lambda text: text if retained or text == "Again" else MIXED, registry)
                 repl._open_session()
                 try:
-                    repl.send("Preview")
-                    if not retained:
-                        repl.send("Again")
+                    with patch.object(repl, "_manual_compaction_budget", return_value=(before, 1000)):
+                        repl.send("Preview")
+                        if not retained:
+                            repl.send("Again")
                     terminal = repl.display.output.stdout.getvalue()
                     self.assertIn("/new to", terminal)
-                    self.assertEqual("Try /compact" in terminal, not retained)
+                    self.assertEqual("Try /compact" in terminal, suggests_compaction)
                 finally:
                     repl._close_session()
 
@@ -564,14 +565,13 @@ class MediaSubmissionTests(unittest.TestCase):
         self.assertNotIn("/compact", stderr.getvalue())
 
     def test_manual_compaction_refusal_suggests_a_fresh_session_once(self):
-        repl = self.repl(Endpoint(answer()))
+        repl = self.repl(Endpoint(answer(), answer(), ContextWindowError("The handoff request exceeds the context limit.")))
         repl._open_session()
         try:
             repl.send("Preview")
-            with patch.object(repl, "_manual_compaction_budget", return_value=(1001, 1000)):
-                repl.compact()
+            repl.compact()
             terminal = repl.display.output.stdout.getvalue()
-            self.assertIn("images that cannot yet be cleared", terminal)
+            self.assertIn("The handoff request exceeds the context limit.", terminal)
             self.assertIn("Use /new", terminal)
             self.assertNotIn("/compact", terminal)
         finally:

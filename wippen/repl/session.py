@@ -46,7 +46,7 @@ from ..core.media_submission import UnreadyAttachmentInput, validate_user_media
 from ..core.messages import (
     FINAL_TURN, Conversation, MediaRejected, Message, ModelError, ToolCall, UserMessage, content_fields, message_record,
 )
-from ..core.old_images import ImagePosition, old_images
+from ..core.old_images import ImagePosition, old_images, select_old_images
 from ..core.session_open import CurrentLog, open_session
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
 from ..core.tool_registry import ToolApproval, ToolRegistry
@@ -365,7 +365,8 @@ class Repl:
     def _image_recovery_hint(self, rejection: MediaRejected | None) -> str:
         """Offer handoff only when it would remove every possible rejected image."""
         window = without_trailing_reminder(self.conversation)
-        candidates = [image.position for image in old_images(window)]
+        images = old_images(window)
+        candidates = [image.position for image in images]
         if rejection is not None:
             position = ImagePosition(rejection.message_index, rejection.block_index, rejection.call_id)
             candidates = [position] if position in candidates else []
@@ -379,14 +380,13 @@ class Repl:
             plan = plan_manual_compaction(window.messages)
             self._model.check_compaction_plan(window.messages, plan)
             cut = len(window.messages) - plan.keep
-            if any(position.message_index >= cut for position in candidates):
-                return start_over
             before, allowed = self._manual_compaction_budget()
         except (ValueError, NotImplementedError, ModelError):
             return start_over
-        # While the old-image policy is unimplemented, an over-budget handoff
-        # cannot remove these images. Do not send the user back to that command.
-        if before > allowed:
+        # A handoff can drop an image with the summarized prefix or replace
+        # it in the retained suffix. Use the same rule as actual compaction.
+        selected = set(select_old_images(images, cut=cut, input_tokens=before, allowed_input=allowed))
+        if any(position.message_index >= cut and position not in selected for position in candidates):
             return start_over
         return " Try /compact to drop the images involved, or use /new to start a fresh session."
 

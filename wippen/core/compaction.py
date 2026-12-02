@@ -117,17 +117,11 @@ def compact_context(
             candidates = old_images.old_images(target)
             cut = len(target.messages) - plan.keep
             if candidates:
-                try:
-                    selected_images = old_images.select_old_images(
-                        candidates, cut=cut, input_tokens=before, allowed_input=allowed_input,
-                    )
-                except NotImplementedError:
-                    too_large = trigger == "overflow" or (before is not None and before > allowed_input)
-                    if too_large and any(image.position.message_index < cut for image in candidates):
-                        return CompactionResult(
-                            conversation, 0, "context_limit",
-                            error="The context is over its limit and contains images that cannot yet be cleared.",
-                        )
+                # This branch owns the new handoff window. Its placeholders
+                # can only replace images in messages that survive the cut.
+                selected_images = old_images.select_old_images(
+                    candidates, cut=cut, input_tokens=before, allowed_input=allowed_input,
+                )
                 retained_positions = {image.position for image in candidates if image.position.message_index >= cut}
                 if not set(selected_images) <= retained_positions:
                     return CompactionResult(
