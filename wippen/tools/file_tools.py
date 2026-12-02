@@ -3,11 +3,14 @@
 import os
 import re
 import stat
+from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..core.tool_registry import ToolError
-from .workspace import ReadError, TEXT_LIMIT, Workspace, read_text
+from ..core.tool_registry import Tool, ToolDefinition, ToolError
+from .workspace import (
+    READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, TEXT_LIMIT, Workspace, read_text,
+)
 
 
 # A CRLF is one newline, even when searching for an overlapping second match.
@@ -184,3 +187,35 @@ def _replace_file(workspace: Workspace, target: Path, text: str, previous: os.st
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+READ_FILE_DEFINITION = ToolDefinition(READ_FILE_NAME, READ_FILE_DESCRIPTION, READ_FILE_PARAMETERS)
+DEFAULT_TOOL_DEFINITIONS = (READ_FILE_DEFINITION,)
+
+
+def read_file_tool(workdir: Path | Workspace) -> Tool:
+    """Bind the built-in read operation to the selected workspace."""
+    def read(arguments: dict) -> str:
+        offset = arguments.get("offset")
+        try:
+            return read_text(workdir, arguments["path"], 0 if offset is None else offset)
+        except ReadError as exc:
+            raise ToolError(str(exc)) from exc
+
+    if isinstance(workdir, Workspace):
+        definition = replace(
+            READ_FILE_DEFINITION,
+            description=(
+                READ_FILE_DESCRIPTION
+                + " Use absolute paths for files in additional workspace directories."
+            ),
+            parameters={
+                **READ_FILE_PARAMETERS,
+                "properties": {
+                    **READ_FILE_PARAMETERS["properties"],
+                    "path": {"type": "string", "description": "Workspace-relative or approved absolute path"},
+                },
+            },
+        )
+        return Tool(definition, read)
+    return Tool(READ_FILE_DEFINITION, read)

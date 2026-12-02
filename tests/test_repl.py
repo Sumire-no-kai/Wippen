@@ -25,7 +25,8 @@ from wippen.core.messages import (
     UserMessage,
 )
 from wippen.repl.session import Repl, ReplSettings, SlashCommands
-from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry, read_file_tool
+from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
+from wippen.tools.file_tools import read_file_tool
 
 
 def sse(stop_reason, *, text=None, tool=None):
@@ -258,7 +259,8 @@ class ContinuationTests(unittest.TestCase):
         with EventLog(root / "logs") as log:
             result = run(
                 session, log, root / "work", conversation=conversation, context_limits=ContextLimits(10_000),
-                on_text=lambda _: None, **{"max_turns": 3, "token_budget": 1_000, **options},
+                on_text=lambda _: None,
+                **{"max_turns": 3, "token_budget": 1_000, "registry": ToolRegistry((read_file_tool(root / "work"),)), **options},
             )
         return result
 

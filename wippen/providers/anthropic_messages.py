@@ -17,7 +17,8 @@ from ..core.messages import (
     ModelReply, NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from ..tools.tool_loading import ToolLoading
-from ..core.tool_registry import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
+from ..core.tool_registry import ToolDefinition
+from ..tools.file_tools import DEFAULT_TOOL_DEFINITIONS
 
 REQUEST_OPTIONS = {"max_tokens": DEFAULT_OUTPUT_TOKENS}
 CLEAR_BETA = "context-management-2025-06-27"

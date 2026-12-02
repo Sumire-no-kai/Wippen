@@ -19,6 +19,7 @@ from wippen.core.loop import run
 from wippen.core.messages import FINAL_TURN, Conversation, ToolMessage, ToolResult
 from wippen.repl.session import Repl
 from wippen.core.sessions import ResumeError, list_sessions, restore
+from wippen.tools.file_tools import read_file_tool
 from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
 
 STARTED = {"workdir": "/work", "provider": "openai", "preset": None, "model": "m", "system": "s",
@@ -37,7 +38,7 @@ class RebuildTests(unittest.TestCase):
             result = run(
                 session, log, root / "work", conversation=Conversation.start(task),
                 context_limits=ContextLimits(10_000), on_text=lambda _: None,
-                **{"max_turns": 3, "token_budget": 10_000, **options},
+                **{"max_turns": 3, "token_budget": 10_000, "registry": ToolRegistry((read_file_tool(root / "work"),)), **options},
             )
             log.append("session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
         return result, restore(log.path, STARTED)

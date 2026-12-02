@@ -25,7 +25,8 @@ from wippen.core.loop import run
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolCall, UserMessage
 from wippen.providers.openai_responses import ResponsesSession
 from wippen.tools.tool_loading import LOAD_TOOL, ToolLoading
-from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry, read_file_tool
+from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
+from wippen.tools.file_tools import read_file_tool
 
 MCP_NAME = "mcp_fixture_query"
 MCP_TOOL = ToolDefinition(

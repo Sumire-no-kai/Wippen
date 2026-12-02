@@ -13,7 +13,8 @@ from wippen.config import ConfigError, load_config
 from wippen.tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from wippen.core.loop import RunResult
 from wippen.core.messages import Conversation, ToolCall
-from wippen.core.tool_registry import ToolRegistry, read_file_tool
+from wippen.core.tool_registry import ToolRegistry
+from wippen.tools.file_tools import read_file_tool
 from wippen.tools.workspace import TEXT_LIMIT
 
 

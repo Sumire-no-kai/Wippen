@@ -16,7 +16,8 @@ from ..core.messages import (
     ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from ..tools.tool_loading import ToolLoading
-from ..core.tool_registry import DEFAULT_TOOL_DEFINITIONS, READ_FILE_DEFINITION, ToolDefinition
+from ..core.tool_registry import ToolDefinition
+from ..tools.file_tools import DEFAULT_TOOL_DEFINITIONS, READ_FILE_DEFINITION
 
 REQUEST_OPTIONS = {
     "max_output_tokens": DEFAULT_OUTPUT_TOKENS,

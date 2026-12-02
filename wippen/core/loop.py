@@ -15,7 +15,7 @@ from .messages import (
     ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
 )
 from .tool_batches import execute_tool_batch, record_skipped
-from .tool_registry import ToolApproval, ToolRegistry, read_file_tool
+from .tool_registry import ToolApproval, ToolRegistry
 
 
 @dataclass
@@ -70,7 +70,7 @@ def run(
     token_budget: int | None,
     on_text: Callable[[str], None],
     context_policy: ContextPolicy = ContextPolicy(),
-    registry: ToolRegistry | None = None,
+    registry: ToolRegistry,
     approve_tool: Callable[[ToolCall], ToolApproval] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     on_usage: Callable[[int], None] | None = None,
@@ -79,10 +79,9 @@ def run(
 
     `max_turns` and `token_budget` apply to this run; None means no limit.
     Turns are numbered from `first_turn`, so one log can hold several runs of
-    the same session.
+    the same session. Callers retain the `workdir` argument while filesystem
+    access is provided by their explicit registry.
     """
-    if registry is None:
-        registry = ToolRegistry((read_file_tool(workdir),))
     tokens = 0
     stop_reason = "token_budget" if token_budget == 0 else "max_turns"
     answer = ""

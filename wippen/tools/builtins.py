@@ -5,10 +5,11 @@ from dataclasses import dataclass, replace
 from functools import partial
 
 from ..core.events import EventLog
-from .file_tools import FileTools
+from ..core.session_open import CurrentLog
+from .file_tools import FileTools, read_file_tool
 from .search import search
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, run_command
-from ..core.tool_registry import Capability, Tool, ToolDefinition, ToolRegistry, read_file_tool
+from ..core.tool_registry import Capability, Tool, ToolDefinition, ToolRegistry
 from .workspace import Workspace
 
 
@@ -23,7 +24,7 @@ class Todo:
 class SessionTodos:
     """Store the current task plan and record each accepted replacement."""
 
-    def __init__(self, log: EventLog):
+    def __init__(self, log: EventLog | CurrentLog):
         self._log = log
         self._items: tuple[Todo, ...] = ()
 
@@ -69,7 +70,7 @@ def workspace_read_tools(workspace: Workspace) -> tuple[Tool, Tool]:
 
 
 def builtin_registry(
-    workspace: Workspace, log: EventLog, *, extra_tools: Iterable[Capability] = (),
+    workspace: Workspace, log: EventLog | CurrentLog, *, extra_tools: Iterable[Capability] = (),
     wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
     """Give the CLI these handlers and the session-owned todo state."""

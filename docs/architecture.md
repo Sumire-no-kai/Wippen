@@ -36,6 +36,8 @@ flowchart TD
 
 ## A task from input to finish
 
+The one-shot CLI, REPL and read-only children assemble sessions through [the shared opener](../wippen/core/session_open.py). It binds the model and registry to a new log or locks the exact log read during resume. A new session gets its ID before a file is created, so the CLI can validate its input and a child can register with its parent before the first record. The REPL keeps its client and MCP connections for the process and creates a fresh model session wrapper on each session switch. The loop takes the registry supplied by the caller. Read-file defaults and workspace rules live in the tools layer.
+
 Take the four rows of scores in the repository as an example. Below is a design walkthrough. Computed from the sample, the expected average is **78.75**. [Sample data](../prototype/workspace/scores.csv)
 
 1. The CLI passes the question and the working directory to the core. The session creates the log and records the task and the effective configuration. Context management reads the project instructions and provides the definition of `read_file` for this turn.
