@@ -17,6 +17,7 @@ _NEWLINE = re.compile(r"\r\n|\r(?!\n)|(?<!\r)\n")
 def _edit_text(content: str, old: str, new: str) -> str:
     """Match logical text and splice into the original file's character offsets."""
     bom = "\ufeff" if content.startswith("\ufeff") else ""
+    includes_bom = bool(bom and old.startswith(bom))
     if bom:
         content = content[1:]
         old = old.removeprefix(bom)
@@ -24,12 +25,19 @@ def _edit_text(content: str, old: str, new: str) -> str:
     # bytes. Using original offsets leaves every untouched line ending alone.
     newline_pattern = f"(?:{_NEWLINE.pattern})"
     pattern = re.compile(newline_pattern.join(re.escape(part) for part in _NEWLINE.split(old)))
-    match = pattern.search(content) if old else None
+    match = None
+    if old:
+        # An explicitly copied BOM describes the beginning of the file.
+        match = pattern.match(content) if includes_bom else pattern.search(content)
     if match is None:
         raise ToolError("The original text occurs zero times. Read the file and specify exact text.")
-    if pattern.search(content, match.start() + 1) is not None:
+    if not includes_bom and pattern.search(content, match.start() + 1) is not None:
         raise ToolError("The original text occurs more than once. Include more surrounding text.")
-    line_end = _NEWLINE.search(match.group()) or _NEWLINE.search(content)
+    if match.start() == 0:
+        new = new.lstrip("\ufeff")
+    line_end = _NEWLINE.search(content, match.start(), match.end()) or _NEWLINE.search(content, match.end())
+    if line_end is None:
+        line_end = _NEWLINE.search(content)
     if line_end is not None:
         new = _NEWLINE.sub(lambda _: line_end.group(), new)
     return bom + content[:match.start()] + new + content[match.end():]
@@ -97,7 +105,7 @@ class FileTools:
         return text
 
     def edit(self, args: dict) -> str:
-        """Replace a single exact occurrence in the current file."""
+        """Replace one occurrence after normalizing newlines and a leading BOM."""
         try:
             target = self._write_target(args["path"])
             # A FIFO can block during open, before we can inspect its descriptor.
@@ -110,6 +118,8 @@ class FileTools:
                     raise ToolError("Path must name a regular file.")
                 content = stream.read()
             updated = _edit_text(content, args["old_text"], args["new_text"])
+            if updated == content:
+                return "No changes were needed."
             _replace_file(self._workspace, target, updated, version)
         except ReadError as exc:
             raise ToolError(str(exc)) from exc

@@ -88,6 +88,29 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertIn("more than once", result.text)
         self.assertEqual(path.read_bytes(), original)
 
+    def test_edit_keeps_only_one_bom_when_both_arguments_include_it(self):
+        path = self.project / "sample.txt"
+        path.write_bytes(b"\xef\xbb\xbfvalue\r\nvalue\r\n")
+        result = self.call("edit_file", {"path": path.name, "old_text": "\ufeffvalue", "new_text": "\ufeffupdated"})
+        self.assertFalse(result.is_error)
+        self.assertEqual(path.read_bytes(), b"\xef\xbb\xbfupdated\r\nvalue\r\n")
+        result = self.call("edit_file", {"path": path.name, "old_text": "\ufeffvalue", "new_text": "wrong"})
+        self.assertIn("zero times", result.text)
+
+    def test_edit_uses_the_matched_line_ending_in_a_mixed_file(self):
+        path = self.project / "sample.txt"
+        path.write_bytes(b"a\r\nb\nc\r\n")
+        result = self.call("edit_file", {"path": path.name, "old_text": "b", "new_text": "x\r\ny"})
+        self.assertFalse(result.is_error)
+        self.assertEqual(path.read_bytes(), b"a\r\nx\ny\nc\r\n")
+
+    def test_edit_that_only_normalizes_line_endings_reports_no_change(self):
+        path = self.project / "sample.txt"
+        path.write_bytes(b"a\r\nb")
+        result = self.call("edit_file", {"path": path.name, "old_text": "a\nb", "new_text": "a\nb"})
+        self.assertEqual((result.is_error, result.text), (False, "No changes were needed."))
+        self.assertEqual(path.read_bytes(), b"a\r\nb")
+
     def test_edit_treats_crlf_as_one_newline(self):
         path = self.project / "sample.txt"
         path.write_bytes(b"one\r\ntwo")
