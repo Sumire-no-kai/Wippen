@@ -19,7 +19,7 @@ This list only states **what to do** and **what counts as done**. How to write t
 
 Everything of Wippen on GitHub is in English (the author's decision on 2026-12-01, see the plan's decision record): documentation, code comments, commit messages, issues and pull requests. The documentation was translated in #50 (2026-12-01). #21 was redone in English on top of the translated `docs/session-format.md` the same day.
 
-**Remaining author-owned decisions.** Of the three decisions the author writes by hand, task 3's tool grouping and task 15's `/compact` retention rule are done. Only task 11's old-image clearing remains; its skeleton is `select_old_images` in `wippen/core/old_images.py`.
+**Author-owned decisions.** The author supplied the tool grouping for task 3 and the `/compact` retention rule for task 15. The author approved the old-image selection rule in task 11 and assigned its implementation.
 
 **Self-review (required for every PR)**
 
@@ -127,7 +127,6 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 **Status at the end of 2026-12-02.** Every coding task on this list is on `master`. The six batches below landed through `integration/stage-2` in #158, followed by #159 and #160, which make a failed or invalid approval prompt report its cause. What remains for M2:
 
-- **The author's decision function**: the old-image clearing rule, `select_old_images` in `wippen/core/old_images.py` (task 11). Its two contract tests in `tests/test_old_images.py` are skipped until it is written. Until then, a handoff compaction refuses a window that is over its limit and has images before the cut, and keeps images in the retained suffix verbatim.
 - **The author's live checks**: #111 needs `DEEPSEEK_API_KEY`; #115 needs one successful screenshot selection; Kimi's `tool_choice: "none"` needs `MOONSHOT_API_KEY` (task 12); and Gemini's request limit stays at 20 MB until a live check settles it (sixth batch).
 - **Task 14**: the author's daily use, and the final pass of the [gap inventory](m2-gap-inventory.md). Its Wippen column was checked at `c486a93` on 2026-12-01, before retries, the cost limit and handoff compaction landed, so it is checked again against current `master` before the author decides item by item.
 
@@ -452,10 +451,11 @@ Implemented as in the plan's "Attachments and file references" section, with the
 - `/screenshot`, macOS first: call the system's screenshot command and attach the result to the next message automatically.
 - If screen recording permission is missing, or the user cancels the screenshot, explain in plain words.
 
-**Clearing old images (the author writes the decision by hand)**
-- When a request is too large, first replace old images with a one-line placeholder, then consider compacting text. The replacement cannot modify messages already sent in place; it can only happen when compaction produces a new window, or through a method the provider's documentation allows.
-- The author writes the function that decides which images to clear: its input is the images in the current window with their sizes and positions, plus the threshold, and its output is the images to replace. The development agent provides the skeleton and tests.
-- Until the author has written it, when images exceed the limit, report clearly that the context is over its limit instead of silently dropping images.
+**Clearing old images**
+
+- A local handoff can replace images in its retained suffix with single-line placeholders. Original logged messages and attachment blobs remain available for replay.
+- The author approved the policy on 2026-12-03. When the estimated new window (summary, retained messages and any unsent input) exceeds the input budget, choose the oldest retained images first, estimating 2,048 tokens each until the estimated savings cover the overage or there are no eligible images left. Keep the retained images when the count is unknown or within the budget.
+- The contract and replay checks are in `tests/test_old_images.py`.
 
 **Depends on**: task 2; `@` references depend on tasks 4 and 5; PDF reading depends on task 5.
 

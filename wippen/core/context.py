@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Generic, TypeVar
 
+from .attachments import ContentBlock, ImageBlock, PdfBlock
 from .messages import AssistantMessage, Conversation, ToolMessage, UserMessage, message_record
 
 Reply = TypeVar("Reply")
@@ -13,6 +14,7 @@ DEFAULT_OUTPUT_TOKENS = 4096
 UNKNOWN_MODEL_OUTPUT = 32_000
 MAX_DEFAULT_OUTPUT = 256_000
 OUTPUT_RESERVE = 1_024
+ESTIMATED_MEDIA_TOKENS = 2_048
 
 
 @dataclass(frozen=True)
@@ -140,10 +142,17 @@ def _text_tokens(text: str) -> int:
     return (len(text.encode("utf-8")) + 2) // 3
 
 
+def _content_tokens(text: str, blocks: tuple[ContentBlock, ...]) -> int:
+    # The text projection already includes any text blocks, including image
+    # placeholders. Only binary media needs the extra flat allowance.
+    media_count = sum(isinstance(block, (ImageBlock, PdfBlock)) for block in blocks)
+    return _text_tokens(text) + ESTIMATED_MEDIA_TOKENS * media_count
+
+
 def _message_tokens(message: UserMessage | AssistantMessage | ToolMessage) -> int:
     """Estimate text and protocol framing. Media absence is never assumed."""
     if isinstance(message, UserMessage):
-        return 8 + _text_tokens(message.text) + 2048 * len(message.content_blocks)
+        return 8 + _content_tokens(message.text, message.content_blocks)
     if isinstance(message, ToolMessage):
-        return 8 + sum(8 + _text_tokens(result.text) + 2048 * len(result.content_blocks) for result in message.results)
+        return 8 + sum(8 + _content_tokens(result.text, result.content_blocks) for result in message.results)
     return 8 + _text_tokens(json.dumps(message_record(message), ensure_ascii=False))
