@@ -4,6 +4,7 @@ import os
 import selectors
 import signal
 import subprocess
+from codecs import getincrementaldecoder
 from time import monotonic
 
 from ..core.tool_registry import ToolError
@@ -76,10 +77,19 @@ def run_command(workspace: Workspace, args: dict) -> str:
         raise ToolError("Could not start or read the shell command.") from exc
     omitted = output_size - len(head) - len(tail)
     if omitted:
+        # Treat a partial code point at the head cut as omitted output.
+        decoder = getincrementaldecoder("utf-8")(errors="replace")
+        prefix = decoder.decode(head, final=False)
+        omitted += len(decoder.getstate()[0])
+        # A retained tail may start partway through the preceding code point.
+        start = 0
+        while start < len(tail) and tail[start] & 0b11000000 == 0b10000000:
+            start += 1
+        omitted += start
         text = (
-            head.decode("utf-8", errors="replace")
-            + f"\n[Omitted {omitted} output bytes from the middle.]\n"
-            + tail.decode("utf-8", errors="replace")
+            prefix
+            + f"\n[Omitted {omitted} output bytes from the middle. Run a more specific command to see them.]\n"
+            + tail[start:].decode("utf-8", errors="replace")
         )
     else:
         # Decode together so a UTF-8 sequence at the split stays intact.

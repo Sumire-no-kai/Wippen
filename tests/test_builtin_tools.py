@@ -95,7 +95,9 @@ class BuiltinToolsTests(unittest.TestCase):
     def test_shell_keeps_the_head_and_final_stderr_at_the_output_limit(self):
         script = shlex.quote(f"import os; os.write(1, b'start\\n' + b'x' * {TEXT_LIMIT}); os.write(2, b'\\nfinal')")
         result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
-        head, tail = result.text.removeprefix("Exit code: 0\n").split("\n[Omitted 12 output bytes from the middle.]\n")
+        head, tail = result.text.removeprefix("Exit code: 0\n").split(
+            "\n[Omitted 12 output bytes from the middle. Run a more specific command to see them.]\n",
+        )
         self.assertEqual(head, "start\n" + "x" * (TEXT_LIMIT // 2 - 6))
         self.assertEqual(tail, "x" * (TEXT_LIMIT - TEXT_LIMIT // 2 - 6) + "\nfinal")
 
@@ -103,6 +105,17 @@ class BuiltinToolsTests(unittest.TestCase):
         script = shlex.quote(f"print('x' * {TEXT_LIMIT // 2 - 1} + '\u00e9')")
         result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
         self.assertEqual(result.text, "Exit code: 0\n" + "x" * (TEXT_LIMIT // 2 - 1) + "\u00e9\n")
+
+    def test_shell_counts_partial_utf8_characters_as_omitted_at_both_cuts(self):
+        script = shlex.quote(r"import os; os.write(1, b'>' + b'\xe2\x82\xac' * 4000 + b'<')")
+        result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
+        self.assertFalse(result.is_error)
+        self.assertEqual(
+            result.text,
+            "Exit code: 0\n>" + "\u20ac" * 1666
+            + "\n[Omitted 2004 output bytes from the middle. Run a more specific command to see them.]\n"
+            + "\u20ac" * 1666 + "<",
+        )
 
     def test_search_respects_nested_gitignores_workspace_boundaries_and_limits(self):
         (self.project / ".gitignore").write_text("*.txt\nprivate/\n")
