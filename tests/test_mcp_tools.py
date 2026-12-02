@@ -13,6 +13,7 @@ from threading import Event
 from unittest.mock import patch
 
 from fixtures.mcp_server import VERSION, response
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.config import MCPServerConfig
 from wippen.core.loop import RunResult
@@ -97,7 +98,7 @@ class MCPToolsTests(unittest.TestCase):
                         redirect_stdout(stdout),
                         redirect_stderr(stderr),
                     ):
-                        code = cli.main(["--workdir", directory, "--log-dir", str(root / "logs"), *options, "task"])
+                        code = cli_main(["--workdir", directory, "--log-dir", str(root / "logs"), *options, "task"])
 
                     self.assertEqual(code, 0)
                     log_path = Path(json.loads(stdout.getvalue())["event_log"])

@@ -13,6 +13,7 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_repl import events_of, workspace
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.providers.anthropic_messages import AnthropicSession
 from wippen.tools.builtins import builtin_registry
@@ -239,7 +240,7 @@ class CliWiringTests(unittest.TestCase):
             patch("wippen.repl.session.TerminalDisplay"), patch("wippen.repl.session.PromptSession") as prompt,
         ):
             prompt.return_value.prompt.side_effect = ["First child", "/add-dir ../extra", "Second child", "/exit"]
-            self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
+            self.assertEqual(cli_main(["--provider", "anthropic", "--workdir", str(root / "work"),
                                        "--log-dir", str(root / "logs")]), 0)
         logs = [events_of(p) for p in (root / "logs").glob("*.jsonl")]
         children = {log[0]["data"]["parent_call_id"]: log for log in logs if "parent_call_id" in log[0]["data"]}
@@ -274,7 +275,7 @@ class CliWiringTests(unittest.TestCase):
                     patch("wippen.repl.session.PromptSession") as prompt,
                 ):
                     prompt.return_value.prompt.side_effect = ["/new", exit_input]
-                    self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
+                    self.assertEqual(cli_main(["--provider", "anthropic", "--workdir", str(root / "work"),
                                                "--log-dir", str(root / "logs"), "--mcp-server",
                                                'demo={"transport":"stdio","command":"demo"}']), 0)
                 logs = sorted((events_of(p) for p in (root / "logs").glob("*.jsonl")), key=lambda es: es[0]["time"])
@@ -292,7 +293,7 @@ class CliWiringTests(unittest.TestCase):
             patch.object(Repl, "run", lambda repl, resume=None: seen.append(repl) or 0),
             patch("wippen.repl.session.PromptSession"),
         ):
-            self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
+            self.assertEqual(cli_main(["--provider", "anthropic", "--workdir", str(root / "work"),
                                        "--log-dir", str(root / "logs")]), 0)
         repl, = seen
         names = {definition.name for definition in repl.settings.registry.definitions}

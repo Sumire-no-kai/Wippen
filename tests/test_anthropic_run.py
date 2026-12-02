@@ -10,6 +10,7 @@ from unittest.mock import patch
 import anthropic
 import httpx2
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.providers.anthropic_messages import CLEAR_BETA, COMPACTION_BETA, AnthropicSession
 from wippen.core.messages import Conversation, ToolMessage, ToolResult
@@ -92,7 +93,7 @@ class AnthropicRunTests(unittest.TestCase):
                 redirect_stdout(stdout),
                 redirect_stderr(stderr),
             ):
-                code = cli.main([
+                code = cli_main([
                     "--provider", "anthropic", "--base-url", "http://tapedeck.test",
                     "--workdir", str(workdir), "--log-dir", str(root / "logs"),
                     "--max-turns", str(max_turns), "--token-budget", str(token_budget),
