@@ -4,7 +4,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from itertools import count
 from pathlib import Path
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 from typing import Protocol
 
 from .context import CompactedTurn, ContextLimits, ContextMeter, ContextPolicy, InputCount, PreparedTurn
@@ -14,7 +14,7 @@ from .manual_compaction import ManualCompaction, check_plan
 from .media_submission import omit_unhandled_tool_media, recover_rejected_media
 from .messages import (
     FINAL_TURN, CompactionError, ContextWindowError, Conversation, MediaRejected, ModelError, ModelReply,
-    Message, ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
+    Message, RetryableModelError, ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
 )
 from .tool_batches import execute_tool_batch, record_skipped
 from .tool_registry import ToolApproval, ToolDefinition, ToolRegistry
@@ -239,10 +239,36 @@ def run(
             finally:
                 display_ns += monotonic_ns() - started
 
-        log.append("model.started", turn=turn)
         model_started = monotonic_ns()
+        attempt = 1
+        attempt_open = False
+        attempt_started = model_started
         try:
-            reply = prepared.send(mark_output, show)
+            while True:
+                if should_cancel is not None and should_cancel():
+                    raise KeyboardInterrupt
+                log.append("model.started", turn=turn, attempt=attempt)
+                attempt_open = True
+                attempt_started = monotonic_ns()
+                try:
+                    reply = prepared.send(mark_output, show)
+                    break
+                except RetryableModelError as exc:
+                    if first_output_ns is not None or attempt == 5:
+                        raise
+                    log.append(
+                        "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason="error",
+                        message=None, partial_text="", usage=None, tokens=None, error=str(exc),
+                        elapsed_ns=monotonic_ns() - attempt_started, first_output_ns=None, first_text_ns=None,
+                    )
+                    attempt_open = False
+                    delay = max(2 ** (attempt - 1), exc.retry_after or 0)
+                    log.append("model.retry", turn=turn, attempt=attempt + 1, error_class=exc.kind, delay_seconds=delay)
+                    if should_cancel is None:
+                        sleep(delay)
+                    else:
+                        _wait_for_retry(delay, should_cancel)
+                    attempt += 1
         except (KeyboardInterrupt, ModelError) as exc:
             model_ns = monotonic_ns() - model_started - display_ns
             if isinstance(exc, KeyboardInterrupt):
@@ -252,11 +278,14 @@ def run(
             else:
                 stop = "error"
                 model_error = str(exc)
-            log.append(
-                "model.finished", turn=turn, stop_reason=None, normalized_stop_reason=stop,
-                message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
-                elapsed_ns=model_ns, first_output_ns=first_output_ns, first_text_ns=first_text_ns,
-            )
+            if attempt_open:
+                log.append(
+                    "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason=stop,
+                    message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
+                    elapsed_ns=monotonic_ns() - attempt_started - display_ns,
+                    first_output_ns=first_output_ns - (attempt_started - model_started) if first_output_ns is not None else None,
+                    first_text_ns=first_text_ns - (attempt_started - model_started) if first_text_ns is not None else None,
+                )
             if isinstance(exc, MediaRejected) and first_output_ns is None:
                 stop, conversation = recover_rejected_media(
                     exc, conversation, log, turn, submitted_user=new_user, new_results=new_results,
@@ -290,6 +319,7 @@ def run(
             log.append(
                 "model.finished",
                 turn=turn,
+                attempt=attempt,
                 stop_reason=reply.provider_stop_reason,
                 normalized_stop_reason=reply.stop_reason,
                 provider_detail=reply.provider_detail,
@@ -299,9 +329,9 @@ def run(
                 tokens=reported_tokens,
                 message=None if rejected else message_record(message),
                 context_edits=reply.context_edits,
-                elapsed_ns=model_ns,
-                first_output_ns=first_output_ns,
-                first_text_ns=first_text_ns,
+                elapsed_ns=monotonic_ns() - attempt_started - display_ns,
+                first_output_ns=first_output_ns - (attempt_started - model_started) if first_output_ns is not None else None,
+                first_text_ns=first_text_ns - (attempt_started - model_started) if first_text_ns is not None else None,
             )
             if rejected:
                 stop_reason = "context_limit"
@@ -392,6 +422,17 @@ def run(
     if withdrawn and stop_reason == "context_limit":
         input_error = "This input does not fit in the model's context window after checking for compaction."
     return RunResult(answer, stop_reason, tokens, conversation, turn, input_error, model_error, withdrawn)
+
+
+def _wait_for_retry(delay: float, should_cancel: Callable[[], bool]) -> None:
+    """Delay until the server's deadline while honoring cancellation in child runs."""
+    deadline = monotonic_ns() + int(delay * 1_000_000_000)
+    remaining = delay
+    while remaining > 0:
+        if should_cancel():
+            raise KeyboardInterrupt
+        sleep(min(remaining, 0.1))
+        remaining = (deadline - monotonic_ns()) / 1_000_000_000
 
 
 def _prepare_turn(

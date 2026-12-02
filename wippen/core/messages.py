@@ -76,6 +76,15 @@ class ContextWindowError(ModelError):
     """The provider rejected a request because its context window was exceeded."""
 
 
+class RetryableModelError(ModelError):
+    """A transport failure that can be retried before any output is observed."""
+
+    def __init__(self, kind: str, message: str, retry_after: float | None = None):
+        super().__init__(message)
+        self.kind = kind
+        self.retry_after = retry_after
+
+
 class CompactionError(ModelError):
     """A completed compaction call supplied usage but no usable summary."""
 

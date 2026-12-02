@@ -8,9 +8,11 @@ from functools import partial
 from io import BytesIO
 
 import openai
+import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
+from .retries import http_retry, transport_retry
 from .media import SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
 from ..core.messages import (
@@ -228,17 +230,24 @@ class ChatCompletionsSession(SessionMedia):
                     if finish_reason is not None and chunk.usage is not None:
                         usage = chunk.usage.to_dict()
         except openai.APIStatusError as exc:
+            retry = http_retry(exc.status_code, exc.response.headers)
+            if retry is not None:
+                raise retry from exc
             if exc.code == "context_length_exceeded":
                 raise ContextWindowError("Chat Completions rejected the input context length.") from exc
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"Chat Completions returned HTTP {exc.status_code}.")) from exc
+        except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
+            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+        except openai.APIConnectionError as exc:
+            raise transport_retry(timeout=isinstance(exc, openai.APITimeoutError)) from exc
         except openai.APIError as exc:
             raise ModelError(f"Chat Completions request failed ({type(exc).__name__}).") from exc
         except (TypeError, ValueError) as exc:
             raise ModelError("Chat Completions returned an invalid stream.") from exc
 
         if finish_reason is None:
-            raise ModelError("Chat Completions stream ended without a finish reason.")
+            raise transport_retry(timeout=False, message="Chat Completions stream ended without a finish reason.")
         text = "".join(content)
         native = {"role": "assistant", "content": text if content else None}
         if reasoning:
