@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import unittest
+from base64 import b64decode
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,13 +13,25 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
 
-from fixtures.mcp_server import VERSION, response
+import anthropic
+import httpx2
+from openai import OpenAI
+
+from fixtures.mcp_server import IMAGE_DATA, VERSION, response
+from test_chat_completions import USAGE, chunk, stream
+from test_repl_features import sse
 from wippen import cli
 from wippen.config import MCPServerConfig
-from wippen.core.loop import RunResult
+from wippen.core.attachments import ImageBlock, TextBlock
+from wippen.core.context import ContextLimits
+from wippen.core.events import EventLog
+from wippen.core.loop import RunResult, run
 from wippen.tools.mcp_tools import open_mcp_tools
 from wippen.core.messages import Conversation, ToolCall
+from wippen.core.sessions import restore
 from wippen.core.tool_registry import ToolApproval, ToolRegistry
+from wippen.providers.anthropic_messages import AnthropicSession
+from wippen.providers.chat_completions import ChatCompletionsSession
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "mcp_server.py"
 
@@ -144,6 +157,86 @@ class MCPToolsTests(unittest.TestCase):
                 self.assertEqual((result.text, result.is_error), ("loopback", False))
         self.assertEqual([item["method"] for item in requests], ["server/discover", "tools/list", "tools/call"])
         self.assertEqual([event["status"] for event in events], ["starting", "ready", "exited"])
+
+    def test_stdio_image_reaches_vision_wire_and_archive_or_falls_back_to_text(self):
+        tool_name, call_id = "mcp__local__echo", "image-call"
+        arguments = {"text": "Before the image."}
+        for provider in ("anthropic", "chat-completions"):
+            with self.subTest(provider=provider), TemporaryDirectory() as directory:
+                work = Path(directory)
+                requests = []
+                if provider == "anthropic":
+                    responses = iter((sse("tool_use", tool=(call_id, tool_name, arguments)), sse("end_turn", text="done")))
+                    client_type, session_type = anthropic.Anthropic, AnthropicSession
+                else:
+                    call = {"index": 0, "id": call_id, "type": "function",
+                            "function": {"name": tool_name, "arguments": json.dumps(arguments)}}
+                    responses = iter((
+                        stream(chunk({"tool_calls": [call]}), chunk(finish="tool_calls"), chunk(usage=USAGE)),
+                        stream(chunk({"content": "done"}, finish="stop"), chunk(usage=USAGE)),
+                    ))
+                    client_type, session_type = OpenAI, ChatCompletionsSession
+
+                def reply(request):
+                    if request.url.path.endswith("/count_tokens"):
+                        return httpx2.Response(200, json={"input_tokens": 100})
+                    requests.append(json.loads(request.content))
+                    return next(responses)
+
+                client = client_type(base_url="https://test.invalid/v1", api_key="fixture", max_retries=0,
+                                     http_client=httpx2.Client(transport=httpx2.MockTransport(reply)))
+                with client, open_mcp_tools([stdio(mode="image")], work, lambda _: None) as tools:
+                    registry = ToolRegistry(tools)
+                    session = session_type(client, "fixture", "Test", tools=registry.definitions)
+                    started = {"provider": provider, "model": "fixture", "system": "Test", "tools": list(session.tools),
+                               "workdir": str(work)}
+                    with EventLog(work / "logs") as log:
+                        log.append("session.started", task="Test the image", **started)
+                        result = run(
+                            session, log, work, conversation=Conversation.start("Test the image"),
+                            context_limits=ContextLimits(16_000), max_turns=3, token_budget=None, on_text=lambda _: None,
+                            registry=registry, approve_tool=approve,
+                        )
+                        log.append("session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+
+                self.assertEqual(result.answer, "done")
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(restore(log.path, started).conversation, result.conversation)
+                raw = log.path.read_text()
+                self.assertNotIn(IMAGE_DATA, raw)
+                finished = next(row for row in map(json.loads, raw.splitlines()) if row["event"] == "tool.finished")
+                self.assertEqual(finished["data"]["call_id"], call_id)
+                outgoing = requests[1]["messages"][-1]["content"]
+                if provider == "anthropic":
+                    tool = outgoing[0]
+                    self.assertEqual(tool["tool_use_id"], call_id)
+                    self.assertEqual([part["type"] for part in tool["content"]], ["text", "image", "text"])
+                    self.assertEqual(tool["content"][1]["source"]["data"], IMAGE_DATA)
+                    self.assertEqual(finished["version"], 2)
+                    archived, = tuple((log.path.parent / (log.path.stem + ".attachments") / "sha256").iterdir())
+                    self.assertEqual(archived.read_bytes(), b64decode(IMAGE_DATA))
+                else:
+                    self.assertTrue(json.loads(outgoing)["is_error"])
+                    self.assertIn("Attachment omitted: image/png", outgoing)
+                    self.assertEqual(finished["version"], 1)
+                    self.assertFalse((log.path.parent / (log.path.stem + ".attachments")).exists())
+
+    def test_stdio_reports_invalid_images_and_preserves_valid_images_on_tool_errors(self):
+        for mode, detail in (("image-invalid", "invalid base64"), ("image-mismatch", "declared media type"),
+                             ("image-error", "Before the image.")):
+            with self.subTest(mode=mode), open_mcp_tools([stdio(mode=mode)], Path.cwd(), lambda _: None) as tools:
+                result = ToolRegistry(tools).execute(
+                    ToolCall("one", "mcp__local__echo", {"text": "Before the image."}), approve=approve,
+                )
+                self.assertEqual((result.call_id, result.is_error), ("one", True))
+                self.assertIn(detail, result.text)
+                self.assertIn("After the image.", result.text)
+                if mode == "image-error":
+                    self.assertEqual(result.content_blocks,
+                                     (TextBlock("Before the image."), ImageBlock(b64decode(IMAGE_DATA), "image/png"),
+                                      TextBlock("\nAfter the image.")))
+                else:
+                    self.assertEqual(result.content_blocks, ())
 
     def test_startup_failure_does_not_discard_other_servers(self):
         events = []
