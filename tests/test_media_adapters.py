@@ -3,6 +3,7 @@
 import io
 import json
 import unittest
+from io import BytesIO
 from base64 import b64encode
 from hashlib import sha256
 
@@ -187,8 +188,9 @@ class MediaAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ModelError, "4096"):
             session.prepare(window.append(ToolMessage((ToolResult.from_blocks("image", (IMAGE,)),))), allow_tools=True)
         normalized = session.normalize_tool_result(ToolResult.from_blocks("image", (too_wide, IMAGE)))
-        self.assertTrue(normalized.is_error)
-        self.assertIn("8192", normalized.text)
+        self.assertFalse(normalized.is_error)
+        with Image.open(BytesIO(normalized.content_blocks[0].data)) as resized:
+            self.assertEqual(max(resized.size), 8192)
         self.assertEqual(normalized.content_blocks[-1], IMAGE)
         with self.assertRaisesRegex(ModelError, "could not be read"):
             session.validate_input(UserMessage.from_blocks((ImageBlock(b"broken", "image/png"),)))

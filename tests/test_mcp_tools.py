@@ -5,6 +5,7 @@ import os
 import sys
 import unittest
 from base64 import b64decode
+from dataclasses import replace
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +34,8 @@ from wippen.core.sessions import restore
 from wippen.core.tool_registry import ToolApproval, ToolRegistry
 from wippen.providers.anthropic_messages import AnthropicSession
 from wippen.providers.chat_completions import ChatCompletionsSession
+from wippen.providers.media import MESSAGES_INPUTS
+from wippen.tools.attachments import image_size
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "mcp_server.py"
 
@@ -189,6 +192,8 @@ class MCPToolsTests(unittest.TestCase):
                 with client, open_mcp_tools([stdio(mode="image")], work, lambda _: None) as tools:
                     registry = ToolRegistry(tools)
                     session = session_type(client, "fixture", "Test", tools=registry.definitions)
+                    if provider == "anthropic":
+                        session.input_capabilities = replace(MESSAGES_INPUTS, image_edge_limits=((1, 1),))
                     started = {"provider": provider, "model": "fixture", "system": "Test", "tools": list(session.tools),
                                "workdir": str(work)}
                     with EventLog(work / "logs") as log:
@@ -212,10 +217,12 @@ class MCPToolsTests(unittest.TestCase):
                     tool = outgoing[0]
                     self.assertEqual(tool["tool_use_id"], call_id)
                     self.assertEqual([part["type"] for part in tool["content"]], ["text", "image", "text"])
-                    self.assertEqual(tool["content"][1]["source"]["data"], IMAGE_DATA)
+                    compressed = b64decode(tool["content"][1]["source"]["data"])
+                    self.assertNotEqual(compressed, b64decode(IMAGE_DATA))
+                    self.assertEqual(image_size(ImageBlock(compressed, "image/png")), (1, 1))
                     self.assertEqual(finished["version"], 2)
                     archived, = tuple((log.path.parent / (log.path.stem + ".attachments") / "sha256").iterdir())
-                    self.assertEqual(archived.read_bytes(), b64decode(IMAGE_DATA))
+                    self.assertEqual(archived.read_bytes(), compressed)
                 else:
                     self.assertTrue(json.loads(outgoing)["is_error"])
                     self.assertIn("Attachment omitted: image/png", outgoing)

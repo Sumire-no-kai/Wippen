@@ -11,7 +11,7 @@ import httpx2
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
 from .retries import http_retry, stream_retry, transport_retry
-from .media import INLINE_INPUTS, SessionMedia, WireMedia, inline_url, pdf_name
+from .media import RESPONSES_INPUTS, SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError, ModelReply, NativeContent,
@@ -52,7 +52,7 @@ class ResponsesSession(SessionMedia):
     ):
         """Save the client, model, stable instructions and output reservation."""
         endpoint = str(getattr(client, "base_url", "")).rstrip("/")
-        super().__init__(INLINE_INPUTS if endpoint == "https://api.openai.com/v1" and model == "gpt-6.2-sol" else None)
+        super().__init__(RESPONSES_INPUTS if endpoint == "https://api.openai.com/v1" and model == "gpt-6.2-sol" else None)
         self._client = client
         self._model = model
         self._system = system
@@ -76,6 +76,7 @@ class ResponsesSession(SessionMedia):
         final_turn_note: bool = True,
     ) -> PreparedTurn[ModelReply]:
         """Prepare one stateless input array for both counting and generation."""
+        self.validate_media_window(conversation)
         media = WireMedia(self)
         items = _encode_input(conversation, media, inline_tools=self.tool_loading.active)
         if not allow_tools and final_turn_note:

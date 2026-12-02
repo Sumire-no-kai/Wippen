@@ -3,16 +3,25 @@
 import os
 import stat
 import warnings
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
-from ..core.attachments import ImageBlock, MediaBlock, PdfBlock
+from ..core.attachments import ImageBlock, MediaBlock, PdfBlock, text_projection
 from ..core.messages import Conversation, ModelError, ToolMessage, UserMessage
 
 
 ATTACHMENT_LIMIT = 20_000_000
-ATTACHMENT_SUFFIXES = frozenset({".gif", ".jpeg", ".jpg", ".pdf", ".png", ".webp"})
-_IMAGE_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "GIF": "image/gif", "WEBP": "image/webp"}
+ATTACHMENT_SUFFIXES = frozenset({".gif", ".jpeg", ".jpg", ".mpo", ".pdf", ".png", ".webp"})
+_IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
+_IMAGE_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "MPO": "image/jpeg", "GIF": "image/gif", "WEBP": "image/webp"}
+
+
+def _image_media_type(format: str | None) -> str:
+    media_type = _IMAGE_TYPES.get(format)
+    if media_type is None:
+        raise ModelError("Choose a PNG, JPEG, GIF or WebP image.")
+    return media_type
 
 
 def _open_regular(path: str, flags: int) -> int:
@@ -21,12 +30,15 @@ def _open_regular(path: str, flags: int) -> int:
     return os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
 
 
-def read_attachment(path: Path) -> MediaBlock:
+def read_attachment(path: Path, *, images_only: bool = False) -> MediaBlock:
     """Read media from a regular file and bound the bytes entering the conversation."""
-    if path.suffix.casefold() not in ATTACHMENT_SUFFIXES:
+    suffix = path.suffix.casefold()
+    if images_only and (suffix not in ATTACHMENT_SUFFIXES or suffix == ".pdf"):
+        raise ModelError("Choose a PNG, JPEG, GIF or WebP image.")
+    if suffix not in ATTACHMENT_SUFFIXES:
         raise ModelError("Choose a PNG, JPEG, GIF, WebP or PDF file.")
     name = path.name if path.name.isprintable() and "\\" not in path.name else None
-    is_pdf = path.suffix.casefold() == ".pdf"
+    is_pdf = suffix == ".pdf"
     try:
         with open(path, "rb", opener=_open_regular) as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
@@ -46,78 +58,142 @@ def read_attachment(path: Path) -> MediaBlock:
     return image_from_bytes(data, name=name)
 
 
-def image_from_bytes(data: bytes, *, name: str | None = None) -> ImageBlock:
+def image_from_bytes(data: bytes, *, name: str | None = None, resize_oversize: bool = False) -> ImageBlock:
     """Identify the actual encoding. Pillow stays lazy for text-only sessions."""
     if len(data) > ATTACHMENT_LIMIT:
+        if resize_oversize:
+            with BytesIO(data) as stream:
+                return _resize_image(stream, name=name)
         raise ModelError("The image exceeds 20 MB. Choose a smaller image.")
     from PIL import Image
 
     try:
         with warnings.catch_warnings(), BytesIO(data) as stream:
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(stream, formats=tuple(_IMAGE_TYPES)) as image:
-                media_type = _IMAGE_TYPES[image.format]
+            with Image.open(stream, formats=_IMAGE_FORMATS) as image:
+                media_type = _image_media_type(image.format)
                 image.verify()
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise ModelError("The attachment is not a readable PNG, JPEG, GIF or WebP image.") from exc
     return ImageBlock(data, media_type, name)
 
 
-def shrink_image(block: ImageBlock, edge: int) -> ImageBlock:
-    """Resize only a new image that exceeds a provider's declared edge limit."""
+def image_size(block: ImageBlock) -> tuple[int, int]:
+    """Read dimensions without decoding the complete image."""
+    from PIL import Image
+
+    try:
+        with warnings.catch_warnings(), BytesIO(block.data) as stream:
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(stream, formats=_IMAGE_FORMATS) as image:
+                if _image_media_type(image.format) != block.media_type:
+                    raise ModelError("The declared image type does not match its contents.")
+                return image.size
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise ModelError("The image dimensions could not be read.") from exc
+
+
+def shrink_image(block: ImageBlock, edge: int | None, *, max_bytes: int | None = None,
+                 short_edge: int | None = None) -> ImageBlock:
+    """Keep original bytes unless a newly admitted image exceeds a limit."""
+    max_bytes = min(ATTACHMENT_LIMIT, max_bytes) if max_bytes is not None else ATTACHMENT_LIMIT
+    if max_bytes < 1:
+        raise ModelError("The request has no remaining image payload allowance.")
     with BytesIO(block.data) as stream:
-        return _resize_image(stream, name=block.name, edge=edge, original=block)
+        return _resize_image(stream, name=block.name, edge=edge, short_edge=short_edge, max_bytes=max_bytes, original=block)
 
 
-def _resize_image(stream, *, name: str | None, edge: int | None = None, original: ImageBlock | None = None) -> ImageBlock:
-    """Encode an oversized still image within both the byte and optional edge limit."""
+def _resize_image(stream, *, name: str | None, edge: int | None = None, short_edge: int | None = None,
+                  max_bytes: int | None = None, original: ImageBlock | None = None) -> ImageBlock:
+    """Encode an oversized still image within the byte and dimension limits."""
+    max_bytes = ATTACHMENT_LIMIT if max_bytes is None else max_bytes
     from PIL import Image, ImageOps
 
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(stream, formats=tuple(_IMAGE_TYPES)) as image:
-                if original is not None and edge is not None and max(image.size) <= edge:
+            with Image.open(stream, formats=_IMAGE_FORMATS) as image:
+                if (original is not None and _image_media_type(image.format) != original.media_type):
+                    raise ModelError("The declared image type does not match its contents.")
+                if (original is not None and len(original.data) <= max_bytes
+                        and (edge is None or max(image.size) <= edge)
+                        and (short_edge is None or min(image.size) <= short_edge)):
                     return original
                 if getattr(image, "is_animated", False):
                     raise ModelError("Reduce the size of the animated image before attaching it.")
                 # Apply EXIF orientation before changing dimensions. The final
                 # archive holds the re-encoded bytes actually sent to the model.
                 with ImageOps.exif_transpose(image) as resized, BytesIO() as output:
-                    if edge is not None:
+                    if short_edge is not None:
+                        width, height = resized.size
+                        bounds = (edge, short_edge) if width >= height else (short_edge, edge)
+                        resized.thumbnail(bounds, Image.Resampling.LANCZOS)
+                    elif edge is not None:
                         resized.thumbnail((edge, edge), Image.Resampling.LANCZOS)
                     while True:
                         output.seek(0)
                         output.truncate()
                         resized.save(output, format=image.format, optimize=True)
                         encoded = output.getvalue()
-                        if len(encoded) <= ATTACHMENT_LIMIT:
-                            return ImageBlock(encoded, _IMAGE_TYPES[image.format], name)
+                        if len(encoded) <= max_bytes:
+                            return ImageBlock(encoded, _image_media_type(image.format), name)
                         longest = max(resized.size)
                         if longest <= 1:
-                            raise ModelError("The image could not fit within 20 MB.")
+                            raise ModelError(f"The image could not fit within {max_bytes:,} bytes.")
                         next_edge = max(1, longest * 3 // 4)
                         resized.thumbnail((next_edge, next_edge), Image.Resampling.LANCZOS)
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise ModelError("The image could not be resized. Choose a smaller image.") from exc
 
 
+def window_images(conversation: Conversation | None) -> list[ImageBlock]:
+    """List images explicitly represented by the core window, in wire order."""
+    images = []
+    for message in conversation.messages if conversation is not None else ():
+        if isinstance(message, UserMessage):
+            images.extend(part for part in message.content_blocks if isinstance(part, ImageBlock))
+        elif isinstance(message, ToolMessage):
+            images.extend(part for result in message.results for part in result.content_blocks if isinstance(part, ImageBlock))
+    return images
+
+
+def encoded_image_bytes(images: list[ImageBlock]) -> int:
+    """Count the base64 data in an inline request without encoding it."""
+    return sum(4 * ((len(part.data) + 2) // 3) for part in images)
+
+
 def resize_new_images(message: UserMessage, previous: Conversation | None, session) -> UserMessage:
     """Select the bound for this window but change only the uncommitted input."""
     caps = getattr(session, "input_capabilities", None)
-    if caps is None or not caps.image_edge_limits:
-        return message
     count = sum(isinstance(part, ImageBlock) for part in message.content_blocks)
-    if not count:
+    if caps is None or not count:
         return message
-    for earlier in previous.messages if previous is not None else ():
-        if isinstance(earlier, UserMessage):
-            count += sum(isinstance(part, ImageBlock) for part in earlier.content_blocks)
-        elif isinstance(earlier, ToolMessage):
-            count += sum(isinstance(part, ImageBlock) for result in earlier.results for part in result.content_blocks)
-    edge = caps.image_edge_limit(count)
-    if edge is None:
+    committed = window_images(previous)
+    total = len(committed) + count
+    edge = caps.image_edge_limit(total)
+    capacity = caps.image_request_bytes
+    remaining = capacity - encoded_image_bytes(committed) if capacity is not None else None
+    if caps.max_images is not None and total > caps.max_images:
+        raise ModelError(f"This endpoint accepts at most {caps.max_images} images in one request. Use /compact or /new.")
+    short = None
+    if edge is None and caps.preferred_image_size is not None:
+        edge, short = caps.preferred_image_size
+    if edge is None and caps.image_bytes is None and remaining is None:
         return message
-    return UserMessage.from_blocks(tuple(
-        shrink_image(part, edge) if isinstance(part, ImageBlock) else part for part in message.content_blocks
-    ))
+    blocks = []
+    for part in message.content_blocks:
+        if isinstance(part, ImageBlock):
+            byte_limit = caps.image_bytes
+            if remaining is not None:
+                per_image = 3 * (remaining // (4 * count))
+                byte_limit = per_image if byte_limit is None else min(byte_limit, per_image)
+            if edge is not None or (byte_limit is not None and len(part.data) > byte_limit):
+                part = shrink_image(part, edge, max_bytes=byte_limit, short_edge=short)
+            if remaining is not None:
+                remaining -= encoded_image_bytes([part])
+            count -= 1
+        blocks.append(part)
+    blocks = tuple(blocks)
+    if blocks == message.content_blocks:
+        return message
+    return replace(message, text=text_projection(blocks), content_blocks=blocks)

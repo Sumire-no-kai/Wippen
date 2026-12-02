@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from .providers import _fake_adapter
 from .tools.builtins import SessionTodos, builtin_registry, workspace_read_tools
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config, parse_cost_limit
-from .core.attachments import ImageBlock, TextBlock
+from .core.attachments import TextBlock
 from .core.context import MAX_DEFAULT_OUTPUT, UNKNOWN_MODEL_OUTPUT, DEFAULT_OUTPUT_TOKENS, ContextLimits, ContextPolicy
 from .core.events import EventLog
 from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
@@ -446,14 +446,18 @@ def _run_provider(
         try:
             images = []
             for path in args.image:
-                image = read_attachment(workspace.resolve(str(path.expanduser())))
-                if not isinstance(image, ImageBlock):
-                    raise ModelError("--image accepts images. Use an @ reference to attach a PDF.")
+                image = read_attachment(workspace.resolve(str(path.expanduser())), images_only=True)
                 images.append(image)
         except (ModelError, ReadError) as exc:
-            parser.error(f"Cannot attach --image: {exc}")
-        blocks = message.content_blocks or (TextBlock(message.text),)
-        message = UserMessage.from_blocks((*blocks, *images))
+            message = UnreadyAttachmentInput(message.text, attachment_error=f"Cannot attach --image: {exc}")
+        else:
+            blocks = message.content_blocks or (TextBlock(message.text),)
+            message = UserMessage.from_blocks((*blocks, *images))
+    if isinstance(message, UnreadyAttachmentInput):
+        print(f"wippen: {message.attachment_error}", file=sys.stderr)
+        log = EventLog(directory)
+        print(_one_shot_json(log, SessionTodos(log), "", "input_refused", 0))
+        return 1
     displayed = False
 
     def display(text: str) -> None:
@@ -473,8 +477,7 @@ def _run_provider(
                 ))
                 log = opening.log
                 try:
-                    if not isinstance(message, UnreadyAttachmentInput):
-                        message = resize_new_images(message, None, opening.model)
+                    message = resize_new_images(message, None, opening.model)
                     conversation = Conversation.start(message)
                     validate_user_media(message, opening.model, conversation)
                 except ModelError as exc:
