@@ -44,9 +44,8 @@ class SessionTodos:
         return f"Updated the session todo list with {len(items)} entries."
 
 
-def workspace_read_tools(workspace: Workspace, files: FileTools | None = None) -> tuple[Tool, Tool]:
-    """Return only read and search, with independent state when no reader is supplied."""
-    files = files if files is not None else FileTools(workspace)
+def workspace_read_tools(workspace: Workspace) -> tuple[Tool, Tool]:
+    """Return only read and search for this workspace."""
     base_read = read_file_tool(workspace).definition
     line = {"type": ["integer", "null"], "minimum": 1}
     read = replace(
@@ -66,7 +65,7 @@ def workspace_read_tools(workspace: Workspace, files: FileTools | None = None) -
         {"pattern": {"type": "string", "minLength": 1}, "mode": {"type": "string", "enum": ["glob", "regex"]}},
         ["pattern", "mode"],
     )
-    return Tool(read, files.read), Tool(find, partial(search, workspace))
+    return Tool(read, FileTools(workspace).read), Tool(find, partial(search, workspace))
 
 
 def builtin_registry(
@@ -79,7 +78,7 @@ def builtin_registry(
     path = {"type": "string", "minLength": 1, "description": "Workspace-relative or approved absolute path"}
     text = {"type": "string"}
     edit = _definition(
-        "edit_file", "Replace one exact occurrence in a UTF-8 file read in this session.",
+        "edit_file", "Replace one exact occurrence in a UTF-8 file.",
         {"path": path, "old_text": {**text, "minLength": 1}, "new_text": text},
         ["path", "old_text", "new_text"], read_only=False,
     )
@@ -113,7 +112,7 @@ def builtin_registry(
             },
         }, ["items"],
     )
-    reader, search_tool = workspace_read_tools(workspace, files)
+    reader, search_tool = workspace_read_tools(workspace)
     readers = (reader,) if wrap_read_tool is None else wrap_read_tool(reader)
     return ToolRegistry((
         *readers,

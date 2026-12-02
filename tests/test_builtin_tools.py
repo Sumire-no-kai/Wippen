@@ -47,21 +47,44 @@ class BuiltinToolsTests(unittest.TestCase):
         capped = self.call("read_file", {**selected, "start_line": 1})
         self.assertIn(f"offset={TEXT_LIMIT}", capped.text)
 
-    def test_edit_requires_a_fresh_read_and_one_exact_match(self):
+    def test_edit_requires_one_exact_match_without_a_prior_read(self):
         path = self.project / "sample.txt"
         path.write_bytes(b"before\r\nvalue=value\r\nafter\r\n")
         args = {"path": "sample.txt", "old_text": "value", "new_text": "updated"}
-        self.assertIn("Read the file", self.call("edit_file", args).text)
-        self.assertFalse(self.call("read_file", {"path": "sample.txt"}).is_error)
         self.assertIn("more than once", self.call("edit_file", args).text)
         self.assertIn("zero times", self.call("edit_file", {**args, "old_text": "absent"}).text)
-        path.write_bytes(b"before\r\nvalue=value\r\nexternal\r\n")
-        self.assertIn("changed after", self.call("edit_file", args).text)
-        self.call("read_file", {"path": "sample.txt"})
         result = self.call("edit_file", {**args, "old_text": "value=value"})
         self.assertFalse(result.is_error)
-        self.assertEqual(path.read_bytes(), b"before\r\nupdated\r\nexternal\r\n")
-        self.assertIn("Read the file", self.call("edit_file", args).text)
+        self.assertEqual(path.read_bytes(), b"before\r\nupdated\r\nafter\r\n")
+        result = self.call("edit_file", {**args, "old_text": "updated", "new_text": "done"})
+        self.assertFalse(result.is_error)
+        self.assertEqual(path.read_bytes(), b"before\r\ndone\r\nafter\r\n")
+
+    def test_edit_validates_the_open_file_before_reading(self):
+        path = self.project / "sample.txt"
+        path.write_text("before")
+        real_open = os.open
+
+        def open_device(target, flags):
+            self.assertTrue(flags & os.O_NONBLOCK)
+            self.assertTrue(flags & os.O_NOFOLLOW)
+            return real_open(os.devnull, flags)
+
+        with patch("wippen.tools.file_tools.os.open", side_effect=open_device):
+            result = self.call("edit_file", {"path": path.name, "old_text": "before", "new_text": "after"})
+        self.assertTrue(result.is_error)
+        self.assertIn("regular file", result.text)
+        self.assertEqual(path.read_text(), "before")
+
+    def test_edit_does_not_overwrite_a_concurrent_change(self):
+        path = self.project / "sample.txt"
+        path.write_text("original")
+        with patch("wippen.tools.file_tools.os.fsync", side_effect=lambda _: path.write_text("changed on disk")):
+            result = self.call("edit_file", {"path": "sample.txt", "old_text": "original", "new_text": "edited"})
+        self.assertTrue(result.is_error)
+        self.assertIn("changed before writing", result.text)
+        self.assertEqual(path.read_text(), "changed on disk")
+        self.assertEqual(list(self.project.iterdir()), [path])
 
     def test_atomic_writes_require_approval_and_respect_roots(self):
         path = self.extra / "file.txt"
@@ -126,11 +149,9 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertEqual(record["event"], "todo.updated")
         self.assertEqual(record["data"], {"items": items})
 
-    def test_read_only_child_registry_has_independent_file_versions(self):
+    def test_read_only_child_registry_exposes_only_read_and_search(self):
         (self.project / "fixture.txt").write_text("initial")
         child = ToolRegistry(workspace_read_tools(Workspace(self.project)))
         self.assertEqual([tool.name for tool in child.definitions], ["read_file", "search_files"])
         result = child.execute(ToolCall("child", "read_file", {"path": "fixture.txt"}))
         self.assertFalse(result.is_error)
-        parent_edit = self.call("edit_file", {"path": "fixture.txt", "old_text": "initial", "new_text": "updated"})
-        self.assertIn("Read the file", parent_edit.text)
