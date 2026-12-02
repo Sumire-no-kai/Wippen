@@ -125,24 +125,21 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 ## Remaining work, in order
 
-Updated on 2026-12-01, second batch. Merged since the first batch: task 17's five fixes (#57, #58, #61, #63, #64), the attachment format proposal (#21, approved by the author), and no turn or token limit by default (#69). In review with changes requested: #66 (task 18, cost) and #68 (task 16, Gemini). An architecture review with the author is in progress; its decisions will be written into the plan. Until then, keep changes to `wippen/core/sessions.py`, `wippen/core/loop.py` and `wippen/cli.py` within each task's scope, with no broader restructuring.
+Updated on 2026-12-02. Everything from the first two batches has merged, including task 2 (#80, #85, #87, #89), task 20 and task 21 (#98). Two developers work in parallel today, each on their own files, so their PRs do not conflict.
 
-Step 4 moves every module, so it waited until every code PR open on 2026-12-01 had merged: #66, #68, task 20's (#77, #79, #82, #83, #86) and task 2's first four (#80, #85, #87, #89). **All of them merged on 2026-12-01, and the layout in #92 is approved, so task 21 can start.** Open no new code PR until task 21 has merged; the rest of task 2 continues on the new layout. Step 6 changes no code and can run alongside any of them.
+**The development agent**, one PR each, in this order where it matters:
 
-1. **Revise #68** as the [review](https://github.com/Sumire-no-kai/Wippen/pull/68) and the [live checks](https://github.com/Sumire-no-kai/Wippen/pull/68) on the PR ask. Most important: every `function_result` must carry the function's `name`; the live service rejects it otherwise.
-2. **Revise #66** as its review asks, then add the optional cost limit (`--max-cost`, task 18's last bullet) in its own PR after #66 merges.
-3. **Task 20, fixes from the architecture review.** Five small fixes, one PR each.
-4. **Task 21, split `wippen/` into subpackages (move only).** Done in #98 on 2026-12-01; code PRs can open again.
-5. **Task 2, implementation.** Its first four PRs are open; the remaining ones go on the new layout after task 21: message types, log reading and writing (v2), the attachment store, the withdrawal of refused inputs, and the encoding in every adapter, including Gemini's if #68 has merged. Split it into several PRs merged in sequence.
-6. **Task 27, one path to open a session**, after task 21.
-7. **Task 22, event log and resume rules**, after task 27.
-8. **Task 24, a protocol-neutral core**, after task 22.
-9. **Task 25, context management**, after task 24.
-10. **Task 26, retries**, after task 24.
-11. **Tasks 23, 28, 29, 30 and 31**, small and independent of each other; any time after task 21.
-12. **Task 14, the gap inventory: research now, final pass at M2.** The feature-by-harness research does not change code, so it continues alongside everything else. The Wippen column is checked again once the tasks above have merged.
-13. **Task 11, the rest** (attachments, PDF, `/screenshot`, the skeleton for the author's old-image clearing), after task 2.
-14. **Task 19, image results from MCP tools**, after tasks 2 and 8.
+1. **#94**, the fix for a second resume that restores an abandoned interactive input. It touches `wippen/core/sessions.py`, so open it first.
+2. **Task 23**, then **task 31** items 1 to 3 and item 4's second bullet (broken Chat tool arguments). Tasks 23 and 31 both touch `wippen/tools/file_tools.py`, so task 23 goes first. Task 31's first bullet of item 4 (output limits per model) waits for task 24.
+3. **Task 30.**
+4. **Task 11**, except the `--image` flag, which changes `wippen/cli.py` and waits for task 27, and the old-image clearing, which waits for task 25. That leaves `@` references to images and PDFs, adding attachments in the REPL (pasting, dragging, a path), `/screenshot` on macOS, size checks and automatic shrinking, and the explicit choice after an unattributed refusal.
+5. **Task 19**, image results from MCP tools.
+
+Until the main development session's core tasks below have merged, the development agent leaves these files alone: `wippen/cli.py`, `wippen/core/loop.py`, `wippen/core/context.py`, `wippen/core/sessions.py` (after #94), `wippen/tools/subagents.py`, and the protocol adapters other than the Chat tool-argument fix in `wippen/providers/chat_completions.py`.
+
+**The main development session**, in order: task 27 → 22 → 24 → 25 → 26, then task 28, task 29, the optional cost limit from task 18, task 31's output limits, and task 11's `--image` flag and old-image clearing skeleton.
+
+**Later**: task 14's final pass at M2.
 
 Tasks 22 to 30 come from the author's architecture review on 2026-12-01; the target design and the comparison with Codex and OpenCode are in [Decisions from the 2026-12-01 architecture review](architecture.md#decisions-from-the-2026-12-01-architecture-review), and the principles are in `AGENTS.md`. Tasks 27, 22, 24 and 25 change the same core files, so do them one at a time in that order.
 
