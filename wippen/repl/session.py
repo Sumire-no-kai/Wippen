@@ -296,11 +296,7 @@ class Repl:
 
     def _restore_interrupted_input(self) -> bool:
         restored = restore(self.log.path, self.settings.started, price=self.settings.price)
-        if restored.interrupted_batch is not None:
-            self.log.append("tool.batch_recovered", turn=restored.last_turn, results=[
-                asdict(result) for result in restored.interrupted_batch
-            ])
-        else:
+        if not restored.record_recovery(self.log):
             self.log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
         kept_input = restored.conversation != self.conversation
         self.conversation = restored.conversation

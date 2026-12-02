@@ -199,6 +199,30 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(recovered["version"], 3)
         self.assertTrue(all(row["version"] == 3 for row in rows[recovered["sequence"] - 1:]))
 
+    def test_completed_tool_effect_survives_a_later_interrupted_generation(self):
+        mock = MockAnthropic()
+        started = settings(mock, self.root).started
+        call = ToolCall("done", "write_file", {"path": "example", "text": "done"})
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task=None, **started)
+            log.append("user.message", text="Write once")
+            log.append("turn.started", turn=1, allow_tools=True)
+            log.append("model.finished", message=message_record(AssistantMessage("", (call,))), tokens=25)
+            log.append("tool.started", call_id="done")
+            log.append("tool.finished", call_id="done", text="Written", is_error=False)
+            log.append("turn.finished", turn=1)
+            log.append("turn.started", turn=2, allow_tools=True)
+            log.append("model.started", turn=2)
+
+        self.repl(mock, "/exit\r", resume="latest")
+        self.repl(mock, "/exit\r", resume="latest")
+        restored = restore(log.path, started)
+        self.assertEqual(restored.conversation.messages[-1].results, (ToolResult("done", "Written"),))
+        self.assertEqual(restored.tokens, 25)
+        self.assertEqual(mock.requests, [])
+        marker, = [row for row in events_of(log.path) if row["event"] == "input.tool_progress_retained"]
+        self.assertEqual((marker["version"], marker["data"]["turn"]), (4, 1))
+
     def test_workspace_metadata_alone_does_not_block_resume(self):
         with EventLog(self.root / "logs") as log:
             log.append("session.started", task="Hello", **STARTED, workspace_roots=[])
