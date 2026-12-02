@@ -68,10 +68,7 @@ class SessionOpening:
         if self._restored is not None:
             # Write the whole recovery as one record before announcing the
             # resume. A process that stops here will not repeat the repair.
-            if self._restored.interrupted_batch is not None:
-                self.log.append("tool.batch_recovered", turn=self._restored.last_turn, results=[
-                    asdict(result) for result in self._restored.interrupted_batch
-                ])
+            self._restored.record_recovery(self.log)
             self.log.append("session.resumed", after_sequence=self._restored.sequence, **data)
         else:
             if interactive:

@@ -6,7 +6,7 @@ loop changes the conversation.
 """
 
 import json
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import NoneType
@@ -14,7 +14,7 @@ from types import NoneType
 from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
 from .context import ContextMeter
 from .cost import CostLedger, PriceCall, SessionCost
-from .events import LOG_VERSION, block_locations, event_log_version, log_in_use
+from .events import EventLog, LOG_VERSION, block_locations, event_log_version, log_in_use
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
 )
@@ -65,6 +65,17 @@ class RestoredSession:
     workspace_instructions: str | None = None
     deferred_tools: tuple[ToolDefinition, ...] | None = None
     context_meter: ContextMeter = field(default_factory=ContextMeter)
+    retained_tool_turn: int | None = None
+
+    def record_recovery(self, log: EventLog) -> bool:
+        """Commit the same interruption decision for startup and an in-process cancel."""
+        if self.interrupted_batch is not None:
+            log.append("tool.batch_recovered", turn=self.last_turn, results=[asdict(item) for item in self.interrupted_batch])
+        elif self.retained_tool_turn is not None:
+            log.append("input.tool_progress_retained", turn=self.retained_tool_turn)
+        else:
+            return False
+        return True
 
 
 def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -> list[SessionSummary]:
@@ -176,6 +187,10 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
     withdrawable_media = bool(first.get("task_blocks"))
     media_sequences: dict[str, int] = {}
     recovery = None
+    completed_tool_turn = None
+    # Historical cancellation and resume records kept a batch only after a
+    # media correction. Preserve that old decision when the marker is absent.
+    legacy_recovery = False
     before_model = None
     reply_tokens = 0
     retry_text = None
@@ -214,7 +229,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 # The first resume applied the end-of-log recovery below. Replay
                 # that same boundary before consuming records from the new process.
                 if open_input:
-                    if recovery is not None:
+                    if legacy_recovery:
                         conversation = recovery
                     else:
                         conversation, pending = before
@@ -229,6 +244,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 withdrawable = record["sequence"]
                 withdrawable_media = bool(data.get("content_blocks"))
                 reply_tokens, recovery, media_sequences = 0, None, {}
+                completed_tool_turn, legacy_recovery = None, False
                 before = (conversation, list(pending))
                 text = data["text"]
                 user = UserMessage(text, content_blocks=data.get("content_blocks", ()))
@@ -328,8 +344,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                     raise ResumeError("A tool call in the log has no result.")
                 conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
                 calls = ()
-                if recovery is not None:
-                    recovery = conversation
+                recovery, completed_tool_turn = conversation, last_turn
             elif event == "tool.result_replaced":
                 item = _field(data, "result", dict)
                 call_id = _field(item, "call_id", str)
@@ -351,6 +366,15 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 # A following crash may discard a partial answer, but paired calls and their
                 # durable replacement must survive so they never need to execute again.
                 recovery = conversation
+                legacy_recovery = True
+            elif event == "input.tool_progress_retained":
+                if (not open_input or recovery is None or _field(data, "turn", int) != completed_tool_turn
+                        or calls and (started_calls or results)):
+                    raise ResumeError("No matching completed tool batch to retain.")
+                conversation = recovery
+                tokens += reply_tokens
+                open_input, recovery, withdrawable = False, None, None
+                calls, results, loaded = (), {}, ()
             elif event == "reply.finished":
                 withdrawable = None
                 if not exchanges:
@@ -359,7 +383,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 spent = _field(data, "tokens", int, NoneType)
                 if reply is None and spent is None:
                     # The REPL kept the conversation from before an interrupted message.
-                    if recovery is None:
+                    if not legacy_recovery:
                         conversation, pending = before
                         exchanges.pop()
                     else:
@@ -381,6 +405,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
         except ResumeError as exc:
             raise ResumeError(f"Cannot resume at record {record['sequence']}: {exc}") from exc
     interrupted_batch = None
+    retained_tool_turn = None
     if calls and (started_calls or results) and conversation is not None and (open_input or one_shot_open):
         interrupted_batch = _interrupted_results(calls, results, started_calls)
         results.update((item.call_id, item) for item in interrupted_batch)
@@ -391,6 +416,8 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
         if open_input:
             if recovery is not None:
                 conversation = recovery
+                if not legacy_recovery:
+                    retained_tool_turn = completed_tool_turn
             else:
                 # A partial stream does not belong in the next request.
                 conversation, pending = before
@@ -405,6 +432,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=records[-1]["version"], retry_text=retry_text,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter,
+        retained_tool_turn=retained_tool_turn,
     )
 
 
