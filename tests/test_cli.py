@@ -114,6 +114,12 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn(message, stderr.getvalue())
 
+    def test_handoff_providers_accept_compaction_flags(self):
+        for flags in (["--provider", "gemini"], ["--preset", "kimi", "--model", "example", "--context-window", "16000"]):
+            with self.subTest(flags=flags), patch.object(cli, "load_dotenv"), patch.object(cli, "_run_provider", return_value=0) as run:
+                self.assertEqual(cli.main([*flags, "--compact-at", "100", "--compact-after-turn", "2", "test"]), 0)
+                self.assertEqual((run.call_args.args[0].compact_at, run.call_args.args[0].compact_after_turn), (100, 2))
+
     def test_oversized_workspace_instructions_fail_before_provider_requests(self):
         with TemporaryDirectory() as directory:
             Path(directory, "AGENTS.md").write_text("x" * (TEXT_LIMIT + 1))
