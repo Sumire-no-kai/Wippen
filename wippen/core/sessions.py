@@ -42,6 +42,7 @@ class SessionSummary:
     updated: datetime
     title: str
     inputs: int
+    workdir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -110,11 +111,17 @@ def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = 
         if (not inputs and not withdrawn) or log_in_use(path):
             continue
         updated = records[-1]["time"].astimezone()
-        sessions.append(SessionSummary(path, records[0]["session_id"], updated, inputs[0] if inputs else "[Withdrawn input]", len(inputs)))
+        sessions.append(SessionSummary(
+            path, records[0]["session_id"], updated, inputs[0] if inputs else "[Withdrawn input]",
+            len(inputs), first.get("workdir"),
+        ))
     return sorted(sessions, key=lambda session: session.updated, reverse=True)
 
 
-def find_session(log_dir: Path, started: dict | None, reference: str, *, exclude: str | None = None) -> SessionSummary:
+def find_session(
+    log_dir: Path, started: dict | None, reference: str, *, exclude: str | None = None,
+    preferred_workdir: Path | None = None,
+) -> SessionSummary:
     """The latest session for `reference="latest"`, or the one whose ID starts with `reference`."""
     sessions = list_sessions(log_dir, started, exclude=exclude)
     if reference == "latest":
@@ -124,6 +131,10 @@ def find_session(log_dir: Path, started: dict | None, reference: str, *, exclude
     matches = [session for session in sessions if session.session_id.startswith(reference)]
     if not matches:
         raise SessionNotFound(f"No earlier session here starts with {reference}.")
+    if len(matches) > 1 and preferred_workdir is not None:
+        local = [match for match in matches if match.workdir == str(preferred_workdir)]
+        if len(local) == 1:
+            return local[0]
     if len(matches) != 1:
         raise ResumeError(f"More than one session starts with {reference}; give more characters.")
     return matches[0]
@@ -137,6 +148,9 @@ def session_start(path: Path) -> dict:
         raise ResumeError("The log does not begin with session.started.")
     data = records[0]["data"]
     _field(data, "workdir", str)
+    _field(data, "provider", str)
+    _field(data, "preset", str, NoneType, default=None)
+    _field(data, "model", str)
     if not Path(data["workdir"]).is_absolute() or "\x00" in data["workdir"]:
         raise ResumeError("The saved working directory is invalid.")
     return data

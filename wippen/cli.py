@@ -6,6 +6,7 @@ import os
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -99,7 +100,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.fake:
         if args.resume not in (None, "pick", "latest") and args.task is None:
             try:
-                candidate = find_session(_session_directory(args.log_dir), None, args.resume)
+                candidate = find_session(
+                    _session_directory(args.log_dir), None, args.resume, preferred_workdir=args.workdir.expanduser().resolve(),
+                )
                 saved = session_start(candidate.path)
             except SessionNotFound:
                 # The REPL retains its normal failed-resume handling in the current directory.
@@ -109,6 +112,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 original_start = args.workdir
                 args.workdir = Path(saved["workdir"])
+                if not args.workdir.is_dir():
+                    parser.error(f"The saved working directory {str(args.workdir)!r} no longer exists or is not a directory.")
                 args.resume = candidate.session_id
         try:
             workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config)
@@ -119,21 +124,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ReadError as exc:
             parser.error(f"Invalid --workdir or --add-dir: {exc}")
         try:
+            overrides = cli_overrides(vars(args), args.mcp_server)
+            restored_fields = _resume_overrides(overrides, saved) if saved is not None else ()
             config = load_config(
-                workspace.primary, cli_overrides(vars(args), args.mcp_server),
+                workspace.primary, overrides,
                 additional_roots=tuple(root.path for root in workspace.roots[1:] if root.load_config),
             )
+            if restored_fields:
+                config = replace(config, sources=config.sources | dict.fromkeys(restored_fields, "session"))
         except ConfigError as exc:
             parser.error(str(exc))
         except (OSError, RuntimeError):
             parser.error("Cannot resolve the configuration paths.")
         for key, value in config.options.items():
             setattr(args, key, value)
-        if saved is not None and args.provider is None and args.preset is None:
-            args.provider, args.preset = saved.get("provider"), saved.get("preset")
-            args.model = args.model or saved.get("model")
         try:
             _add_configured_folders(args, config, workspace)
+        except ConfigError as exc:
+            parser.error(str(exc))
         except (ReadError, OSError, RuntimeError) as exc:
             parser.error(f"Cannot add a configured workspace folder: {exc}")
     if args.preset:
@@ -149,8 +157,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--continue and --resume open an interactive session; leave out the task.")
     if any(limit is not None and limit < 0 for limit in (args.max_turns, args.token_budget)):
         parser.error("--max-turns and --token-budget must be nonnegative.")
-    if any(limit is not None and limit < 0 for limit in (args.child_max_turns, args.child_token_budget)):
-        parser.error("--child-max-turns and --child-token-budget must be nonnegative.")
+    if args.child_max_turns is not None and args.child_max_turns < 1:
+        parser.error("--child-max-turns must be at least 1.")
+    if args.child_token_budget is not None and args.child_token_budget < 0:
+        parser.error("--child-token-budget must be nonnegative.")
     if args.child_timeout is not None and args.child_timeout < 1:
         parser.error("--child-timeout must be positive.")
     if any(value is not None and value < 1 for value in (args.max_output_tokens, args.context_window)):
@@ -540,11 +550,35 @@ def _session_directory(override: Path | None) -> Path:
     return (override or state_home / "wippen").resolve()
 
 
+def _resume_overrides(overrides: dict, saved: dict) -> tuple[str, ...]:
+    """Freeze the saved route before resolving URL trust and model defaults."""
+    for field in ("provider", "preset", "model"):
+        if field in overrides and overrides[field] != saved.get(field):
+            raise ConfigError(f"The {field} differs from the saved session. Restore it or start a new session.")
+    provided = set(overrides)
+    # A preset sets the provider itself. Load the configuration layer in its
+    # ordinary form so it can apply URL trust to the effective route.
+    if saved.get("preset"):
+        overrides.pop("provider", None)
+        overrides["preset"] = saved["preset"]
+    else:
+        overrides["provider"] = saved["provider"]
+    overrides.setdefault("model", saved["model"])
+    return tuple(field for field in ("provider", "preset", "model") if field not in provided)
+
+
 def _add_configured_folders(args: argparse.Namespace, config: RuntimeConfig, workspace: Workspace) -> None:
     """Apply user folders directly and ask before granting each project folder."""
-    approved = {(workspace.primary / path.expanduser()).resolve() for path in args.allow_project_folder}
-    for path, source in config.workspace_dirs:
-        canonical = path.resolve()
+    approved = {path.expanduser().resolve() for path in args.allow_project_folder}
+    configured = [(path.resolve(), source) for path, source in config.workspace_dirs]
+    declared = {path for path, source in configured if source == "project"}
+    if missing := approved - declared:
+        names = ", ".join(repr(str(path)) for path in sorted(missing))
+        raise ConfigError(f"--allow-project-folder must name a folder declared by the project: {names}.")
+    for canonical, source in configured:
+        if not canonical.exists():
+            print(f"wippen: configured workspace folder {str(canonical)!r} no longer exists; skipped.", file=sys.stderr)
+            continue
         if any(root.path == canonical for root in workspace.roots):
             continue
         if source == "project" and canonical not in approved:

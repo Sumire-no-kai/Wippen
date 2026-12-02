@@ -20,7 +20,7 @@ from wippen.core.events import EventLog, LogUnavailable
 from wippen.core.loop import run
 from wippen.core.messages import FINAL_TURN, AssistantMessage, Conversation, ToolCall, ToolMessage, ToolResult, message_record
 from wippen.repl.session import Repl
-from wippen.core.sessions import ResumeError, list_sessions, restore
+from wippen.core.sessions import ResumeError, find_session, list_sessions, restore
 from wippen.tools.file_tools import read_file_tool
 from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
 
@@ -404,11 +404,41 @@ class CliTests(unittest.TestCase):
             prompt.return_value.prompt.side_effect = ["First request", "/exit"]
             self.assertEqual(cli_main([*args, "--provider", "anthropic", "--workdir", str(root / "work")]), 0)
             (path,) = (root / "logs").glob("*.jsonl")
+            config = root / "wippen"
+            config.mkdir()
+            (config / "config.json").write_text(json.dumps({"provider": "gemini", "model": "configured-alternative"}))
             prompt.return_value.prompt.side_effect = ["Second request", "/exit"]
-            self.assertEqual(cli_main([*args, "--workdir", str(root), "--resume", path.stem[:8]]), 0)
+            self.assertEqual(cli_main([*args, "--provider", "anthropic", "--workdir", str(root), "--resume", path.stem[:8]]), 0)
+            self.assertEqual(resumed.requests[0]["model"], original.requests[0]["model"])
         self.assertIn("resuming in", stderr.getvalue())
         self.assertEqual(resumed.requests[0]["messages"][:1], original.requests[0]["messages"])
         self.assertEqual({row["session_id"] for row in events_of(path)}, {path.stem})
+    def test_global_prefix_prefers_unique_current_directory_and_reports_missing_saved_directory(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            logs = root / "logs"
+            home = root / "active"
+            home.mkdir()
+            other = root / "removed"
+            for suffix, workdir in (("here", home), ("there", other)):
+                log = EventLog(logs)
+                log.session_id = f"matching-{suffix}"
+                log.path = logs / f"{log.session_id}.jsonl"
+                with log:
+                    log.append("session.started", task="fixture", **(STARTED | {"workdir": str(workdir)}))
+            self.assertEqual(find_session(logs, None, "matching-", preferred_workdir=home).session_id, "matching-here")
+            with self.assertRaisesRegex(ResumeError, "More than one"):
+                find_session(logs, None, "matching-", preferred_workdir=root)
+            for flags, expected in (
+                (["--resume", "matching-there"], "saved working directory"),
+                (["--resume", "matching-here", "--provider", "gemini"], "provider differs"),
+                (["--resume", "matching-here", "--preset", "kimi"], "preset differs"),
+                (["--resume", "matching-here", "--model", "other"], "model differs"),
+            ):
+                with self.subTest(flags=flags), patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit):
+                    cli_main(["--workdir", str(home), "--log-dir", str(logs), *flags])
+                self.assertIn(expected, err.getvalue())
+
     def test_double_resume_sends_the_committed_prefix_after_an_abandoned_input(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
