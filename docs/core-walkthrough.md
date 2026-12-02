@@ -44,7 +44,7 @@ flowchart LR
 | `loop._checked_count` | Verifies that the input count the provider returns is a non-negative integer before allowing it in the window decision. |
 | `loop._record_timing` | Records the whole-turn time, the model time, the tool time and the remaining harness time. Adds `count_ns` (including recounts) and `compact_ns` into `context_ns`. The local `harness_ns` excludes generation, tools and the context API. Terminal writes still count as local. |
 | `tools.ToolRegistry.execute` | Finds the tool, validates the arguments, records the side-effect approval, and after running returns a `ToolResult` with the call ID. |
-| `tools.read_file_tool` | Binds the read handler to the working directory. An `offset` that is omitted or `null` reads from the start of the file. |
+| `tools.file_tools.read_file_tool` | Binds the read handler to the working directory. An `offset` that is omitted or `null` reads from the start of the file. |
 | `tool_batches.record_skipped` | Writes a result for each tool request that was received but not run, keeping the call ID and the reason. |
 | `tool_batches.execute_tool_batch` | Verifies the scheduling groups and runs them in order. Tool time is the union of the execution intervals. The session thread writes the log and collects the results on cancellation. |
 

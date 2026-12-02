@@ -12,6 +12,8 @@ import httpx2
 from openai import OpenAI
 
 from wippen import cli
+from wippen.core.tool_registry import ToolRegistry
+from wippen.tools.file_tools import read_file_tool
 from wippen.tools import file_tools
 from wippen.core.messages import FINAL_TURN, CompactionError, Conversation, ModelError, ToolMessage, ToolResult
 from wippen.providers.openai_responses import ResponsesSession
@@ -147,7 +149,7 @@ class OpenAIResponsesTests(unittest.TestCase):
             root = Path(directory)
             with EventLog(root) as log:
                 result = run(session, log, root, conversation=conversation, context_limits=ContextLimits(10_000),
-                             max_turns=1, token_budget=None, on_text=self.fail)
+                             max_turns=1, token_budget=None, on_text=self.fail, registry=ToolRegistry((read_file_tool(root),)))
             records = [json.loads(line) for line in log.path.read_text().splitlines()]
             request.assert_not_called()
         self.assertEqual((result.stop_reason, result.tokens, result.conversation), ("error", 0, conversation))

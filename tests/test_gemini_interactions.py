@@ -19,7 +19,7 @@ from wippen.core.sessions import restore
 from wippen.providers.gemini_interactions import GeminiSession
 from wippen.core.messages import FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, MediaRejected, ModelError, NativeContent
 from wippen.core.messages import ToolMessage, ToolResult, UserMessage, content_fields, message_record, result_record
-from wippen.core.tool_registry import READ_FILE_DEFINITION
+from wippen.tools.file_tools import READ_FILE_DEFINITION
 
 
 MODEL = "gemini-3.8-flash"

@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from wippen.core.tool_registry import ToolRegistry
+from wippen.tools.file_tools import read_file_tool
 from wippen.core.context import CompactedTurn, ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import run
@@ -71,6 +73,7 @@ class CompactionTests(unittest.TestCase):
                 result = run(
                     session, log, root, conversation=Conversation.start("Read file.txt."), context_limits=ContextLimits(1000), max_turns=max_turns,
                     token_budget=budget, on_text=lambda _: None, context_policy=policy,
+                    registry=ToolRegistry((read_file_tool(root),)),
                 )
             events = [json.loads(line) for line in log.path.read_text().splitlines()]
         return result, events

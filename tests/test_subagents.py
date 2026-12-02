@@ -23,7 +23,8 @@ from wippen.core.loop import run
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolCall
 from wippen.tools.subagents import SubagentTool
 from wippen.core.tool_batches import execute_tool_batch
-from wippen.core.tool_registry import Tool, ToolContext, ToolDefinition, ToolRegistry, read_file_tool
+from wippen.core.tool_registry import Tool, ToolContext, ToolDefinition, ToolRegistry
+from wippen.tools.file_tools import read_file_tool
 
 
 def reply(text="", calls=(), tokens=10, usage=None):

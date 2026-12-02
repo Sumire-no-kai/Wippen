@@ -3,14 +3,12 @@
 from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from pathlib import Path
 from threading import Lock
 from typing import Literal, Protocol
 
 from .attachments import ContentBlock
 from .cost import SessionCost
 from .messages import ToolCall, ToolResult
-from ..tools.workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, Workspace, read_text
 
 
 class ToolError(Exception):
@@ -199,35 +197,3 @@ class ToolRegistry:
             # a library included in a failed request. Keep only its type.
             return ToolResult(call.id, f"Tool {call.name} failed ({type(exc).__name__}).", True)
         return ToolResult(call.id, text)
-
-
-READ_FILE_DEFINITION = ToolDefinition(READ_FILE_NAME, READ_FILE_DESCRIPTION, READ_FILE_PARAMETERS)
-DEFAULT_TOOL_DEFINITIONS = (READ_FILE_DEFINITION,)
-
-
-def read_file_tool(workdir: Path | Workspace) -> Tool:
-    """Bind the built-in read operation to the selected workspace."""
-    def read(arguments: dict) -> str:
-        offset = arguments.get("offset")
-        try:
-            return read_text(workdir, arguments["path"], 0 if offset is None else offset)
-        except ReadError as exc:
-            raise ToolError(str(exc)) from exc
-
-    if isinstance(workdir, Workspace):
-        definition = replace(
-            READ_FILE_DEFINITION,
-            description=(
-                READ_FILE_DESCRIPTION
-                + " Use absolute paths for files in additional workspace directories."
-            ),
-            parameters={
-                **READ_FILE_PARAMETERS,
-                "properties": {
-                    **READ_FILE_PARAMETERS["properties"],
-                    "path": {"type": "string", "description": "Workspace-relative or approved absolute path"},
-                },
-            },
-        )
-        return Tool(definition, read)
-    return Tool(READ_FILE_DEFINITION, read)

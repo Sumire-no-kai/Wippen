@@ -19,7 +19,8 @@ from ..core.messages import (
 )
 from .presets import CHAT_PRESETS
 from ..tools.tool_loading import ToolLoading
-from ..core.tool_registry import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
+from ..core.tool_registry import ToolDefinition
+from ..tools.file_tools import DEFAULT_TOOL_DEFINITIONS
 
 REQUEST_OPTIONS = {
     "max_tokens": DEFAULT_OUTPUT_TOKENS, "stream": True, "stream_options": {"include_usage": True},

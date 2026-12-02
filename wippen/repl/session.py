@@ -7,6 +7,7 @@ redrawn. Other features extend the session through `wippen.repl.interaction`.
 
 import json
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -34,36 +35,9 @@ from .interaction import (
 from ..core.loop import ModelSession, run
 from ..core.media_submission import validate_user_media
 from ..core.messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
+from ..core.session_open import CurrentLog, open_session
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
 from ..core.tool_registry import ToolApproval, ToolRegistry
-
-
-class CurrentLog:
-    """The log of whichever session the REPL has open.
-
-    Tools are created once per process but write events, such as todo updates
-    and MCP server status, into the session that is open when they happen.
-    Events from before the first session opens are written after its start.
-    """
-
-    def __init__(self) -> None:
-        self.log: EventLog | None = None
-        self._waiting: list[tuple[str, dict]] = []
-
-    def append(self, event: str, **data: object) -> None:
-        """Write to the open session, or hold the event until one opens."""
-        if self.log is None:
-            self._waiting.append((event, data))
-        else:
-            self.log.append(event, **data)
-
-    def attach(self, log: EventLog | None) -> None:
-        """Point at a newly opened session, writing the held events first."""
-        self.log = log
-        if log is not None:
-            waiting, self._waiting = self._waiting, []
-            for event, data in waiting:
-                log.append(event, **data)
 
 
 @dataclass(frozen=True)
@@ -167,6 +141,7 @@ class Repl:
         window.dont_extend_height = to_filter(True)
         window.height = self._input_height
         self._log: EventLog | None = None
+        self._session_resources = ExitStack()
         self._exit_status: int | None = None
 
     @property
@@ -486,14 +461,14 @@ class Repl:
         A restored session appends to its own log. Raises LogUnavailable when
         another process holds that log or it changed after it was read.
         """
-        if restored is None:
-            log = EventLog(self.settings.log_dir, listeners=[self._on_event])
-        else:
-            log = EventLog.reopen(
-                restored.path, restored.session_id, restored.sequence, restored.read_size,
-                listeners=[self._on_event], version=restored.version, cost=restored.cost,
-            )
-        self._log = log.__enter__()
+        with ExitStack() as resources:
+            opening = resources.enter_context(open_session(
+                self.settings.log_dir, self.settings.registry, lambda _: nullcontext(self.settings.new_session()),
+                listeners=(self._on_event,), restored=restored,
+            ))
+            opening.start(self.settings.started, interactive=True)
+            self._session_resources = resources.pop_all()
+        self._log = opening.log
         self._allowed.clear()
         self.conversation: Conversation | None = restored.conversation if restored else None
         self.turn = restored.last_turn if restored else 0
@@ -504,12 +479,8 @@ class Repl:
         self._retry_text = restored.retry_text if restored else None
         self._logged_turn = self.turn
         self._timing = ReplyTiming()
-        self._model = self.settings.new_session()
+        self._model = opening.model
         self._pending = list(restored.pending) if restored else []
-        if restored is None:
-            self._log.append("session.started", task=None, interactive=True, **self.settings.started)
-        else:
-            self._log.append("session.resumed", after_sequence=restored.sequence, **self.settings.started)
         if self.settings.current_log is not None:
             self.settings.current_log.attach(self._log)
         for hook in self.session_hooks:
@@ -567,7 +538,7 @@ class Repl:
             if self._exit_status != 1:
                 log.append("session.finished", answer=self.answer, stop_reason="exit", tokens=self.tokens)
         finally:
-            log.__exit__(None, None, None)
+            self._session_resources.close()
 
     def _on_event(self, name: str, data: dict) -> None:
         """Keep what the status line shows, then let the display render the event."""

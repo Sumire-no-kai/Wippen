@@ -18,7 +18,8 @@ from .core.events import EventLog
 from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .core.loop import run
 from .core.media_submission import validate_user_media
-from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage, content_fields
+from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage
+from .core.session_open import CurrentLog, open_session, startup_fields
 from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.subagents import SubagentTool
@@ -253,11 +254,15 @@ def _run_provider(
     for diagnostic in skills.diagnostics:
         print(f"wippen: {diagnostic}", file=sys.stderr)
 
+    def model_for(client, definitions):
+        """Apply the resolved CLI configuration to an already owned client."""
+        return Session(client, model, system, args.max_output_tokens, tools=definitions, **session_options)
+
     @contextmanager
     def child_session(definitions):
         """Give each child an independent client with the parent's provider settings."""
         with open_client() as child_client:
-            yield Session(child_client, model, system, args.max_output_tokens, tools=definitions, **session_options)
+            yield model_for(child_client, definitions)
 
     def child_tool() -> SubagentTool:
         return SubagentTool(
@@ -288,41 +293,40 @@ def _run_provider(
         if event["status"] in {"failed", "exit_failed"}:
             print(f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).", file=sys.stderr)
 
+    current_log = CurrentLog()
+
+    def record_mcp(event: dict) -> None:
+        current_log.append("mcp.server", **event)
+        report_mcp(event)
+
+    @contextmanager
+    def open_parent(resources: ExitStack):
+        """Share the parent client, registry and MCP connections across its sessions."""
+        client = resources.enter_context(open_client())
+        with ExitStack() as extensions:
+            tools = extensions.enter_context(open_extensions(record_mcp))
+            registry, todos = builtin_registry(
+                workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
+            )
+            yield client, registry, todos, extensions.close
+
     if args.task is None:
-        from .repl.session import CurrentLog, Repl, ReplSettings
+        from .repl.session import Repl, ReplSettings
         from .repl.features import connect_features
 
-        current_log = CurrentLog()
-
-        def record_session_mcp(event: dict) -> None:
-            current_log.append("mcp.server", **event)
-            report_mcp(event)
-
         try:
-            with (
-                open_client() as client,
-                ExitStack() as extensions,
-            ):
-                tools = extensions.enter_context(open_extensions(record_session_mcp))
-                # The registry lives for the whole process; its tools write to
-                # whichever session is open through `current_log`.
-                registry, todos = builtin_registry(
-                    workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
-                )
-
+            with ExitStack() as resources, open_parent(resources) as (client, registry, todos, close_extensions):
                 def new_session():
-                    return Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
+                    return model_for(client, registry.definitions)
 
-                probe = new_session()
-                tool_options = {"tool_loading": "inline"} if probe.tool_loading.active else {}
                 repl = Repl(ReplSettings(
                     new_session=new_session, log_dir=directory, workdir=workdir,
-                    started={**started, "tools": list(probe.tools), **tool_options}, limits=limits,
+                    started=startup_fields(new_session(), started), limits=limits,
                     max_turns=args.max_turns, token_budget=args.token_budget,
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
                     registry=registry, approve_all=approve_yes, current_log=current_log,
-                    close_extensions=extensions.close,
+                    close_extensions=close_extensions,
                     prepare_input=lambda text: expand_references(workspace, text),
                 ))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
@@ -347,42 +351,28 @@ def _run_provider(
         displayed = True
 
     try:
-        with open_client() as client, ExitStack() as resources:
-            log = EventLog(directory)
-            starting = True
-            startup_events: list[dict] = []
-
-            def record_mcp(event: dict) -> None:
-                if starting:
-                    startup_events.append(event)
-                else:
-                    log.append("mcp.server", **event)
-                report_mcp(event)
-
-            with open_extensions(record_mcp) as tools:
-                registry, todos = builtin_registry(
-                    workspace, log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
-                )
-                session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
-                tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}
+        with ExitStack() as resources:
+            with open_parent(resources) as (client, registry, todos, _):
+                # The writer remains open until the extensions have emitted
+                # their shutdown events and the CLI writes session.finished.
+                opening = resources.enter_context(open_session(
+                    directory, registry, lambda definitions: nullcontext(model_for(client, definitions)),
+                ))
+                log = opening.log
                 conversation = Conversation.start(message)
                 try:
-                    validate_user_media(message, session, conversation)
+                    validate_user_media(message, opening.model, conversation)
                 except ModelError as exc:
                     print(f"wippen: {exc}", file=sys.stderr)
                     print(_one_shot_json(log, todos, "", "input_refused", 0))
                     return 1
-                resources.enter_context(log)
-                log.append("session.started", task=message.text, **content_fields(message, log.attachments, key="task_blocks"),
-                           tools=list(session.tools), **started, **tool_options)
-                for event in startup_events:
-                    log.append("mcp.server", **event)
-                starting = False
+                opening.start(started, message=message)
+                current_log.attach(log)
                 result = run(
-                    session, log, workdir, conversation=conversation, first_turn=1, input_sequence=1,
+                    opening.model, log, workdir, conversation=conversation, first_turn=1, input_sequence=1,
                     context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
                     on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
-                    registry=registry, approve_tool=approve_yes,
+                    registry=opening.registry, approve_tool=approve_yes,
                 )
             log.append(
                 "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,

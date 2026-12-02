@@ -9,10 +9,10 @@ from time import monotonic
 
 from ..core.context import ContextLimits
 from ..core.cost import SessionCost
-from ..core.events import EventLog
 from ..core.loop import ModelSession, run
-from ..core.messages import Conversation, ToolCall
-from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolRegistry
+from ..core.messages import Conversation, ToolCall, UserMessage
+from ..core.session_open import open_session
+from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError
 
 CHILD_TOOL = ToolDefinition(
     "run_readonly_subagent",
@@ -97,56 +97,55 @@ class SubagentTool:
     def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
-        registry = ToolRegistry(
+        tools = tuple(
             tool for tool in self._read_tools()
             if tool.definition.name in CHILD_TOOL_NAMES
             and tool.definition.source == "builtin" and tool.definition.read_only
         )
-        if not registry.definitions:
+        if not tools:
             raise ToolError("No read-only file tools are available to the child.")
         deadline = monotonic() + self._timeout
 
         def cancelled() -> bool:
             return parent.cancelled() or monotonic() >= deadline
 
-        with self._session_factory(registry.definitions) as session:
+        def report_cost(event: str, _data: dict) -> None:
+            if parent.report_child_cost is None:
+                return
+            if event in ("model.started", "context.compaction_started", "session.finished"):
+                # A started call already counts as unpriced until its usage arrives.
+                parent.report_child_cost(log.cost)
+            elif event in ("model.finished", "context.compacted"):
+                # The parent can stop waiting before the child publishes a final
+                # total. Preserve the subtotal and flag the rest as unknown.
+                parent.report_child_cost(log.cost.plus(SessionCost.from_record(None)))
+
+        with open_session(self._log_dir, tools, self._session_factory, listeners=(report_cost,)) as opening:
+            log = opening.log
             if parent.cancelled():
                 raise ToolError("Child session was cancelled by its parent.")
-
-            def report_cost(event: str, _data: dict) -> None:
-                if parent.report_child_cost is None:
-                    return
-                if event in ("model.started", "context.compaction_started", "session.finished"):
-                    # A started call already counts as unpriced until its usage arrives.
-                    parent.report_child_cost(log.cost)
-                elif event in ("model.finished", "context.compacted"):
-                    # The parent can stop waiting before the child publishes a final
-                    # total. Preserve the subtotal and flag the rest as unknown.
-                    parent.report_child_cost(log.cost.plus(SessionCost.from_record(None)))
-
-            log = EventLog(self._log_dir, listeners=[report_cost])
             # Register the ID with the session writer before creating a log.
             # Parallel cancellation can freeze the parent's linkage while
             # the client's startup is blocked.
             if not parent.report_child(log.session_id, None):
                 raise ToolError("Child session was cancelled by its parent.")
-            with log:
-                log.append(
-                    "session.started", task=task, workdir=str(self._workdir), provider=self._provider,
-                    model=self._model, system=self._system, parent_session_id=parent.session_id,
-                    parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
-                    token_budget=token_budget, tools=list(session.tools), **self._log_configuration(),
-                )
-                result = run(
-                    session, log, self._workdir, conversation=Conversation.start(task), first_turn=1,
-                    context_limits=self._context_limits,
-                    max_turns=self._max_turns, token_budget=token_budget, on_text=lambda _: None,
-                    registry=registry, should_cancel=cancelled,
-                    on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
-                )
-                log.append(
-                    "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
-                )
+            message = UserMessage(task)
+            opening.start(dict(
+                workdir=str(self._workdir), provider=self._provider,
+                model=self._model, system=self._system, parent_session_id=parent.session_id,
+                parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
+                token_budget=token_budget, **self._log_configuration(),
+            ), message=message)
+            result = run(
+                opening.model, log, self._workdir, conversation=Conversation.start(message), first_turn=1,
+                context_limits=self._context_limits,
+                max_turns=self._max_turns, token_budget=token_budget, on_text=lambda _: None,
+                registry=opening.registry, should_cancel=cancelled,
+                on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
+            )
+            log.append(
+                "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
+            )
 
         if parent.cancelled():
             raise ToolError("Child session was cancelled by its parent.")
