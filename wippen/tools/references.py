@@ -6,6 +6,10 @@ from dataclasses import dataclass
 from heapq import nsmallest
 from pathlib import Path
 
+from ..core.attachments import MediaBlock, TextBlock
+from ..core.media_submission import UnreadyAttachmentInput
+from ..core.messages import ModelError, UserMessage
+from .attachments import ATTACHMENT_SUFFIXES, read_attachment
 from .search import visible_paths
 from .workspace import ReadError, Workspace
 
@@ -13,7 +17,6 @@ INLINE_LIMIT = 256 * 1024
 REFERENCE_LIMIT = 20
 _MENTION = re.compile(r'(?<![\w@])@(?:"(?P<quoted>[^"\r\n]+)"(?P<suffix>#[0-9]+-[0-9]+)?|(?P<plain>\S+))')
 _RANGE = re.compile(r'#([0-9]+)-([0-9]+)$')
-_ATTACHMENT_SUFFIXES = {".gif", ".jpeg", ".jpg", ".pdf", ".png", ".webp"}
 
 
 @dataclass(frozen=True)
@@ -43,16 +46,27 @@ def reference_candidates(workspace: Workspace, query: str) -> list[str]:
     return [label for _, _, label in nsmallest(REFERENCE_LIMIT, ranked())]
 
 
-def expand_references(workspace: Workspace, task: str) -> str:
+def expand_references(workspace: Workspace, task: str) -> str | UserMessage:
     """Append selected file content to the initial user task before its first send."""
     sections = []
+    attachments: list[MediaBlock] = []
     seen: set[_Reference] = set()
     for match in _MENTION.finditer(task):
         reference = _resolve_reference(workspace, match)
         if reference is not None and reference not in seen:
             seen.add(reference)
-            sections.append(_render(workspace, reference))
-    return task + "".join(f"\n\n{section}" for section in sections)
+            path = reference.path
+            if reference.lines is None and path.is_file() and path.suffix.casefold() in ATTACHMENT_SUFFIXES:
+                try:
+                    attachments.append(read_attachment(path))
+                except ModelError as exc:
+                    return UnreadyAttachmentInput(task, attachment_error=f"{path.name!r}: {exc}")
+            else:
+                sections.append(_render(workspace, reference))
+    text = task + "".join(f"\n\n{section}" for section in sections)
+    if not attachments:
+        return text
+    return UserMessage.from_blocks((TextBlock(text), *attachments))
 
 
 def _resolve_reference(workspace: Workspace, match: re.Match[str]) -> _Reference | None:
@@ -89,7 +103,7 @@ def _render(workspace: Workspace, reference: _Reference) -> str:
     label = json.dumps(_label(workspace, path), ensure_ascii=False)
     if path.is_dir():
         return _render_directory(workspace, path, label)
-    if path.suffix.casefold() in _ATTACHMENT_SUFFIXES:
+    if path.suffix.casefold() in ATTACHMENT_SUFFIXES:
         return f"Referenced path {label}."
     try:
         with path.open("rb") as stream:

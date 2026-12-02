@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import anthropic
 import httpx2
+from PIL import Image
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
@@ -18,6 +19,7 @@ from wippen.providers.anthropic_messages import AnthropicSession
 from wippen.tools.builtins import builtin_registry
 from wippen.core.context import ContextLimits, ContextPolicy
 from wippen.core.events import EventLog
+from wippen.tools.attachments import read_attachment
 from wippen.tools.extensions import CommandCatalog
 from wippen.core.messages import FINAL_TURN
 from wippen.tools.references import expand_references
@@ -105,6 +107,66 @@ class FeatureRepl(unittest.TestCase):
 
     def logs(self):
         return sorted((self.root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
+
+    def test_bracketed_paste_and_dropped_paths_attach_to_the_next_message(self):
+        root = self.root / "work"
+        with Image.new("RGB", (3, 4)) as image:
+            image.save(root / "figure one.png")
+        (root / "readme.pdf").write_bytes(b"%PDF-1.4\nfixture")
+        _, _, requests, _ = self.run_repl(
+            "\x1b[200~figure\\ one.png\x1b[201~readme.pdf\rReview both files.\r/exit\r",
+            sse("end_turn", text="Done."),
+        )
+        parts = requests[0]["messages"][-1]["content"]
+        self.assertEqual([part["type"] for part in parts], ["text", "image", "document"])
+        self.assertEqual(parts[0]["text"], "Review both files.")
+        self.assertEqual(len(requests), 1)
+        user = next(row for row in events_of(self.logs()[0]) if row["event"] == "user.message")
+        self.assertEqual(user["version"], 2)
+        self.assertEqual([part["type"] for part in user["data"]["content_blocks"]], ["text", "image", "pdf"])
+
+    def test_clipboard_and_screenshot_are_staged_with_session_scope(self):
+        path = self.root / "work" / "capture.png"
+        with Image.new("RGB", (3, 4)) as image:
+            image.save(path)
+        block = read_attachment(path)
+        with (
+            patch("wippen.repl.session.clipboard_image", return_value=block),
+            patch("wippen.repl.features.screenshot", return_value=block),
+        ):
+            _, _, requests, _ = self.run_repl(
+                "/screenshot\r/new\r\x16Review the paste.\r/exit\r", sse("end_turn", text="Done."),
+            )
+        parts = requests[0]["messages"][-1]["content"]
+        self.assertEqual([part["type"] for part in parts], ["text", "image"])
+        self.assertEqual(parts[0]["text"], "Review the paste.")
+        self.assertEqual(len(self.logs()), 2)
+
+    def test_an_unattributed_http_refusal_can_withdraw_and_retry_without_media(self):
+        (self.root / "work" / "readme.pdf").write_bytes(b"%PDF-1.4\nfixture")
+        refusal = httpx2.Response(400, json={"error": {"type": "invalid_request_error", "message": "invalid input"}})
+        repl, _, requests, shown = self.run_repl(
+            "Review @readme.pdf.\ry\r\r/exit\r", refusal, sse("end_turn", text="Text only."),
+        )
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[1]["messages"], [{"role": "user", "content": "Review @readme.pdf."}])
+        self.assertIn("Attachments dropped.", shown)
+        rows = events_of(self.logs()[0])
+        submitted = next(row for row in rows if row["event"] == "user.message")
+        withdrawal = next(row for row in rows if row["data"].get("input_disposition") == "withdrawn")
+        self.assertEqual(withdrawal["data"]["input_sequence"], submitted["sequence"])
+        reopened = restore(self.logs()[0], repl.settings.started)
+        self.assertEqual(reopened.conversation, repl.conversation)
+        self.assertEqual(reopened.exchanges, (("Review @readme.pdf.", "Text only."),))
+
+    def test_an_unattributed_http_refusal_keeps_the_input_when_user_declines(self):
+        (self.root / "work" / "readme.pdf").write_bytes(b"%PDF-1.4\nfixture")
+        refusal = httpx2.Response(400, json={"error": {"type": "invalid_request_error", "message": "invalid input"}})
+        repl, _, requests, _ = self.run_repl("Review @readme.pdf.\r\r/exit\r", refusal)
+        self.assertEqual(len(requests), 1)
+        self.assertTrue(repl.conversation.messages[0].content_blocks)
+        rows = events_of(self.logs()[0])
+        self.assertFalse(any(row["data"].get("input_disposition") for row in rows))
 
     def test_slash_resume_validates_hook_state_before_switching_sessions(self):
         seed, _, _, _ = self.run_repl("/exit\r")

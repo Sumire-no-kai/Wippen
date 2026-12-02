@@ -15,6 +15,10 @@ class InputCapabilities:
     tool_image_media_types: frozenset[str] = frozenset()
     tool_pdf: bool = False
 
+    def image_edge_limit(self, count: int) -> int | None:
+        """Select the tightest declared edge for a request with this many images."""
+        return min((edge for threshold, edge in self.image_edge_limits if count >= threshold), default=None)
+
 
 @dataclass(frozen=True)
 class ChatPreset:

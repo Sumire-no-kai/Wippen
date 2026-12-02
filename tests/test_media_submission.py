@@ -78,6 +78,25 @@ class MediaSubmissionTests(unittest.TestCase):
         temporary, self.root = workspace()
         self.addCleanup(temporary.cleanup)
 
+    def test_one_shot_media_reference_enters_and_replays_the_existing_log_format(self):
+        (self.root / "work" / "notes.pdf").write_bytes(b"%PDF-1.4\nfixture")
+        model = Endpoint(answer())
+        stdout = io.StringIO()
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "offline"}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch("wippen.providers.openai_responses.ResponsesSession", return_value=model),
+            redirect_stdout(stdout), redirect_stderr(io.StringIO()),
+        ):
+            status = cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
+                               "--log-dir", str(self.root / "logs"), "Review @notes.pdf."])
+        self.assertEqual(status, 0)
+        path = Path(json.loads(stdout.getvalue())["event_log"])
+        started = events_of(path)[0]
+        self.assertEqual(started["version"], 2)
+        self.assertEqual(model.requests[0].messages[0].content_blocks[1], PdfBlock(b"%PDF-1.4\nfixture", name="notes.pdf"))
+        self.assertEqual(restore(path, started["data"]).conversation.messages[0], model.requests[0].messages[0])
+
     def repl(self, model, prepare=lambda _: MIXED, registry=None, max_turns=4):
         config = replace(settings(SimpleNamespace(session=lambda: model), self.root, max_turns=max_turns), prepare_input=prepare)
         if registry is not None:
