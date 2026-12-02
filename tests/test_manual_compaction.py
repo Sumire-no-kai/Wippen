@@ -11,6 +11,7 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_repl import MockAnthropic, events_of, settings, sse, workspace
 from wippen.providers.anthropic_messages import COMPACTION_BETA
+from wippen.core.loop import ModelSession
 from wippen.core.manual_compaction import ManualCompaction, check_plan, plan_manual_compaction
 from wippen.core.messages import (
     AssistantMessage, Conversation, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
@@ -230,7 +231,7 @@ class ReplCompactTests(unittest.TestCase):
         plan = ManualCompaction(0, "Continue from the latest request.")
         with patch("wippen.core.manual_compaction.plan_manual_compaction", return_value=plan):
             repl, root, shown = self.drive(mock, "Hello.\r/compact\rNext.\r/exit\r")
-        self.assertIn("context compacted: 250 → 250 tokens", shown)
+        self.assertIn("→ 250 tokens", shown)
         self.assertEqual(mock.requests[2]["messages"][0], {"role": "assistant", "content": [SIGNED]})
         self.assertEqual(repl.tokens, 25 + 100 + 25)
 
@@ -240,16 +241,18 @@ class ReplCompactTests(unittest.TestCase):
         restored = restore(log, repl.settings.started)
         self.assertEqual((restored.conversation, restored.tokens), (repl.conversation, repl.tokens))
 
-    def test_a_protocol_without_native_compaction_says_so(self):
+    def test_a_protocol_without_native_compaction_uses_the_same_model_for_the_handoff(self):
         class NoCompaction(MockAnthropic):
             def session(self):
                 session = super().session()
-                return type("ChatLike", (), {"prepare": session.prepare, "tools": session.tools})()
+                return type("ChatLike", (ModelSession,), {"prepare": session.prepare, "tools": session.tools})()
 
-        mock = NoCompaction(sse("end_turn", text="Hi."))
-        _, _, shown = self.drive(mock, "Hello.\r/compact\r/exit\r")
-        self.assertIn("This protocol has no native compaction", shown)
-        self.assertEqual(len(mock.requests), 1)
+        mock = NoCompaction(sse("end_turn", text="Hi."), sse("end_turn", text="Handoff for this session."))
+        repl, _, _ = self.drive(mock, "Hello.\r/compact\r/exit\r")
+        self.assertEqual(len(mock.requests), 2)
+        self.assertIn("Write a handoff", mock.requests[1]["messages"][0]["content"])
+        self.assertEqual(mock.requests[1]["tool_choice"], {"type": "none"})
+        self.assertIn("Handoff for this session.", repl.conversation.messages[0].text)
 
 
 if __name__ == "__main__":

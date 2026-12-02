@@ -55,6 +55,7 @@ Fragments = list[tuple[str, str]]
 _STOP_NOTES = {
     "max_turns": "stopped at the turn limit",
     "token_budget": "stopped at the token budget",
+    "cost_limit": "stopped at the cost limit",
     "cancelled": "stopped with ctrl+c",
     "refusal": "the model declined",
     "max_tokens": "the reply reached the output limit",
@@ -221,9 +222,11 @@ class TerminalDisplay:
             self._tool_finished(data)
         elif name == "context.compacted":
             if data.get("status") == "ok":
-                self.notice(
-                    f"─ context compacted: {data['input_tokens_before']:,} → {data['input_tokens_after']:,} tokens"
-                )
+                before, after = data.get("input_tokens_before"), data.get("input_tokens_after")
+                if before is not None and after is not None:
+                    self.notice(f"─ context compacted: {before:,} → {after:,} tokens")
+                else:
+                    self.notice("─ context compacted")
             else:
                 self.error(f"compaction failed ({data.get('status')})")
         elif name == "context.checked" and data.get("status") not in ("ok", "unavailable"):

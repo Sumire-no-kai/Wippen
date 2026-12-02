@@ -5,21 +5,23 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
-from io import BytesIO
 
 import openai
+import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
+from .retries import http_retry, transport_retry
 from .media import SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError,
-    ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, validate_tool_arguments,
+    ModelReply, NativeContent, ToolCall, ToolMessage, validate_tool_arguments,
 )
 from .presets import CHAT_PRESETS
 from ..tools.tool_loading import ToolLoading
-from ..core.tool_registry import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
+from ..core.tool_registry import ToolDefinition
+from ..tools.file_tools import DEFAULT_TOOL_DEFINITIONS
 
 REQUEST_OPTIONS = {
     "max_tokens": DEFAULT_OUTPUT_TOKENS, "stream": True, "stream_options": {"include_usage": True},
@@ -58,7 +60,14 @@ class _CallFragments:
         if not self.id or not self.id.strip() or not name.strip():
             raise ModelError("Chat Completions finished with an incomplete tool call.")
         arguments = "".join(self.arguments)
-        parsed = validate_tool_arguments(json.loads(arguments))
+        try:
+            # An empty string is how some servers stream a call without
+            # parameters; the Anthropic adapter treats an empty input the same way.
+            parsed = validate_tool_arguments(json.loads(arguments or "{}"))
+        except (ValueError, RecursionError):
+            # A complete call still owns its ID. The registry rejects non-object
+            # arguments before approval or execution and returns a paired error.
+            parsed = None
         return ToolCall(self.id, name, parsed), {
             "id": self.id, "type": "function", "function": {"name": name, "arguments": arguments},
         }
@@ -81,6 +90,7 @@ class ChatCompletionsSession(SessionMedia):
         self, client: openai.OpenAI, model: str, system: str,
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
+        final_turn_prompt: str = FINAL_TURN, request_options: dict | None = None,
     ):
         """Keep the client, model, stable instructions and output reservation."""
         endpoint = str(getattr(client, "base_url", "")).rstrip("/")
@@ -92,6 +102,8 @@ class ChatCompletionsSession(SessionMedia):
         self._model = model
         self._system = system
         self._output_tokens = output_tokens
+        self._final_turn_prompt = final_turn_prompt
+        self._request_options = REQUEST_OPTIONS | (request_options or {})
         # Only the documented Kimi endpoint and exact models accept a
         # tools-only system message. Compatible proxies can differ.
         self.tool_loading = ToolLoading(
@@ -100,81 +112,25 @@ class ChatCompletionsSession(SessionMedia):
         )
         self.tools = tuple(_encode_tool(tool) for tool in self.tool_loading.startup_tools)
 
-    def validate_input(self, message: UserMessage) -> None:
-        super().validate_input(message)
-        self._validate_dimensions([part for part in message.content_blocks if isinstance(part, ImageBlock)])
+    def prepare_handoff(self, conversation: Conversation):
+        return self.prepare(conversation, allow_tools=False, final_turn_note=False)
 
-    def validate_media_window(self, conversation: Conversation) -> None:
-        """Count user and tool images across the exact history about to be sent."""
-        if not self.input_capabilities or not self.input_capabilities.image_edge_limits:
-            return
-        self._validate_dimensions(_window_images(conversation))
-
-    def _validate_dimensions(self, images: list[ImageBlock]) -> None:
-        edge = self._max_image_edge(len(images))
-        if edge is not None and any(_image_edge(block) > edge for block in images):
-            raise ModelError(f"This request allows at most {edge} pixels per image edge. Resize or remove the image.")
-
-    def _max_image_edge(self, count: int) -> int | None:
-        if self.input_capabilities is None:
-            return None
-        return min((edge for threshold, edge in self.input_capabilities.image_edge_limits if count >= threshold),
-                   default=None)
-
-    def normalize_tool_result(self, result: ToolResult) -> ToolResult:
-        return self._normalize_result(result, ())
-
-    def normalize_tool_result_in_window(
-        self, result: ToolResult, conversation: Conversation, earlier_results: Sequence[ToolResult],
-    ) -> ToolResult:
-        """Keep committed images intact if a new tool image would lower their allowed edge."""
-        caps = self.input_capabilities
-        if not caps or not caps.image_edge_limits or not any(isinstance(p, ImageBlock) for p in result.content_blocks):
-            return self.normalize_tool_result(result)
-        committed = _window_images(conversation)
-        for earlier in earlier_results:
-            committed.extend(part for part in earlier.content_blocks if isinstance(part, ImageBlock))
-        return self._normalize_result(result, committed)
-
-    def _normalize_result(self, result: ToolResult, committed: Sequence[ImageBlock]) -> ToolResult:
-        result = super().normalize_tool_result(result)
-        if not self.input_capabilities or not self.input_capabilities.image_edge_limits:
-            return result
-        count = len(committed)
-        largest = max((_image_edge(part) for part in committed), default=0)
-        blocks = []
-        for part in result.content_blocks:
-            if isinstance(part, ImageBlock):
-                edge = self._max_image_edge(count + 1)
-                try:
-                    size = _image_edge(part)
-                    if edge is not None and max(size, largest) > edge:
-                        # Keep earlier parts in order. Adding this part could make
-                        # an already accepted image exceed the tighter request bound.
-                        raise ModelError(f"Including this image would exceed the {edge}-pixel edge limit.")
-                except ModelError as exc:
-                    blocks.append(TextBlock(f"[Attachment omitted: {exc}]"))
-                    continue
-                largest = max(largest, size)
-                count += 1
-            blocks.append(part)
-        if tuple(blocks) == result.content_blocks:
-            return result
-        return ToolResult.from_blocks(result.call_id, tuple(blocks), is_error=True)
-
-    def prepare(self, conversation: Conversation, *, allow_tools: bool) -> PreparedTurn[ModelReply]:
+    def prepare(self, conversation: Conversation, *, allow_tools: bool, final_turn_note: bool = True) -> PreparedTurn[ModelReply]:
         """Bind one chat request, which has no portable token count or compaction endpoint."""
         self.validate_media_window(conversation)
         media = WireMedia(self)
         messages = _encode_messages(conversation, self._system, media, inline_tools=self.tool_loading.active)
-        if not allow_tools:
-            messages.append({"role": "user", "content": FINAL_TURN})
+        if not allow_tools and final_turn_note:
+            messages.append({"role": "user", "content": self._final_turn_prompt})
         request = {
-            **REQUEST_OPTIONS,
+            "stream": True, "stream_options": self._request_options["stream_options"],
             "model": self._model, "max_tokens": self._output_tokens,
             "messages": messages, "tools": list(self.tools), "tool_choice": "auto" if allow_tools else "none",
         }
-        return PreparedTurn(self._output_tokens, None, partial(self._send, request, media))
+        return PreparedTurn(
+            self._output_tokens, None, partial(self._send, request, media),
+            send_at_limit=lambda limit, mark, show: self._send(request | {"max_tokens": limit}, media, mark, show),
+        )
 
     def _send(
         self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
@@ -224,17 +180,24 @@ class ChatCompletionsSession(SessionMedia):
                     if finish_reason is not None and chunk.usage is not None:
                         usage = chunk.usage.to_dict()
         except openai.APIStatusError as exc:
+            retry = http_retry(exc.status_code, exc.response.headers)
+            if retry is not None:
+                raise retry from exc
             if exc.code == "context_length_exceeded":
-                raise ContextWindowError("Chat Completions rejected the input context length.") from exc
+                raise ContextWindowError(f"Chat Completions generation rejected the input context length (HTTP {exc.status_code}).").rejected_http() from exc
             rejection = classify_media_rejection(exc, request, media.locations)
-            raise (rejection or ModelError(f"Chat Completions returned HTTP {exc.status_code}.")) from exc
+            raise (rejection or ModelError(f"Chat Completions returned HTTP {exc.status_code}.")).rejected_http() from exc
+        except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
+            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+        except openai.APIConnectionError as exc:
+            raise transport_retry(timeout=isinstance(exc, openai.APITimeoutError)) from exc
         except openai.APIError as exc:
             raise ModelError(f"Chat Completions request failed ({type(exc).__name__}).") from exc
         except (TypeError, ValueError) as exc:
             raise ModelError("Chat Completions returned an invalid stream.") from exc
 
         if finish_reason is None:
-            raise ModelError("Chat Completions stream ended without a finish reason.")
+            raise transport_retry(timeout=False, message="Chat Completions stream ended without a finish reason.")
         text = "".join(content)
         native = {"role": "assistant", "content": text if content else None}
         if reasoning:
@@ -272,34 +235,8 @@ class ChatCompletionsSession(SessionMedia):
         return ModelReply(
             AssistantMessage(text, calls, NativeContent("chat-completions", (native,))),
             stop, finish_reason, usage, tokens, provider_detail=detail, service_tier=service_tier,
+            input_tokens=usage.get("prompt_tokens") if usage is not None else None,
         )
-
-
-def _window_images(conversation: Conversation) -> list[ImageBlock]:
-    images = []
-    for message in conversation.messages:
-        if isinstance(message, UserMessage):
-            images.extend(part for part in message.content_blocks if isinstance(part, ImageBlock))
-        elif isinstance(message, ToolMessage):
-            for result in message.results:
-                images.extend(part for part in result.content_blocks if isinstance(part, ImageBlock))
-    return images
-
-
-def _image_edge(block: ImageBlock) -> int:
-    # Inspect headers without decoding the pixels. DeepSeek checks the actual
-    # format, so restrict the parsers and check the declared MIME as well.
-    # Pillow loads only when an image needs measuring, so text-only Chat
-    # sessions do not import it.
-    from PIL import Image
-
-    try:
-        with Image.open(BytesIO(block.data), formats=("PNG", "JPEG", "GIF", "WEBP")) as image:
-            if Image.MIME[image.format] != block.media_type:
-                raise ModelError("The declared image type does not match its contents.")
-            return max(image.size)
-    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
-        raise ModelError("The image dimensions could not be read safely. Remove or replace the image.") from exc
 
 
 def _encode_tool(tool: ToolDefinition) -> dict:
@@ -314,6 +251,10 @@ def _encode_messages(conversation: Conversation, system: str, media: WireMedia, 
     if conversation.checkpoint is not None:
         raise ModelError("Chat Completions cannot replay a native compaction checkpoint.")
     messages = [{"role": "system", "content": system}]
+    if conversation.restored_tools:
+        if not inline_tools:
+            raise ModelError("This Chat Completions session cannot replay inline tool definitions.")
+        messages.append({"role": "system", "tools": [_encode_tool(tool) for tool in conversation.restored_tools]})
     for index, message in enumerate(conversation.messages):
         if isinstance(message, AssistantMessage):
             if message.native is None:

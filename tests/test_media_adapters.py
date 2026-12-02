@@ -3,6 +3,7 @@
 import io
 import json
 import unittest
+from io import BytesIO
 from base64 import b64encode
 from hashlib import sha256
 
@@ -187,8 +188,9 @@ class MediaAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ModelError, "4096"):
             session.prepare(window.append(ToolMessage((ToolResult.from_blocks("image", (IMAGE,)),))), allow_tools=True)
         normalized = session.normalize_tool_result(ToolResult.from_blocks("image", (too_wide, IMAGE)))
-        self.assertTrue(normalized.is_error)
-        self.assertIn("8192", normalized.text)
+        self.assertFalse(normalized.is_error)
+        with Image.open(BytesIO(normalized.content_blocks[0].data)) as resized:
+            self.assertEqual(max(resized.size), 8192)
         self.assertEqual(normalized.content_blocks[-1], IMAGE)
         with self.assertRaisesRegex(ModelError, "could not be read"):
             session.validate_input(UserMessage.from_blocks((ImageBlock(b"broken", "image/png"),)))
@@ -210,13 +212,26 @@ class MediaAdapterTests(unittest.TestCase):
         self.assertEqual(len(window.messages[0].content_blocks), 13)
         self.assertEqual(earlier.content_blocks, (IMAGE,))
 
+    def test_new_tool_images_share_the_edge_selected_for_the_whole_result(self):
+        session = self.session("chat-completions", self.fail, url="https://api.deepseek.com", model="deepseek-flash")
+        window = Conversation.start(UserMessage.from_blocks((IMAGE,) * 13))
+        incoming = ToolResult.from_blocks("new", (image_block(5000), image_block(5000)))
+        normalized = session.normalize_tool_result_in_window(incoming, window, ())
+        self.assertFalse(normalized.is_error)
+        self.assertEqual(len(normalized.content_blocks), 2)
+        for block in normalized.content_blocks:
+            with Image.open(BytesIO(block.data)) as resized:
+                self.assertEqual(max(resized.size), 4096)
+        session.validate_media_window(window.append(ToolMessage((normalized,))))
+
     def test_error_from_the_installed_sdk_identifies_only_the_offending_part(self):
         for protocol in SESSIONS:
             for status in (400, 503):
                 with self.subTest(protocol=protocol, status=status):
                     if protocol == "anthropic":
                         error = {"type": "invalid_request_error",
-                                 "message": "messages.0.content.1.source.data: invalid base64 data"}
+                                 "message": ("messages.0.content.1.image.source.base64: image exceeds 10 MB "
+                                             "maximum: 14420208 bytes > 10485760 bytes")}
                     else:
                         param = "input[0].content[1].image_url" if protocol == "openai" else "messages[1].content[1].image_url.url"
                         error = {"code": "invalid_image", "type": "invalid_request_error", "param": param, "message": "invalid image"}
@@ -229,7 +244,7 @@ class MediaAdapterTests(unittest.TestCase):
                     for operation in operations:
                         with self.assertRaises(ModelError) as raised:
                             operation()
-                        if status == 400 and protocol != "anthropic":
+                        if status == 400:
                             rejection = raised.exception
                             self.assertIsInstance(rejection, MediaRejected)
                             self.assertEqual((rejection.message_index, rejection.block_index, rejection.call_id), (0, 1, None))

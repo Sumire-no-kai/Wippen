@@ -11,6 +11,7 @@ class PresetInputTests(unittest.TestCase):
             image_media_types=frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"}),
             pdf_mode="file_id",
             image_edge_limits=((1, 8192), (15, 4096)),
+            image_bytes=32 * 1024**2, image_request_bytes=48 * 1024**2, max_images=600,
             tool_image_media_types=frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"}),
         ))
         self.assertEqual(preset.input_capabilities("deepseek-v4-pro"), InputCapabilities())
@@ -23,7 +24,8 @@ class PresetInputTests(unittest.TestCase):
                 self.assertIn("image/png", capabilities.image_media_types)
                 self.assertNotIn("image/svg+xml", capabilities.image_media_types)
                 self.assertEqual(capabilities.pdf_mode, "text_extraction")
-                self.assertEqual(capabilities.image_edge_limits, ())
+                self.assertIsNone(capabilities.image_edge_limit(1))
+                self.assertEqual(capabilities.preferred_image_size, (4096, 2160))
 
     def test_unlisted_deprecated_and_cross_provider_models_are_unknown(self):
         kimi = CHAT_PRESETS["kimi"]

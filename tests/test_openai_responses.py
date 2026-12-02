@@ -11,9 +11,12 @@ from unittest.mock import patch
 import httpx2
 from openai import OpenAI
 
+from catalog_fixture import cli_main
 from wippen import cli
+from wippen.core.tool_registry import ToolRegistry
+from wippen.tools.file_tools import read_file_tool
 from wippen.tools import file_tools
-from wippen.core.messages import FINAL_TURN, CompactionError, Conversation, ModelError, ToolMessage, ToolResult
+from wippen.core.messages import UserMessage, message_record, FINAL_TURN, CompactionError, Conversation, ModelError, ToolMessage, ToolResult
 from wippen.providers.openai_responses import ResponsesSession
 
 
@@ -74,7 +77,10 @@ class OpenAIResponsesTests(unittest.TestCase):
                 return httpx2.Response(200, content=compacted)
             self.assertEqual(str(request.url), "http://tapedeck.test/v1/responses")
             sent = json.loads(request.content)
-            self.assertEqual(counts[-1], {key: sent[key] for key in counts[-1]})
+            if counts:
+                counted = counts[-1]
+                counts.clear()
+                self.assertEqual(counted, {key: sent[key] for key in counted})
             requests.append(sent)
             return next(queue)
 
@@ -147,7 +153,7 @@ class OpenAIResponsesTests(unittest.TestCase):
             root = Path(directory)
             with EventLog(root) as log:
                 result = run(session, log, root, conversation=conversation, context_limits=ContextLimits(10_000),
-                             max_turns=1, token_budget=None, on_text=self.fail)
+                             max_turns=1, token_budget=None, on_text=self.fail, registry=ToolRegistry((read_file_tool(root),)))
             records = [json.loads(line) for line in log.path.read_text().splitlines()]
             request.assert_not_called()
         self.assertEqual((result.stop_reason, result.tokens, result.conversation), ("error", 0, conversation))
@@ -175,16 +181,18 @@ class OpenAIResponsesTests(unittest.TestCase):
             compacted=json.dumps({"id": "compact_test", "created_at": 0, "object": "response.compaction",
                                   "output": [retained, checkpoint], "usage": USAGE}),
         )
-        conversation = Conversation.start("Read scores.csv.")
+        conversation = Conversation("An earlier task", (UserMessage("Read scores.csv."),))
         first = reply(session, conversation, allow_tools=True, on_output=lambda: None, on_text=self.fail)
         conversation = conversation.append(first.message).append(ToolMessage((ToolResult("call_read", "file"),)))
         compacted = session.prepare(conversation, allow_tools=False).compact()
         self.assertEqual(compacted.conversation.checkpoint.items, (retained, checkpoint))
-        self.assertEqual(compacted.conversation.messages, ())
+        reminder = UserMessage("Continue the latest request:\nRead scores.csv.", kind="compaction_resume")
+        self.assertEqual(compacted.conversation.messages, (reminder,))
         compacted.prepared.count_input()
         answer = compacted.prepared.send(lambda: None, self.fail)
         self.assertEqual(answer.message.text, "78.75")
-        self.assertEqual(requests[-1]["input"], [retained, checkpoint, {"role": "developer", "content": FINAL_TURN}])
+        self.assertEqual(requests[-1]["input"], [retained, checkpoint, {"role": "user", "content": reminder.text},
+                                                  {"role": "developer", "content": FINAL_TURN}])
 
     def test_invalid_tool_arguments_fail_and_valid_empty_object_survives(self):
         for arguments in ('{"path":', "null", '{"unused":1e999}', ""):
@@ -200,7 +208,7 @@ class OpenAIResponsesTests(unittest.TestCase):
         session, _, _ = self.create_session(sse({
             "type": "error", "code": "server_error", "message": "details", "sequence_number": 0,
         }))
-        with self.assertRaisesRegex(ModelError, r"\(server_error\)\.$"):
+        with self.assertRaisesRegex(ModelError, "temporary server error"):
             reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
 
     def test_unusable_compaction_retains_usage_and_tier(self):
@@ -247,7 +255,7 @@ class OpenAIResponsesTests(unittest.TestCase):
                           side_effect=KeyboardInterrupt if cancelled else None) as execute,
                     redirect_stdout(stdout), redirect_stderr(stderr),
                 ):
-                    code = cli.main([
+                    code = cli_main([
                         "--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
                         "--max-turns", "2", "Read scores.csv.",
                     ])
@@ -283,16 +291,17 @@ class OpenAIResponsesTests(unittest.TestCase):
                 patch("openai.OpenAI", return_value=client),
                 redirect_stdout(stdout), redirect_stderr(stderr),
             ):
-                code = cli.main([
+                code = cli_main([
                     "--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
                     "--max-turns", "3", "--compact-after-turn", "1", "Read scores.csv.",
                 ])
             result = json.loads(stdout.getvalue())
             events = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]
         self.assertEqual((code, result["answer"], result["tokens"]), (0, "78.75", 4 * USAGE["total_tokens"]))
-        self.assertEqual(requests[1]["input"], [checkpoint])
+        reminder = {"role": "user", "content": "Continue the latest request:\nRead scores.csv."}
+        self.assertEqual(requests[1]["input"], [checkpoint, reminder])
         self.assertEqual(requests[2]["input"], [
-            checkpoint, REASONING, second_call,
+            checkpoint, reminder, REASONING, second_call,
             {"type": "function_call_output", "call_id": "call_other", "output": "name,score\na,78.75\n"},
             {"role": "developer", "content": FINAL_TURN},
         ])
@@ -304,7 +313,8 @@ class OpenAIResponsesTests(unittest.TestCase):
         self.assertEqual(compacted["usage"], USAGE)
         self.assertEqual(calls[0]["usage"], USAGE)
         self.assertEqual(compacted["window"], {
-            "checkpoint": {"protocol": "openai", "items": [checkpoint]}, "messages": [],
+            "checkpoint": {"protocol": "openai", "items": [checkpoint]},
+            "messages": [message_record(UserMessage(reminder["content"], kind="compaction_resume"))],
         })
 
     def test_cli_accounts_for_failed_compaction_only_with_valid_usage(self):
@@ -335,7 +345,7 @@ class OpenAIResponsesTests(unittest.TestCase):
                     redirect_stdout(stdout), redirect_stderr(io.StringIO()),
                 ):
                     clock.now.return_value = datetime(2026, 12, 1, tzinfo=timezone.utc)
-                    code = cli.main(["--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
+                    code = cli_main(["--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
                                      "--compact-after-turn", "1", "Read scores.csv."])
                 result = json.loads(stdout.getvalue())
                 rows = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]

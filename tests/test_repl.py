@@ -1,30 +1,40 @@
+import asyncio
 import io
 import json
 import os
+import pty
+import termios
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import anthropic
 import httpx2
+from prompt_toolkit.application import Application, create_app_session
 from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.input.typeahead import store_typeahead
+from prompt_toolkit.input.vt100 import Vt100Input
+from prompt_toolkit.key_binding import KeyPress
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.providers.anthropic_messages import AnthropicSession
 from wippen.core.context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from wippen.repl.display import ReplyTiming
 from wippen.core.events import EventLog
 from wippen.repl.interaction import Approval, ApprovalChoice, ApprovalRequest, Command
-from wippen.core.loop import run
+from wippen.core.loop import ModelSession, run
 from wippen.core.messages import (
     FINAL_TURN, AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult,
     UserMessage,
 )
 from wippen.repl.session import Repl, ReplSettings, SlashCommands
-from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry, read_file_tool
+from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
+from wippen.tools.file_tools import read_file_tool
 
 
 def sse(stop_reason, *, text=None, tool=None):
@@ -175,6 +185,25 @@ class ReplSessionTests(unittest.TestCase):
         self.assertEqual(list(source.suggest("read /us")), [])
 
 
+@contextmanager
+def approval_keys(write, *responses):
+    """Send the fixture's response after the approval renderer has opened."""
+    pending = iter(responses)
+
+    def application(**kwargs):
+        app = Application(**kwargs)
+
+        def respond_after_first_render(current):
+            if current.render_counter == 1 and not current.is_done:
+                write(next(pending))
+
+        app.after_render += respond_after_first_render
+        return app
+
+    with patch("wippen.repl.session.Application", side_effect=application):
+        yield
+
+
 class ApprovalTests(unittest.TestCase):
     REQUEST = ApprovalRequest("call_1", "run_shell", "Run a shell command?", "pytest -q", "can change files")
 
@@ -182,8 +211,7 @@ class ApprovalTests(unittest.TestCase):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
         shown = io.StringIO()
-        with create_pipe_input() as keyboard:
-            keyboard.send_text(keys)
+        with create_pipe_input() as keyboard, approval_keys(keyboard.send_text, keys):
             repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput(),
                         display_output=PlainTextOutput(shown))
             return [repl.approve(request) for request in requests], shown.getvalue()
@@ -199,6 +227,71 @@ class ApprovalTests(unittest.TestCase):
 
         (denied,), _ = self.answer("nNot in this repository.\r", self.REQUEST)
         self.assertEqual(denied, Approval(ApprovalChoice.DENY, "Not in this repository."))
+
+    def test_the_default_terminal_input_can_answer(self):
+        # A real terminal session passes no input, so prompt_toolkit resolves its own.
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        with create_pipe_input() as keyboard, create_app_session(input=keyboard, output=DummyOutput()), \
+                approval_keys(keyboard.send_text, "y"):
+            repl = Repl(settings(MockAnthropic(), root), display_output=PlainTextOutput(io.StringIO()))
+            self.assertEqual(repl.approve(self.REQUEST), Approval(ApprovalChoice.ALLOW_ONCE))
+
+    def test_prompt_toolkit_typeahead_cannot_approve_or_leak_into_the_next_prompt(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        shown = io.StringIO()
+        for key in ("y", "s"):
+            with self.subTest(key=key), create_pipe_input() as keyboard:
+                repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=PlainTextOutput(shown),
+                            display_output=PlainTextOutput(shown))
+                store_typeahead(keyboard, [KeyPress(char) for char in key + " from an old draft"])
+                with approval_keys(keyboard.send_text, "n\r"):
+                    self.assertEqual(repl.approve(self.REQUEST), Approval(ApprovalChoice.DENY))
+                keyboard.send_text("new input\r")
+                self.assertEqual(repl._prompt.prompt(), "new input")
+                self.assertFalse(repl._allowed)
+        self.assertIn("Text typed before this prompt was discarded.", shown.getvalue())
+
+    def test_tty_typeahead_cannot_approve_or_leak_into_the_next_prompt(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        for key in ("y", "s"):
+            with self.subTest(key=key):
+                master, slave = pty.openpty()
+                try:
+                    with os.fdopen(slave) as terminal:
+                        keyboard = Vt100Input(terminal)
+                        repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput(),
+                                    display_output=PlainTextOutput(io.StringIO()))
+                        os.write(master, (key + " from an old draft\n").encode())
+                        with approval_keys(lambda keys: os.write(master, keys.encode()), "n\r"):
+                            self.assertEqual(repl.approve(self.REQUEST), Approval(ApprovalChoice.DENY))
+
+                        def submit_new_input():
+                            asyncio.get_running_loop().call_soon(os.write, master, b"new input\r")
+
+                        self.assertEqual(repl._prompt.prompt(pre_run=submit_new_input), "new input")
+                        self.assertFalse(repl._allowed)
+                finally:
+                    os.close(master)
+
+    def test_a_failed_tty_flush_stops_the_approval(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        shown = io.StringIO()
+        master, slave = pty.openpty()
+        try:
+            with os.fdopen(slave) as terminal:
+                repl = Repl(settings(MockAnthropic(), root), input=Vt100Input(terminal), output=DummyOutput(),
+                            display_output=PlainTextOutput(shown))
+                os.write(master, b"s\n")
+                with patch("termios.tcflush", side_effect=termios.error("test failure")), self.assertRaises(KeyboardInterrupt):
+                    repl.approve(self.REQUEST)
+                self.assertFalse(repl._allowed)
+                self.assertIn("Could not discard pending input. Approval stopped.", shown.getvalue())
+        finally:
+            os.close(master)
 
     def test_new_and_resumed_sessions_require_fresh_approval(self):
         directory, root = workspace()
@@ -232,7 +325,7 @@ class ApprovalTests(unittest.TestCase):
             self.answer("\x03", self.REQUEST)
 
 
-class ScriptedSession:
+class ScriptedSession(ModelSession):
     """Returns one prepared reply per turn without a provider."""
 
     def __init__(self, *replies):
@@ -257,7 +350,8 @@ class ContinuationTests(unittest.TestCase):
         with EventLog(root / "logs") as log:
             result = run(
                 session, log, root / "work", conversation=conversation, context_limits=ContextLimits(10_000),
-                on_text=lambda _: None, **{"max_turns": 3, "token_budget": 1_000, **options},
+                on_text=lambda _: None,
+                **{"max_turns": 3, "token_budget": 1_000, "registry": ToolRegistry((read_file_tool(root / "work"),)), **options},
             )
         return result
 
@@ -312,8 +406,7 @@ class ApprovalWiringTests(unittest.TestCase):
         mock = MockAnthropic()
         chosen = settings(mock, root)
         chosen = ReplSettings(**{**chosen.__dict__, "registry": registry})
-        with create_pipe_input() as keyboard:
-            keyboard.send_text("n\r")
+        with create_pipe_input() as keyboard, approval_keys(keyboard.send_text, "n\r"):
             repl = Repl(chosen, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(io.StringIO()))
             denied = repl._approve_tool(ToolCall("c1", "write_note", {"text": "hi"}))
         self.assertEqual(denied, ToolApproval(False, "user"))
@@ -331,13 +424,13 @@ class CliTests(unittest.TestCase):
             patch("wippen.repl.session.Repl") as repl,
         ):
             repl.return_value.run.return_value = 0
-            code = cli.main(["--provider", "anthropic", "--workdir", str(root / "work"), "--log-dir", str(root / "logs")])
+            code = cli_main(["--provider", "anthropic", "--workdir", str(root / "work"), "--log-dir", str(root / "logs")])
         self.assertEqual(code, 0)
         chosen = repl.call_args.args[0]
         self.assertEqual((chosen.model, chosen.protocol, chosen.max_turns), ("claude-haiku-5-5", "anthropic", None))
         self.assertNotIn("test-key", json.dumps(chosen.started))
         with patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):
-            cli.main(["--fake"])
+            cli_main(["--fake"])
         self.assertIn("--fake needs a task", stderr.getvalue())
 
 

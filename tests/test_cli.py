@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.tools.workspace import TEXT_LIMIT
 
@@ -34,7 +35,7 @@ class CliTests(unittest.TestCase):
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
-            exit_code = cli.main(["--fake", "读一下 scores.csv"])
+            exit_code = cli_main(["--fake", "读一下 scores.csv"])
 
         self.assertEqual(exit_code, 0)
         complete.assert_called_once_with("读一下 scores.csv")
@@ -62,7 +63,7 @@ class CliTests(unittest.TestCase):
                 patch.object(cli._fake_adapter, "complete", side_effect=answer_from_environment),
                 redirect_stdout(stdout),
             ):
-                self.assertEqual(cli.main(["--fake", "test"]), 0)
+                self.assertEqual(cli_main(["--fake", "test"]), 0)
 
         self.assertEqual(json.loads(stdout.getvalue()), {"answer": "loaded from-shell"})
 
@@ -75,7 +76,7 @@ class CliTests(unittest.TestCase):
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) as exit_error,
         ):
-            cli.main(["Read scores.csv"])
+            cli_main(["Read scores.csv"])
 
         self.assertEqual(exit_error.exception.code, 2)
         self.assertEqual(stdout.getvalue(), "")
@@ -90,31 +91,34 @@ class CliTests(unittest.TestCase):
             ("anthropic", ["--compact-after-turn", "2", "--max-turns", "2"], "subsequent generation"),
             ("openai", ["--clear-old-at", "10"], "require --provider anthropic"),
             ("openai", ["--anthropic-prompt-cache"], "require --provider anthropic"),
-            ("gemini", ["--compact-at", "100"], "Native compaction requires"),
-            ("gemini", ["--compact-after-turn", "1"], "Native compaction requires"),
         ]
         for provider, flags, message in cases:
             with self.subTest(flags=flags):
                 stderr = io.StringIO()
                 with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
-                    cli.main(["--provider", provider, *flags, "test"])
+                    cli_main(["--provider", provider, *flags, "test"])
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn(message, stderr.getvalue())
 
     def test_chat_configuration_requires_compatible_settings(self):
         base = ["--model", "example", "--context-window", "16000"]
         cases = (
-            (["--preset", "deepseek"], "requires --model and --context-window"),
+            (["--preset", "deepseek"], "requires --model"),
             (["--provider", "chat-completions", *base], "Use --base-url"),
-            (["--preset", "kimi", *base, "--compact-at", "100"], "Native compaction requires"),
         )
         for flags, message in cases:
             with self.subTest(flags=flags):
                 stderr = io.StringIO()
                 with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
-                    cli.main([*flags, "Read scores.csv."])
+                    cli_main([*flags, "Read scores.csv."])
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn(message, stderr.getvalue())
+
+    def test_handoff_providers_accept_compaction_flags(self):
+        for flags in (["--provider", "gemini"], ["--preset", "kimi", "--model", "example", "--context-window", "16000"]):
+            with self.subTest(flags=flags), patch.object(cli, "load_dotenv"), patch.object(cli, "_run_provider", return_value=0) as run:
+                self.assertEqual(cli_main([*flags, "--compact-at", "100", "--compact-after-turn", "2", "test"]), 0)
+                self.assertEqual((run.call_args.args[0].compact_at, run.call_args.args[0].compact_after_turn), (100, 2))
 
     def test_oversized_workspace_instructions_fail_before_provider_requests(self):
         with TemporaryDirectory() as directory:
@@ -127,7 +131,7 @@ class CliTests(unittest.TestCase):
                 redirect_stderr(stderr),
                 self.assertRaises(SystemExit) as error,
             ):
-                cli.main(["--provider", "anthropic", "--workdir", directory, "test"])
+                cli_main(["--provider", "anthropic", "--workdir", directory, "test"])
         self.assertEqual(error.exception.code, 2)
         self.assertIn("AGENTS.md exceeds", stderr.getvalue())
         self.assertNotIn("next_offset", stderr.getvalue())
@@ -146,7 +150,7 @@ class CliTests(unittest.TestCase):
                     patch.object(cli, "load_dotenv"), patch("httpx2.Client") as client,
                     redirect_stderr(stderr), self.assertRaises(SystemExit) as error,
                 ):
-                    cli.main(["--provider", "gemini", "--workdir", directory, *flags, "test"])
+                    cli_main(["--provider", "gemini", "--workdir", directory, *flags, "test"])
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn(expected, stderr.getvalue())
                 client.assert_not_called()

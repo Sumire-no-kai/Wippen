@@ -6,24 +6,33 @@ import os
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from .providers import _fake_adapter
 from .tools.builtins import SessionTodos, builtin_registry, workspace_read_tools
-from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
-from .core.context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
+from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config, parse_cost_limit
+from .core.attachments import TextBlock
+from .core.context import MAX_DEFAULT_OUTPUT, UNKNOWN_MODEL_OUTPUT, DEFAULT_OUTPUT_TOKENS, ContextLimits, ContextPolicy
 from .core.events import EventLog
 from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .core.loop import run
-from .core.media_submission import validate_user_media
-from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage, content_fields
+from .core.media_submission import UnreadyAttachmentInput, validate_user_media
+from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage
+from .core.session_open import CurrentLog, open_session, startup_fields
+from .providers.limits import MODEL_LIMITS
+from .providers.pricing import (
+    catalog_refresh_error, configure_model_catalog, model_limits, price_call, price_is_known,
+)
+from .core.sessions import ResumeError, SessionNotFound, find_session, session_start
 from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
+from .tools.attachments import read_attachment, resize_new_images
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
-from .tools.workspace import ReadError, Workspace, read_instructions
+from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol", "gemini": "gemini-3.8-flash"}
@@ -52,14 +61,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--base-url", help="Model API base URL, including a local proxy if selected")
     parser.add_argument("--workdir", type=Path, default=Path.cwd())
     parser.add_argument("--add-dir", type=Path, action="append", default=[], help="Add a workspace directory")
+    parser.add_argument("--allow-project-folder", type=Path, action="append", default=[], metavar="PATH",
+                        help="Approve a workspace directory declared by project configuration")
+    parser.add_argument("--image", type=Path, action="append", default=[], metavar="PATH",
+                        help="Attach an image to a one-shot task (repeatable)")
     parser.add_argument("--load-dir-config", action="store_true", help="Allow configuration from added directories")
     parser.add_argument("--log-dir", type=Path, help="Directory for session JSONL files")
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
     parser.add_argument("--max-turns", type=int, help="Stop each message after this many turns (default: no limit)")
     parser.add_argument("--token-budget", type=int,
                         help="Stop each message before another call after this many tokens (default: no limit)")
+    parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD", help="Set a billed cost limit per message in USD")
+    parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for read-only child sessions")
+    parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a read-only child session")
+    parser.add_argument("--child-timeout", type=int, help="Set a read-only child session deadline in seconds")
     parser.add_argument("--max-output-tokens", type=int,
-                        help="Reserve this many tokens for each response")
+                        help="Cap output tokens for each response")
     parser.add_argument("--context-window", type=int, help="Set a lower context window or declare one for a custom model")
     parser.add_argument("--compact-after-turn", type=int, help="Compact after this completed tool turn")
     parser.add_argument("--compact-at", type=int, help="Automatically compact at this many input tokens")
@@ -77,22 +94,56 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--command-dir", dest="command_dirs", action="append", metavar="PATH",
                         help="Override slash command directories; repeat to set several")
     args = parser.parse_args(argv)
+    if args.image and (args.task is None or args.fake):
+        parser.error("--image requires a one-shot task with a model provider.")
+    saved = None
     if not args.fake:
+        if args.resume not in (None, "pick", "latest") and args.task is None:
+            try:
+                candidate = find_session(
+                    _session_directory(args.log_dir), None, args.resume, preferred_workdir=args.workdir.expanduser().resolve(),
+                )
+                saved = session_start(candidate.path)
+            except SessionNotFound:
+                # The REPL retains its normal failed-resume handling in the current directory.
+                pass
+            except (ResumeError, OSError) as exc:
+                parser.error(f"Cannot locate the session: {exc}")
+            else:
+                original_start = args.workdir
+                args.workdir = Path(saved["workdir"])
+                if not args.workdir.is_dir():
+                    parser.error(f"The saved working directory {str(args.workdir)!r} no longer exists or is not a directory.")
+                args.resume = candidate.session_id
         try:
             workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config)
+            if saved is not None and workspace.primary != Path(saved["workdir"]):
+                raise ReadError("The saved directory now resolves elsewhere.")
+            if saved is not None and original_start.resolve() != workspace.primary:
+                print(f"wippen: resuming in {str(workspace.primary)!r}.", file=sys.stderr)
         except ReadError as exc:
             parser.error(f"Invalid --workdir or --add-dir: {exc}")
         try:
+            overrides = cli_overrides(vars(args), args.mcp_server)
+            restored_fields = _resume_overrides(overrides, saved) if saved is not None else ()
             config = load_config(
-                workspace.primary, cli_overrides(vars(args), args.mcp_server),
+                workspace.primary, overrides,
                 additional_roots=tuple(root.path for root in workspace.roots[1:] if root.load_config),
             )
+            if restored_fields:
+                config = replace(config, sources=config.sources | dict.fromkeys(restored_fields, "session"))
         except ConfigError as exc:
             parser.error(str(exc))
         except (OSError, RuntimeError):
             parser.error("Cannot resolve the configuration paths.")
         for key, value in config.options.items():
             setattr(args, key, value)
+        try:
+            _add_configured_folders(args, config, workspace)
+        except ConfigError as exc:
+            parser.error(str(exc))
+        except (ReadError, OSError, RuntimeError) as exc:
+            parser.error(f"Cannot add a configured workspace folder: {exc}")
     if args.preset:
         args.provider = "chat-completions"
     if not args.fake and args.provider is None:
@@ -106,7 +157,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--continue and --resume open an interactive session; leave out the task.")
     if any(limit is not None and limit < 0 for limit in (args.max_turns, args.token_budget)):
         parser.error("--max-turns and --token-budget must be nonnegative.")
-    if args.max_output_tokens < 1 or (args.context_window is not None and args.context_window < 1):
+    if args.child_max_turns is not None and args.child_max_turns < 1:
+        parser.error("--child-max-turns must be at least 1.")
+    if args.child_token_budget is not None and args.child_token_budget < 0:
+        parser.error("--child-token-budget must be nonnegative.")
+    if args.child_timeout is not None and args.child_timeout < 1:
+        parser.error("--child-timeout must be positive.")
+    if any(value is not None and value < 1 for value in (args.max_output_tokens, args.context_window)):
         parser.error("--max-output-tokens and --context-window must be positive.")
     for field in ("compact_after_turn", "compact_at", "clear_old_at"):
         value = getattr(args, field)
@@ -116,12 +173,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--compact-after-turn must leave a subsequent generation turn.")
     if args.provider != "anthropic" and (args.clear_old_at is not None or args.anthropic_prompt_cache):
         parser.error("--clear-old-at and --anthropic-prompt-cache require --provider anthropic.")
-    if args.provider in ("chat-completions", "gemini"):
-        if args.compact_at is not None or args.compact_after_turn is not None:
-            parser.error("Native compaction requires --provider anthropic or --provider openai.")
     if args.provider == "chat-completions":
-        if not args.model or args.context_window is None:
-            parser.error("Chat Completions requires --model and --context-window.")
+        if not args.model:
+            parser.error("Chat Completions requires --model.")
         if not args.preset and not args.base_url:
             parser.error("Use --base-url with --provider chat-completions, or select a --preset.")
 
@@ -133,11 +187,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.fake:
         print(json.dumps({"answer": _fake_adapter.complete(args.task)}))
         return 0
-    return _run_provider(args, parser, config, workspace)
+    original = saved.get("configuration") if saved is not None else None
+    saved_origin = original.get("endpoint_origin") if isinstance(original, dict) else None
+    return _run_provider(args, parser, config, workspace, saved_origin=saved_origin)
 
 
 def _run_provider(
     args: argparse.Namespace, parser: argparse.ArgumentParser, config: RuntimeConfig, workspace: Workspace,
+    *, saved_origin: str | None = None,
 ) -> int:
     """Configure one provider, run the core, and serialize the final result."""
     preset = CHAT_PRESETS.get(args.preset)
@@ -145,14 +202,14 @@ def _run_provider(
     model = args.model or DEFAULT_MODELS[args.provider]
     if chat:
         key_name = preset.key_env if preset else CUSTOM_CHAT_KEY
-        limits = ContextLimits(args.context_window)
     else:
         key_name = f"{args.provider.upper()}_API_KEY"
-        limits = _resolve_limits(model, args.context_window)
     try:
         base_url, endpoint = _resolve_endpoint(args, config)
     except ConfigError as exc:
         parser.error(str(exc))
+    if saved_origin is not None and saved_origin != endpoint_origin(endpoint):
+        parser.error("The saved session uses a different API origin. Configure the original endpoint before resuming.")
     project_servers = {server.name for server in config.mcp_servers if server.source == "project"}
     if set(args.allow_project_mcp) - project_servers:
         parser.error("--allow-project-mcp must name a server in the effective project configuration.")
@@ -161,12 +218,25 @@ def _run_provider(
               file=sys.stderr)
     if not os.getenv(key_name):
         parser.error(f"--provider {args.provider} requires {key_name}.")
+    snapshot = configure_model_catalog(refresh=args.model_catalog_refresh)
+    if snapshot:
+        print(f"wippen: using the bundled models.dev prices from {snapshot}.", file=sys.stderr)
+    refresh_error = catalog_refresh_error()
+    if refresh_error:
+        print(f"wippen: the last models.dev price refresh failed ({refresh_error}).", file=sys.stderr)
+    origin = endpoint_origin(endpoint)
+    known = model_limits(args.provider, origin, model) or MODEL_LIMITS.get((args.provider, model))
+    limits = _resolve_limits(known, args.context_window)
     if limits is None:
         parser.error("Use --context-window for a model whose context limit is unknown.")
-    if limits.allowed_input(args.max_output_tokens) < 1:
-        parser.error("The context window must leave room for input after the output reservation.")
+    if args.max_output_tokens is None:
+        args.max_output_tokens = min(limits.max_output_tokens or UNKNOWN_MODEL_OUTPUT, MAX_DEFAULT_OUTPUT)
+    if limits.window_tokens < 2:
+        parser.error("The context window must leave room for input and output.")
     if limits.max_output_tokens is not None and args.max_output_tokens > limits.max_output_tokens:
         parser.error(f"--max-output-tokens exceeds the model's cap of {limits.max_output_tokens}.")
+    if args.max_cost is not None and not price_is_known(args.provider, origin, model):
+        parser.error("--max-cost requires catalog pricing for the selected official endpoint and model.")
     if args.provider == "anthropic":
         from anthropic import Anthropic as Client
 
@@ -193,11 +263,11 @@ def _run_provider(
         session_options = {}
 
     workdir = workspace.primary
-    state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-    directory = (args.log_dir or state_home / "wippen").resolve()
+    directory = _session_directory(args.log_dir)
 
     system = SYSTEM
     instructions = "no AGENTS.md in this directory"
+    workspace_instructions = ""
     additional = workspace.roots[1:]
     if additional:
         paths = json.dumps([str(root.path) for root in additional], ensure_ascii=False)
@@ -211,14 +281,15 @@ def _run_provider(
                 else f"Instructions from {root.path / 'AGENTS.md'}"
             )
             agents = read_instructions(root.path)
-            system += f"\n\n{label}:\n" + agents
+            workspace_instructions += f"\n\n{label}:\n" + agents
             if root.path == workdir:
                 instructions = f"AGENTS.md · {len(agents):,} characters"
     except ReadError as exc:
         parser.error(f"Cannot load AGENTS.md: {exc}")
 
     started = {
-        "workdir": str(workdir), "provider": args.provider, "model": model, "system": system,
+        "workdir": str(workdir), "provider": args.provider, "model": model, "system": system + workspace_instructions,
+        "workspace_instructions": workspace_instructions,
         "final_turn_prompt": FINAL_TURN, "preset": args.preset,
         "request_options": {
             **REQUEST_OPTIONS,
@@ -226,6 +297,7 @@ def _run_provider(
         },
         "context_window_tokens": limits.window_tokens, "max_input_tokens": limits.max_input_tokens,
         "max_turns": args.max_turns, "token_budget": args.token_budget,
+        "max_cost": str(args.max_cost) if args.max_cost is not None else None,
         "compact_after_turn": args.compact_after_turn, "compact_at": args.compact_at,
         "configuration": config.log_data(endpoint, args.allow_project_mcp),
         "workspace_roots": [root.record() for root in workspace.roots],
@@ -253,16 +325,21 @@ def _run_provider(
     for diagnostic in skills.diagnostics:
         print(f"wippen: {diagnostic}", file=sys.stderr)
 
+    def model_for(client, definitions):
+        """Apply the resolved CLI configuration to an already owned client."""
+        return Session(client, model, started["system"], args.max_output_tokens, tools=definitions, **session_options)
+
     @contextmanager
     def child_session(definitions):
         """Give each child an independent client with the parent's provider settings."""
         with open_client() as child_client:
-            yield Session(child_client, model, system, args.max_output_tokens, tools=definitions, **session_options)
+            yield model_for(child_client, definitions)
 
     def child_tool() -> SubagentTool:
         return SubagentTool(
-            child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
-            model=model, provider=args.provider, system=system, context_limits=limits,
+            child_session, lambda: workspace_read_tools(workspace.snapshot()), workdir=workdir, log_dir=directory,
+            model=model, provider=args.provider, system=started["system"], context_limits=limits, price=price_call,
+            max_turns=args.child_max_turns, token_budget=args.child_token_budget, timeout=args.child_timeout,
             log_configuration=lambda: {
                 key: started[key] for key in (
                     "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
@@ -288,42 +365,69 @@ def _run_provider(
         if event["status"] in {"failed", "exit_failed"}:
             print(f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).", file=sys.stderr)
 
+    current_log = CurrentLog()
+
+    def record_mcp(event: dict) -> None:
+        current_log.append("mcp.server", **event)
+        report_mcp(event)
+
+    @contextmanager
+    def open_parent(resources: ExitStack):
+        """Share the parent client, registry and MCP connections across its sessions."""
+        client = resources.enter_context(open_client())
+        with ExitStack() as extensions:
+            tools = extensions.enter_context(open_extensions(record_mcp))
+            registry, todos = builtin_registry(
+                workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
+            )
+            yield client, registry, todos, extensions.close
+
     if args.task is None:
-        from .repl.session import CurrentLog, Repl, ReplSettings
+        from .repl.session import Repl, ReplSettings
         from .repl.features import connect_features
 
-        current_log = CurrentLog()
-
-        def record_session_mcp(event: dict) -> None:
-            current_log.append("mcp.server", **event)
-            report_mcp(event)
-
         try:
-            with (
-                open_client() as client,
-                ExitStack() as extensions,
-            ):
-                tools = extensions.enter_context(open_extensions(record_session_mcp))
-                # The registry lives for the whole process; its tools write to
-                # whichever session is open through `current_log`.
-                registry, todos = builtin_registry(
-                    workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
-                )
-
+            with ExitStack() as resources, open_parent(resources) as (client, registry, todos, close_extensions):
                 def new_session():
-                    return Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
+                    return model_for(client, registry.definitions)
 
-                probe = new_session()
-                tool_options = {"tool_loading": "inline"} if probe.tool_loading.active else {}
+                def resume_session(restored):
+                    saved = restored.started
+                    current_options = started["request_options"]
+                    request_options = current_options | saved.get("request_options", {})
+                    output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
+                    options = {key: saved.get(key, default) for key, default in session_options.items()}
+                    if args.provider in ("openai", "chat-completions"):
+                        options["request_options"] = request_options
+
+                    inline = saved.get("tool_loading") == "inline"
+                    declared, deferred = _recorded_tools(saved["tools"], registry.definitions, restored.deferred_tools)
+                    available = registry.restrict(declared | {tool.name for tool in deferred})
+                    resumed = Session(
+                        client, model, saved["system"], request_options[output_key],
+                        final_turn_prompt=saved["final_turn_prompt"], tools=available.definitions, **options,
+                    )
+                    resumed.tools = tuple(saved["tools"])
+                    resumed.tool_loading.restore_catalog(deferred, inline=inline)
+                    fields = {
+                        **started, **{key: saved[key] for key in (
+                            "system", "workspace_instructions", "final_turn_prompt", "tools", "tool_loading", "deferred_tools",
+                        ) if key in saved},
+                        "request_options": request_options,
+                        **{key: options[key] for key in session_options},
+                    }
+                    return resumed, available, fields
+
                 repl = Repl(ReplSettings(
                     new_session=new_session, log_dir=directory, workdir=workdir,
-                    started={**started, "tools": list(probe.tools), **tool_options}, limits=limits,
+                    started=startup_fields(new_session(), started), limits=limits,
                     max_turns=args.max_turns, token_budget=args.token_budget,
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
                     registry=registry, approve_all=approve_yes, current_log=current_log,
-                    close_extensions=extensions.close,
+                    close_extensions=close_extensions,
                     prepare_input=lambda text: expand_references(workspace, text),
+                    resume_session=resume_session, price=price_call, max_cost=args.max_cost,
                 ))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
                 return repl.run(resume="latest" if args.continue_session else args.resume)
@@ -338,6 +442,22 @@ def _run_provider(
     task = expand_references(workspace, args.task if expanded is None else expanded)
 
     message = task if isinstance(task, UserMessage) else UserMessage(task)
+    if args.image and not isinstance(message, UnreadyAttachmentInput):
+        try:
+            images = []
+            for path in args.image:
+                image = read_attachment(workspace.resolve(str(path.expanduser())), images_only=True)
+                images.append(image)
+        except (ModelError, ReadError) as exc:
+            message = UnreadyAttachmentInput(message.text, attachment_error=f"Cannot attach --image: {exc}")
+        else:
+            blocks = message.content_blocks or (TextBlock(message.text),)
+            message = UserMessage.from_blocks((*blocks, *images))
+    if isinstance(message, UnreadyAttachmentInput):
+        print(f"wippen: {message.attachment_error}", file=sys.stderr)
+        log = EventLog(directory)
+        print(_one_shot_json(log, SessionTodos(log), "", "input_refused", 0))
+        return 1
     displayed = False
 
     def display(text: str) -> None:
@@ -347,46 +467,34 @@ def _run_provider(
         displayed = True
 
     try:
-        with open_client() as client, ExitStack() as resources:
-            log = EventLog(directory)
-            starting = True
-            startup_events: list[dict] = []
-
-            def record_mcp(event: dict) -> None:
-                if starting:
-                    startup_events.append(event)
-                else:
-                    log.append("mcp.server", **event)
-                report_mcp(event)
-
-            with open_extensions(record_mcp) as tools:
-                registry, todos = builtin_registry(
-                    workspace, log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
-                )
-                session = Session(client, model, system, args.max_output_tokens, tools=registry.definitions, **session_options)
-                tool_options = {"tool_loading": "inline"} if session.tool_loading.active else {}
-                conversation = Conversation.start(message)
+        with ExitStack() as resources:
+            with open_parent(resources) as (client, registry, todos, _):
+                # The writer remains open until the extensions have emitted
+                # their shutdown events and the CLI writes session.finished.
+                opening = resources.enter_context(open_session(
+                    directory, registry, lambda definitions: nullcontext(model_for(client, definitions)),
+                    price=price_call,
+                ))
+                log = opening.log
                 try:
-                    validate_user_media(message, session, conversation)
+                    message = resize_new_images(message, None, opening.model)
+                    conversation = Conversation.start(message)
+                    validate_user_media(message, opening.model, conversation)
                 except ModelError as exc:
                     print(f"wippen: {exc}", file=sys.stderr)
                     print(_one_shot_json(log, todos, "", "input_refused", 0))
                     return 1
-                resources.enter_context(log)
-                log.append("session.started", task=message.text, **content_fields(message, log.attachments, key="task_blocks"),
-                           tools=list(session.tools), **started, **tool_options)
-                for event in startup_events:
-                    log.append("mcp.server", **event)
-                starting = False
+                opening.start(started, message=message)
+                current_log.attach(log)
                 result = run(
-                    session, log, workdir, conversation=conversation, first_turn=1, input_sequence=1,
+                    opening.model, log, workdir, conversation=conversation, first_turn=1, input_sequence=1,
                     context_limits=limits, max_turns=args.max_turns, token_budget=args.token_budget,
                     on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
-                    registry=registry, approve_tool=approve_yes,
+                    registry=opening.registry, approve_tool=approve_yes, context_prefix=started["system"], max_cost=args.max_cost,
                 )
             log.append(
                 "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
-                **({"input_disposition": "withdrawn", "input_sequence": 1} if result.stop_reason == "input_refused" else {}),
+                **({"input_disposition": "withdrawn", "input_sequence": 1} if result.input_withdrawn else {}),
             )
         if displayed:
             print(file=sys.stderr)
@@ -399,16 +507,98 @@ def _run_provider(
     print(_one_shot_json(log, todos, result.answer, result.stop_reason, result.tokens))
     if result.stop_reason == "cancelled":
         return 130
-    if result.stop_reason == "input_refused":
-        print(f"wippen: {result.input_error} Remove the attachment and retry.", file=sys.stderr)
+    if result.input_withdrawn:
+        advice = "Remove the attachment and retry." if result.stop_reason == "input_refused" else "Shorten the input and retry."
+        print(f"wippen: {result.input_error} {advice}", file=sys.stderr)
         return 1
     if result.stop_reason == "error":
-        print(f"wippen: model call failed. See {log.path} for details.", file=sys.stderr)
+        reason = result.model_error or "Model call failed"
+        print(f"wippen: {reason}. See {log.path} for details.", file=sys.stderr)
         return 1
     if result.stop_reason in {"context_limit", "context_count_error", "compaction_error", "usage_unavailable"}:
         print(f"wippen: {result.stop_reason}. See {log.path} for details.", file=sys.stderr)
         return 1
     return 0
+
+
+def _recorded_tools(native, current, deferred):
+    """Resolve advertised names without re-encoding saved wire declarations."""
+    declared = set()
+    catalog_names = set()
+    for tool in native:
+        if not isinstance(tool, dict):
+            continue
+        definition = tool.get("function", tool)
+        if not isinstance(definition, dict) or not isinstance(definition.get("name"), str):
+            continue
+        declared.add(definition["name"])
+        if deferred is None and definition["name"] == "load_tool":
+            # Before deferred_tools was recorded, only the names and summaries
+            # were durable. The live registry supplies those tools' schemas.
+            description = definition.get("description", "")
+            if isinstance(description, str) and " Catalog: " in description:
+                try:
+                    catalog = json.loads(description.split(" Catalog: ", 1)[1])
+                except ValueError:
+                    continue
+                if isinstance(catalog, dict):
+                    catalog_names.update(catalog)
+    if deferred is None:
+        deferred = tuple(tool for tool in current if tool.name in catalog_names)
+    return declared, deferred
+
+
+def _session_directory(override: Path | None) -> Path:
+    state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return (override or state_home / "wippen").resolve()
+
+
+def _resume_overrides(overrides: dict, saved: dict) -> tuple[str, ...]:
+    """Freeze the saved route before resolving URL trust and model defaults."""
+    for field in ("provider", "preset", "model"):
+        if field in overrides and overrides[field] != saved.get(field):
+            raise ConfigError(f"The {field} differs from the saved session. Restore it or start a new session.")
+    provided = set(overrides)
+    # A preset sets the provider itself. Load the configuration layer in its
+    # ordinary form so it can apply URL trust to the effective route.
+    if saved.get("preset"):
+        overrides.pop("provider", None)
+        overrides["preset"] = saved["preset"]
+    else:
+        overrides["provider"] = saved["provider"]
+    overrides.setdefault("model", saved["model"])
+    return tuple(field for field in ("provider", "preset", "model") if field not in provided)
+
+
+def _add_configured_folders(args: argparse.Namespace, config: RuntimeConfig, workspace: Workspace) -> None:
+    """Apply user folders directly and ask before granting each project folder."""
+    approved = {path.expanduser().resolve() for path in args.allow_project_folder}
+    configured = [(path.resolve(), source) for path, source in config.workspace_dirs]
+    declared = {path for path, source in configured if source == "project"}
+    if missing := approved - declared:
+        names = ", ".join(repr(str(path)) for path in sorted(missing))
+        raise ConfigError(f"--allow-project-folder must name a folder declared by the project: {names}.")
+    for canonical, source in configured:
+        if not canonical.exists():
+            print(f"wippen: configured workspace folder {str(canonical)!r} no longer exists; skipped.", file=sys.stderr)
+            continue
+        if any(root.path == canonical for root in workspace.roots):
+            continue
+        if source == "project" and canonical not in approved:
+            accepted = False
+            if args.task is None and sys.stdin.isatty():
+                try:
+                    answer = input(f"Allow file access to project folder {str(canonical)!r}? [y/N] ")
+                    accepted = answer.strip().lower() in {"y", "yes"}
+                except (EOFError, KeyboardInterrupt):
+                    pass
+            if not accepted:
+                print(f"wippen: project folder {str(canonical)!r} requires --allow-project-folder; skipped.", file=sys.stderr)
+                continue
+        root = WorkspaceRoot.from_path(canonical)
+        if root.path != canonical:
+            raise ReadError("The approved directory now resolves elsewhere.")
+        workspace.add_root(root)
 
 
 def _one_shot_json(log: EventLog, todos: SessionTodos, answer: str, stop_reason: str, tokens: int) -> str:
@@ -444,9 +634,8 @@ def _resolve_endpoint(args: argparse.Namespace, config: RuntimeConfig) -> tuple[
     return args.base_url or (preset.base_url if preset else None), endpoint
 
 
-def _resolve_limits(model: str, requested_window: int | None) -> ContextLimits | None:
+def _resolve_limits(known: ContextLimits | None, requested_window: int | None) -> ContextLimits | None:
     """Allow smaller test windows while retaining a known model's input cap."""
-    known = MODEL_LIMITS.get(model)
     if requested_window is None:
         return known
     if known is None:

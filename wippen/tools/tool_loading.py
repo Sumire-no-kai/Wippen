@@ -19,6 +19,7 @@ class ToolLoading:
             self._deferred = {tool.name: deepcopy(tool) for tool in tools if tool.source == "mcp"}
         else:
             self._deferred = {}
+        self._inline = bool(self._deferred)
         if not self._deferred:
             self.startup_tools = tuple(tools)
             return
@@ -42,13 +43,23 @@ class ToolLoading:
     @property
     def active(self) -> bool:
         """Report whether this session has any deferred definitions."""
-        return bool(self._deferred)
+        return self._inline
+
+    def restore_catalog(self, definitions: Sequence[ToolDefinition], *, inline: bool) -> None:
+        """Use the recorded wire mode even when every deferred handler has gone away."""
+        self._inline = inline
+        self._deferred = {definition.name: deepcopy(definition) for definition in definitions} if inline else {}
+
+    @property
+    def deferred_definitions(self) -> tuple[ToolDefinition, ...]:
+        """Keep the original lazy declarations available for exact replay."""
+        return tuple(deepcopy(definition) for definition in self._deferred.values())
 
     def resolve_call(
         self, call: ToolCall, available: set[str],
     ) -> tuple[ToolResult | None, ToolDefinition | None]:
         """Resolve discovery or refuse premature calls without invoking an MCP handler."""
-        if not self._deferred:
+        if not self.active:
             return None, None
         if call.name == LOAD_TOOL:
             args = call.arguments

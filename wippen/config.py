@@ -6,16 +6,16 @@ import re
 import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from .core.context import DEFAULT_OUTPUT_TOKENS
 from .providers.presets import CHAT_PRESETS
 from .tools.workspace import is_environment_path
 
 PROVIDERS = ("anthropic", "openai", "chat-completions", "gemini")
-Source = Literal["default", "user", "project", "cli"]
+Source = Literal["default", "user", "project", "cli", "session"]
 _RUN_DEFAULTS: dict[str, object] = {
     "provider": None,
     "preset": None,
@@ -24,12 +24,17 @@ _RUN_DEFAULTS: dict[str, object] = {
     # No limit unless a layer sets one (author's decision, 2026-12-01).
     "max_turns": None,
     "token_budget": None,
-    "max_output_tokens": DEFAULT_OUTPUT_TOKENS,
+    "child_max_turns": None,
+    "child_token_budget": None,
+    "child_timeout": None,
+    "max_cost": None,
+    "max_output_tokens": None,
     "context_window": None,
     "compact_after_turn": None,
     "compact_at": None,
     "clear_old_at": None,
     "anthropic_prompt_cache": False,
+    "model_catalog_refresh": True,
 }
 _NAME = re.compile(r"[A-Za-z0-9_-]+")
 _EXTENSION_FOLDERS = {"skill_dirs": "skills", "command_dirs": "commands"}
@@ -61,6 +66,7 @@ class RuntimeConfig:
     mcp_servers: tuple[MCPServerConfig, ...]
     skill_dirs: tuple[Path, ...]
     command_dirs: tuple[Path, ...]
+    workspace_dirs: tuple[tuple[Path, Source], ...] = ()
 
     def allowed_mcp_servers(self, allowed_project: Sequence[str]) -> tuple[MCPServerConfig, ...]:
         """Return servers eligible to start. Project definitions require per-run consent."""
@@ -77,6 +83,7 @@ class RuntimeConfig:
             "endpoint_origin": endpoint_origin(endpoint),
             "skill_dirs": [str(directory) for directory in self.skill_dirs],
             "command_dirs": [str(directory) for directory in self.command_dirs],
+            "workspace_dirs": [{"path": str(path), "source": source} for path, source in self.workspace_dirs],
             "mcp_servers": [
                 {
                     "name": server.name, "source": server.source,
@@ -200,11 +207,26 @@ def _validate_run_options(layer: Mapping[str, object]) -> None:
                 raise ConfigError("Unknown provider in configuration.")
             if key == "preset" and value not in CHAT_PRESETS:
                 raise ConfigError("Unknown preset in configuration.")
-        elif key == "anthropic_prompt_cache":
+        elif key in {"anthropic_prompt_cache", "model_catalog_refresh"}:
             if type(value) is not bool:
                 raise ConfigError(f"{key} must be a boolean.")
+        elif key == "max_cost":
+            parse_cost_limit(value)
         elif type(value) is not int:
             raise ConfigError(f"{key} must be an integer.")
+        elif key == "child_max_turns" and value < 1:
+            raise ConfigError("child_max_turns (--child-max-turns) must be at least 1.")
+
+
+def parse_cost_limit(value: object) -> Decimal:
+    """Accept a finite nonnegative USD amount from CLI or JSON settings."""
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ConfigError("max_cost must be a nonnegative USD amount.") from exc
+    if not amount.is_finite() or amount < 0:
+        raise ConfigError("max_cost must be a nonnegative USD amount.")
+    return amount
 
 
 def _user_directory() -> Path:
@@ -233,6 +255,7 @@ def load_config(
     }
     attached_dirs: dict[str, list[Path]] = {key: [] for key in _EXTENSION_FOLDERS}
     user_base_url = None
+    workspace_dirs: list[tuple[Path, Source]] = []
     user_layer = _read_layer(user / "config.json")
     layers: list[tuple[Source, Path, Mapping[str, object]]] = [("user", user, user_layer)]
     attached = dict.fromkeys(_directory(str(root), Path.cwd()) for root in additional_roots)
@@ -248,7 +271,7 @@ def load_config(
                     attached_dirs[key].extend(_project_path(path, root, key, relative_to=directory) for path in paths)
     layers.append(("cli", workdir, overrides))
     for source, directory, layer in layers:
-        extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {"mcp_servers"}
+        extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {"mcp_servers", "workspace_dirs"}
         if extra:
             raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
         _validate_run_options(layer)
@@ -258,12 +281,14 @@ def load_config(
                 user_base_url = base_url
         for key, value in layer.items():
             if key in _RUN_DEFAULTS:
-                options[key] = value
+                options[key] = parse_cost_limit(value) if key == "max_cost" else value
                 sources[key] = source
             elif key == "mcp_servers":
                 if not isinstance(value, dict):
                     raise ConfigError(f"mcp_servers in the {source} layer must be a mapping.")
                 servers.update({name: _mcp_server(name, spec, source) for name, spec in value.items()})
+            elif key == "workspace_dirs":
+                workspace_dirs.extend((directory / Path(path).expanduser(), source) for path in _string_list(value, key))
             elif source != "project" or directory == project:
                 paths = _string_list(value, key)
                 if source == "project":
@@ -300,7 +325,7 @@ def load_config(
 
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
-        extension_dirs["command_dirs"],
+        extension_dirs["command_dirs"], tuple(workspace_dirs),
     )
 
 

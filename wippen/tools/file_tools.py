@@ -1,12 +1,57 @@
 """Read UTF-8 files and update them atomically after tool approval."""
 
 import os
+import re
 import stat
+from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..core.tool_registry import ToolError
-from .workspace import ReadError, TEXT_LIMIT, Workspace, read_text
+from ..core.tool_registry import Tool, ToolDefinition, ToolError
+from .workspace import (
+    READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, TEXT_LIMIT, Workspace, read_text,
+)
+
+
+# A CRLF is one newline, even when searching for an overlapping second match.
+_NEWLINE = re.compile(r"\r\n|\r(?!\n)|(?<!\r)\n")
+
+
+def _edit_text(content: str, old: str, new: str) -> str:
+    """Match logical text and splice into the original file's character offsets."""
+    bom = "\ufeff" if content.startswith("\ufeff") else ""
+    includes_bom = bool(bom and old.startswith(bom))
+    if bom:
+        content = content[1:]
+        old = old.removeprefix(bom)
+    # Escape each literal fragment so only its line breaks can match different
+    # bytes. Using original offsets leaves every untouched line ending alone.
+    newline_pattern = f"(?:{_NEWLINE.pattern})"
+    pattern = re.compile(newline_pattern.join(re.escape(part) for part in _NEWLINE.split(old)))
+    # Text that keeps a carriage return was copied byte for byte from read_file,
+    # so a unique exact span wins over spans that only match after normalizing.
+    # Text with bare LFs may have lost its CRs and still needs a unique span.
+    first = content.find(old) if "\r" in old and not includes_bom else -1
+    if first >= 0 and content.find(old, first + 1) < 0:
+        start, end = first, first + len(old)
+    else:
+        match = None
+        if old:
+            # An explicitly copied BOM describes the beginning of the file.
+            match = pattern.match(content) if includes_bom else pattern.search(content)
+        if match is None:
+            raise ToolError("The original text occurs zero times. Read the file and specify exact text.")
+        if not includes_bom and pattern.search(content, match.start() + 1) is not None:
+            raise ToolError("The original text occurs more than once. Include more surrounding text.")
+        start, end = match.span()
+    if bom and start == 0:
+        new = new.lstrip("\ufeff")
+    line_end = _NEWLINE.search(content, start, end) or _NEWLINE.search(content, end)
+    if line_end is None:
+        line_end = _NEWLINE.search(content)
+    if line_end is not None:
+        new = _NEWLINE.sub(lambda _: line_end.group(), new)
+    return bom + content[:start] + new + content[end:]
 
 
 def _version(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -40,14 +85,13 @@ def _line_range(path: Path, start: int, end: int | None) -> str:
 
 
 class FileTools:
-    """Hold only the file versions explicitly observed in this session."""
+    """Read and update files within the same workspace boundary."""
 
     def __init__(self, workspace: Workspace):
         self._workspace = workspace
-        self._seen: dict[Path, tuple[int, int, int, int, int]] = {}
 
     def read(self, args: dict) -> str:
-        """Read the selected page and remember its file version for a later edit."""
+        """Read the selected page and check that the file stayed the same."""
         start, end = args.get("start_line"), args.get("end_line")
         offset = args.get("offset") or 0
         if offset and (start is not None or end is not None):
@@ -69,25 +113,30 @@ class FileTools:
             raise ToolError("File is not valid UTF-8 text.") from exc
         except OSError as exc:
             raise ToolError("Unable to read this file.") from exc
-        self._seen[target] = _version(initial)
         return text
 
     def edit(self, args: dict) -> str:
-        """Replace a single exact occurrence in a previously read, unchanged file."""
+        """Replace one occurrence after normalizing newlines and a leading BOM."""
         try:
             target = self._write_target(args["path"])
-            self._require_fresh_read(target, target.stat())
-            with target.open(encoding="utf-8", newline="") as stream:
+            # Reject known devices before opening them. An entry can still change afterwards.
+            if not stat.S_ISREG(target.lstat().st_mode):
+                raise ToolError("Path must name a regular file.")
+            # Workspace resolution returns the canonical path. Refuse a new leaf
+            # symlink and open nonblocking so even a substituted FIFO reaches fstat.
+            descriptor = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, encoding="utf-8", newline="") as stream:
                 version = os.fstat(stream.fileno())
-                self._require_fresh_read(target, version)
+                # Only read after checking the object we actually opened.
+                if not stat.S_ISREG(version.st_mode):
+                    raise ToolError("Path must name a regular file.")
                 content = stream.read()
-            old, new = args["old_text"], args["new_text"]
-            offset = content.find(old)
-            if offset < 0:
-                raise ToolError("The original text occurs zero times. Read the file and specify exact text.")
-            if content.find(old, offset + 1) >= 0:
-                raise ToolError("The original text occurs more than once. Include more surrounding text.")
-            updated = content[:offset] + new + content[offset + len(old):]
+            updated = _edit_text(content, args["old_text"], args["new_text"])
+            if updated == content:
+                if args["old_text"] != args["new_text"]:
+                    return ("No changes were made: edit_file keeps the file's line endings and byte order mark. "
+                            "Use write_file to change them.")
+                return "No changes were needed."
             _replace_file(self._workspace, target, updated, version)
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
@@ -95,8 +144,7 @@ class FileTools:
             raise ToolError("File or replacement is not valid UTF-8 text.") from exc
         except OSError as exc:
             raise ToolError("Unable to edit this file.") from exc
-        self._seen.pop(target, None)
-        return "Replaced one occurrence. Read the file again before another edit."
+        return "Replaced one occurrence."
 
     def write(self, args: dict) -> str:
         """Create or replace a whole file without exposing a partial write."""
@@ -113,8 +161,7 @@ class FileTools:
             raise ToolError("Replacement is not valid UTF-8 text.") from exc
         except OSError as exc:
             raise ToolError("Unable to write this file.") from exc
-        self._seen.pop(target, None)
-        return "Wrote the file. Read it before using edit_file."
+        return "Wrote the file."
 
     def _write_target(self, path: str, *, allow_missing: bool = False) -> Path:
         target = self._workspace.resolve(path, allow_missing=allow_missing, write=True)
@@ -123,12 +170,6 @@ class FileTools:
         if not target.parent.is_dir():
             raise ToolError("The target's parent directory must already exist.")
         return target
-
-    def _require_fresh_read(self, target: Path, info: os.stat_result) -> None:
-        if target not in self._seen:
-            raise ToolError("Read the file in this session before editing it.")
-        if self._seen[target] != _version(info):
-            raise ToolError("The file changed after it was read. Read it again before editing.")
 
 
 def _replace_file(workspace: Workspace, target: Path, text: str, previous: os.stat_result | None) -> None:
@@ -157,3 +198,35 @@ def _replace_file(workspace: Workspace, target: Path, text: str, previous: os.st
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+READ_FILE_DEFINITION = ToolDefinition(READ_FILE_NAME, READ_FILE_DESCRIPTION, READ_FILE_PARAMETERS)
+DEFAULT_TOOL_DEFINITIONS = (READ_FILE_DEFINITION,)
+
+
+def read_file_tool(workdir: Path | Workspace) -> Tool:
+    """Bind the built-in read operation to the selected workspace."""
+    def read(arguments: dict) -> str:
+        offset = arguments.get("offset")
+        try:
+            return read_text(workdir, arguments["path"], 0 if offset is None else offset)
+        except ReadError as exc:
+            raise ToolError(str(exc)) from exc
+
+    if isinstance(workdir, Workspace):
+        definition = replace(
+            READ_FILE_DEFINITION,
+            description=(
+                READ_FILE_DESCRIPTION
+                + " Use absolute paths for files in additional workspace directories."
+            ),
+            parameters={
+                **READ_FILE_PARAMETERS,
+                "properties": {
+                    **READ_FILE_PARAMETERS["properties"],
+                    "path": {"type": "string", "description": "Workspace-relative or approved absolute path"},
+                },
+            },
+        )
+        return Tool(definition, read)
+    return Tool(READ_FILE_DEFINITION, read)

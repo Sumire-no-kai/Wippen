@@ -1,13 +1,18 @@
 """Budget one outgoing request using the selected model's context limits."""
 
+import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Generic, TypeVar
 
-from .messages import Conversation
+from .messages import AssistantMessage, Conversation, ToolMessage, UserMessage, message_record
 
 Reply = TypeVar("Reply")
 DEFAULT_OUTPUT_TOKENS = 4096
+UNKNOWN_MODEL_OUTPUT = 32_000
+MAX_DEFAULT_OUTPUT = 256_000
+OUTPUT_RESERVE = 1_024
 
 
 @dataclass(frozen=True)
@@ -24,6 +29,16 @@ class ContextLimits:
         remaining = self.window_tokens - output_tokens
         return remaining if self.max_input_tokens is None else min(remaining, self.max_input_tokens)
 
+    def reserve(self, output_cap: int) -> int:
+        """Keep a small generation allowance at admission on every turn."""
+        return min(OUTPUT_RESERVE, output_cap, self.window_tokens - 1)
+
+    def fit_output(self, output_cap: int, input_tokens: int, *, measured: bool) -> int:
+        """Apply a 1% window margin and 15% margin on estimated input."""
+        input_with_margin = input_tokens if measured else (input_tokens * 115 + 99) // 100
+        room = self.window_tokens * 99 // 100 - input_with_margin
+        return min(output_cap, max(self.reserve(output_cap), room))
+
     def hard_input_limit(self) -> int:
         """Return the native ceiling before reserving generation output or applying a test window."""
         window = self.native_window_tokens or self.window_tokens
@@ -32,10 +47,11 @@ class ContextLimits:
 
 @dataclass(frozen=True)
 class InputCount:
-    """Report the input the provider counted, including its pre-edit count when available."""
+    """Report the input the provider counted, including the input sent to compaction."""
 
     tokens: int
-    before_edits: int | None = None
+    compaction_tokens: int | None = None
+    diagnostics: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -46,6 +62,12 @@ class PreparedTurn(Generic[Reply]):
     count_input: Callable[[], InputCount] | None
     send: Callable[[Callable[[], None], Callable[[str], None]], Reply]
     compact: Callable[[], "CompactedTurn[Reply]"] | None = None
+    send_at_limit: Callable[[int, Callable[[], None], Callable[[str], None]], Reply] | None = None
+
+    def with_output_limit(self, tokens: int) -> "PreparedTurn[Reply]":
+        if self.send_at_limit is None:
+            return self
+        return replace(self, output_tokens=tokens, send=partial(self.send_at_limit, tokens))
 
 
 @dataclass(frozen=True)
@@ -76,18 +98,52 @@ class ContextPolicy:
             return "manual"
         if not allow_tools and input_tokens <= allowed_input:
             return None
-        if self.compact_at is not None and input_tokens >= min(self.compact_at, allowed_input):
+        if input_tokens >= self.threshold(allowed_input):
             return "automatic"
         return None
 
+    def threshold(self, allowed_input: int) -> int:
+        return min(self.compact_at, allowed_input) if self.compact_at is not None else max(1, allowed_input * 9 // 10)
 
-# Model limits from the official model pages checked on 2026-11-30.
-MODEL_LIMITS = {
-    "claude-haiku-5-5": ContextLimits(1_000_000, max_output_tokens=128_000),
-    "gpt-6.2-sol": ContextLimits(1_050_000, 922_000, 128_000),
-    # Gemini 3 has independent input and output budgets. Using their sum here
-    # lets allowed_input reserve the output while keeping the entire input cap.
-    # https://aistudio.google.com/docs/models/gemini-3.8-flash and
-    # https://aistudio.google.com/docs/tokens#context-window, checked 2026-12-01.
-    "gemini-3.8-flash": ContextLimits(1_048_576 + 65_536, 1_048_576, 65_536),
-}
+
+class ContextMeter:
+    """Anchor a local estimate to the last known input size in this conversation."""
+
+    def __init__(self) -> None:
+        self._anchor: Conversation | None = None
+        self._input_tokens: int = 0
+        self.last_compaction_tokens: int | None = None
+
+    def compacted(self, conversation: Conversation, tokens: int | None) -> None:
+        """Retain the post-compaction anchor and the independent cooldown baseline."""
+        self.last_compaction_tokens = tokens
+        self.observe(conversation, tokens)
+
+    def observe(self, conversation: Conversation, tokens: int | None) -> None:
+        if type(tokens) is int and tokens >= 0:
+            self._anchor, self._input_tokens = conversation, tokens
+
+    def estimate(self, conversation: Conversation, tools: tuple[dict, ...], prefix: str) -> int:
+        anchor = self._anchor
+        if (anchor is not None and anchor.checkpoint is conversation.checkpoint
+                and len(anchor.messages) <= len(conversation.messages)
+                and all(old is new for old, new in zip(anchor.messages, conversation.messages))):
+            return self._input_tokens + sum(_message_tokens(message) for message in conversation.messages[len(anchor.messages):])
+        checkpoint = _text_tokens(json.dumps(conversation.checkpoint.items, ensure_ascii=False)) if conversation.checkpoint else 0
+        return (
+            _text_tokens(prefix) + _text_tokens(json.dumps(tools, ensure_ascii=False)) + checkpoint
+            + sum(_message_tokens(message) for message in conversation.messages)
+        )
+
+
+def _text_tokens(text: str) -> int:
+    return (len(text.encode("utf-8")) + 2) // 3
+
+
+def _message_tokens(message: UserMessage | AssistantMessage | ToolMessage) -> int:
+    """Estimate text and protocol framing. Media absence is never assumed."""
+    if isinstance(message, UserMessage):
+        return 8 + _text_tokens(message.text) + 2048 * len(message.content_blocks)
+    if isinstance(message, ToolMessage):
+        return 8 + sum(8 + _text_tokens(result.text) + 2048 * len(result.content_blocks) for result in message.results)
+    return 8 + _text_tokens(json.dumps(message_record(message), ensure_ascii=False))

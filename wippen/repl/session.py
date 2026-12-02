@@ -6,64 +6,53 @@ redrawn. Other features extend the session through `wippen.repl.interaction`.
 """
 
 import json
+import os
+import select
+import termios
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from time import monotonic_ns
+from time import monotonic
 
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import Application
+from prompt_toolkit.application import Application, run_in_terminal
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import to_filter
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.input import Input
+from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import Dimension, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import Output, create_output
 
-from ..core import manual_compaction
-from ..core.context import ContextLimits, ContextPolicy
+from ..core.attachments import MediaBlock, TextBlock
+from ..core.compaction import compact_context, without_trailing_reminder
+from ..core.cost import PriceCall
+from ..core.context import ContextLimits, ContextMeter, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
 from ..core.events import EventLog, LogUnavailable
 from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
 from ..core.loop import ModelSession, run
-from ..core.media_submission import validate_user_media
-from ..core.messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
-from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
+from ..core.manual_compaction import plan_manual_compaction
+from ..core.media_submission import UnreadyAttachmentInput, validate_user_media
+from ..core.messages import (
+    FINAL_TURN, Conversation, MediaRejected, Message, ModelError, ToolCall, UserMessage, content_fields, message_record,
+)
+from ..core.old_images import ImagePosition, old_images
+from ..core.session_open import CurrentLog, open_session
+from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
 from ..core.tool_registry import ToolApproval, ToolRegistry
-
-
-class CurrentLog:
-    """The log of whichever session the REPL has open.
-
-    Tools are created once per process but write events, such as todo updates
-    and MCP server status, into the session that is open when they happen.
-    Events from before the first session opens are written after its start.
-    """
-
-    def __init__(self) -> None:
-        self.log: EventLog | None = None
-        self._waiting: list[tuple[str, dict]] = []
-
-    def append(self, event: str, **data: object) -> None:
-        """Write to the open session, or hold the event until one opens."""
-        if self.log is None:
-            self._waiting.append((event, data))
-        else:
-            self.log.append(event, **data)
-
-    def attach(self, log: EventLog | None) -> None:
-        """Point at a newly opened session, writing the held events first."""
-        self.log = log
-        if log is not None:
-            waiting, self._waiting = self._waiting, []
-            for event, data in waiting:
-                log.append(event, **data)
+from ..tools.attachments import read_attachment, resize_new_images
+from ..tools.workspace import Workspace
+from .attachments import attachment_paths, clipboard_image, is_request_refusal
 
 
 @dataclass(frozen=True)
@@ -90,6 +79,10 @@ class ReplSettings:
     prepare_input: Callable[[str], str | UserMessage] | None = None
     # Process-wide MCP servers emit their final events into the last open session.
     close_extensions: Callable[[], None] | None = None
+    # CLI adapters reconstruct the request prefix from the original record.
+    price: PriceCall | None = None
+    max_cost: Decimal | None = None
+    resume_session: Callable[[RestoredSession], tuple[ModelSession, ToolRegistry, dict]] | None = None
 
 
 class SlashCommands:
@@ -148,12 +141,37 @@ class Repl:
         self.session_hooks: list[Callable[["Repl", RestoredSession | None], None]] = []
         self._allowed: set[tuple[str, str]] = set()
         self._pending: list[Message] = []
+        self.attachment_workspace: Workspace | None = None
+        self._attachments: list[MediaBlock] = []
+        self._refused_turn: int | None = None
         bindings = KeyBindings()
 
         @bindings.add("escape", "enter")
         @bindings.add("c-j")
         def _new_line(event) -> None:
             event.current_buffer.insert_text("\n")
+
+        @bindings.add(Keys.BracketedPaste)
+        def _paste_paths(event) -> None:
+            try:
+                if self._stage_paths(event.data):
+                    return
+            except ModelError as exc:
+                run_in_terminal(lambda detail=str(exc): self.display.error(detail))
+                return
+            # Match prompt_toolkit's handling for normal multiline terminal paste.
+            event.current_buffer.insert_text(event.data.replace("\r\n", "\n").replace("\r", "\n"))
+
+        @bindings.add("c-v")
+        def _paste_image(event) -> None:
+            try:
+                image = clipboard_image()
+                if image is not None:
+                    self.stage_attachments((image,))
+                    return
+            except ModelError as exc:
+                run_in_terminal(lambda detail=str(exc): self.display.error(detail))
+                return
 
         self._prompt = PromptSession(
             input=input, output=output, key_bindings=bindings, style=STYLE,
@@ -167,6 +185,7 @@ class Repl:
         window.dont_extend_height = to_filter(True)
         window.height = self._input_height
         self._log: EventLog | None = None
+        self._session_resources = ExitStack()
         self._exit_status: int | None = None
 
     @property
@@ -215,12 +234,19 @@ class Repl:
                     )
                 except KeyboardInterrupt:
                     self._retry_text = None
+                    self._attachments.clear()
                     continue
                 except EOFError:
                     break
                 self._retry_text = None
                 entry = text.strip()
-                if not entry:
+                if not entry and not self._attachments:
+                    continue
+                try:
+                    if draft is None and self._stage_paths(entry):
+                        continue
+                except ModelError as exc:
+                    self.display.error(str(exc))
                     continue
                 if entry.startswith("/"):
                     self.run_command(entry)
@@ -247,23 +273,25 @@ class Repl:
         source = typed if expanded is None else expanded
         prepared = source if text_only or self.settings.prepare_input is None else self.settings.prepare_input(source)
         message = prepared if isinstance(prepared, UserMessage) else UserMessage(prepared)
-        text = message.text
         previous, pending = self.conversation, list(self._pending)
-        if previous is None:
-            conversation = Conversation(text, (*pending, message))
-        else:
-            conversation = previous.append(message)
         try:
-            validate_user_media(message, self._model, conversation)
+            if isinstance(message, UnreadyAttachmentInput):
+                raise ModelError(message.attachment_error)
+            if self._attachments:
+                blocks = message.content_blocks or (TextBlock(message.text),)
+                message = UserMessage.from_blocks((*blocks, *self._attachments))
+            message, conversation = self._prepare_attachment_message(message)
         except ModelError as exc:
             self.display.error(str(exc))
             return
+        text = message.text
         # The log keeps what was sent, so a resumed session sends it again.
         self._log.append("user.message", turn=self.turn + 1, text=text, **content_fields(message, self.log.attachments),
                          **({"typed": typed} if typed != text else {}))
         input_sequence = self.log.sequence
+        self._attachments.clear()
         self._retry_text = None
-        self._has_replacement = False
+        self._refused_turn = None
         self._pending = []
         self._timing = ReplyTiming()
         self.display.begin_reply()
@@ -273,37 +301,51 @@ class Repl:
                 first_turn=self.turn + 1, input_sequence=input_sequence, context_limits=self.settings.limits,
                 max_turns=self.settings.max_turns, token_budget=self.settings.token_budget,
                 on_text=self.display.text, context_policy=self.settings.policy,
-                registry=self.settings.registry, approve_tool=self.settings.approve_all or self._approve_tool,
+                registry=self._registry, approve_tool=self.settings.approve_all or self._approve_tool,
+                final_turn_prompt=self._final_turn_prompt,
+                context_meter=self._context_meter, context_prefix=self._context_prefix,
+                max_cost=self.settings.max_cost,
             )
         except KeyboardInterrupt:
-            # The loop turns ctrl+c inside model and tool calls into a stop. One
-            # that lands elsewhere leaves this run's state unknown, so the
-            # conversation stays as it was before the message.
+            # Outside the loop's normal cancellation path, the log determines
+            # which calls and billed usage already survived the interruption.
             self.turn = self._logged_turn
             self._pending = pending
-            self._log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
             self.display.after_interrupt()
-            if self._has_replacement:
-                try:
-                    self._restore_interrupted_input()
-                except (ResumeError, OSError) as exc:
-                    self.display.error(f"Closing the session because its interrupted tool batch could not be recovered: {exc}")
-                    self._exit_status = 1
-                    return
-            notice = ("stopped with ctrl+c; the completed tool batch was kept" if self._has_replacement
+            try:
+                kept_input = self._restore_interrupted_input()
+            except (ResumeError, OSError) as exc:
+                self.display.error(f"Closing the session because its interrupted input could not be recovered: {exc}")
+                self._exit_status = 1
+                return
+            notice = ("stopped with ctrl+c; the tool batch was kept" if kept_input
                       else "stopped with ctrl+c; this message was not added to the conversation")
             self.display.notice("─ " + notice)
             self.display.line()
             return
-        if result.stop_reason == "input_refused":
-            self.log.append("reply.finished", answer=None, stop_reason="input_refused", tokens=result.tokens,
+        attributed = result.input_withdrawn
+        # The attachment can only be withdrawn before the first attempt added
+        # anything to this conversation. Later failures keep the accepted prefix.
+        ambiguous = (
+            bool(message.content_blocks) and result.conversation is conversation
+            and result.stop_reason in {"error", "context_count_error"}
+            and result.last_turn == self.turn + 1 == self._refused_turn
+        )
+        if attributed or (ambiguous and self._confirm_attachment_retry()):
+            stop_reason = result.stop_reason if attributed else "input_refused"
+            self.log.append("reply.finished", answer=None, stop_reason=stop_reason, tokens=result.tokens,
                             input_disposition="withdrawn", input_sequence=input_sequence)
             self._pending = pending
             self.turn = result.last_turn
             self.tokens += result.tokens
             self.last_timing = self._timing
             self._retry_text = message.text or None
-            self.display.error(f"{result.input_error} The message was not added. Edit the text to send it again.")
+            if attributed:
+                self.display.error(f"{result.input_error} The message was not added. Edit the text to send it again.")
+            elif self._retry_text:
+                self.display.notice("Attachments dropped. Press Enter to resend the text or edit it first.")
+            else:
+                self.display.notice("Attachments dropped.")
             return
         self.conversation = result.conversation
         self.turn = result.last_turn
@@ -311,13 +353,88 @@ class Repl:
         self.answer = result.answer or self.answer
         self.last_timing = self._timing
         self._log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+        recovery = ""
+        if result.rejected_media is not None or self._refused_turn == result.last_turn:
+            recovery = self._image_recovery_hint(result.rejected_media)
+        if result.model_error:
+            self.display.error(result.model_error + recovery)
+        elif recovery:
+            self.display.notice(recovery.strip())
         self.display.reply_end(result.stop_reason, result.tokens, self._timing)
 
-    def _restore_interrupted_input(self) -> None:
-        restored = restore(self.log.path, self.settings.started)
+    def _image_recovery_hint(self, rejection: MediaRejected | None) -> str:
+        """Offer handoff only when it would remove every possible rejected image."""
+        window = without_trailing_reminder(self.conversation)
+        candidates = [image.position for image in old_images(window)]
+        if rejection is not None:
+            position = ImagePosition(rejection.message_index, rejection.block_index, rejection.call_id)
+            candidates = [position] if position in candidates else []
+        if not candidates:
+            return ""
+
+        start_over = " Use /new to continue without the attachments."
+        if self._model.compact_window is not None or self.settings.max_cost == 0 or self.settings.token_budget == 0:
+            return start_over
+        try:
+            plan = plan_manual_compaction(window.messages)
+            self._model.check_compaction_plan(window.messages, plan)
+            cut = len(window.messages) - plan.keep
+            if any(position.message_index >= cut for position in candidates):
+                return start_over
+            before, allowed = self._manual_compaction_budget()
+        except (ValueError, NotImplementedError, ModelError):
+            return start_over
+        # While the old-image policy is unimplemented, an over-budget handoff
+        # cannot remove these images. Do not send the user back to that command.
+        if before > allowed:
+            return start_over
+        return " Try /compact to drop the images involved, or use /new to start a fresh session."
+
+    def _prepare_attachment_message(self, message: UserMessage) -> tuple[UserMessage, Conversation]:
+        """Validate and resize the new input before writing either its log or media."""
+        previous = self.conversation
+        message = resize_new_images(message, previous, self._model)
+        if previous is None:
+            conversation = Conversation(message.text, (*self._pending, message))
+        else:
+            conversation = previous.append(message)
+        validate_user_media(message, self._model, conversation)
+        return message, conversation
+
+    def stage_attachments(self, blocks: tuple[MediaBlock, ...]) -> None:
+        """Check an explicit addition now, before queuing it for the next message."""
+        attachments = (*self._attachments, *blocks)
+        self._prepare_attachment_message(UserMessage.from_blocks(attachments))
+        self._attachments.extend(blocks)
+
+    def _stage_paths(self, text: str) -> bool:
+        if self.attachment_workspace is None:
+            return False
+        paths = attachment_paths(self.attachment_workspace, text)
+        if paths is None:
+            return False
+        self.stage_attachments(tuple(read_attachment(path) for path in paths))
+        return True
+
+    def _confirm_attachment_retry(self) -> bool:
+        """Use a separate prompt so Enter alone never authorizes withdrawal."""
+        try:
+            answer = PromptSession(input=self._input, output=self._output).prompt(
+                "The request with attachments was rejected. Drop the new attachments? [y/N] ",
+            )
+        except (KeyboardInterrupt, EOFError):
+            return False
+        return answer.strip().casefold() in {"y", "yes"}
+
+    def _restore_interrupted_input(self) -> bool:
+        restored = restore(self.log.path, self.settings.started, price=self.settings.price)
+        if not restored.record_recovery(self.log):
+            self.log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
+        kept_input = restored.conversation != self.conversation
         self.conversation = restored.conversation
         self._pending = list(restored.pending)
         self.tokens = restored.tokens
+        return kept_input
 
     def run_command(self, text: str) -> None:
         """Run `/name args`, or say that the command does not exist."""
@@ -342,7 +459,7 @@ class Repl:
                 summary = self._pick("enter keeps this session", exclude=current)
                 if summary is None:
                     return
-            restored = restore(summary.path, self.settings.started)
+            restored = restore(summary.path, self.settings.started, price=self.settings.price)
         except ResumeError as exc:
             self.display.error(str(exc))
             return
@@ -355,69 +472,46 @@ class Repl:
             return
         self.display.recap(restored.session_id, restored.exchanges)
 
+    def _manual_compaction_budget(self) -> tuple[int, int]:
+        prepared = self._model.prepare(self.conversation, allow_tools=True)
+        limits = self.settings.limits
+        output = limits.reserve(prepared.output_tokens) if prepared.send_at_limit else prepared.output_tokens
+        before = self._context_meter.estimate(self.conversation, tuple(self._model.tools), self._context_prefix)
+        return before, limits.allowed_input(output)
+
     def compact(self) -> None:
-        """Summarize the conversation between two inputs, keeping what the author's rule chooses."""
+        """Compact the active window without spending outside the message budget."""
         if self.conversation is None or not self.conversation.messages:
             self.display.notice("There is nothing new to compact yet.")
             return
-        compact_window = getattr(self._model, "compact_window", None)
-        if compact_window is None:
-            self.display.error("This protocol has no native compaction, so /compact is not available.")
-            return
-        messages = self.conversation.messages
-        try:
-            plan = manual_compaction.plan_manual_compaction(messages)
-        except NotImplementedError:
-            self.display.notice("Compacting between messages is not supported yet.")
+        if self.settings.max_cost == 0:
+            self.display.error("The USD budget prevents compaction.")
             return
         try:
-            manual_compaction.check_plan(messages, plan)
-        except ValueError as exc:
-            self.display.error(f"The /compact plan cannot be used: {exc}")
+            before, allowed = self._manual_compaction_budget()
+        except ModelError as exc:
+            self.display.error(str(exc))
             return
-        record = {"turn": self.turn, "covers_through_turn": self.turn, "trigger": "user", "kept_messages": plan.keep}
-        started = monotonic_ns()
-        sent = False
-        try:
-            before = self._model.prepare(self.conversation, allow_tools=True).count_input().tokens
-            self._log.append("context.compaction_started", turn=self.turn, trigger="user")
-            sent = True
-            compacted = compact_window(self.conversation, plan.keep, plan.reminder)
-        except (KeyboardInterrupt, ModelError) as exc:
-            billed = isinstance(exc, CompactionError)
-            if billed:
-                self.tokens += exc.tokens
-            self._log.append(
-                "context.compacted", **record, status="cancelled" if isinstance(exc, KeyboardInterrupt) else "error",
-                elapsed_ns=monotonic_ns() - started, usage=exc.usage if billed else None,
-                tokens=exc.tokens if billed else None, error=str(exc), request_sent=sent,
-                **({"service_tier": exc.service_tier} if billed and exc.service_tier is not None else {}),
-            )
-            self.display.line()
-            return
-        elapsed = monotonic_ns() - started
-        try:
-            after = compacted.prepared.count_input().tokens
-        except ModelError:
-            after = None
-        self.tokens += compacted.tokens
-        self.conversation = compacted.conversation
-        window = compacted.conversation
-        self._log.append(
-            # The window is used even if the recount fails, so the status
-            # stays "ok" and the missing count is recorded as null.
-            "context.compacted", **record, status="ok",
-            input_tokens_before=before, input_tokens_after=after, elapsed_ns=elapsed, usage=compacted.usage,
-            **({"service_tier": compacted.service_tier} if compacted.service_tier is not None else {}),
-            tokens=compacted.tokens, stop_reason=compacted.stop_reason,
-            window={
-                "checkpoint": asdict(window.checkpoint) if window.checkpoint else None,
-                "messages": [message_record(message, self.log.attachments) for message in window.messages],
-                **({"restored_tools": [asdict(tool) for tool in window.restored_tools]} if window.restored_tools else {}),
-            },
+        estimate = lambda window: self._context_meter.estimate(window, tuple(self._model.tools), self._context_prefix)
+        replacement = compact_context(
+            self._model, self.conversation, self.log, turn=self.turn, trigger="user",
+            before=before, raw_input=before, estimate=estimate,
+            hard_input_limit=self.settings.limits.hard_input_limit(), limits=self.settings.limits,
+            allowed_input=allowed,
+            allow_tools=True, budget=self.settings.token_budget,
         )
-        if after is not None:
-            self.context = (after, self.settings.limits.window_tokens)
+        self.tokens += replacement.tokens
+        self.conversation = replacement.conversation
+        if replacement.input_tokens is not None:
+            self._context_meter.compacted(self.conversation, replacement.input_tokens)
+            self.context = (replacement.input_tokens, self.settings.limits.window_tokens)
+        if replacement.status == "unavailable":
+            self.display.notice("Compacting between messages is not supported yet.")
+        elif replacement.status == "token_budget":
+            self.display.error("The token budget prevents compaction.")
+        elif replacement.error:
+            hint = " Use /new to start a fresh session." if replacement.status == "context_limit" else ""
+            self.display.error(replacement.error + hint)
         self.display.line()
 
     def new_session(self) -> None:
@@ -469,16 +563,46 @@ class Repl:
         bindings.add("escape", eager=True)(lambda event: event.app.exit(result="stop"))
         bindings.add("c-c")(lambda event: event.app.exit(result="stop"))
         choices = FormattedText([
+            ("class:dim", "      Text typed before this prompt was discarded.\n"),
             ("", "      "), ("class:bold", "y"), ("", " allow once · "), ("class:bold", "s"),
             ("", " allow for this session · "), ("class:bold", "n"), ("", " deny · "),
             ("class:bold", "esc"), ("", " stop the turn"),
         ])
+        first_render = True
+
+        def discard_pending(app: Application) -> None:
+            nonlocal first_render
+            if not first_render:
+                return
+            first_render = False
+            # This first render runs in raw mode, before the input reader
+            # can run. Clear any bytes queued while the prompt was drawn too.
+            try:
+                # Use the input the application resolved: in a real terminal
+                # `self._input` is None and prompt_toolkit opens the default one.
+                app.input.flush_keys()
+                fd = app.input.fileno()
+                if os.isatty(fd):
+                    termios.tcflush(fd, termios.TCIFLUSH)
+                else:
+                    # An injected pipe input has no terminal driver. Drain it
+                    # without waiting for more data or a continuously writing peer.
+                    deadline = monotonic() + 1
+                    while select.select([fd], [], [], 0)[0]:
+                        if monotonic() >= deadline or not os.read(fd, 4096):
+                            raise OSError("Could not drain the approval input")
+            except (OSError, ValueError, NotImplementedError, termios.error):
+                self.display.error("Could not discard pending input. Approval stopped.")
+                app.exit(result="stop")
+
         application = Application(
-            layout=Layout(Window(FormattedTextControl(choices), height=1)), key_bindings=bindings,
+            layout=Layout(Window(FormattedTextControl(choices), height=2)), key_bindings=bindings,
             style=STYLE, include_default_pygments_style=False, input=self._input, output=self._output,
-            erase_when_done=True,
+            erase_when_done=True, after_render=discard_pending,
         )
-        return application.run()
+        # prompt_toolkit 3.0.53 replays its decoded type-ahead queue after
+        # pre_run but before the first render, independently of the OS queue.
+        return application.run(pre_run=lambda: clear_typeahead(application.input))
 
     def _open_session(self, restored: RestoredSession | None = None) -> None:
         """Start a fresh model session with an empty conversation and a new log, or continue a restored one.
@@ -486,15 +610,21 @@ class Repl:
         A restored session appends to its own log. Raises LogUnavailable when
         another process holds that log or it changed after it was read.
         """
-        if restored is None:
-            log = EventLog(self.settings.log_dir, listeners=[self._on_event])
-        else:
-            log = EventLog.reopen(
-                restored.path, restored.session_id, restored.sequence, restored.read_size,
-                listeners=[self._on_event], version=restored.version, cost=restored.cost,
-            )
-        self._log = log.__enter__()
+        registry, fields = self.settings.registry, self.settings.started
+        model = self.settings.new_session
+        if restored is not None and self.settings.resume_session is not None:
+            resumed_model, registry, fields = self.settings.resume_session(restored)
+            model = lambda: resumed_model
+        with ExitStack() as resources:
+            opening = resources.enter_context(open_session(
+                self.settings.log_dir, registry, lambda _: nullcontext(model()),
+                listeners=(self._on_event,), restored=restored, price=self.settings.price,
+            ))
+            opening.start(fields, interactive=True)
+            self._session_resources = resources.pop_all()
+        self._log = opening.log
         self._allowed.clear()
+        self._attachments.clear()
         self.conversation: Conversation | None = restored.conversation if restored else None
         self.turn = restored.last_turn if restored else 0
         self.tokens = restored.tokens if restored else 0
@@ -504,12 +634,24 @@ class Repl:
         self._retry_text = restored.retry_text if restored else None
         self._logged_turn = self.turn
         self._timing = ReplyTiming()
-        self._model = self.settings.new_session()
+        self._model = opening.model
+        self._registry = opening.registry
+        self._final_turn_prompt = fields.get("final_turn_prompt", FINAL_TURN)
+        self._context_prefix = fields.get("system", "")
+        self._context_meter = restored.context_meter if restored is not None else ContextMeter()
         self._pending = list(restored.pending) if restored else []
-        if restored is None:
-            self._log.append("session.started", task=None, interactive=True, **self.settings.started)
-        else:
-            self._log.append("session.resumed", after_sequence=restored.sequence, **self.settings.started)
+        if restored is not None and "workspace_instructions" in self.settings.started:
+            current = self.settings.started["workspace_instructions"]
+            previous = restored.workspace_instructions
+            if previous is None:
+                # Older logs carry the instructions as the suffix of the system prompt.
+                system = restored.started.get("system", "")
+                markers = ("\n\nWorkspace instructions (AGENTS.md):", "\n\nInstructions from ")
+                start = min((index for marker in markers if (index := system.find(marker)) != -1), default=len(system))
+                previous = system[start:]
+            if current != previous:
+                self.log.append("workspace.instructions_updated", instructions=current)
+                self.add_message(instructions_message(current))
         if self.settings.current_log is not None:
             self.settings.current_log.attach(self._log)
         for hook in self.session_hooks:
@@ -524,7 +666,7 @@ class Repl:
                     return None
             else:
                 summary = find_session(self.settings.log_dir, self.settings.started, resume)
-            return restore(summary.path, self.settings.started)
+            return restore(summary.path, self.settings.started, price=self.settings.price)
         except ResumeError as exc:
             self.display.error(f"{exc} Starting a new session.")
             return None
@@ -567,18 +709,18 @@ class Repl:
             if self._exit_status != 1:
                 log.append("session.finished", answer=self.answer, stop_reason="exit", tokens=self.tokens)
         finally:
-            log.__exit__(None, None, None)
+            self._session_resources.close()
 
     def _on_event(self, name: str, data: dict) -> None:
         """Keep what the status line shows, then let the display render the event."""
-        if name == "tool.result_replaced":
-            self._has_replacement = True
-        elif name == "turn.started":
+        if name == "turn.started":
             self._logged_turn = data["turn"]
         elif name == "turn.finished":
             self._timing.add(data)
         elif name == "context.checked" and isinstance(data.get("input_tokens"), int):
             self.context = (data["input_tokens"], data["context_window_tokens"])
+        if is_request_refusal(name, data):
+            self._refused_turn = data["turn"]
         self.display.event(name, data)
 
     def _banner(self) -> BannerInfo:
@@ -620,6 +762,8 @@ class Repl:
         if todos:
             done = sum(item.status == "completed" for item in todos)
             parts.append(f"todo {done}/{len(todos)}")
+        if self._attachments:
+            parts.insert(1, f"{len(self._attachments)} attached")
         right = "/help "
         left = _fit(" " + " · ".join(parts), columns - len(right) - 1)
         gap = max(1, columns - len(left) - len(right))

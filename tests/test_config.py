@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import httpx2
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.config import ConfigError, cli_overrides, load_config
 from wippen.core.loop import RunResult
@@ -38,6 +39,43 @@ class ConfigTests(unittest.TestCase):
     def write_layer(self, directory, data):
         (directory / "config.json").write_text(json.dumps(data), encoding="utf-8")
 
+    def test_configured_workspace_folders_are_granted_by_scope(self):
+        user_folder = self.workdir / "user-folder"
+        project_folder = self.workdir / "project-folder"
+        user_folder.mkdir()
+        project_folder.mkdir()
+        self.write_layer(self.user, {"workspace_dirs": [str(user_folder)]})
+        self.write_layer(self.project, {"workspace_dirs": ["../project-folder"]})
+        _, standard, _ = self.run_cli("--provider", "anthropic")
+        roots = standard["workspace_roots"]
+        self.assertEqual([root["path"] for root in roots], [str(self.workdir), str(user_folder)])
+        _, allowed, _ = self.run_cli("--provider", "anthropic", "--allow-project-folder", str(project_folder))
+        roots = allowed["workspace_roots"]
+        self.assertEqual([root["path"] for root in roots], [str(self.workdir), str(user_folder), str(project_folder)])
+
+    def test_missing_config_folder_warns_and_relative_approval_uses_invocation_directory(self):
+        present = self.workdir / "allowed"
+        present.mkdir()
+        deleted = self.workdir / "deleted"
+        self.write_layer(self.project, {"workspace_dirs": ["../allowed", "../deleted"]})
+        _, saved, stderr = self.run_cli("--provider", "anthropic", "--allow-project-folder", os.path.relpath(present))
+        self.assertIn(str(deleted), stderr)
+        self.assertEqual([root["path"] for root in saved["workspace_roots"]], [str(self.workdir), str(present)])
+        self.assertEqual([entry["source"] for entry in saved["configuration"]["workspace_dirs"]], ["project", "project"])
+
+    def test_undeclared_project_approval_and_zero_child_turns_are_errors(self):
+        for flags, expected in (
+            (("--allow-project-folder", str(self.workdir)), "folder declared by the project"),
+            (("--child-max-turns", "0"), "must be at least 1"),
+        ):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as stop:
+                cli_main(["--provider", "anthropic", "--workdir", str(self.workdir), *flags, "task"])
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn(expected, error.getvalue())
+        self.write_layer(self.user, {"child_max_turns": 0})
+        with self.assertRaisesRegex(ConfigError, "must be at least 1"):
+            load_config(self.workdir, {})
+
     def run_cli(self, *flags):
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -48,13 +86,23 @@ class ConfigTests(unittest.TestCase):
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
-            code = cli.main(["--workdir", str(self.workdir), "--log-dir", str(self.logs), *flags, "task"])
+            code = cli_main(["--workdir", str(self.workdir), "--log-dir", str(self.logs), *flags, "task"])
         self.assertEqual(code, 0)
         self.assertEqual(len(stdout.getvalue().splitlines()), 1)
         path = Path(json.loads(stdout.getvalue())["event_log"])
         events = [json.loads(line) for line in path.read_text().splitlines()]
         self.assertEqual([event["event"] for event in events], ["session.started", "session.finished"])
         return client, events[0]["data"], stderr.getvalue()
+
+    def test_catalog_output_default_preserves_explicit_overrides_and_small_windows(self):
+        for flags, expected in (
+            ((), 128_000),
+            (("--max-output-tokens", "6000"), 6000),
+            (("--context-window", "4300"), 128_000),
+        ):
+            with self.subTest(flags=flags):
+                _, data, _ = self.run_cli("--provider", "anthropic", *flags)
+                self.assertEqual(data["request_options"]["max_tokens"], expected)
 
     def test_interactive_uses_the_same_effective_settings_and_startup_approval(self):
         self.write_layer(self.user, {"max_turns": 10})
@@ -70,7 +118,7 @@ class ConfigTests(unittest.TestCase):
             redirect_stderr(stderr),
         ):
             repl.return_value.run.return_value = 0
-            code = cli.main(["--workdir", str(self.workdir), "--max-turns", "4", "--yes"])
+            code = cli_main(["--workdir", str(self.workdir), "--max-turns", "4", "--yes"])
         self.assertEqual(code, 0)
         settings = repl.call_args.args[0]
         self.assertEqual(settings.max_turns, 4)
@@ -153,7 +201,7 @@ class ConfigTests(unittest.TestCase):
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) as exc,
         ):
-            cli.main(["--workdir", str(self.workdir), "task"])
+            cli_main(["--workdir", str(self.workdir), "task"])
         self.assertEqual(exc.exception.code, 2)
         client.assert_not_called()
         self.assertIn("--allow-project-base-url", stderr.getvalue())
@@ -189,7 +237,7 @@ class ConfigTests(unittest.TestCase):
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) as exc,
         ):
-            cli.main(["--workdir", str(self.workdir), "task"])
+            cli_main(["--workdir", str(self.workdir), "task"])
         self.assertEqual(exc.exception.code, 2)
         client.assert_not_called()
         self.assertIn("https://proxy.invalid", stderr.getvalue())
@@ -248,7 +296,7 @@ class ConfigTests(unittest.TestCase):
                     patch("httpx2.HTTPTransport", return_value=httpx2.MockTransport(redirect)) as transport,
                     redirect_stdout(stdout), redirect_stderr(stderr),
                 ):
-                    code = cli.main(["--workdir", str(self.workdir), "--log-dir", str(self.logs), "test"])
+                    code = cli_main(["--workdir", str(self.workdir), "--log-dir", str(self.logs), "test"])
                 self.assertEqual(code, 1)
                 transport.assert_called_once_with(retries=0)
                 request, = requests
@@ -271,7 +319,7 @@ class ConfigTests(unittest.TestCase):
             patch("httpx2.Client") as client,
             redirect_stderr(stderr), self.assertRaises(SystemExit) as error,
         ):
-            cli.main(["--workdir", str(self.workdir), "test"])
+            cli_main(["--workdir", str(self.workdir), "test"])
         self.assertEqual(error.exception.code, 2)
         self.assertIn("--allow-project-base-url", stderr.getvalue())
         self.assertNotIn("local-only-test-value", stderr.getvalue())

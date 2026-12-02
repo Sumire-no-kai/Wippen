@@ -13,8 +13,10 @@ from .interaction import Command, Suggestion, TodoItem
 from ..tools.references import reference_candidates
 from .session import Repl
 from ..core.sessions import RestoredSession
+from ..core.messages import ModelError
 from ..tools.workspace import ReadError, Workspace, WorkspaceRoot
-from .workspace_commands import add_directory, announce_directory
+from .attachments import screenshot
+from .workspace_commands import add_directory
 
 
 class ReferenceSource:
@@ -39,8 +41,9 @@ class ReferenceSource:
 
 
 def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, commands: CommandCatalog) -> None:
-    """Register the features on `repl`. Directories added here stay for the whole process."""
-    added: list[WorkspaceRoot] = []
+    """Register features and restore file access whenever the session changes."""
+    fixed = workspace.roots[1:]
+    repl.attachment_workspace = workspace
 
     repl.todos = lambda: [TodoItem(item["text"], item["status"]) for item in todos.items]
     repl.completion_sources.append(ReferenceSource(workspace))
@@ -56,11 +59,23 @@ def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, c
         except ReadError as exc:
             session.display.error(str(exc))
             return
-        added.append(root)
         session.display.notice(f"added {root.path} for file access; writes still ask first")
         session.display.line()
 
     repl.add_command(Command("add-dir", "give the model file access to another directory", add_dir))
+
+    def capture(session: Repl, args: str) -> None:
+        if args:
+            session.display.error("Use /screenshot without arguments.")
+            return
+        try:
+            session.stage_attachments((screenshot(),))
+        except ModelError as exc:
+            session.display.error(str(exc))
+            return
+        session.display.notice("Screenshot attached to the next message.")
+
+    repl.add_command(Command("screenshot", "attach a macOS screenshot", capture))
 
     for name in commands.names:
         if name in repl.commands:
@@ -81,21 +96,23 @@ def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, c
     def on_session(session: Repl, restored: RestoredSession | None) -> None:
         """Bring the todo list and added directories in line with the session that just opened."""
         todos.restore(list(restored.todos) if restored else [])
-        known = set()
-        for record in restored.added_roots if restored else ():
+        if restored is None:
+            workspace.reset_additional_roots(fixed)
+            return
+        records = restored.started.get("workspace_roots")
+        roots = {root.path: root for root in fixed} if records is None else {}
+        for record in (*(records or ()), *restored.added_roots):
             path = Path(record["path"])
-            known.add(path)
-            if any(root.path == path for root in workspace.roots):
+            if path == workspace.primary or path in roots:
                 continue
             try:
                 root = WorkspaceRoot.from_path(path, load_config=record["load_config"], read_only=record["read_only"])
-                workspace.add_root(root)
+                if root.path != path:
+                    raise ReadError("The saved directory now resolves elsewhere.")
             except ReadError:
                 session.display.error(f"{path} from the earlier session is no longer available; it was not added.")
                 continue
-            added.append(root)
-        for root in added:
-            if root.path not in known:
-                session.add_message(announce_directory(session.log, root))
+            roots[path] = root
+        workspace.reset_additional_roots(roots.values())
 
     repl.session_hooks.append(on_session)

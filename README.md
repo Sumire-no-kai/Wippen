@@ -68,7 +68,9 @@ set. The token budget is checked after each response, so the last call can
 exceed it.
 
 Before generation with Anthropic Messages or OpenAI Responses, Wippen asks the provider to count the prepared input.
-`--max-output-tokens` reserves space for the response. `--context-window`
+`--max-output-tokens` can reduce the model's default output allowance. Wippen
+uses the catalog cap when it fits and reserves a smaller allowance for a
+reduced context window or a model with no usable published cap. `--context-window`
 can lower a known model's window or specify it for a custom model. The
 `context.checked` event records the decision and timing. Proxies need to
 forward the corresponding token-count endpoint. A large `read_file` result
@@ -102,9 +104,11 @@ An approved shell command runs with the current user's OS permissions. Stage 2
 has no process sandbox. Commands have a timeout and their output is bounded, and
 provider API key environment variables are removed from the child environment.
 
-Use `--compact-after-turn 1 --max-turns 3` to request compaction after the
-first completed tool batch, or `--compact-at 50000` to trigger it automatically
-at a chosen input count. The next request is counted again. Anthropic also
+Automatic compaction starts at 90% of usable input by default. Use
+`--compact-at 50000` for an absolute threshold or
+`--compact-after-turn 1 --max-turns 3` after the first tool batch of an input.
+Wippen estimates input growth and calls the provider's counter near the limit.
+Anthropic also
 supports `--clear-old-at 50000` for server-side tool-result clearing and
 `--anthropic-prompt-cache` for automatic prefix caching. OpenAI uses its
 automatic cache and its native compaction window to retire older history.
@@ -134,11 +138,11 @@ set `DEEPSEEK_MODEL` and `DEEPSEEK_CONTEXT_WINDOW` in your shell and run:
   "Read scores.csv with read_file and report the average score."
 ```
 
-This adapter uses the provider's context enforcement and reports preflight
-counting as unavailable. Compatible endpoints need streaming function calls,
+This adapter estimates input size locally. Compatible endpoints need streaming function calls,
 streamed token usage, and `tool_choice: "none"`. Wippen stops before dispatching
-tools if the response cannot be accounted against the token budget. Native
-compaction is supported on the Anthropic Messages and OpenAI Responses adapters.
+tools if the response cannot be accounted against the token budget. Anthropic
+Messages and OpenAI Responses have native compaction. Other adapters use the
+same model to write a summary when compaction is needed.
 
 The log breaks down each turn into model, tool, context API, and local harness time.
 Context API time includes counting, recounting, and standalone compaction.
@@ -201,13 +205,15 @@ Wippen applies explicit flags, project settings, user settings, and built-in def
 }
 ```
 
-The scalar keys are `provider` or `preset`, `model`, `base_url`, `max_turns`, `token_budget`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, and `anthropic_prompt_cache`. An MCP entry uses either `transport: "stdio"` with `command` and optional `args`, or `transport: "streamable-http"` with `url`. Repeating `--mcp-server NAME=JSON` overrides named entries. The highest layer that supplies a directory list replaces that list. File-relative directory paths start at the directory containing `config.json`. CLI overrides `--skill-dir` and `--command-dir` are relative to `--workdir`. Omitted lists use `skills` and `commands` under both the user and project configuration directories. The project settings file and project-defined extension directories must resolve inside the selected workspace.
+The scalar keys are `provider` or `preset`, `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, and `anthropic_prompt_cache`. An MCP entry uses either `transport: "stdio"` with `command` and optional `args`, or `transport: "streamable-http"` with `url`. Repeating `--mcp-server NAME=JSON` overrides named entries. The highest layer that supplies a directory list replaces that list. File-relative directory paths start at the directory containing `config.json`. CLI overrides `--skill-dir` and `--command-dir` are relative to `--workdir`. Omitted lists use `skills` and `commands` under both the user and project configuration directories. The project settings file and project-defined extension directories must resolve inside the selected workspace.
 
 With `--load-dir-config`, settings and named MCP definitions from added directories override user settings in `--add-dir` order. The primary project and explicit CLI flags have higher precedence. Each added directory contributes its own skill and command folders before those of the primary project. An explicit CLI directory list replaces discovery for that extension type. Project configuration and discovery folders resolve within the project directory that supplied them.
 
+Use `workspace_dirs` to add file-access directories relative to the configuration file. A project-declared folder requires per-invocation consent through `--allow-project-folder PATH` or the interactive prompt. Missing directories are skipped with a warning.
+
 Give each project MCP server startup consent for the current run with `--allow-project-mcp NAME`. Project-provided API endpoints are announced on stderr. If the project endpoint changes the API origin, pass `--allow-project-base-url` after reviewing it or supply an explicit `--base-url`. A user-level base URL applies to its configured provider or preset. If the user settings omit that choice, select it explicitly on the command line to use the user-level URL. Put API keys in the environment or the development checkout's `.env`. The v1 transcript records the effective run options and redacts endpoint paths, queries, and MCP command arguments.
 
-Wippen discovers the tools of eligible MCP servers before the first model request. Tool names use the server namespace, such as `mcp__local-docs__lookup`. Every MCP tool call requires `--yes` in non-interactive mode, independently of startup consent. A failed server does not prevent built-in tools and other servers from running. Use stdio servers you trust because they run as local processes. Server results currently support text.
+Wippen discovers the tools of eligible MCP servers before the first model request. Tool names use the server namespace, such as `mcp__local-docs__lookup`. Every MCP tool call requires `--yes` in non-interactive mode, independently of startup consent. A failed server does not prevent built-in tools and other servers from running. Use stdio servers you trust because they run as local processes. Server results can carry text and images. Images follow the selected endpoint’s tool-result capabilities and input limits.
 
 ## Skills and custom commands
 

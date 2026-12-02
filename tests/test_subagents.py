@@ -16,14 +16,17 @@ from openai import OpenAI
 
 import test_chat_completions as chat_fixtures
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.context import ContextLimits, InputCount, PreparedTurn
 from wippen.core.events import EventLog
-from wippen.core.loop import run
+from wippen.core.loop import ModelSession, run
+from wippen.providers.pricing import price_call
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolCall
 from wippen.tools.subagents import SubagentTool
 from wippen.core.tool_batches import execute_tool_batch
-from wippen.core.tool_registry import Tool, ToolContext, ToolDefinition, ToolRegistry, read_file_tool
+from wippen.core.tool_registry import Tool, ToolContext, ToolDefinition, ToolRegistry
+from wippen.tools.file_tools import read_file_tool
 
 
 def reply(text="", calls=(), tokens=10, usage=None):
@@ -31,7 +34,7 @@ def reply(text="", calls=(), tokens=10, usage=None):
     return ModelReply(AssistantMessage(text, calls), stop, stop, usage or {"total_tokens": tokens}, tokens)
 
 
-class Session:
+class Session(ModelSession):
     tools = ()
 
     def __init__(self, *steps):
@@ -56,7 +59,7 @@ def make_tool(root, child_factory, *, model="mock-model", provider="openai", **o
     return SubagentTool(
         child_factory, read_tools, workdir=root, log_dir=root / "logs",
         model=model, provider=provider, system="Read-only fixture",
-        context_limits=ContextLimits(100), **options,
+        context_limits=ContextLimits(100), price=price_call, **options,
     )
 
 
@@ -65,6 +68,31 @@ def entries(path):
 
 
 class SubagentTests(unittest.TestCase):
+    def test_child_without_explicit_limits_passes_old_turn_and_token_ceiling(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            child = Session(
+                *(reply(calls=(ToolCall(str(n), "search_files", {}),), tokens=3000) for n in range(5)),
+                reply("All checks complete.", tokens=3000),
+            )
+
+            @contextmanager
+            def factory(_):
+                yield child
+
+            tool = make_tool(root, factory)
+            reports = []
+            result = ToolRegistry((tool,)).execute(
+                ToolCall("x", tool.definition.name, {"task": "Inspect all six steps."}),
+                context=ToolContext("parent", 1, lambda: False, lambda *data: reports.append(data) or True),
+            )
+            self.assertEqual((result.text, result.is_error), ("All checks complete.", False))
+            child_id, tokens = reports[-1]
+            self.assertEqual(tokens, 18_000)
+            data = entries(root / "logs" / f"{child_id}.jsonl")[0]["data"]
+            self.assertEqual(tuple(data[key] for key in ("max_turns", "token_budget", "session_timeout_seconds")),
+                             (None, None, None))
+
     def test_noninteractive_cli_routes_children_through_fresh_clients(self):
         usage = chat_fixtures.USAGE
         call = {
@@ -89,16 +117,21 @@ class SubagentTests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
+            settings = root / "config" / "wippen"
+            settings.mkdir(parents=True)
+            (settings / "config.json").write_text(json.dumps({
+                "child_max_turns": 2, "child_token_budget": 400, "child_timeout": 30,
+            }))
             stdout = io.StringIO()
             with (
-                patch.dict(os.environ, {"WIPPEN_CHAT_API_KEY": "fixture-key"}, clear=True),
+                patch.dict(os.environ, {"WIPPEN_CHAT_API_KEY": "fixture-key", "XDG_CONFIG_HOME": str(settings.parent)}, clear=True),
                 patch.object(cli, "load_dotenv"), patch("openai.OpenAI", side_effect=client) as constructor,
                 redirect_stdout(stdout), redirect_stderr(io.StringIO()),
             ):
-                code = cli.main([
+                code = cli_main([
                     "--provider", "chat-completions", "--base-url", "http://test.invalid/v1",
                     "--model", "fixture-model", "--context-window", "16000", "--max-turns", "3",
-                    "--workdir", tmp, "--log-dir", str(root / "logs"), "Parent task.",
+                    "--workdir", tmp, "--log-dir", str(root / "logs"), "--child-max-turns", "1", "Parent task.",
                 ])
             output = json.loads(stdout.getvalue())
             self.assertEqual((code, output["answer"], output["tokens"]), (0, "Parent result", 135))
@@ -106,9 +139,16 @@ class SubagentTests(unittest.TestCase):
             self.assertEqual(constructor.call_count, 2)
             child_request = requests[1]
             self.assertEqual(child_request["model"], requests[0]["model"])
-            self.assertEqual(child_request["messages"][-1]["content"], "Inspect the fixture.")
+            self.assertEqual(child_request["messages"][-2]["content"], "Inspect the fixture.")
             self.assertEqual([item["function"]["name"] for item in child_request["tools"]], ["read_file", "search_files"])
             self.assertEqual(requests[-1]["messages"][-1]["content"], "Child result")
+            self.assertEqual(child_request["tool_choice"], "none")
+            child_started, = [
+                rows[0]["data"] for path in (root / "logs").glob("*.jsonl")
+                if "parent_session_id" in (rows := entries(path))[0]["data"]
+            ]
+            self.assertEqual(tuple(child_started[key] for key in ("max_turns", "token_budget", "session_timeout_seconds")),
+                             (1, 400, 30))
 
     @patch("wippen.core.events.datetime")
     def test_child_has_isolated_history_allowlisted_tools_links_and_parent_usage(self, clock):
@@ -275,6 +315,31 @@ class SubagentTests(unittest.TestCase):
         for row in finished:
             if row["is_error"]:
                 self.assertRegex(row["text"], "budget|limit")
+
+    def test_two_unlimited_children_share_a_bounded_parent_budget(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            starts = []
+
+            @contextmanager
+            def factory(_):
+                starts.append(1)
+                yield Session(reply("child", tokens=10))
+
+            tool = make_tool(root, factory)
+            tool.parallel_safe = True
+            calls = tuple(ToolCall(str(i), tool.definition.name, {"task": "Read."}) for i in range(2))
+            with EventLog(root / "logs") as log:
+                run(
+                    Session(reply(calls=calls, tokens=9), reply("done", tokens=1)), log, root,
+                    conversation=Conversation.start("Parent task."), first_turn=1,
+                    max_turns=2, token_budget=100, context_limits=ContextLimits(100), on_text=lambda _: None,
+                    registry=ToolRegistry((tool,)),
+                )
+            parent = entries(log.path)
+        self.assertEqual(len(starts), 2)
+        finished = [row["data"] for row in parent if row["event"] == "tool.finished"]
+        self.assertEqual([row["is_error"] for row in finished], [False, False])
 
     def test_parent_budget_stops_sibling_calls_after_a_child_uses_the_allowance(self):
         with TemporaryDirectory() as tmp:

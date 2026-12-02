@@ -14,6 +14,8 @@ from openai import OpenAI
 import test_openai_responses as responses
 from test_manual_compaction import COMPACTION_USAGE, SIGNED
 from test_repl import events_of, sse
+from wippen.core.tool_registry import ToolRegistry
+from wippen.tools.file_tools import read_file_tool
 from wippen.providers.anthropic_messages import AnthropicSession
 from wippen.core.attachments import ImageBlock, TextBlock
 from wippen.core.context import ContextLimits, ContextPolicy
@@ -84,6 +86,7 @@ class MediaCompactionTests(unittest.TestCase):
                     session, log, root, conversation=previous.conversation, first_turn=previous.last_turn + 1,
                     context_limits=ContextLimits(100_000), context_policy=ContextPolicy(compact_at=250),
                     max_turns=None, token_budget=None, on_text=lambda _: None,
+                    registry=ToolRegistry((read_file_tool(root),)),
                 )
                 log.append("session.finished", stop_reason=result.stop_reason, answer=result.answer, tokens=result.tokens)
 
@@ -140,14 +143,15 @@ class MediaCompactionTests(unittest.TestCase):
         self.assertEqual(before[-1]["output"][1]["image_url"], "data:image/png;base64," + b64encode(TOOL_IMAGE.data).decode())
         self.assertEqual(compactions, [before])
         self.assertEqual(compacted["window"]["checkpoint"], {"protocol": "openai", "items": window})
-        self.assertEqual(after, window)
-        self.assertEqual(generations, [window])
-        self.assertEqual(resumed, [*window, responses.ANSWER, {"role": "user", "content": "Next."}])
+        reminded = [*window, {"role": "user", "content": "Continue the latest request:\nCompare."}]
+        self.assertEqual(after, reminded)
+        self.assertEqual(generations, [reminded])
+        self.assertEqual(resumed, [*reminded, responses.ANSWER, {"role": "user", "content": "Next."}])
 
     def test_failed_compaction_preserves_original_window_for_resume(self):
         for protocol in ("anthropic", "openai"):
             with self.subTest(protocol=protocol):
-                reply = httpx2.Response(503, json={"error": {"message": "Unavailable"}})
+                reply = httpx2.Response(503, headers={"Retry-After": "121"}, json={"error": {"message": "Unavailable"}})
                 compacted, counts, compactions, generations = self.exercise(protocol, reply)
                 self.assertEqual(compacted["status"], "compaction_error")
                 self.assertNotIn("window", compacted)

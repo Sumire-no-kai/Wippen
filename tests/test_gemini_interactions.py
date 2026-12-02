@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import httpx2
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.core.events import EventLog
@@ -19,7 +20,7 @@ from wippen.core.sessions import restore
 from wippen.providers.gemini_interactions import GeminiSession
 from wippen.core.messages import FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, MediaRejected, ModelError, NativeContent
 from wippen.core.messages import ToolMessage, ToolResult, UserMessage, content_fields, message_record, result_record
-from wippen.core.tool_registry import READ_FILE_DEFINITION
+from wippen.tools.file_tools import READ_FILE_DEFINITION
 
 
 MODEL = "gemini-3.8-flash"
@@ -103,6 +104,31 @@ class GeminiInteractionsTests(unittest.TestCase):
                 self.assertEqual(name, call_names.pop(step["call_id"]))
         return self.responses.pop(0)
 
+    def test_cli_accepts_compaction_flags_and_uses_the_catalog_output_allowance(self):
+        self.responses.append(answer("Done."))
+        code, raw = self.run_cli("--compact-at", "100000", "--compact-after-turn", "1", "Check the fixture.")
+        self.assertEqual((code, json.loads(raw)["answer"]), (0, "Done."))
+        self.assertEqual(self.requests[0]["generation_config"]["max_output_tokens"], 65_536)
+
+    def test_transient_stream_error_retries_and_handoff_omits_final_turn_note(self):
+        self.responses.extend([
+            stream(event("error", error={"code": "resource_exhausted"})),
+            answer("Done."),
+        ])
+        with patch("wippen.core.loop.sleep") as wait:
+            code, raw = self.run_cli("Check the fixture.")
+        self.assertEqual((code, json.loads(raw)["answer"]), (0, "Done."))
+        self.assertEqual(self.requests[0], self.requests[1])
+        wait.assert_called_once_with(1.0)
+
+        self.responses.append(answer("Summary."))
+        with CLIENT(base_url=BASE_URL, transport=httpx2.MockTransport(self.handle)) as client:
+            session = GeminiSession(client, MODEL, "Stable instructions.", 512, tools=(READ_FILE_DEFINITION,))
+            session.prepare_handoff(Conversation.start("Summarize it.")).send(lambda: None, lambda _: None)
+        sent = self.requests[-1]
+        self.assertEqual(sent["generation_config"]["tool_choice"], "none")
+        self.assertEqual(len(sent["input"]), 1)
+
     def run_cli(self, *args):
         def local_client(**options):
             self.assertEqual(options["headers"]["x-goog-api-key"], "local-test-key")
@@ -114,7 +140,7 @@ class GeminiInteractionsTests(unittest.TestCase):
             patch.object(cli, "load_dotenv"), patch.object(httpx2, "Client", side_effect=local_client),
             redirect_stdout(out), redirect_stderr(io.StringIO()),
         ):
-            code = cli.main(["--provider", "gemini", "--base-url", BASE_URL, "--workdir", str(self.root),
+            code = cli_main(["--provider", "gemini", "--base-url", BASE_URL, "--workdir", str(self.root),
                              "--log-dir", str(self.root / "logs"), "--max-turns", "2", *args])
         return code, out.getvalue()
 
@@ -184,6 +210,18 @@ class GeminiInteractionsTests(unittest.TestCase):
              "result": "plain text", "is_error": False},
         ])
         self.assertEqual(replay, following)
+
+    def test_official_flash_rejects_image_payload_above_conservative_inline_budget(self):
+        endpoint = "https://generativelanguage.googleapis.com/v1beta"
+        # Exactly 15,000,000 raw bytes use 20 MB of base64; a single extra
+        # source byte requires a further four encoded bytes.
+        image = ImageBlock(b"x" * 15_000_000, "image/png")
+        larger = ImageBlock(image.data + b"x", image.media_type)
+        with CLIENT(base_url=endpoint, transport=httpx2.MockTransport(lambda _: self.fail("Unexpected request"))) as client:
+            model = GeminiSession(client, MODEL, "fixture")
+            model.validate_input(UserMessage.from_blocks((image,)))
+            with self.assertRaisesRegex(ModelError, "inline size limit"):
+                model.validate_input(UserMessage.from_blocks((larger,)))
 
     def test_unattributed_media_errors_do_not_select_a_part_for_withdrawal(self):
         image = ImageBlock(b"fixture", "image/png")

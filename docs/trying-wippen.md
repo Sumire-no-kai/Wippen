@@ -45,13 +45,13 @@ alias wippen="$HOME/path/to/Wippen/.venv/bin/wippen"
 wippen --provider anthropic --workdir ~/code/my-project
 ```
 
-Without `--workdir`, Wippen works in the current directory. The default model is `claude-haiku-5-5` for `anthropic`, `gpt-6.2-sol` for `openai` and `gemini-3.8-flash` for `gemini`. Wippen knows the context windows of these default models, so any other `--model` also needs `--context-window`.
+Without `--workdir`, Wippen works in the current directory. The default model is `claude-haiku-5-5` for `anthropic`, `gpt-6.2-sol` for `openai` and `gemini-3.8-flash` for `gemini`. Wippen uses the catalog's context and output limits. Provide `--context-window` for a model the catalog and offline table do not cover.
 
 If the directory has an `AGENTS.md`, Wippen adds it to the system prompt. It must be at most 10,000 characters, or Wippen refuses to start. Wippen does not read other instruction files such as `CLAUDE.md`.
 
 Gemini Interactions uses the full local history for each request. Its stateless mode has no native compaction.
 
-A Chat Completions preset needs the model ID and its context window, because Wippen does not choose them for you. `--provider chat-completions` needs `--base-url` as well.
+A Chat Completions preset needs the model ID. `--provider chat-completions` needs `--base-url` as well. For a custom origin, specify its context window.
 
 ```bash
 wippen --preset deepseek --model "$DEEPSEEK_MODEL" \
@@ -68,9 +68,9 @@ wippen --provider anthropic --workdir ~/code/my-project --resume
 wippen --provider anthropic --workdir ~/code/my-project --resume 3f2a
 ```
 
-`--continue` opens the latest session for the same directory, protocol and model. `--resume` lists up to ten earlier sessions and asks for a number. `--resume ID` opens the session whose ID starts with `ID`. Inside a session, `/resume` does the same. Wippen rebuilds the conversation from the log and keeps writing to that log. One-shot runs can be continued too.
+`--continue` opens the latest session for the same directory, protocol and model. `--resume` lists up to ten earlier sessions for the current directory. `--resume ID` finds the ID across directories in the selected log store and starts in the saved directory. Inside a session, `/resume` stays in the current directory. Wippen rebuilds the conversation from the log and keeps writing to that log. One-shot runs can be continued too.
 
-Wippen resumes a session only if the next request would start exactly like the earlier ones: same directory, protocol, model, system prompt and tool list. Start with the same `--add-dir`, `--load-dir-config`, `--allow-project-mcp` and `--log-dir` flags as before. If the saved prompt or tool list differs, Wippen tells you which part to check. For example, a changed skill catalog points you to skill names and descriptions. Restore the original settings to resume, or start a new session with the current configuration. At startup a refused resume opens a new session. A session that another Wippen process has open is not listed.
+An explicit ID restores its saved directory, provider, preset and model unless you supply an explicit route or model that differs, which produces an error. A matching prefix in the current directory wins if it identifies one session there. Resume restores the recorded system prompt and tool definitions. Use the original endpoint and log directory. At startup a refused resume opens a new session. A session that another Wippen process has open is not listed.
 
 ## What the model can do, and what asks first
 
@@ -78,7 +78,7 @@ Wippen resumes a session only if the next request would start exactly like the e
 |---|---|---|
 | `read_file` | Reads a file in pages of 10,000 characters, or a range of lines | No |
 | `search_files` | Finds paths by glob or lines by regular expression, skipping ignored files and `.git` | No |
-| `edit_file` | Replaces one exact match in a file read earlier in this session | Yes |
+| `edit_file` | Replaces one match while treating line endings as equivalent and preserving the file's BOM | Yes |
 | `write_file` | Creates or replaces a whole file | Yes |
 | `run_command` | Runs a shell command, with a 30 s timeout by default and at most 120 s | Yes |
 | `update_todos` | Keeps the session's task list | No |
@@ -94,8 +94,11 @@ In a session, a tool that asks first shows what it is about to do and waits for 
     ? Run a shell command?
       pytest -q
       runs with your permissions; there is no sandbox yet
+      Text typed before this prompt was discarded.
       y allow once · s allow for this session · n deny · esc stop the turn
 ```
+
+Wait until the choices appear before pressing an approval key. The prompt clears both decoded type-ahead and unread terminal input at the boundary. The referenced terminal input implementation also drains both sources before accepting protected input and checks for partial control sequences. [Pinned implementation](https://github.com/openai/codex/blob/258e04a50ad3a60f37d3c300fc12dc1a87256842/codex-rs/tui/src/tui/input_boundary.rs#L28-L67)
 
 - `y` runs this call.
 - `s` allows the same tool with the same command, path or arguments for the current session. After `/new` or a successful `/resume`, Wippen asks again, even when returning to a session you used earlier.
@@ -104,7 +107,7 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 
 `--yes` approves every such call without asking, in a session and in a one-shot run. No configuration key does this.
 
-**There is no sandbox yet.** An approved command runs with your own user's permissions. The file tools check paths, but a shell command can reach anything your account can. Commands get no standard input, their output is cut at 10,000 bytes, and environment variables whose names end in `API_KEY` or `API_TOKEN` are removed from their environment.
+**There is no sandbox yet.** An approved command runs with your own user's permissions. The file tools check paths, but a shell command can reach anything your account can. Commands get no standard input. For output longer than 10,000 bytes, Wippen keeps up to the first and last 5,000 bytes at UTF-8 character boundaries and reports the number of omitted bytes. Commands do not inherit environment variables whose names end in `API_KEY` or `API_TOKEN`.
 
 ## Everyday commands and keys
 
@@ -125,13 +128,23 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 | `/usage` | Session tokens, context use, the last reply's timings and the log path |
 | `/<name> text` | Run a custom command |
 
-`@` accepts `@src/app.py`, `@"notes with spaces.md"` and `@src/app.py#20-45` for a line range. A UTF-8 text file up to 256 KB is included in full, and a directory adds a one-level listing. Larger files, images and PDFs are passed by path only.
+`@` accepts `@src/app.py`, `@"notes with spaces.md"` and `@src/app.py#20-45` for a line range. A UTF-8 text file up to 256 KB is included in full, and a directory adds a one-level listing. Larger text files are passed by path only. PNG, JPEG, GIF, WebP and PDF references attach the file instead.
 
-`/add-dir` takes a path relative to `--workdir` and keeps the directory until you quit. It does not load that directory's `AGENTS.md` or configuration. For that, start with `--add-dir PATH --load-dir-config`.
+In the REPL, paste or drop a supported path from the workspace, or enter the path on its own. Add paths outside the primary workspace with `/add-dir` first. Press Ctrl+V to attach a clipboard image when the terminal delivers that key to Wippen and the clipboard backend supports images. On macOS, `/screenshot` starts the system's area or window selection. The status line shows the number attached. Add text or press Enter to send just the attachments. Ctrl+C clears a pending draft and its attachments.
+
+Wippen checks the 20 MB per-attachment limit and applies known image limits during intake. Providers still validate PDF limits and the full request size. Both one-shot and REPL intake resize and recompress new still images when needed. Ctrl+V has no effect when the clipboard contains no image. Resize oversized animated images yourself to preserve their frames. If the provider rejects the first request and cannot identify the attachment, the REPL asks whether to drop the new attachments and return to the text draft.
+
+On a one-shot task, repeat `--image PATH` to send images in the given order. Paths resolve relative to `--workdir` and must be inside the workspace or an added directory. Use an `@` reference for PDFs. A failed `--image` prints the normal JSON result with `input_refused` and exits with status 1. The CLI saves the resized bytes it actually sends.
+
+`/add-dir` takes a path relative to `--workdir` and keeps the directory in the current session. `/new` resets access to the startup folders, and a resumed session restores its own grants. `/add-dir` gives file access. To opt into another directory's instructions and configuration at startup, use `--add-dir PATH --load-dir-config`.
+
+Use `workspace_dirs` in user or project configuration for fixed file-access folders, with relative paths resolved against the configuration file's directory. Project folders require terminal consent or `--allow-project-folder PATH` on the command line. The approval applies to the current invocation. Relative command-line paths resolve from the invocation directory, as with `--add-dir`. Missing configured folders are skipped with a warning.
 
 The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. The duration and the timings that close each reply leave out time spent waiting for you to approve a tool call; that wait is shown on its own after them, as `approval wait`. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
 
 By default a message has no turn or token limit: the model works until it answers, you press Ctrl+C, or the context window runs out (automatic compaction helps with the last). To bound a message, use `--max-turns` and `--token-budget`, or the matching configuration keys. With a turn limit, the last turn has tools switched off and the model answers with what it has.
+
+Read-only children also have no extra turn, token or session deadline by default. Configure them with `--child-max-turns`, `--child-token-budget` or `--child-timeout` (seconds), or the matching underscore-separated configuration keys. Children always share a bounded parent's available token allowance.
 
 ## Configuration
 
@@ -142,7 +155,7 @@ Wippen reads two JSON files:
 
 From lowest to highest precedence: built-in defaults, the user file, added directories (only with `--load-dir-config`, in `--add-dir` order), the project file, command-line flags.
 
-The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), and `mcp_servers`. An unknown or repeated key stops Wippen with an error.
+The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, and `mcp_servers`. An unknown or repeated key stops Wippen with an error.
 
 A user file. With it, `wippen` alone opens an Anthropic session in the current directory:
 
@@ -196,7 +209,7 @@ A custom command is a Markdown file such as `commands/review.md`. `/review src/a
 - `{"transport": "stdio", "command": "...", "args": ["..."]}`: a local process started in `--workdir` with your permissions;
 - `{"transport": "streamable-http", "url": "http://localhost:8000/mcp"}`: a URL with no credentials, query or fragment.
 
-Servers from the user file and from `--mcp-server NAME=JSON` start without a flag. Project servers need `--allow-project-mcp NAME`. Wippen connects before the first request. In the REPL, servers stay connected across session switches. Their shutdown events appear in the last active session’s log when you leave Wippen. A server that fails is reported on stderr, and the other tools still work. Every MCP call asks first, and a one-shot run needs `--yes` for it. Only text results are supported. On some models and endpoints, the model first sees a catalog of MCP tools and calls `load_tool` to get a tool's schema.
+Servers from the user file and from `--mcp-server NAME=JSON` start without a flag. Project servers need `--allow-project-mcp NAME`. Wippen connects before the first request. In the REPL, servers stay connected across session switches. Their shutdown events appear in the last active session’s log when you leave Wippen. A server that fails is reported on stderr, and the other tools still work. Every MCP call asks first, and a one-shot run needs `--yes` for it. MCP text and images can travel together. Wippen resizes eligible new images before recording the tool result. An unsupported or oversized image becomes paired tool error text when it cannot fit. An attributed first-send rejection replaces only the offending result part without rerunning the tool. On some models and endpoints, the model first sees a catalog of MCP tools and calls `load_tool` to get a tool's schema.
 
 ## Logs
 
@@ -208,8 +221,12 @@ A log holds the system prompt with `AGENTS.md`, every message as sent (including
 
 The status line and `/usage` show the estimated session cost in USD, including native compaction and child sessions. The one-shot JSON includes `cost.total_usd`. When a rate or usage is missing, this is `null`, and `cost.known_usd` gives the priced subtotal. The status line shows “cost unknown” or a subtotal followed by “+ unknown”.
 
+Wippen reads [models.dev](https://models.dev/) prices for official Anthropic, OpenAI, Gemini, DeepSeek and Kimi endpoints. With no cache, it reports the bundled snapshot date. A cache older than 24 hours is refreshed in the background for the next invocation. Set `"model_catalog_refresh": false` in your configuration to use the cache or bundled data offline. If a refresh fails, the next start says why. To update the bundled snapshot itself, run `python -m wippen.providers.catalog YYYY-MM-DD` with that day's date.
+
+Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen checks the recorded charge before further generation, compaction, or child work. A single in-flight request can cross the limit because its exact usage arrives at completion. A larger generation allowance raises the possible overshoot on that call. An unsupported model or origin cannot start with a USD limit. If submitted usage cannot be priced, the message stops before making another provider call. A request that fails before any output and is retried has no usage to price: the total shows it as unknown, but it does not stop the message. A finished answer keeps its own stop reason even when its cost crosses the limit. The limit applies to messages, so `/compact` between messages is not counted against one. The output allowance also bounds how far one request can overshoot.
+
 ## Known limits
 
-- No attachments or screenshots yet. `@` on an image or PDF passes only its path, and there is no `/screenshot`.
-- `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions has no native compaction.
+- Old-image cleanup is still pending.
+- Chat Completions and Gemini use a same-model handoff for compaction. Their input estimates are approximate, and very large attachments can trigger provider limits that the local estimate cannot predict.
 - There is no sandbox or permission system yet. Both are planned for stage 3.

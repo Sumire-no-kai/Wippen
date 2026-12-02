@@ -44,7 +44,7 @@ flowchart LR
 | `loop._checked_count` | Verifies that the input count the provider returns is a non-negative integer before allowing it in the window decision. |
 | `loop._record_timing` | Records the whole-turn time, the model time, the tool time and the remaining harness time. Adds `count_ns` (including recounts) and `compact_ns` into `context_ns`. The local `harness_ns` excludes generation, tools and the context API. Terminal writes still count as local. |
 | `tools.ToolRegistry.execute` | Finds the tool, validates the arguments, records the side-effect approval, and after running returns a `ToolResult` with the call ID. |
-| `tools.read_file_tool` | Binds the read handler to the working directory. An `offset` that is omitted or `null` reads from the start of the file. |
+| `tools.file_tools.read_file_tool` | Binds the read handler to the working directory. An `offset` that is omitted or `null` reads from the start of the file. |
 | `tool_batches.record_skipped` | Writes a result for each tool request that was received but not run, keeping the call ID and the reason. |
 | `tool_batches.execute_tool_batch` | Verifies the scheduling groups and runs them in order. Tool time is the union of the execution intervals. The session thread writes the log and collects the results on cancellation. |
 
@@ -78,7 +78,7 @@ In Anthropic Messages, a call is a `tool_use`, the result goes in the user messa
 | `chat_completions._encode_messages` | Keeps the assistant's raw message and reasoning fields, and pairs results by `tool_call_id`. |
 | `gemini_interactions.GeminiSession.prepare` | Replays signed Interactions steps and pairs each result with the call ID and function name. Every request uses `store: false`. |
 | `gemini_interactions.GeminiSession._send` | Assembles indexed SSE steps and takes usage from the terminal interaction. A truncated argument cannot become a runnable call. |
-| `messages.validate_tool_arguments` | All four adapters decode first, then check that the value is a JSON object that can be serialized. Invalid arguments are rejected. |
+| `messages.validate_tool_arguments` | All four adapters decode first, then check that the value is a JSON object that can be serialized. Anthropic, Responses and Gemini reject invalid arguments as a failed model call. Chat Completions keeps the call with `arguments: None`, replays the original string, and the registry returns a paired error result before approval or execution. |
 
 When tools are disabled on the last turn, each protocol still sends the original tool definitions. Keeping the model stream separate from tool dispatch also matters. For example, if "I'll read the file first" has been shown and part of a call's arguments has arrived when the stream breaks, the adapter reports a failed model call, and the execution layer receives no runnable call. If a tool item in a complete OpenAI reply is still marked incomplete, the core also receives an error result with the native diagnostic data. [Anthropic adapter](../wippen/providers/anthropic_messages.py) · [OpenAI adapter](../wippen/providers/openai_responses.py)
 

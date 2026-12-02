@@ -2,6 +2,8 @@ import io
 import json
 import os
 import unittest
+from shutil import copytree
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,13 +13,15 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_compaction import ScriptedSession as CompactingSession
 from test_repl import MockAnthropic, ScriptedSession, calling, events_of, settings, sse, workspace
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.context import ContextLimits, ContextPolicy
 from wippen.core.events import EventLog, LogUnavailable
 from wippen.core.loop import run
-from wippen.core.messages import FINAL_TURN, Conversation, ToolMessage, ToolResult
+from wippen.core.messages import FINAL_TURN, AssistantMessage, Conversation, ToolCall, ToolMessage, ToolResult, message_record
 from wippen.repl.session import Repl
-from wippen.core.sessions import ResumeError, list_sessions, restore
+from wippen.core.sessions import ResumeError, find_session, list_sessions, restore
+from wippen.tools.file_tools import read_file_tool
 from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
 
 STARTED = {"workdir": "/work", "provider": "openai", "preset": None, "model": "m", "system": "s",
@@ -36,7 +40,7 @@ class RebuildTests(unittest.TestCase):
             result = run(
                 session, log, root / "work", conversation=Conversation.start(task),
                 context_limits=ContextLimits(10_000), on_text=lambda _: None,
-                **{"max_turns": 3, "token_budget": 10_000, **options},
+                **{"max_turns": 3, "token_budget": 10_000, "registry": ToolRegistry((read_file_tool(root / "work"),)), **options},
             )
             log.append("session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
         return result, restore(log.path, STARTED)
@@ -159,29 +163,128 @@ class ResumeTests(unittest.TestCase):
             restore(path, original.settings.started)
         self.assertEqual(list_sessions(self.root / "logs", original.settings.started), [])
 
-    def test_mismatch_reports_the_component_without_echoing_its_contents(self):
-        for label, earlier, current, expected in [
-            ("workspace", {"system": "old", "workspace_roots": [{"path": "/one"}]},
-             {"system": "new", "workspace_roots": [{"path": "/two"}]}, "--add-dir"),
-            ("legacy instructions", {"system": "private old instructions"},
-             {"system": "private new instructions"}, "AGENTS.md"),
-            ("skill", {"tools": [{"name": "use_skill", "description": "private old description"}]},
-             {"tools": [{"name": "use_skill", "description": "private new description"}]}, "skill catalog"),
-            ("deferred MCP", {"tools": [{"name": "load_tool", "description": "private old catalog"}]},
-             {"tools": [{"name": "load_tool", "description": "private new catalog"}]}, "MCP"),
-            ("nested Chat tool", {"tools": [{"type": "function", "function": {"name": "mcp__private__tool"}}]},
-             {"tools": []}, "MCP"),
-            ("tool order", {"tools": [{"name": "one"}, {"name": "two"}]},
-             {"tools": [{"name": "two"}, {"name": "one"}]}, "order"),
-        ]:
-            with self.subTest(label=label):
-                with EventLog(self.root / "logs") as log:
-                    log.append("session.started", task="Hello", **(STARTED | earlier))
-                with self.assertRaises(ResumeError) as caught:
-                    restore(log.path, STARTED | current)
-                self.assertIn(expected, str(caught.exception))
-                self.assertIn("new session", str(caught.exception))
-                self.assertNotIn("private", str(caught.exception))
+    def test_resume_rejects_a_changed_endpoint_without_echoing_either_origin(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Hello", **STARTED, configuration={"endpoint_origin": "https://original.example"})
+        with self.assertRaisesRegex(ResumeError, r"^Cannot resume at record 1: The API origin differs"):
+            restore(log.path, STARTED | {"configuration": {"endpoint_origin": "https://different.example"}})
+
+    def test_resume_recovers_a_started_tool_once_without_running_it(self):
+        first = MockAnthropic(sse("end_turn", text="Got it."))
+        started = settings(first, self.root).started
+        calls = tuple(ToolCall(call_id, "read_file", {"path": "scores.csv"}) for call_id in ("done", "active", "pending"))
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task=None, **started)
+            log.append("user.message", text="Keep this input")
+            log.append("turn.started", turn=1, allow_tools=True)
+            log.append("model.finished", message=message_record(AssistantMessage("", calls)), tokens=25)
+            log.append("tool.started", call_id="done")
+            log.append("tool.finished", call_id="done", text="preserved result", is_error=False)
+            log.append("tool.started", call_id="active")
+
+        resumed, _ = self.repl(first, "/exit\r", resume="latest")
+        self.assertEqual(first.requests, [])
+        self.assertEqual(resumed.tokens, 25)
+        batch = resumed.conversation.messages[-1]
+        self.assertEqual(batch.results[0], ToolResult("done", "preserved result"))
+        self.assertEqual(batch.results[1], ToolResult(
+            "active", "Interrupted: this call may or may not have run. Check before repeating it.", True,
+        ))
+        self.assertTrue(batch.results[2].is_error)
+        self.assertEqual(resumed.conversation.messages[0].text, "Keep this input")
+        self.repl(first, "/exit\r", resume="latest")
+        restored = restore(log.path, started)
+        self.assertEqual(restored.conversation, resumed.conversation)
+        self.assertEqual(restored.tokens, 25)
+        rows = events_of(log.path)
+        recovered, = [row for row in rows if row["event"] == "tool.batch_recovered"]
+        self.assertEqual(recovered["version"], 3)
+        self.assertTrue(all(row["version"] == 3 for row in rows[recovered["sequence"] - 1:]))
+
+    def test_completed_tool_effect_survives_a_later_interrupted_generation(self):
+        mock = MockAnthropic()
+        started = settings(mock, self.root).started
+        call = ToolCall("done", "write_file", {"path": "example", "text": "done"})
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task=None, **started)
+            log.append("user.message", text="Write once")
+            log.append("turn.started", turn=1, allow_tools=True)
+            log.append("model.finished", message=message_record(AssistantMessage("", (call,))), tokens=25)
+            log.append("tool.started", call_id="done")
+            log.append("tool.finished", call_id="done", text="Written", is_error=False)
+            log.append("turn.finished", turn=1)
+            log.append("turn.started", turn=2, allow_tools=True)
+            log.append("model.started", turn=2)
+
+        self.repl(mock, "/exit\r", resume="latest")
+        self.repl(mock, "/exit\r", resume="latest")
+        restored = restore(log.path, started)
+        self.assertEqual(restored.conversation.messages[-1].results, (ToolResult("done", "Written"),))
+        self.assertEqual(restored.tokens, 25)
+        self.assertEqual(mock.requests, [])
+        marker, = [row for row in events_of(log.path) if row["event"] == "input.tool_progress_retained"]
+        self.assertEqual((marker["version"], marker["data"]["turn"]), (3, 1))
+
+    def test_legacy_replacement_boundaries_match_master(self):
+        fixture = Path(__file__).parent / "fixtures" / "legacy-e5688c7"
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "log"
+            copytree(fixture, root)
+            for name, tokens in (("one-shot", 10), ("interactive", 12)):
+                with self.subTest(name=name):
+                    restored = restore(root / f"{name}.jsonl", STARTED)
+                    self.assertEqual(restored.tokens, tokens)
+                    self.assertEqual(restored.version, 2)
+                    self.assertIsInstance(restored.conversation.messages[-1], ToolMessage)
+                    self.assertIn("Attachment omitted", restored.conversation.messages[-1].results[0].text)
+            path = root / "interactive.jsonl"
+            # Cut before the old writer's resume. A new writer keeps the
+            # completed compaction only by recording a v3 recovery boundary.
+            path.write_bytes(b"".join(path.read_bytes().splitlines(keepends=True)[:-1]))
+            recovered = restore(path, STARTED)
+            self.assertEqual(recovered.conversation.messages[-1].text, "Compacted window")
+            with EventLog.reopen(path, recovered.session_id, recovered.sequence, recovered.read_size,
+                                 version=recovered.version) as log:
+                self.assertTrue(recovered.record_recovery(log))
+                log.append("session.resumed", after_sequence=recovered.sequence)
+            self.assertEqual(restore(path, STARTED).conversation, recovered.conversation)
+            self.assertEqual(events_of(path)[-2]["version"], 3)
+
+    def test_undispatched_calls_are_recovered_and_recorded_wording_is_authoritative(self):
+        for task in (None, "Read"):
+            for ids in (("first", "second"), ("second", "first"), ("first", "first")):
+                with self.subTest(task=task, ids=ids):
+                    calls = tuple(ToolCall(key, "read_file", {}) for key in ("first", "second"))
+                    with EventLog(self.root / "logs") as log:
+                        log.append("session.started", task=task, **STARTED)
+                        if task is None:
+                            log.append("user.message", text="Read")
+                        log.append("turn.started", turn=1, allow_tools=True)
+                        log.append("model.finished", message=message_record(AssistantMessage("", calls)), tokens=7)
+                    restored = restore(log.path, STARTED)
+                    self.assertEqual(tuple(item.call_id for item in restored.interrupted_batch), ("first", "second"))
+                    with EventLog.reopen(log.path, restored.session_id, restored.sequence, restored.read_size,
+                                         version=restored.version) as reopened:
+                        reopened.append("tool.batch_recovered", turn=1, results=[
+                            {"call_id": key, "text": "historical wording", "is_error": False} for key in ids
+                        ])
+                    if ids == ("first", "second"):
+                        restored = restore(log.path, STARTED)
+                        self.assertEqual(restored.conversation.messages[-1].results,
+                                         tuple(ToolResult(key, "historical wording") for key in ids))
+                        self.assertEqual(restored.tokens, 7)
+                    else:
+                        with self.assertRaisesRegex(ResumeError, "Invalid interrupted tool batch"):
+                            restore(log.path, STARTED)
+
+    def test_replay_anchors_meter_to_logged_compaction_count(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Read", **STARTED)
+            log.append("context.compacted", status="ok", trigger="user", tokens=3, input_tokens_after=44,
+                       window={"checkpoint": None, "messages": [message_record(AssistantMessage("Summary"))]})
+        restored = restore(log.path, STARTED)
+        self.assertEqual(restored.context_meter.last_compaction_tokens, 44)
+        self.assertEqual(restored.context_meter.estimate(restored.conversation, (), ""), 44)
 
     def test_workspace_metadata_alone_does_not_block_resume(self):
         with EventLog(self.root / "logs") as log:
@@ -273,8 +376,7 @@ class ResumeTests(unittest.TestCase):
         original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
         (path,) = self.logs()
         started = original.settings.started
-        with self.assertRaisesRegex(ResumeError, "system prompt"):
-            restore(path, {**started, "system": "Changed instructions."})
+        self.assertEqual(restore(path, {**started, "system": "Changed instructions."}).started["system"], started["system"])
         self.assertEqual(list_sessions(self.root / "logs", {**started, "model": "other"}), [])
         with EventLog(self.root / "logs") as child:
             child.append("session.started", task="Look.", parent_session_id="x", **started)
@@ -286,6 +388,57 @@ class ResumeTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_explicit_resume_from_another_directory_uses_saved_workspace(self):
+        temporary, root = workspace()
+        self.addCleanup(temporary.cleanup)
+        original = MockAnthropic(sse("end_turn", text="First."))
+        resumed = MockAnthropic(sse("end_turn", text="Second."))
+        args = ["--log-dir", str(root / "logs")]
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root)}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch("anthropic.Anthropic", side_effect=[original.client, resumed.client]),
+            patch("wippen.repl.session.TerminalDisplay"), patch("wippen.repl.session.PromptSession") as prompt,
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            prompt.return_value.prompt.side_effect = ["First request", "/exit"]
+            self.assertEqual(cli_main([*args, "--provider", "anthropic", "--workdir", str(root / "work")]), 0)
+            (path,) = (root / "logs").glob("*.jsonl")
+            config = root / "wippen"
+            config.mkdir()
+            (config / "config.json").write_text(json.dumps({"provider": "gemini", "model": "configured-alternative"}))
+            prompt.return_value.prompt.side_effect = ["Second request", "/exit"]
+            self.assertEqual(cli_main([*args, "--provider", "anthropic", "--workdir", str(root), "--resume", path.stem[:8]]), 0)
+            self.assertEqual(resumed.requests[0]["model"], original.requests[0]["model"])
+        self.assertIn("resuming in", stderr.getvalue())
+        self.assertEqual(resumed.requests[0]["messages"][:1], original.requests[0]["messages"])
+        self.assertEqual({row["session_id"] for row in events_of(path)}, {path.stem})
+    def test_global_prefix_prefers_unique_current_directory_and_reports_missing_saved_directory(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            logs = root / "logs"
+            home = root / "active"
+            home.mkdir()
+            other = root / "removed"
+            for suffix, workdir in (("here", home), ("there", other)):
+                log = EventLog(logs)
+                log.session_id = f"matching-{suffix}"
+                log.path = logs / f"{log.session_id}.jsonl"
+                with log:
+                    log.append("session.started", task="fixture", **(STARTED | {"workdir": str(workdir)}))
+            self.assertEqual(find_session(logs, None, "matching-", preferred_workdir=home).session_id, "matching-here")
+            with self.assertRaisesRegex(ResumeError, "More than one"):
+                find_session(logs, None, "matching-", preferred_workdir=root)
+            for flags, expected in (
+                (["--resume", "matching-there"], "saved working directory"),
+                (["--resume", "matching-here", "--provider", "gemini"], "provider differs"),
+                (["--resume", "matching-here", "--preset", "kimi"], "preset differs"),
+                (["--resume", "matching-here", "--model", "other"], "model differs"),
+            ):
+                with self.subTest(flags=flags), patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit):
+                    cli_main(["--workdir", str(home), "--log-dir", str(logs), *flags])
+                self.assertIn(expected, err.getvalue())
+
     def test_double_resume_sends_the_committed_prefix_after_an_abandoned_input(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
@@ -300,7 +453,7 @@ class CliTests(unittest.TestCase):
             patch("wippen.repl.session.TerminalDisplay"), patch("wippen.repl.session.PromptSession") as prompt,
         ):
             prompt.return_value.prompt.side_effect = ["A", "B (abandoned)", "/exit"]
-            self.assertEqual(cli.main(args), 0)
+            self.assertEqual(cli_main(args), 0)
             (path,) = (root / "logs").glob("*.jsonl")
             rows = events_of(path)
             # Simulate process loss after B was billed and before the REPL committed its reply.
@@ -309,9 +462,9 @@ class CliTests(unittest.TestCase):
             path.write_bytes(crashed_log)
 
             prompt.return_value.prompt.side_effect = ["C", "/exit"]
-            self.assertEqual(cli.main([*args, "--continue"]), 0)
+            self.assertEqual(cli_main([*args, "--continue"]), 0)
             prompt.return_value.prompt.side_effect = ["D", "/exit"]
-            self.assertEqual(cli.main([*args, "--resume", rows[0]["session_id"]]), 0)
+            self.assertEqual(cli_main([*args, "--resume", rows[0]["session_id"]]), 0)
 
         first_resume, second_resume = first.requests[0]["messages"], second.requests[0]["messages"]
         self.assertEqual([msg["content"] for msg in first_resume if msg["role"] == "user"], ["A", "C"])
@@ -321,6 +474,40 @@ class CliTests(unittest.TestCase):
         restored = restore(path, rows[0]["data"])
         self.assertEqual(restored.exchanges, (("A", "A reply"), ("C", "C reply"), ("D", "D reply")))
         self.assertEqual(restored.cost.priced_calls + restored.cost.unpriced_calls, 4)
+        self.assertEqual(restored.tokens, 100)  # B is rolled back, but its billed tokens still count.
+
+    def test_changed_instructions_extend_the_recorded_request_and_keep_cache_and_output_options(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        original = MockAnthropic(sse("end_turn", text="First answer"))
+        resumed = MockAnthropic(sse("end_turn", text="Second answer"))
+        again = MockAnthropic(sse("end_turn", text="Third answer"))
+        work = root / "work"
+        agents = work / "AGENTS.md"
+        agents.write_text("Use the original constraint.", encoding="utf-8")
+        args = ["--provider", "anthropic", "--workdir", str(work), "--log-dir", str(root / "logs")]
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root)}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch("anthropic.Anthropic", side_effect=[original.client, resumed.client, again.client]),
+            patch("wippen.repl.session.TerminalDisplay"), patch("wippen.repl.session.PromptSession") as prompt,
+        ):
+            prompt.return_value.prompt.side_effect = ["First", "/exit"]
+            self.assertEqual(cli_main([*args, "--anthropic-prompt-cache", "--max-output-tokens", "1300"]), 0)
+            agents.write_text("Use the revised constraint.", encoding="utf-8")
+            prompt.return_value.prompt.side_effect = ["Second", "/exit"]
+            self.assertEqual(cli_main([*args, "--continue", "--no-anthropic-prompt-cache"]), 0)
+            prompt.return_value.prompt.side_effect = ["Third", "/exit"]
+            self.assertEqual(cli_main([*args, "--continue"]), 0)
+
+        before, after = original.requests[0], resumed.requests[0]
+        for key in ("system", "tools", "cache_control", "max_tokens"):
+            self.assertEqual(json.dumps(before[key]), json.dumps(after[key]), key)
+        self.assertEqual(json.dumps(before["messages"]), json.dumps(after["messages"][:len(before["messages"])]))
+        self.assertIn("Use the revised constraint.", json.dumps(after["messages"]))
+        self.assertEqual(json.dumps(again.requests[0]["messages"]).count("Use the revised constraint."), 1)
+        (path,) = (root / "logs").glob("*.jsonl")
+        self.assertEqual([row["event"] for row in events_of(path)].count("workspace.instructions_updated"), 1)
 
     def test_continue_and_resume_open_the_repl(self):
         directory, root = workspace()
@@ -333,10 +520,10 @@ class CliTests(unittest.TestCase):
                 patch("wippen.repl.session.Repl") as repl,
             ):
                 repl.return_value.run.return_value = 0
-                self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"), *flags]), 0)
+                self.assertEqual(cli_main(["--provider", "anthropic", "--workdir", str(root / "work"), *flags]), 0)
                 repl.return_value.run.assert_called_once_with(resume=expected)
         with patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):
-            cli.main(["--provider", "anthropic", "--continue", "Do it."])
+            cli_main(["--provider", "anthropic", "--continue", "Do it."])
         self.assertIn("leave out the task", stderr.getvalue())
 
 

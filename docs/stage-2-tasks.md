@@ -34,7 +34,7 @@ Everything of Wippen on GitHub is in English (the author's decision on 2026-12-0
 
 - **What is sent to the model is only appended to, never modified.** The top-level system prompt, the tool list and earlier messages stay byte-for-byte the same for the whole conversation. Everything added mid-session is appended as a new message, including adding a directory, loading a skill, adding tools and changing permissions. Operations such as adding or removing tools or clearing images mid-session may only use the provider's documented ways that do not edit the prefix. Where a protocol has no such way, fall back to providing everything at once at the start of the session, and say so in the PR.
 - **Every tool call has a result**, including calls that were refused, skipped or timed out.
-- **The event log** stays at `version: 1`. New events or fields are added to `docs/session-format.md` first. Changing the meaning of an existing field must be confirmed by the author first; see task 2.
+- **The event log** starts at `version: 1` and advances only when older readers would rebuild the wrong conversation. New events or fields are added to `docs/session-format.md` first. Changing the meaning of an existing field must be confirmed by the author first; see task 2.
 - **Do not guess APIs.** For protocol behaviour, SDK parameters, the MCP specification and model capabilities, check the official documentation or the installed source, and give the source and the date checked in a code comment or the documentation.
 - **Do not state numbers that were not measured.**
 - **Add a dependency only when the existing ones cannot do the job.** Explain the reason in the PR and pin the version.
@@ -125,7 +125,7 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 ## Remaining work, in order
 
-Updated on 2026-12-02 (evening). Everything from the first two batches has merged, including task 2 (#80, #85, #87, #89), task 20 and task 21 (#98). Two developers work in parallel today, each on their own files, so their PRs do not conflict.
+Updated on 2026-12-02 (night). Everything from the first two batches has merged, including task 2 (#80, #85, #87, #89), task 20 and task 21 (#98). Two developers work in parallel today, each on their own files, so their PRs do not conflict.
 
 **The development agent**, one PR each, in this order where it matters:
 
@@ -172,6 +172,62 @@ Updated on 2026-12-02 (evening). Everything from the first two batches has merge
     - how much time `sandbox-exec` adds per command (the median of 20 runs of `true`, with and without it).
 
     Record the macOS version, the date, the exact profiles, the commands and the outputs, and mark what was measured and what is inferred. Compare the profile with Codex's Seatbelt policy at the commit used in #123. The document decides nothing; the author's stage 3 decisions draw on it. Linux bubblewrap is out of scope on this machine.
+
+**Fifth batch for the development agent (2026-12-02, night): fixes from the review of the whole stack.** The main session merged every open PR into the branch `integration/stage-2`, resolved the conflicts, fixed the smaller findings (edit and shell edge cases, catalog refresh, cost limit with retries, shared child allowances) and ran the live checks. The author's decisions of 2026-12-02 are in the [decision record](plan.md#decision-record). Do four PRs **into `integration/stage-2`**, stacked in this order (17 on `integration/stage-2`, 18 on 17, and so on). `integration/stage-2` merges into `master` after them. Each PR lists the findings it fixes, with a regression test for each bug.
+
+17. **Event log v3** (`core/sessions.py`, `core/events.py`, the docs):
+    - Fold `input.tool_progress_retained` into v3 and remove v4.
+    - Logs without the new events must replay exactly as `master` (e5688c7) replays them. Two known differences: a one-shot log with `tool.result_replaced` and a final reply but no `session.finished`, where master drops that reply; and an interactive log whose compaction follows a replacement, where master does not move the old recovery point. When the new rule would decide differently, write a v3 marker. Add regression tests built from logs that master's code wrote.
+    - Replaying `tool.batch_recovered` takes `text` and `is_error` from the record. Validate only the call IDs, their order, and that recorded results are not overwritten, so changing a message's wording later cannot break old logs.
+    - A one-shot log cut after `model.finished` with calls but before any `tool.started` gets the same recovery as the interactive case.
+    - Overflow errors keep the operation and HTTP status in the logged message (without the provider's text).
+    - Docs: `session-format.md` (v3 tags on the new rows, the `workspace_instructions` field, the rollback and token wording for `reply.finished`), `architecture.md` (the "may have run" wording, "Stage 2 logs use `version: 1`"), and the "stays at version 1" line in this file.
+18. **Context, compaction, retries and the output limit** (`core/compaction.py`, `core/loop.py`, `core/context.py`, the adapters, `cli.py`):
+    - The handoff request must not carry the last-turn note. Disable tools for it without the final-turn prompt.
+    - Chat Completions sends `conversation.restored_tools` after a handoff, so tools loaded inline (Kimi) stay declared.
+    - Automatic compaction between tool steps behaves the same on every adapter: its reminder names the latest input, not `conversation.task`.
+    - Before planning, drop a trailing `compaction_resume` reminder from the window, so a second compaction on the same input does not read the first reminder as a request. Do not change `plan_manual_compaction`; it is the author's.
+    - Automatic compaction does not run again until the estimate has grown by at least 10% of usable input since the last compaction. A window that compaction cannot bring under the threshold must not pay for a handoff on every step.
+    - The hard input limit blocks only native compaction, not the size-capped handoff.
+    - Restoring the context meter also uses `context.compacted.input_tokens_after`.
+    - Retries: cap `Retry-After` at 120 seconds and fail at once when a server asks for longer. Treat overload, rate-limit and server errors that arrive inside a stream before any output (Anthropic's `overloaded_error`, Responses and Gemini stream errors) as retryable. Retry compaction and counting requests with the same policy.
+    - Billing (author's decision): an attempt rejected with an HTTP error before any output is recorded as not billed and priced at zero. Timeouts and broken connections stay unknown. Record which case applies in `model.finished` and document its replay effect.
+    - Output limit (author's decision): replace #142's whole-limit reservation with OpenCode's rule. Ask for the catalog's output limit (at most 256k; 32k when unknown), narrowed to the room left after the input estimate with a safety margin, never below 1,024. Admission and compaction reserve a small fixed allowance. Propose it in the PR with OpenCode's value at 43a85e8. `--max-output-tokens` stays a hard cap. Document how a large output allowance widens the overshoot under `--max-cost`.
+    - Docs: the `session-format.md` rows for `context.compacted` (triggers, a window that ends with the unsent input, no more `request_sent: false`) and `model.finished` (`input_tokens`, a rejected reply), the retry policy in `architecture.md`, and the task 25 and 26 items marked done.
+19. **Sessions, folders and child limits** (`cli.py`, `core/sessions.py`, `config.py`, `tools/subagents.py`):
+    - `--resume <id>` uses the saved provider, preset and model unless the command line sets them. When a setting really differs, the error names it.
+    - A configured folder that no longer exists is skipped with a warning that names it, instead of stopping Wippen.
+    - When a session ID prefix matches in several directories, prefer the unique match in the current one.
+    - `--allow-project-folder` resolves paths like `--add-dir`, and naming a folder that the project configuration does not declare is an error, like `--allow-project-mcp`. A deleted saved working directory gets its own message.
+    - `--child-max-turns` must be at least 1. Add a test that limits from flags and configuration reach the child.
+    - Docs: `session-format.md` (resume restores additional roots from `workspace_roots`, the child's `session_timeout_seconds`), the configuration key lists in `trying-wippen.md` and `README.md`, `config.log_data` recording `workspace_dirs` and their sources, and the task 28 and 29 items marked done.
+20. **Attachments and the old-image hook** (`tools/attachments.py`, `repl/attachments.py`, `repl/session.py`, `providers/media.py`, `tools/mcp_tools.py`, `core/old_images.py`):
+    - A multi-picture JPEG (Pillow reports `MPO`) is sent as `image/jpeg`. An unknown format raises `ModelError`, never `KeyError`.
+    - A message made only of `@` references is not parsed as a bare path.
+    - Ctrl+V without a clipboard image does nothing. Do not turn on quoted insert. A missing clipboard backend (`NotImplementedError`) gives a plain message.
+    - Declare each provider's documented image limits (size, pixel edge, and the many-images rule) with a dated source, and shrink new images at intake. New MCP tool images go through the same shrinking before they are committed, or are replaced by a paired size-limit error. A committed image that the provider rejects must not make every later request fail.
+    - Make the code or `session-format.md` agree on when `name` is recorded. Use `image_edge_limit()` in the Chat adapter. Recompress oversized clipboard images as files are.
+    - Docs: MCP image results in `trying-wippen.md`, one-shot resizing in `session-format.md` and `trying-wippen.md`.
+    - `--image` failures exit like a failed `@` image reference (the `input_refused` JSON and exit 1), and the error for a non-image file does not mention PDF.
+    - Old images (#146): refuse whenever the input is over the limit (`before > allowed_input`), not only for the overflow trigger. Rework the skeleton before the author writes the rule: pass the cut point and the current token count, describe which positions take effect and that an empty tuple clears nothing, reject positions that would have no effect, and add skipped tests for the intended rule. `input_error` prefers the image-specific message. Use `replace(...)` for tool results so block indexes stay put. The refusal suggests `/compact` or `/new`.
+
+The main session runs the live checks for these PRs and merges `integration/stage-2` into `master` after them.
+
+**Sixth batch for the development agent (2026-12-02, late night): follow-ups from the fifth batch.** #150 to #153 are merged into `integration/stage-2`, and the main session counted rolled-back billed tokens in every log version (0e233e7). Live checks passed on 2026-12-02: interrupted-batch recovery after a killed one-shot run, resume by ID with the saved route and the mismatch errors, automatic compaction on Anthropic and Gemini with `--continue`, `--image` and MCP tool images on Anthropic, OpenAI and Gemini, and an Anthropic image shrunk from 9,000 to 8,000 px. Do two PRs **into `integration/stage-2`**, 22 stacked on 21.
+
+21. **Attachment follow-ups** (`tools/attachments.py`, `providers/media.py`, the adapters, `core/compaction.py`, `repl/attachments.py`):
+    - A multi-picture JPEG that needs resizing is refused as "animated". Treat `MPO` as a still image: resize its first frame and save it as JPEG.
+    - Restore the condition that an image lies before the cut when refusing for old images; widen only the trigger. Images in the kept suffix stay verbatim, so a window whose images are all kept can still be compacted. A refused `/compact` must not tell the user to use `/compact`.
+    - Malformed EXIF can raise `struct.error` or `TypeError` from `ImageOps.exif_transpose`. Turn it into a `ModelError` or skip the transpose, so a tool that already ran always gets its `tool.finished`.
+    - Anthropic names the rejected part. A live request on 2026-12-02 returned HTTP 400 with `messages.0.content.2.image.source.base64: image exceeds 10 MB maximum: 14420208 bytes > 10485760 bytes`. Attribute Anthropic media rejections from this path, as the OpenAI adapters do, and document the format with that date. Where a rejection still cannot be attributed (Gemini), the error names only what will help: `/new`, and `/compact` only when the handoff would drop that image. One-shot errors do not name REPL commands.
+    - Gemini's image page gives a 20 MB request limit for inline data and the file-input page gives 100 MB. Use 20 MB until a live check settles it, and record both pages with the date in `session-format.md`.
+    - Choose the image edge for a whole new tool result before admitting any of its images, as user intake does, so images past the many-image threshold are not turned into errors.
+    - When the request's remaining byte budget would shrink a new image below a useful size, give a paired error instead of a thumbnail. Propose the minimum in the PR.
+    - Declare OpenAI's per-image patch limit where its guide states it for the model family, or mark it as unverified for the configured model.
+    - Any token that starts with `@` means the message is not a list of bare paths (`a.png @b.png`).
+    - `trying-wippen.md` should not say every attachment fits every endpoint limit; PDFs and request totals are not checked against endpoint limits.
+    - The skipped old-image tests must fail for a body that returns `()` while images have to be cleared to fit.
+22. **The approval prompt must not read type-ahead** (`repl/session.py`, `_choose`). In a live check on 2026-12-02, text typed while the model was working went to the single-key approval prompt: the `s` in "What was…" allowed a shell command for the whole session, and the rest of the line became the next message without its first word. Discard input typed before the prompt appeared (prompt_toolkit's type-ahead buffer and the terminal's pending input), then read the key, and say that typed text was discarded. Check how Codex handles this at a pinned commit and cite it. Add a test where pre-typed text containing `y` or `s` does not approve.
 
 **The author** runs the two remaining live checks when convenient: #111 needs `DEEPSEEK_API_KEY`, and #115 needs one successful screenshot selection.
 
@@ -581,7 +637,7 @@ Added on 2026-12-01 from the architecture review. Move protocol details out of t
 
 **Depends on**: task 22.
 
-### Task 25: Context management
+### Task 25: Context management (done)
 
 Added on 2026-12-01 from the architecture review.
 
@@ -594,7 +650,7 @@ Added on 2026-12-01 from the architecture review.
 
 **Depends on**: task 24.
 
-### Task 26: Retries
+### Task 26: Retries (done)
 
 Added on 2026-12-01 from the architecture review; retrying moves forward from stage 4. Retry transient errors (HTTP 429, 5xx, connection failures, timeouts) up to 4 times with exponential backoff, honouring `Retry-After`, and only when no output has arrived yet. Adapters classify the errors; the loop owns the retry. Write each retry as an event with the error class and the wait. The wait counts as model time in the four-part timing. SDK retries stay off (`max_retries=0`).
 
@@ -606,7 +662,7 @@ Added on 2026-12-01 from the architecture review. One-shot runs, the REPL and ch
 
 **Depends on**: task 21.
 
-### Task 28: Projects and folders
+### Task 28: Projects and folders (done)
 
 Added on 2026-12-01 from the architecture review. A project is the start directory; there is no project entity.
 
@@ -616,7 +672,7 @@ Added on 2026-12-01 from the architecture review. A project is the start directo
 
 **Depends on**: task 21.
 
-### Task 29: Child session limits
+### Task 29: Child session limits (done)
 
 Added on 2026-12-01 from the architecture review. Remove the fixed defaults of 4 turns, 10,000 tokens and the 120-second timeout from child sessions; they follow the same rule as the main session (no limit unless set) and can be configured. Keep at most two children at once and children cannot start children. When the parent has a token budget, children draw from it as now.
 

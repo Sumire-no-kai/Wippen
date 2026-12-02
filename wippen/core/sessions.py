@@ -6,27 +6,31 @@ loop changes the conversation.
 """
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import NoneType
 
 from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
-from .cost import CostLedger, SessionCost
-from .events import LOG_VERSION, block_locations, log_in_use
+from .context import ContextMeter
+from .cost import CostLedger, PriceCall, SessionCost
+from .events import EventLog, LOG_VERSION, block_locations, event_log_version, log_in_use
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
 )
 from .tool_registry import ToolDefinition
 
-# A resumed session must send what the original one sent: the same model,
-# protocol, instructions and tool list. Anything else changes the prefix.
+# The request prefix is replayed from the log. Only the session identity
+# has to match the command opening it.
 MATCHING_FIELDS = ("workdir", "provider", "preset", "model")
-PREFIX_FIELDS = ("system", "tools", "final_turn_prompt")
 
 
 class ResumeError(Exception):
     """A session cannot be resumed; the message says why."""
+
+
+class SessionNotFound(ResumeError):
+    """The explicit session ID has no selectable match."""
 
 
 @dataclass(frozen=True)
@@ -38,6 +42,7 @@ class SessionSummary:
     updated: datetime
     title: str
     inputs: int
+    workdir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,9 +66,24 @@ class RestoredSession:
     cost: SessionCost = SessionCost()
     version: int = LOG_VERSION
     retry_text: str | None = None
+    interrupted_batch: tuple[ToolResult, ...] | None = None
+    workspace_instructions: str | None = None
+    deferred_tools: tuple[ToolDefinition, ...] | None = None
+    context_meter: ContextMeter = field(default_factory=ContextMeter)
+    retained_tool_turn: int | None = None
+
+    def record_recovery(self, log: EventLog) -> bool:
+        """Commit the same interruption decision for startup and an in-process cancel."""
+        if self.interrupted_batch is not None:
+            log.append("tool.batch_recovered", turn=self.last_turn, results=[asdict(item) for item in self.interrupted_batch])
+        elif self.retained_tool_turn is not None:
+            log.append("input.tool_progress_retained", turn=self.retained_tool_turn)
+        else:
+            return False
+        return True
 
 
-def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -> list[SessionSummary]:
+def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = None) -> list[SessionSummary]:
     """Sessions for the same directory, provider and model, newest first.
 
     Child sessions, sessions without any input and sessions that another
@@ -78,7 +98,7 @@ def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -
         first = records[0]["data"] if records and records[0]["event"] == "session.started" else None
         if first is None or "parent_session_id" in first or records[0]["session_id"] == exclude:
             continue
-        if any(first.get(field) != started.get(field) for field in MATCHING_FIELDS):
+        if started is not None and any(first.get(field) != started.get(field) for field in MATCHING_FIELDS):
             continue
         withdrawn = {
             record["data"].get("input_sequence") for record in records
@@ -91,11 +111,17 @@ def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -
         if (not inputs and not withdrawn) or log_in_use(path):
             continue
         updated = records[-1]["time"].astimezone()
-        sessions.append(SessionSummary(path, records[0]["session_id"], updated, inputs[0] if inputs else "[Withdrawn input]", len(inputs)))
+        sessions.append(SessionSummary(
+            path, records[0]["session_id"], updated, inputs[0] if inputs else "[Withdrawn input]",
+            len(inputs), first.get("workdir"),
+        ))
     return sorted(sessions, key=lambda session: session.updated, reverse=True)
 
 
-def find_session(log_dir: Path, started: dict, reference: str, *, exclude: str | None = None) -> SessionSummary:
+def find_session(
+    log_dir: Path, started: dict | None, reference: str, *, exclude: str | None = None,
+    preferred_workdir: Path | None = None,
+) -> SessionSummary:
     """The latest session for `reference="latest"`, or the one whose ID starts with `reference`."""
     sessions = list_sessions(log_dir, started, exclude=exclude)
     if reference == "latest":
@@ -103,64 +129,85 @@ def find_session(log_dir: Path, started: dict, reference: str, *, exclude: str |
             raise ResumeError("There is no earlier session for this directory and model.")
         return sessions[0]
     matches = [session for session in sessions if session.session_id.startswith(reference)]
+    if not matches:
+        raise SessionNotFound(f"No earlier session here starts with {reference}.")
+    if len(matches) > 1 and preferred_workdir is not None:
+        local = [match for match in matches if match.workdir == str(preferred_workdir)]
+        if len(local) == 1:
+            return local[0]
     if len(matches) != 1:
-        raise ResumeError(
-            f"No earlier session here starts with {reference}." if not matches
-            else f"More than one session starts with {reference}; give more characters."
-        )
+        raise ResumeError(f"More than one session starts with {reference}; give more characters.")
     return matches[0]
 
 
-def _tools_by_name(tools: object) -> dict[str, dict]:
-    """Index known native tool shapes for diagnostics. Resume compares the original lists."""
-    definitions = {}
-    if not isinstance(tools, list):
-        return definitions
-    for tool in tools:
-        if not isinstance(tool, dict):
-            continue
-        function = tool.get("function", tool)  # Chat nests the definition under function.
-        if isinstance(function, dict) and isinstance(function.get("name"), str):
-            definitions[function["name"]] = tool
-    return definitions
+def session_start(path: Path) -> dict:
+    """Return validated start metadata for choosing a startup workspace."""
+    with path.open("rb") as stream:
+        records = _records(stream.readline())
+    if not records or records[0]["event"] != "session.started":
+        raise ResumeError("The log does not begin with session.started.")
+    data = records[0]["data"]
+    _field(data, "workdir", str)
+    _field(data, "provider", str)
+    _field(data, "preset", str, NoneType, default=None)
+    _field(data, "model", str)
+    if not Path(data["workdir"]).is_absolute() or "\x00" in data["workdir"]:
+        raise ResumeError("The saved working directory is invalid.")
+    return data
 
 
-def _resume_mismatch(field: str, saved: dict, current: dict) -> str:
-    """Describe a rejected prefix without printing instructions, paths or tool schemas."""
-    if field == "system":
-        component = "system prompt"
-        if ("workspace_roots" in saved and "workspace_roots" in current
-                and saved["workspace_roots"] != current["workspace_roots"]):
-            advice = ("The workspace directory settings also changed. "
-                      "Restore the original --add-dir and --load-dir-config options")
-        else:
-            advice = "Check the original AGENTS.md files, workspace directory options and built-in instructions"
-    elif field == "tools":
-        old, new = _tools_by_name(saved.get(field)), _tools_by_name(current.get(field))
-        changed = {name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}
-        sources = []
-        if "use_skill" in changed:
-            sources.append("skill catalog (SKILL.md names and descriptions)")
-        if "load_tool" in changed or any(name.startswith("mcp__") for name in changed):
-            sources.append("MCP tool catalog (server configuration, availability and --allow-project-mcp)")
-        component = "tool list"
-        advice = "Restore the original " + (" and ".join(sources) if sources else "tool definitions and their order")
-    else:
-        component = {"workdir": "working directory", "final_turn_prompt": "final-turn prompt"}.get(field, field)
-        advice = f"Restore the original {component}"
-    return f"The {component} differs from the saved session. {advice}, or start a new session."
+def _interrupted_results(
+    calls: tuple[ToolCall, ...], results: dict[str, ToolResult], started_calls: set[str],
+) -> tuple[ToolResult, ...]:
+    """Pair missing results without executing or claiming success for a call."""
+    return tuple(ToolResult(
+        call.id,
+        "Interrupted: this call may or may not have run. Check before repeating it."
+        if call.id in started_calls else "Interrupted: no result was recorded for this call.",
+        True,
+    ) for call in calls if call.id not in results)
 
 
-def restore(path: Path, started: dict) -> RestoredSession:
+def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> RestoredSession:
     """Rebuild a session's conversation and check that it can continue with `started`."""
     raw = path.read_bytes()
     records = _records(raw, AttachmentStore(path))
     if not records or records[0]["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
     first = records[0]["data"]
-    for field in (*MATCHING_FIELDS, *PREFIX_FIELDS):
+    if "workspace_roots" in first:
+        try:
+            for root in _field(first, "workspace_roots", list):
+                _workspace_root(root)
+        except ResumeError as exc:
+            raise ResumeError(f"Cannot resume at record 1: {exc}") from exc
+    for field in MATCHING_FIELDS:
         if first.get(field) != started.get(field):
-            raise ResumeError(_resume_mismatch(field, first, started))
+            name = "working directory" if field == "workdir" else field
+            raise ResumeError(f"The {name} differs from the saved session. Restore it or start a new session.")
+    try:
+        instructions = _field(first, "workspace_instructions", str, NoneType, default=None)
+        deferred_tools = tuple(_definition(item) for item in _field(first, "deferred_tools", list)) if "deferred_tools" in first else None
+        for key, types in (
+            ("system", (str,)), ("final_turn_prompt", (str,)), ("tools", (list,)),
+            ("request_options", (dict,)), ("clear_old_at", (int, NoneType)), ("prompt_cache", (bool,)),
+        ):
+            if key in first or key in started and key in {"system", "tools", "final_turn_prompt"}:
+                _field(first, key, *types)
+        options = first.get("request_options", {})
+        for key, types in (
+            ("max_tokens", (int,)), ("max_output_tokens", (int,)), ("stream_options", (dict,)),
+            ("reasoning", (dict,)), ("include", (list,)),
+        ):
+            if key in options:
+                value = _field(options, key, *types)
+                if key.startswith("max_") and value < 1:
+                    raise ResumeError(f"Invalid output reservation '{key}'.")
+        recorded_origin = _field(first, "configuration", dict, default={}).get("endpoint_origin")
+        if recorded_origin is not None and recorded_origin != started.get("configuration", {}).get("endpoint_origin"):
+            raise ResumeError("The API origin differs from the saved session. Restore it or start a new session.")
+    except ResumeError as exc:
+        raise ResumeError(f"Cannot resume at record 1: {exc}") from exc
 
     task = first.get("task")
     conversation = None
@@ -172,9 +219,14 @@ def restore(path: Path, started: dict) -> RestoredSession:
     roots: list[dict] = []
     open_input = False
     one_shot_open = task is not None
-    withdrawable = 1 if first.get("task_blocks") else None
+    withdrawable = 1 if task is not None else None
+    withdrawable_media = bool(first.get("task_blocks"))
     media_sequences: dict[str, int] = {}
     recovery = None
+    completed_tool_turn = None
+    # Historical logs keep the media correction and later finished tools,
+    # but do not advance this boundary for a compaction or a final reply.
+    legacy_recovery = None
     reply_tokens = 0
     retry_text = None
     exchanges: list[list[str]] = [[task, ""]] if task is not None else []
@@ -184,8 +236,10 @@ def restore(path: Path, started: dict) -> RestoredSession:
     allow_tools = True
     calls: tuple[ToolCall, ...] = ()
     results: dict[str, ToolResult] = {}
+    started_calls: set[str] = set()
     loaded: tuple[ToolDefinition, ...] = ()
-    costs = CostLedger(started=first)
+    costs = CostLedger(started=first, price=price)
+    meter = ContextMeter()
     for record in records[1:]:
         event, data = record["event"], record["data"]
         try:
@@ -194,7 +248,9 @@ def restore(path: Path, started: dict) -> RestoredSession:
                 reply_tokens += _field(data, "tokens", int, NoneType, default=None) or 0
             if event in {"reply.finished", "session.finished"} and "input_disposition" in data:
                 expected = "reply.finished" if open_input else "session.finished" if one_shot_open else None
-                if (event != expected or data["input_disposition"] != "withdrawn" or data.get("stop_reason") != "input_refused"
+                if (event != expected or data["input_disposition"] != "withdrawn"
+                        or data.get("stop_reason") not in {"input_refused", "context_limit"}
+                        or data.get("stop_reason") == "input_refused" and not withdrawable_media
                         or withdrawable is None or data.get("input_sequence") != withdrawable or conversation is None):
                     raise ResumeError("Invalid input withdrawal.")
                 retry_text = conversation.messages[-1].text or None
@@ -202,23 +258,28 @@ def restore(path: Path, started: dict) -> RestoredSession:
                 tokens += _field(data, "tokens", int)
                 exchanges.pop()
                 withdrawable, open_input, one_shot_open = None, False, False
-                recovery = None
+                recovery = legacy_recovery = None
                 continue
-            if event == "session.resumed" and (open_input or recovery is not None):
+            if event == "session.resumed" and (open_input or legacy_recovery is not None):
                 # The first resume applied the end-of-log recovery below. Replay
                 # that same boundary before consuming records from the new process.
-                if recovery is not None:
-                    conversation = recovery
-                    tokens += reply_tokens
+                # Billed usage counts even when the input is rolled back, so
+                # tokens and cost cover the same calls in every log version.
+                tokens += reply_tokens
+                if legacy_recovery is not None:
+                    conversation = legacy_recovery
                 else:
                     conversation, pending = before
                     exchanges.pop()
                 open_input, recovery, withdrawable = False, None, None
+                legacy_recovery = None
                 calls, results, loaded = (), {}, ()
             elif event == "user.message":
                 retry_text = None
-                withdrawable = record["sequence"] if data.get("content_blocks") else None
+                withdrawable = record["sequence"]
+                withdrawable_media = bool(data.get("content_blocks"))
                 reply_tokens, recovery, media_sequences = 0, None, {}
+                completed_tool_turn, legacy_recovery = None, None
                 before = (conversation, list(pending))
                 text = data["text"]
                 user = UserMessage(text, content_blocks=data.get("content_blocks", ()))
@@ -229,9 +290,13 @@ def restore(path: Path, started: dict) -> RestoredSession:
                     conversation = conversation.append(user)
                 exchanges.append([_field(data, "typed", str, default=text), ""])
                 open_input = True
-            elif event == "workspace.directory_added":
-                roots.append(_workspace_root(_field(data, "root", dict)))
-                message = _message(_field(data, "message", dict))
+            elif event in {"workspace.directory_added", "workspace.instructions_updated"}:
+                if event == "workspace.directory_added":
+                    roots.append(_workspace_root(_field(data, "root", dict)))
+                    message = _message(_field(data, "message", dict))
+                else:
+                    instructions = _field(data, "instructions", str)
+                    message = instructions_message(instructions)
                 if not isinstance(message, UserMessage):
                     raise ResumeError("Expected a user message for the added directory.")
                 if conversation is None:
@@ -243,6 +308,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
             elif event == "turn.started":
                 last_turn, allow_tools = _field(data, "turn", int), _field(data, "allow_tools", bool)
                 calls, results, loaded = (), {}, ()
+                started_calls.clear()
             elif event == "context.compacted":
                 if _field(data, "status", str) != "ok":
                     # A /compact that failed after billing; replies count their own compaction.
@@ -259,6 +325,9 @@ def restore(path: Path, started: dict) -> RestoredSession:
                     _native(_field(window, "checkpoint", dict, NoneType)),
                     tuple(_definition(item) for item in _field(window, "restored_tools", list, default=[])),
                 )
+                meter.compacted(conversation, _field(data, "input_tokens_after", int, NoneType, default=None))
+                if recovery is not None:
+                    recovery = conversation
             elif event == "model.finished":
                 saved_message = _field(data, "message", dict, NoneType)
                 if saved_message is None:
@@ -266,6 +335,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
                 withdrawable, media_sequences = None, {}
                 if conversation is None:
                     raise ResumeError("A model reply has no preceding input.")
+                meter.observe(conversation, _field(data, "input_tokens", int, NoneType, default=None))
                 if not allow_tools:
                     # The loop keeps the last-turn note before the reply it preceded.
                     if not isinstance(first.get("final_turn_prompt"), str):
@@ -276,6 +346,8 @@ def restore(path: Path, started: dict) -> RestoredSession:
                     raise ResumeError("Expected an assistant message for a model reply.")
                 conversation = conversation.append(message)
                 calls = message.calls
+            elif event == "tool.started":
+                started_calls.add(_field(data, "call_id", str))
             elif event == "tool.finished":
                 withdrawable = None
                 result = ToolResult(
@@ -287,13 +359,30 @@ def restore(path: Path, started: dict) -> RestoredSession:
                 results[result.call_id] = result
             elif event == "tool.loaded":
                 loaded = tuple(_definition(item) for item in _field(data, "definitions", list))
+            elif event == "tool.batch_recovered":
+                recovered = tuple(
+                    ToolResult(_field(item, "call_id", str), _field(item, "text", str), _field(item, "is_error", bool))
+                    for item in _field(data, "results", list)
+                )
+                missing_ids = tuple(call.id for call in calls if call.id not in results)
+                if (conversation is None or not calls or not (open_input or one_shot_open)
+                        or _field(data, "turn", int) != last_turn
+                        or tuple(item.call_id for item in recovered) != missing_ids):
+                    raise ResumeError("Invalid interrupted tool batch.")
+                results.update((item.call_id, item) for item in recovered)
+                conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
+                tokens += reply_tokens
+                open_input, one_shot_open, recovery, withdrawable = False, False, None, None
+                legacy_recovery = None
+                calls, results, loaded = (), {}, ()
             elif event == "turn.finished" and calls:
                 if conversation is None or any(call.id not in results for call in calls):
                     raise ResumeError("A tool call in the log has no result.")
                 conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
                 calls = ()
-                if recovery is not None:
-                    recovery = conversation
+                recovery, completed_tool_turn = conversation, last_turn
+                if legacy_recovery is not None:
+                    legacy_recovery = conversation
             elif event == "tool.result_replaced":
                 item = _field(data, "result", dict)
                 call_id = _field(item, "call_id", str)
@@ -315,6 +404,16 @@ def restore(path: Path, started: dict) -> RestoredSession:
                 # A following crash may discard a partial answer, but paired calls and their
                 # durable replacement must survive so they never need to execute again.
                 recovery = conversation
+                legacy_recovery = conversation
+            elif event == "input.tool_progress_retained":
+                if (not open_input or recovery is None or _field(data, "turn", int) != completed_tool_turn
+                        or calls):
+                    raise ResumeError("No matching completed tool batch to retain.")
+                conversation = recovery
+                tokens += reply_tokens
+                open_input, recovery, withdrawable = False, None, None
+                legacy_recovery = None
+                calls, results, loaded = (), {}, ()
             elif event == "reply.finished":
                 withdrawable = None
                 if not exchanges:
@@ -323,41 +422,63 @@ def restore(path: Path, started: dict) -> RestoredSession:
                 spent = _field(data, "tokens", int, NoneType)
                 if reply is None and spent is None:
                     # The REPL kept the conversation from before an interrupted message.
-                    if recovery is None:
+                    tokens += reply_tokens
+                    if legacy_recovery is None:
                         conversation, pending = before
                         exchanges.pop()
                     else:
-                        conversation = recovery
-                        tokens += reply_tokens
+                        conversation = legacy_recovery
                 else:
                     if spent is None:
                         raise ResumeError("Missing token count for the reply.")
                     tokens += spent
                     answer = reply or answer
                     exchanges[-1][1] = reply or ""
-                open_input, recovery = False, None
+                open_input, recovery, legacy_recovery = False, None, None
             elif event == "session.finished" and one_shot_open:
                 if not exchanges:
                     raise ResumeError("A session summary has no preceding input.")
                 one_shot_open, withdrawable, recovery = False, None, None
+                legacy_recovery = None
                 tokens, answer = _field(data, "tokens", int), _field(data, "answer", str, NoneType) or ""
                 exchanges[-1][1] = answer
         except ResumeError as exc:
             raise ResumeError(f"Cannot resume at record {record['sequence']}: {exc}") from exc
-    if recovery is not None:
-        conversation = recovery
+    interrupted_batch = None
+    retained_tool_turn = None
+    if calls and conversation is not None and (open_input or one_shot_open):
+        interrupted_batch = _interrupted_results(calls, results, started_calls)
+        results.update((item.call_id, item) for item in interrupted_batch)
+        conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
         tokens += reply_tokens
     elif open_input:
-        # The process stopped during this message, so it never joined the conversation.
-        conversation, pending = before
-        exchanges.pop()
+        tokens += reply_tokens
+        if recovery is not None:
+            conversation = recovery
+            if recovery is not legacy_recovery:
+                retained_tool_turn = completed_tool_turn
+        else:
+            conversation, pending = before
+            exchanges.pop()
+    elif legacy_recovery is not None and one_shot_open:
+        conversation = legacy_recovery
+        tokens += reply_tokens
     if conversation is not None:
         _check_pairs(conversation)
     return RestoredSession(
         path, records[0]["session_id"], first, conversation, last_turn, tokens, answer,
         tuple((user, reply) for user, reply in exchanges), records[-1]["sequence"], len(raw),
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=records[-1]["version"], retry_text=retry_text,
+        interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
+        context_meter=meter,
+        retained_tool_turn=retained_tool_turn,
     )
+
+
+def instructions_message(instructions: str) -> UserMessage:
+    """Append changed workspace instructions without invalidating the saved request prefix."""
+    return UserMessage("Workspace instructions (AGENTS.md) have changed. Use these instructions going forward.\n\n"
+                       + (instructions or "The workspace has no AGENTS.md instructions."))
 
 
 def _records(raw: bytes, store: AttachmentStore | None = None) -> list[dict]:
@@ -366,7 +487,7 @@ def _records(raw: bytes, store: AttachmentStore | None = None) -> list[dict]:
         sequence = raw.count(b"\n") + 1
         raise ResumeError(f"The log ends with an incomplete record {sequence}.")
     records = []
-    # A log stays on v1 until the first record that references media, then stays on v2.
+    # A log only promotes at a record which requires a newer reader.
     version = LOG_VERSION
     for index, line in enumerate(raw.splitlines(), 1):
         try:
@@ -391,15 +512,14 @@ def _records(raw: bytes, store: AttachmentStore | None = None) -> list[dict]:
             locations = tuple(block_locations(record["event"], data))
         except (KeyError, TypeError, ValueError) as exc:
             raise ResumeError(f"Cannot decode record {index}: {exc}") from exc
-        if locations:
-            version = 2
+        version = event_log_version(version, record["event"], bool(locations))
         recorded = record.get("version")
         if type(recorded) is not int or recorded != version:
             label = f" {recorded}" if type(recorded) is int else ""
             raise ResumeError(f"The log uses an unexpected format version{label} at record {index}.")
         if store is not None:
             try:
-                if version == 2 and record["session_id"] != store.log_path.stem:
+                if locations and record["session_id"] != store.log_path.stem:
                     raise ValueError("The media archive does not match the logged session ID.")
                 for owner, field, projection in locations:
                     owner[field] = decode_blocks(owner[field], owner[projection], store)

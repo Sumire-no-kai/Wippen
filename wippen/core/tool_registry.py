@@ -3,18 +3,20 @@
 from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from pathlib import Path
 from threading import Lock
 from typing import Literal, Protocol
 
 from .attachments import ContentBlock
-from .cost import SessionCost
+from .cost import SessionCost, SharedCostAllowance
 from .messages import ToolCall, ToolResult
-from ..tools.workspace import READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, Workspace, read_text
 
 
 class ToolError(Exception):
     """An actionable tool failure whose message is safe to show to the model."""
+
+    def __init__(self, message: str, *, content_blocks: tuple[ContentBlock, ...] = ()):
+        super().__init__(message)
+        self.content_blocks = content_blocks
 
 
 @dataclass(frozen=True)
@@ -38,19 +40,26 @@ class ToolContext:
     report_child: Callable[[str, int | None], bool]
     budget: "ToolBudget | None" = None
     report_child_cost: Callable[[SessionCost], None] | None = None
+    cost_allowance: SharedCostAllowance | None = None
 
 
 class ToolBudget:
     """Reserve parent token budget across child calls in the same batch."""
 
     def __init__(self, remaining: int):
+        self._initial = remaining
         self._remaining = remaining
         self._lock = Lock()
 
-    def reserve(self, limit: int) -> int:
-        """Give a child at most the still-unreserved allowance."""
+    def reserve(self, limit: int | None, slots: int = 1) -> int:
+        """Give a child at most the still-unreserved allowance.
+
+        A child without its own limit gets an equal share of what the batch
+        started with, so `slots` children can run at the same time.
+        """
         with self._lock:
-            reserved = max(0, min(self._remaining, limit))
+            cap = -(-self._initial // slots) if limit is None else limit  # Round up so a small allowance is still usable.
+            reserved = max(0, min(self._remaining, cap))
             self._remaining -= reserved
             return reserved
 
@@ -127,6 +136,10 @@ class ToolRegistry:
         """Give the adapter an independent, consistently ordered declaration snapshot."""
         return tuple(deepcopy(item) for item in self._definitions.values())
 
+    def restrict(self, names: set[str]) -> "ToolRegistry":
+        """Keep only the live handlers advertised by a resumed session."""
+        return ToolRegistry(tool for name, tool in self._tools.items() if name in names)
+
     def is_read_only(self, name: str) -> bool:
         """Treat an unregistered capability as ineligible for parallel execution."""
         definition = self._definitions.get(name)
@@ -193,41 +206,11 @@ class ToolRegistry:
             if not isinstance(text, str):
                 raise TypeError("tool result is not text")
         except ToolError as exc:
+            if exc.content_blocks:
+                return ToolResult.from_blocks(call.id, exc.content_blocks, is_error=True)
             return ToolResult(call.id, str(exc), True)
         except Exception as exc:
             # Arbitrary handler messages can include credentials or data that
             # a library included in a failed request. Keep only its type.
             return ToolResult(call.id, f"Tool {call.name} failed ({type(exc).__name__}).", True)
         return ToolResult(call.id, text)
-
-
-READ_FILE_DEFINITION = ToolDefinition(READ_FILE_NAME, READ_FILE_DESCRIPTION, READ_FILE_PARAMETERS)
-DEFAULT_TOOL_DEFINITIONS = (READ_FILE_DEFINITION,)
-
-
-def read_file_tool(workdir: Path | Workspace) -> Tool:
-    """Bind the built-in read operation to the selected workspace."""
-    def read(arguments: dict) -> str:
-        offset = arguments.get("offset")
-        try:
-            return read_text(workdir, arguments["path"], 0 if offset is None else offset)
-        except ReadError as exc:
-            raise ToolError(str(exc)) from exc
-
-    if isinstance(workdir, Workspace):
-        definition = replace(
-            READ_FILE_DEFINITION,
-            description=(
-                READ_FILE_DESCRIPTION
-                + " Use absolute paths for files in additional workspace directories."
-            ),
-            parameters={
-                **READ_FILE_PARAMETERS,
-                "properties": {
-                    **READ_FILE_PARAMETERS["properties"],
-                    "path": {"type": "string", "description": "Workspace-relative or approved absolute path"},
-                },
-            },
-        )
-        return Tool(definition, read)
-    return Tool(READ_FILE_DEFINITION, read)

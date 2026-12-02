@@ -17,6 +17,7 @@ import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
+from .retries import http_retry, stream_retry, transport_retry
 from .media import SessionMedia, WireMedia
 from .presets import InputCapabilities
 from ..core.messages import (
@@ -24,19 +25,23 @@ from ..core.messages import (
     NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from ..tools.tool_loading import ToolLoading
-from ..core.tool_registry import DEFAULT_TOOL_DEFINITIONS, ToolDefinition
+from ..core.tool_registry import ToolDefinition
+from ..tools.file_tools import DEFAULT_TOOL_DEFINITIONS
 
 REQUEST_OPTIONS = {"store": False, "stream": True}
 _LOG = logging.getLogger(__name__)
 
 
-# Checked 2026-12-01. The function-result route has a narrower image MIME list.
+# Checked 2026-12-02. Use the conservative 20 MB inline request allowance pending a live check.
+# https://aistudio.google.com/docs/image-understanding#pass-image-data-inline
+# https://aistudio.google.com/docs/file-input-methods#method-comparison
+# The function-result route has a narrower image MIME list.
 # https://aistudio.google.com/docs/image-understanding#supported-formats
 # https://aistudio.google.com/docs/function-calling#multimodal
 _TOOL_IMAGES = frozenset({"image/png", "image/jpeg", "image/webp"})
 _FLASH_INPUTS = InputCapabilities(
     image_media_types=_TOOL_IMAGES | {"image/heic", "image/heif"}, pdf_mode="inline",
-    tool_image_media_types=_TOOL_IMAGES, tool_pdf=True,
+    tool_image_media_types=_TOOL_IMAGES, tool_pdf=True, image_request_bytes=20_000_000, max_images=3600,
 )
 
 
@@ -55,7 +60,7 @@ class GeminiSession(SessionMedia):
 
     def __init__(
         self, client: httpx2.Client, model: str, system: str, output_tokens: int = DEFAULT_OUTPUT_TOKENS,
-        *, tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
+        *, tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS, final_turn_prompt: str = FINAL_TURN,
     ):
         endpoint = str(client.base_url).rstrip("/")
         official_flash = endpoint == "https://generativelanguage.googleapis.com/v1beta" and model == "gemini-3.8-flash"
@@ -64,16 +69,21 @@ class GeminiSession(SessionMedia):
         self._model = model
         self._system = system
         self._output_tokens = output_tokens
+        self._final_turn_prompt = final_turn_prompt
         self.tool_loading = ToolLoading(tools, enabled=False)
         self.tools = tuple({
             "type": "function", "name": tool.name, "description": tool.description,
             "parameters": deepcopy(tool.parameters),
         } for tool in tools)
 
-    def prepare(self, conversation: Conversation, *, allow_tools: bool) -> PreparedTurn[ModelReply]:
+    def prepare_handoff(self, conversation: Conversation):
+        return self.prepare(conversation, allow_tools=False, final_turn_note=False)
+
+    def prepare(self, conversation: Conversation, *, allow_tools: bool, final_turn_note: bool = True) -> PreparedTurn[ModelReply]:
         """Bind a single request. Gemini has no exact count endpoint for native step history."""
         if conversation.checkpoint is not None or conversation.restored_tools:
             raise ModelError("Gemini cannot replay a compaction checkpoint.")
+        self.validate_media_window(conversation)
         steps = []
         call_names: dict[str, str] = {}
         media = WireMedia(self)
@@ -99,8 +109,8 @@ class GeminiSession(SessionMedia):
                     raise ModelError("Gemini assistant message is missing its native steps.")
                 steps.extend(message.native.for_protocol("gemini"))
                 call_names = {call.id: call.name for call in message.calls}
-        if not allow_tools:
-            steps.append(_user_input(FINAL_TURN))
+        if not allow_tools and final_turn_note:
+            steps.append(_user_input(self._final_turn_prompt))
         request = {
             **REQUEST_OPTIONS, "model": self._model, "system_instruction": self._system,
             "input": steps, "tools": self.tools,
@@ -108,7 +118,13 @@ class GeminiSession(SessionMedia):
                 "max_output_tokens": self._output_tokens, "tool_choice": "auto" if allow_tools else "none",
             },
         }
-        return PreparedTurn(self._output_tokens, None, partial(self._send, request))
+        return PreparedTurn(
+            self._output_tokens, None, partial(self._send, request),
+            send_at_limit=lambda limit, mark, show: self._send(
+                request | {"generation_config": request["generation_config"] | {"max_output_tokens": limit}},
+                mark, show,
+            ),
+        )
 
     def _send(self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None]) -> ModelReply:
         """Read through the terminal event before making a tool call available to the loop."""
@@ -118,13 +134,16 @@ class GeminiSession(SessionMedia):
                 "POST", "interactions", json=request, headers={"Accept": "text/event-stream"}, follow_redirects=False,
             ) as response:
                 if not response.is_success:
+                    retry = http_retry(response.status_code, response.headers)
+                    if retry is not None:
+                        raise retry
                     response.read()
                     try:
                         body = response.json()
                     except ValueError:
                         body = None
                     error = body.get("error") if isinstance(body, dict) else None
-                    raise _provider_error(error, response.status_code)
+                    raise _provider_error(error, response.status_code).rejected_http()
                 for event in httpx2.EventSource(response):
                     if event.data == "[DONE]":
                         break
@@ -142,7 +161,10 @@ class GeminiSession(SessionMedia):
                     if kind == "error":
                         raise _provider_error(payload.get("error"))
                     if kind == "interaction.completed":
-                        return _finish(steps, payload.get("interaction"))
+                        interaction = payload.get("interaction")
+                        if isinstance(interaction, dict) and interaction.get("status") == "failed" and interaction.get("error"):
+                            raise _provider_error(interaction["error"])
+                        return _finish(steps, interaction)
                     if kind not in ("step.start", "step.delta", "step.stop"):
                         _LOG.debug("Skipping unknown Gemini stream event: %r", _error_code(kind))
                         continue
@@ -159,7 +181,7 @@ class GeminiSession(SessionMedia):
                         if item["type"] == "model_output":
                             for part in _output_content(item):
                                 on_text(part["text"])
-                        elif item["type"] == "function_call":
+                        else:
                             on_output()
                     elif index not in steps or steps[index].closed:
                         raise ModelError("Gemini returned data outside an open step.")
@@ -168,9 +190,11 @@ class GeminiSession(SessionMedia):
                     else:
                         # Decode at completion, when we know whether truncation is expected.
                         steps[index].closed = True
+        except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
+            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
         except httpx2.HTTPError as exc:
             raise ModelError(f"Gemini request failed ({type(exc).__name__}).") from exc
-        raise ModelError("Gemini stream ended before the completion event.")
+        raise transport_retry(timeout=False, message="Gemini stream ended before the completion event.")
 
 
 def _user_input(content: str | list[dict]) -> dict:
@@ -305,6 +329,7 @@ def _finish(steps: dict[int, _Step], interaction: object) -> ModelReply:
         AssistantMessage(text, calls, NativeContent("gemini", items)), stop, status, usage,
         tokens if type(tokens) is int and tokens >= 0 else None,
         service_tier=tier,
+        input_tokens=usage.get("total_input_tokens") if usage is not None else None,
     )
 
 
@@ -321,13 +346,17 @@ def _provider_error(error: object, status: int | None = None) -> ModelError:
         code = _error_code(error.get("code")) or _error_code(error.get("status"))
         message = error.get("message")
         detail = message.lower() if isinstance(message, str) else ""
+    if status is None and (retry := stream_retry(code.lower() if code else None)) is not None:
+        return retry
     diagnostic = f" ({code})" if code else ""
     # The live HTTP validation envelope uses invalid_request (PR #68).
     # The exact message for oversized input still needs live confirmation.
     if status in (None, 400, 413) and ("input token count" in detail or "input context" in detail) and (
         "exceed" in detail or "too long" in detail or "only supports up to" in detail
     ):
-        return ContextWindowError(f"Gemini rejected the input context length{diagnostic}.")
+        operation = "generation stream" if status is None else "generation"
+        http = "" if status is None else f" (HTTP {status})"
+        return ContextWindowError(f"Gemini {operation} rejected the input context length{http}.")
     if status is not None:
         return ModelError(f"Gemini returned HTTP {status}{diagnostic}.")
     return ModelError(f"Gemini returned an error in the interaction stream{diagnostic}.")

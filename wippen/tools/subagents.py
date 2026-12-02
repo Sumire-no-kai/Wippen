@@ -3,16 +3,17 @@
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from threading import BoundedSemaphore
 from time import monotonic
 
 from ..core.context import ContextLimits
-from ..core.cost import SessionCost
-from ..core.events import EventLog
+from ..core.cost import PriceCall, SessionCost
 from ..core.loop import ModelSession, run
-from ..core.messages import Conversation, ToolCall
-from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolRegistry
+from ..core.messages import Conversation, ToolCall, UserMessage
+from ..core.session_open import open_session
+from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError
 
 CHILD_TOOL = ToolDefinition(
     "run_readonly_subagent",
@@ -45,12 +46,15 @@ class SubagentTool:
         system: str,
         context_limits: ContextLimits,
         log_configuration: Callable[[], dict] | dict | None = None,
-        max_turns: int = 4,
-        token_budget: int = 10_000,
+        price: PriceCall | None = None,
+        max_turns: int | None = None,
+        token_budget: int | None = None,
         max_concurrent: int = 2,
-        timeout: float = 120,
+        timeout: float | None = None,
     ):
-        """Set bounded defaults shared by the children of this parent only."""
+        """Keep explicit limits and the concurrency cap for this parent."""
+        if max_concurrent not in (1, 2):
+            raise ValueError("A parent can allow one or two concurrent children.")
         self._session_factory = session_factory
         self._read_tools = read_tools
         self._workdir = workdir
@@ -59,11 +63,13 @@ class SubagentTool:
         self._provider = provider
         self._system = system
         self._context_limits = context_limits
+        self._price = price
         # CLI workspaces change during a session. Embedders can still supply
         # a static configuration, snapshotted at construction as before.
         self._log_configuration = log_configuration if callable(log_configuration) else dict(log_configuration or {}).copy
         self._max_turns = max_turns
         self._token_budget = token_budget
+        self._max_concurrent = max_concurrent
         self._slots = BoundedSemaphore(max_concurrent)
         self._timeout = timeout
 
@@ -76,8 +82,11 @@ class SubagentTool:
         if not self._slots.acquire(blocking=False):
             raise ToolError("The child-session limit is reached. Retry after the other children finish.")
         budget = context.budget
-        reserved = budget.reserve(self._token_budget) if budget is not None else self._token_budget
+        reserved = budget.reserve(self._token_budget, self._max_concurrent) if budget is not None else self._token_budget
+        cost_allowance = context.cost_allowance
+        reserved_cost = cost_allowance.reserve(self._max_concurrent) if cost_allowance is not None else None
         spent = 0
+        cost = SessionCost()
 
         def report_child(session_id: str, tokens: int | None) -> bool:
             nonlocal spent
@@ -85,72 +94,84 @@ class SubagentTool:
                 spent = tokens
             return context.report_child(session_id, tokens)
 
+        def report_cost(reported: SessionCost) -> None:
+            nonlocal cost
+            cost = reported
+            if context.report_child_cost is not None:
+                context.report_child_cost(reported)
+
         try:
-            if not reserved:
-                raise ToolError("No parent token budget remains for a child session.")
-            return self._run_child(call, replace(context, report_child=report_child), reserved)
+            if reserved == 0:
+                raise ToolError("No token budget remains for this child session.")
+            if reserved_cost == 0:
+                raise ToolError("No USD budget is available for a child session.")
+            return self._run_child(
+                call, replace(context, report_child=report_child, report_child_cost=report_cost), reserved, reserved_cost,
+            )
         finally:
-            if budget is not None:
+            if budget is not None and reserved is not None:
                 budget.settle(reserved, spent)
+            if cost_allowance is not None and reserved_cost is not None:
+                cost_allowance.settle(reserved_cost, cost)
             self._slots.release()
 
-    def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int) -> str:
+    def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int | None, max_cost: Decimal | None) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
-        registry = ToolRegistry(
+        tools = tuple(
             tool for tool in self._read_tools()
             if tool.definition.name in CHILD_TOOL_NAMES
             and tool.definition.source == "builtin" and tool.definition.read_only
         )
-        if not registry.definitions:
+        if not tools:
             raise ToolError("No read-only file tools are available to the child.")
-        deadline = monotonic() + self._timeout
+        deadline = monotonic() + self._timeout if self._timeout is not None else None
 
         def cancelled() -> bool:
-            return parent.cancelled() or monotonic() >= deadline
+            return parent.cancelled() or (deadline is not None and monotonic() >= deadline)
 
-        with self._session_factory(registry.definitions) as session:
+        def report_cost(event: str, _data: dict) -> None:
+            if parent.report_child_cost is None:
+                return
+            if event in ("model.started", "context.compaction_started", "session.finished"):
+                # A started call already counts as unpriced until its usage arrives.
+                parent.report_child_cost(log.cost)
+            elif event in ("model.finished", "context.compacted"):
+                # The parent can stop waiting before the child publishes a final
+                # total. Preserve the subtotal and flag the rest as unknown.
+                parent.report_child_cost(log.cost.plus(SessionCost.from_record(None)))
+
+        with open_session(self._log_dir, tools, self._session_factory, listeners=(report_cost,), price=self._price) as opening:
+            log = opening.log
             if parent.cancelled():
                 raise ToolError("Child session was cancelled by its parent.")
-
-            def report_cost(event: str, _data: dict) -> None:
-                if parent.report_child_cost is None:
-                    return
-                if event in ("model.started", "context.compaction_started", "session.finished"):
-                    # A started call already counts as unpriced until its usage arrives.
-                    parent.report_child_cost(log.cost)
-                elif event in ("model.finished", "context.compacted"):
-                    # The parent can stop waiting before the child publishes a final
-                    # total. Preserve the subtotal and flag the rest as unknown.
-                    parent.report_child_cost(log.cost.plus(SessionCost.from_record(None)))
-
-            log = EventLog(self._log_dir, listeners=[report_cost])
             # Register the ID with the session writer before creating a log.
             # Parallel cancellation can freeze the parent's linkage while
             # the client's startup is blocked.
             if not parent.report_child(log.session_id, None):
                 raise ToolError("Child session was cancelled by its parent.")
-            with log:
-                log.append(
-                    "session.started", task=task, workdir=str(self._workdir), provider=self._provider,
-                    model=self._model, system=self._system, parent_session_id=parent.session_id,
-                    parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
-                    token_budget=token_budget, tools=list(session.tools), **self._log_configuration(),
-                )
-                result = run(
-                    session, log, self._workdir, conversation=Conversation.start(task), first_turn=1,
-                    context_limits=self._context_limits,
-                    max_turns=self._max_turns, token_budget=token_budget, on_text=lambda _: None,
-                    registry=registry, should_cancel=cancelled,
-                    on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
-                )
-                log.append(
-                    "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
-                )
+            message = UserMessage(task)
+            opening.start(dict(
+                workdir=str(self._workdir), provider=self._provider,
+                model=self._model, system=self._system, parent_session_id=parent.session_id,
+                parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
+                token_budget=token_budget, max_cost=str(max_cost) if max_cost is not None else None,
+                session_timeout_seconds=self._timeout, **self._log_configuration(),
+            ), message=message)
+            result = run(
+                opening.model, log, self._workdir, conversation=Conversation.start(message), first_turn=1,
+                context_limits=self._context_limits,
+                max_turns=self._max_turns, token_budget=token_budget, max_cost=max_cost, on_text=lambda _: None,
+                registry=opening.registry, should_cancel=cancelled,
+                on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
+            )
+            log.append(
+                "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
+            )
 
         if parent.cancelled():
             raise ToolError("Child session was cancelled by its parent.")
-        if monotonic() >= deadline:
+        if deadline is not None and monotonic() >= deadline:
             raise ToolError("Child session timed out.")
         if result.stop_reason == "cancelled":
             # A real Ctrl+C on a serial child was caught by its loop. Relay

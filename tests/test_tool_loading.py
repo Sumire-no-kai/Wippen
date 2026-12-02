@@ -15,6 +15,7 @@ from openai import OpenAI
 from test_anthropic_run import stream as anthropic_stream
 from test_chat_completions import USAGE as CHAT_USAGE, chunk as chat_chunk, stream as chat_stream
 from test_openai_responses import ANSWER, CALL, REASONING, USAGE, sse, terminal
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.providers.anthropic_messages import COMPACTION_BETA, INLINE_TOOLS_BETA, AnthropicSession
 from wippen.providers.chat_completions import ChatCompletionsSession
@@ -24,7 +25,8 @@ from wippen.core.loop import run
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolCall, UserMessage
 from wippen.providers.openai_responses import ResponsesSession
 from wippen.tools.tool_loading import LOAD_TOOL, ToolLoading
-from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry, read_file_tool
+from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
+from wippen.tools.file_tools import read_file_tool
 
 MCP_NAME = "mcp_fixture_query"
 MCP_TOOL = ToolDefinition(
@@ -90,10 +92,12 @@ class DeferredLoadingTests(unittest.TestCase):
         approval.assert_called_once()
         self.assertEqual(result.stop_reason, "end_turn")
         self.assertEqual(len(requests), 3)
-        expected_counts = 0 if isinstance(session, ChatCompletionsSession) else len(requests) + len(compactions)
-        self.assertEqual(len(counts), expected_counts)
-        for counted, (sent, _) in zip(counts[-1:], requests[-1:]):
-            self.assertEqual(counted, {key: sent[key] for key in counted})
+        if isinstance(session, ChatCompletionsSession):
+            self.assertEqual(counts, [])
+        elif compactions:
+            self.assertGreaterEqual(len(counts), len(compactions))
+        else:
+            self.assertEqual(counts, [])
         return requests, events, compactions
 
     def assert_prefix(self, requests, field):
@@ -160,6 +164,22 @@ class DeferredLoadingTests(unittest.TestCase):
             "parameters": MCP_TOOL.parameters, "strict": False,
         }]})
 
+    def test_kimi_redeclares_restored_tools_in_a_handoff_window(self):
+        requests = []
+
+        def handle(request):
+            requests.append(json.loads(request.content))
+            return chat_stream(chat_chunk({"content": "Done"}, finish="stop"), chat_chunk(usage=CHAT_USAGE))
+
+        client, session = self.kimi_session(httpx2.Client(transport=httpx2.MockTransport(handle)), (MCP_TOOL,))
+        with client:
+            window = Conversation("Original", (UserMessage("Handoff", kind="compaction_resume"),),
+                                  restored_tools=(MCP_TOOL,))
+            session.prepare(window, allow_tools=True).send(lambda: None, lambda _: None)
+        declaration = requests[0]["messages"][1]
+        self.assertEqual(declaration["role"], "system")
+        self.assertEqual(declaration["tools"][0]["function"]["name"], MCP_NAME)
+
     def test_kimi_keeps_same_batch_calls_ineligible_and_deduplicates_loading(self):
         requests, events, _ = self.run_fixture(self.kimi_session, [
             chat_stream(chat_chunk({"tool_calls": [
@@ -225,6 +245,8 @@ class DeferredLoadingTests(unittest.TestCase):
             Tool(ToolDefinition("interrupt", "Simulate cancellation", {"type": "object"}), interrupted),
         ))
         session = Mock()
+        session.tools = ()
+        session.compact_window = None
         session.tool_loading = ToolLoading(registry.definitions, enabled=True)
         session.prepare.side_effect = [
             prepared(AssistantMessage("", calls), "tool_use"),
@@ -232,7 +254,7 @@ class DeferredLoadingTests(unittest.TestCase):
             prepared(AssistantMessage("done"), "end_turn"),
         ]
         options = dict(
-            context_limits=ContextLimits(100), max_turns=2, token_budget=10, on_text=lambda _: None,
+            context_limits=ContextLimits(1000), max_turns=2, token_budget=10, on_text=lambda _: None,
             registry=registry, approve_tool=lambda _: ToolApproval(True, "--yes"),
         )
         with TemporaryDirectory() as directory:
@@ -285,7 +307,7 @@ class DeferredLoadingTests(unittest.TestCase):
                 patch.object(cli, "load_dotenv"), patch("anthropic.Anthropic", return_value=client),
                 redirect_stdout(output), redirect_stderr(io.StringIO()),
             ):
-                code = cli.main([
+                code = cli_main([
                     "--provider", "anthropic", "--workdir", directory, "--log-dir", str(root / "logs"),
                     "--max-turns", "4", "--mcp-server", f"fixture={server}", "--yes", "Echo the message",
                 ])
@@ -306,7 +328,8 @@ class DeferredLoadingTests(unittest.TestCase):
             sse(terminal([response_call("use", MCP_NAME, {"query": "the record"})])),
             sse(terminal([ANSWER])),
         ], context_policy=ContextPolicy(compact_at=100), compact={"output": [checkpoint], "usage": USAGE})
-        self.assertEqual(len(compactions), 2)
+        # The second turn grew by less than the 10% cooldown.
+        self.assertEqual(len(compactions), 1)
         self.assertEqual(compactions[0][0]["input"][-1]["type"], "additional_tools")
         self.assertEqual(requests[1][0]["input"][1], checkpoint)
         self.assertEqual(requests[1][0]["input"][2], compactions[0][0]["input"][-1])

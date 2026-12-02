@@ -8,16 +8,19 @@ from unittest.mock import patch
 
 import anthropic
 import httpx2
+from PIL import Image
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
-from test_repl import events_of, workspace
+from test_repl import approval_keys, events_of, workspace
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.providers.anthropic_messages import AnthropicSession
 from wippen.tools.builtins import builtin_registry
 from wippen.core.context import ContextLimits, ContextPolicy
 from wippen.core.events import EventLog
+from wippen.tools.attachments import read_attachment
 from wippen.tools.extensions import CommandCatalog
 from wippen.core.messages import FINAL_TURN
 from wippen.tools.references import expand_references
@@ -62,7 +65,7 @@ class FeatureRepl(unittest.TestCase):
         (self.root / "extra").mkdir()
         (self.root / "extra" / "notes.md").write_text("Extra notes.", encoding="utf-8")
 
-    def run_repl(self, keys, *responses, resume=None):
+    def run_repl(self, keys, *responses, resume=None, approvals=()):
         requests = []
         queue = iter(responses)
 
@@ -88,7 +91,7 @@ class FeatureRepl(unittest.TestCase):
             "system": "Answer briefly.", "tools": list(new_session().tools), "final_turn_prompt": FINAL_TURN,
         }
         shown = io.StringIO()
-        with create_pipe_input() as keyboard:
+        with create_pipe_input() as keyboard, approval_keys(keyboard.send_text, *approvals):
             keyboard.send_text(keys)
             repl = Repl(
                 ReplSettings(
@@ -105,6 +108,73 @@ class FeatureRepl(unittest.TestCase):
 
     def logs(self):
         return sorted((self.root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
+
+    def test_bracketed_paste_and_dropped_paths_attach_to_the_next_message(self):
+        root = self.root / "work"
+        with Image.new("RGB", (3, 4)) as image:
+            image.save(root / "figure one.png")
+        (root / "readme.pdf").write_bytes(b"%PDF-1.4\nfixture")
+        _, _, requests, _ = self.run_repl(
+            "\x1b[200~figure\\ one.png\x1b[201~readme.pdf\rReview both files.\r/exit\r",
+            sse("end_turn", text="Done."),
+        )
+        parts = requests[0]["messages"][-1]["content"]
+        self.assertEqual([part["type"] for part in parts], ["text", "image", "document"])
+        self.assertEqual(parts[0]["text"], "Review both files.")
+        self.assertEqual(len(requests), 1)
+        user = next(row for row in events_of(self.logs()[0]) if row["event"] == "user.message")
+        self.assertEqual(user["version"], 2)
+        self.assertEqual([part["type"] for part in user["data"]["content_blocks"]], ["text", "image", "pdf"])
+
+    def test_ctrl_v_without_image_does_not_quote_the_next_key(self):
+        with patch("wippen.repl.session.clipboard_image", return_value=None):
+            _, _, requests, _ = self.run_repl(
+                "Discard me\x16\x03Plain text.\r/exit\r", sse("end_turn", text="Done."),
+            )
+        self.assertEqual(requests[0]["messages"][-1]["content"], "Plain text.")
+
+    def test_clipboard_and_screenshot_are_staged_with_session_scope(self):
+        path = self.root / "work" / "capture.png"
+        with Image.new("RGB", (3, 4)) as image:
+            image.save(path)
+        block = read_attachment(path)
+        with (
+            patch("wippen.repl.session.clipboard_image", return_value=block),
+            patch("wippen.repl.features.screenshot", return_value=block),
+        ):
+            _, _, requests, _ = self.run_repl(
+                "/screenshot\r/new\r\x16Review the paste.\r/exit\r", sse("end_turn", text="Done."),
+            )
+        parts = requests[0]["messages"][-1]["content"]
+        self.assertEqual([part["type"] for part in parts], ["text", "image"])
+        self.assertEqual(parts[0]["text"], "Review the paste.")
+        self.assertEqual(len(self.logs()), 2)
+
+    def test_an_unattributed_http_refusal_can_withdraw_and_retry_without_media(self):
+        (self.root / "work" / "readme.pdf").write_bytes(b"%PDF-1.4\nfixture")
+        refusal = httpx2.Response(400, json={"error": {"type": "invalid_request_error", "message": "invalid input"}})
+        repl, _, requests, shown = self.run_repl(
+            "Review @readme.pdf.\ry\r\r/exit\r", refusal, sse("end_turn", text="Text only."),
+        )
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[1]["messages"], [{"role": "user", "content": "Review @readme.pdf."}])
+        self.assertIn("Attachments dropped.", shown)
+        rows = events_of(self.logs()[0])
+        submitted = next(row for row in rows if row["event"] == "user.message")
+        withdrawal = next(row for row in rows if row["data"].get("input_disposition") == "withdrawn")
+        self.assertEqual(withdrawal["data"]["input_sequence"], submitted["sequence"])
+        reopened = restore(self.logs()[0], repl.settings.started)
+        self.assertEqual(reopened.conversation, repl.conversation)
+        self.assertEqual(reopened.exchanges, (("Review @readme.pdf.", "Text only."),))
+
+    def test_an_unattributed_http_refusal_keeps_the_input_when_user_declines(self):
+        (self.root / "work" / "readme.pdf").write_bytes(b"%PDF-1.4\nfixture")
+        refusal = httpx2.Response(400, json={"error": {"type": "invalid_request_error", "message": "invalid input"}})
+        repl, _, requests, _ = self.run_repl("Review @readme.pdf.\r\r/exit\r", refusal)
+        self.assertEqual(len(requests), 1)
+        self.assertTrue(repl.conversation.messages[0].content_blocks)
+        rows = events_of(self.logs()[0])
+        self.assertFalse(any(row["data"].get("input_disposition") for row in rows))
 
     def test_slash_resume_validates_hook_state_before_switching_sessions(self):
         seed, _, _, _ = self.run_repl("/exit\r")
@@ -135,10 +205,11 @@ class FeatureRepl(unittest.TestCase):
     def test_tools_ask_before_writing_and_keep_the_todo_list(self):
         todo = {"items": [{"text": "write the notes", "status": "completed"}]}
         repl, _, _, shown = self.run_repl(
-            "Make notes.\ry/todo\r/exit\r",
+            "Make notes.\r",
             sse("tool_use", tool=("t1", "update_todos", todo)),
             sse("tool_use", tool=("w1", "write_file", {"path": "notes.txt", "text": "hi\n"})),
             sse("end_turn", text="Done."),
+            approvals=("y/todo\r/exit\r",),
         )
         self.assertEqual((self.root / "work" / "notes.txt").read_text(encoding="utf-8"), "hi\n")
         self.assertIn("? Write a file?", shown)
@@ -151,11 +222,12 @@ class FeatureRepl(unittest.TestCase):
 
     def test_log_distinguishes_fresh_and_remembered_grants(self):
         _, _, _, shown = self.run_repl(
-            "Write the files.\rys/exit\r",
+            "Write the files.\r",
             sse("tool_use", tool=("a", "write_file", {"path": "a.txt", "text": "once"})),
             sse("tool_use", tool=("b", "write_file", {"path": "b.txt", "text": "first"})),
             sse("tool_use", tool=("c", "write_file", {"path": "b.txt", "text": "again"})),
             sse("end_turn", text="Done."),
+            approvals=("y", "s/exit\r"),
         )
         self.assertEqual(shown.count("? Write a file?"), 2)
         approvals = [e["data"] for e in events_of(self.logs()[0]) if e["event"] == "tool.approval"]
@@ -166,9 +238,10 @@ class FeatureRepl(unittest.TestCase):
 
     def test_a_denied_write_returns_the_reason_to_the_model_and_log(self):
         _, _, requests, _ = self.run_repl(
-            "Make notes.\rnKeep the workspace clean.\r/exit\r",
+            "Make notes.\r",
             sse("tool_use", tool=("w1", "write_file", {"path": "notes.txt", "text": "hi\n"})),
             sse("end_turn", text="Understood."),
+            approvals=("nKeep the workspace clean.\r/exit\r",),
         )
         self.assertFalse((self.root / "work" / "notes.txt").exists())
         events = events_of(self.logs()[0])
@@ -207,6 +280,16 @@ class FeatureRepl(unittest.TestCase):
         self.assertEqual(list(source.suggest("mail@sco")), [])
         self.assertEqual(list(source.suggest("@scores.csv ")), [])
 
+    def test_new_session_drops_dynamic_folders_and_resume_restores_them(self):
+        repl, space, requests, _ = self.run_repl(
+            "/add-dir ../extra\rRead @../extra/notes.md\r/new\rRead @../extra/notes.md\r/resume\r1\rRead @../extra/notes.md\r/exit\r",
+            sse("end_turn", text="Old."), sse("end_turn", text="New."), sse("end_turn", text="Restored."),
+        )
+        self.assertIn("Extra notes.", requests[0]["messages"][-1]["content"])
+        self.assertNotIn("Extra notes.", requests[1]["messages"][-1]["content"])
+        self.assertIn("Extra notes.", requests[2]["messages"][-1]["content"])
+        self.assertIn(self.root / "extra", [root.path for root in space.roots])
+
 
 class CliWiringTests(unittest.TestCase):
     def test_each_child_records_the_directories_it_can_read_at_start(self):
@@ -239,7 +322,7 @@ class CliWiringTests(unittest.TestCase):
             patch("wippen.repl.session.TerminalDisplay"), patch("wippen.repl.session.PromptSession") as prompt,
         ):
             prompt.return_value.prompt.side_effect = ["First child", "/add-dir ../extra", "Second child", "/exit"]
-            self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
+            self.assertEqual(cli_main(["--provider", "anthropic", "--workdir", str(root / "work"),
                                        "--log-dir", str(root / "logs")]), 0)
         logs = [events_of(p) for p in (root / "logs").glob("*.jsonl")]
         children = {log[0]["data"]["parent_call_id"]: log for log in logs if "parent_call_id" in log[0]["data"]}
@@ -274,7 +357,7 @@ class CliWiringTests(unittest.TestCase):
                     patch("wippen.repl.session.PromptSession") as prompt,
                 ):
                     prompt.return_value.prompt.side_effect = ["/new", exit_input]
-                    self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
+                    self.assertEqual(cli_main(["--provider", "anthropic", "--workdir", str(root / "work"),
                                                "--log-dir", str(root / "logs"), "--mcp-server",
                                                'demo={"transport":"stdio","command":"demo"}']), 0)
                 logs = sorted((events_of(p) for p in (root / "logs").glob("*.jsonl")), key=lambda es: es[0]["time"])
@@ -292,7 +375,7 @@ class CliWiringTests(unittest.TestCase):
             patch.object(Repl, "run", lambda repl, resume=None: seen.append(repl) or 0),
             patch("wippen.repl.session.PromptSession"),
         ):
-            self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
+            self.assertEqual(cli_main(["--provider", "anthropic", "--workdir", str(root / "work"),
                                        "--log-dir", str(root / "logs")]), 0)
         repl, = seen
         names = {definition.name for definition in repl.settings.registry.definitions}

@@ -26,3 +26,6 @@ wippen = "wippen.cli:main"
 
 [tool.setuptools]
 packages = ["wippen", "wippen.core", "wippen.providers", "wippen.tools", "wippen.repl"]
+
+[tool.setuptools.package-data]
+"wippen.providers" = ["models-dev-snapshot.json", "models-dev-license.txt"]

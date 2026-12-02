@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from threading import Event, Lock
 from time import monotonic_ns
 
-from .cost import SessionCost
+from .cost import SessionCost, SharedCostAllowance
 from .events import EventLog
 from .messages import ToolCall, ToolResult, result_record
 from .tool_registry import ToolApproval, ToolBudget, ToolContext, ToolRegistry
@@ -115,6 +115,7 @@ def execute_tool_batch(
     resolve: Callable[[ToolCall], ToolResult | None] | None = None,
     available_tokens: int | None = None,
     normalize_result: Callable[[ToolResult, Sequence[ToolResult]], ToolResult] | None = None,
+    cost_allowance: SharedCostAllowance | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
     eligible = tuple(registry.can_run_concurrently(call.name) for call in calls)
@@ -144,7 +145,7 @@ def execute_tool_batch(
             _started(log, turn, call)
             invocation = _Invocation(call, monotonic_ns())
             context = ToolContext(log.session_id, turn, lambda: False, invocation.report_child, budget,
-                                  report_child_cost=invocation.report_child_cost)
+                                  report_child_cost=invocation.report_child_cost, cost_allowance=cost_allowance)
 
             def timed_approve(proposed: ToolCall, invocation: _Invocation = invocation) -> ToolApproval:
                 # Approval only happens for a call that runs alone, on this
@@ -175,7 +176,7 @@ def execute_tool_batch(
             invocations = [invocation]
         else:
             invocations, cancelled = _run_read_group(
-                [calls[index] for index in group], registry, log.session_id, turn, budget, resolve,
+                [calls[index] for index in group], registry, log.session_id, turn, budget, resolve, cost_allowance,
             )
             # Workers can only perform eligible reads and never write the log.
             for invocation in sorted(invocations, key=lambda item: item.started_ns or 0):
@@ -202,6 +203,7 @@ def execute_tool_batch(
 def _run_read_group(
     calls: Sequence[ToolCall], registry: ToolRegistry, session_id: str, turn: int,
     budget: ToolBudget | None, resolve: Callable[[ToolCall], ToolResult | None] | None,
+    cost_allowance: SharedCostAllowance | None = None,
 ) -> tuple[list[_Invocation], bool]:
     """Collect read outcomes and freeze the exact started set when interrupted."""
     stop = Event()
@@ -226,7 +228,7 @@ def _run_read_group(
             invocation.started_ns = monotonic_ns()
         try:
             context = ToolContext(session_id, turn, stop.is_set, report_child, budget,
-                                  report_child_cost=report_child_cost)
+                                  report_child_cost=report_child_cost, cost_allowance=cost_allowance)
             intercepted = resolve(invocation.call) if resolve is not None else None
             result = intercepted if intercepted is not None else registry.execute(invocation.call, context=context)
         except KeyboardInterrupt:

@@ -4,6 +4,7 @@ import os
 import selectors
 import signal
 import subprocess
+from codecs import getincrementaldecoder
 from time import monotonic
 
 from ..core.tool_registry import ToolError
@@ -30,8 +31,11 @@ def run_command(workspace: Workspace, args: dict) -> str:
         key: value for key, value in os.environ.items()
         if not key.upper().endswith(("API_KEY", "API_TOKEN"))
     }
-    output = bytearray()
-    omitted = 0
+    head = bytearray()
+    tail = bytearray()
+    head_limit = TEXT_LIMIT // 2
+    tail_limit = TEXT_LIMIT - head_limit
+    output_size = 0
     deadline = monotonic() + timeout
     try:
         with subprocess.Popen(
@@ -50,9 +54,13 @@ def run_command(workspace: Workspace, args: dict) -> str:
                         if not chunk:
                             selector.unregister(process.stdout)
                             break
-                        portion = chunk[:TEXT_LIMIT - len(output)]
-                        output.extend(portion)
-                        omitted += len(chunk) - len(portion)
+                        output_size += len(chunk)
+                        head_bytes = min(len(chunk), head_limit - len(head))
+                        head.extend(chunk[:head_bytes])
+                        # After filling the fixed head, keep a rolling suffix to
+                        # retain diagnostics printed at the end of the command.
+                        tail.extend(chunk[head_bytes:])
+                        del tail[:max(0, len(tail) - tail_limit)]
                 process.wait(timeout=max(0, deadline - monotonic()))
             except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError, ValueError):
                 # The group was created by this call; descendants can retain
@@ -67,7 +75,25 @@ def run_command(workspace: Workspace, args: dict) -> str:
         raise ToolError(f"Command timed out after {timeout} seconds. Exit code: {process.returncode}.") from exc
     except (OSError, ValueError) as exc:
         raise ToolError("Could not start or read the shell command.") from exc
-    text = output.decode("utf-8", errors="replace")
+    omitted = output_size - len(head) - len(tail)
     if omitted:
-        text += f"\n[Omitted the last {omitted} output bytes. Run a more specific command to see them.]"
+        # Treat a partial code point at the head cut as omitted output.
+        decoder = getincrementaldecoder("utf-8")(errors="replace")
+        prefix = decoder.decode(head, final=False)
+        omitted += len(decoder.getstate()[0])
+        # A retained tail may start partway through the preceding code point,
+        # which leaves at most three continuation bytes. Binary output can hold
+        # longer runs, so stop there and let the decoder replace the rest.
+        start = 0
+        while start < min(3, len(tail)) and tail[start] & 0b11000000 == 0b10000000:
+            start += 1
+        omitted += start
+        text = (
+            prefix
+            + f"\n[Omitted {omitted} output bytes from the middle. Run a more specific command to see them.]\n"
+            + tail[start:].decode("utf-8", errors="replace")
+        )
+    else:
+        # Decode together so a UTF-8 sequence at the split stays intact.
+        text = (head + tail).decode("utf-8", errors="replace")
     return f"Exit code: {process.returncode}\n{text}"

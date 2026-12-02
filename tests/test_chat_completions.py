@@ -13,6 +13,7 @@ from unittest.mock import patch
 import httpx2
 from openai import OpenAI
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.tools.builtins import SessionTodos
 from wippen.core.messages import FINAL_TURN
@@ -94,7 +95,7 @@ class ChatCompletionsTests(unittest.TestCase):
                 patch("openai.OpenAI", return_value=client) as constructor,
                 redirect_stdout(stdout), redirect_stderr(stderr),
             ):
-                code = cli.main([
+                code = cli_main([
                     *mode, "--model", "fixture-model", "--context-window", "16000", "--max-turns", "2",
                     "--workdir", directory, "--log-dir", str(root / "logs"), *extra_args, "Read scores.csv.",
                 ])
@@ -133,7 +134,8 @@ class ChatCompletionsTests(unittest.TestCase):
             {"role": "user", "content": FINAL_TURN},
         ])
         self.assertEqual((events[4]["data"]["stop_reason"], events[4]["data"]["usage"]), ("tool_calls", USAGE))
-        self.assertEqual((events[2]["data"]["status"], events[2]["data"]["input_tokens"]), ("unavailable", None))
+        self.assertEqual(events[2]["data"]["source"], "estimate")
+        self.assertGreater(events[2]["data"]["input_tokens"], 0)
         self.assertEqual(events[7]["data"]["count_ns"], 0)
 
     def test_usage_on_the_finishing_chunk_counts_for_a_tool_turn(self):
@@ -158,12 +160,36 @@ class ChatCompletionsTests(unittest.TestCase):
                 self.assertEqual(events[0]["data"]["preset"], preset)
                 self.assertEqual(requests[0]["stream_options"], {"include_usage": True})
 
-    def test_incomplete_or_malformed_call_never_dispatches(self):
-        for response in (tool_stream(finish=None), tool_stream(argument_tail="")):
-            with self.subTest(response=response):
-                code, output, events, requests, _ = self.run_cli(response)
-                self.assertEqual((code, output["stop_reason"], len(requests)), (1, "error", 1))
-                self.assertFalse(any(event["event"] == "tool.started" for event in events))
+    def test_incomplete_stream_never_dispatches(self):
+        code, output, events, requests, _ = self.run_cli(tool_stream(finish=None))
+        self.assertEqual((code, output["stop_reason"], len(requests)), (1, "error", 1))
+        self.assertFalse(any(event["event"] == "tool.started" for event in events))
+
+    def test_malformed_tool_arguments_return_a_paired_error_and_valid_siblings_run(self):
+        calls = [
+            {"index": 0, "id": "broken", "type": "function",
+             "function": {"name": "write_file", "arguments": '{"path":'}},
+            {"index": 1, "id": "sibling", "type": "function",
+             "function": {"name": "read_file", "arguments": '{"path":"scores.csv"}'}},
+        ]
+        answer = stream(chunk({"content": "78.75"}, finish="stop"), chunk(usage=USAGE))
+        code, output, events, requests, _ = self.run_cli(
+            stream(chunk({"tool_calls": calls}), chunk(finish="tool_calls"), chunk(usage=USAGE)),
+            tool_stream(), answer, extra_args=("--yes", "--max-turns", "3"),
+        )
+        self.assertEqual((code, output["answer"], len(requests)), (0, "78.75", 3))
+        assistant, broken, sibling = requests[1]["messages"][-3:]
+        self.assertEqual(assistant["tool_calls"][0]["function"]["arguments"], '{"path":')
+        self.assertEqual(broken["tool_call_id"], "broken")
+        self.assertEqual(json.loads(broken["content"]), {
+            "is_error": True, "message": "Tool arguments must be a JSON object.",
+        })
+        self.assertEqual((sibling["tool_call_id"], sibling["content"]), ("sibling", "name,score\na,78.75\n"))
+        self.assertFalse(any(row["event"] == "tool.approval" for row in events))
+        finished = [row["data"] for row in events if row["event"] == "tool.finished"]
+        self.assertEqual([(row["call_id"], row["is_error"]) for row in finished],
+                         [("broken", True), ("sibling", False), ("read-1", False)])
+        self.assertEqual(requests[2]["messages"][:len(requests[1]["messages"])], requests[1]["messages"])
 
     def test_stream_interrupt_retains_visible_text_and_attempt_without_dispatch(self):
         class InterruptedBody(httpx2.SyncByteStream):

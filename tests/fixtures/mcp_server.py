@@ -7,6 +7,8 @@ import sys
 
 TOOL_NAME = "echo"
 VERSION = "2026-07-28"
+IMAGE_DATA = ("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGMUMgljYGBgYgAD"
+              "AAc2AKDFzusaAAAAAElFTkSuQmCC")
 
 
 def response(message, mode="normal"):
@@ -35,6 +37,13 @@ def response(message, mode="normal"):
             raise AssertionError("provider credentials must stay out of stdio")
         result = {"content": [{"type": "text", "text": message["params"]["arguments"]["text"]}],
                   "isError": False, "resultType": "complete"}
+        if mode.startswith("image"):
+            result["content"].extend([
+                {"type": "image", "data": "%%%invalid%%%" if mode == "image-invalid" else IMAGE_DATA,
+                 "mimeType": "image/jpeg" if mode == "image-mismatch" else "image/png"},
+                {"type": "text", "text": "After the image."},
+            ])
+            result["isError"] = mode == "image-error"
     else:
         return {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "Unknown method"}}
     return {"jsonrpc": "2.0", "id": message["id"], "result": result}

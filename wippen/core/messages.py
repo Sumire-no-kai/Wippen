@@ -9,7 +9,7 @@ from .attachments import AttachmentStore, ContentBlock, ImageBlock, MediaBlock, 
 if TYPE_CHECKING:
     from .tool_registry import ToolDefinition
 
-ProtocolName = Literal["anthropic", "openai", "chat-completions", "gemini"]
+ProtocolName = str
 FINAL_TURN = "This is the last turn. Use the information you have, and say what is still missing."
 
 
@@ -61,6 +61,14 @@ def replace_tool_media(result: ToolResult, block_index: int) -> ToolResult:
 class ModelError(Exception):
     """A model operation could not produce a usable response."""
 
+    # A transport error or a status embedded in a successful stream is
+    # different from an actual HTTP rejection.
+    http_rejected = False
+
+    def rejected_http(self) -> "ModelError":
+        self.http_rejected = True
+        return self
+
 
 class MediaRejected(ModelError):
     """A structured provider diagnostic identified a particular encoded media part."""
@@ -76,16 +84,26 @@ class ContextWindowError(ModelError):
     """The provider rejected a request because its context window was exceeded."""
 
 
+class RetryableModelError(ModelError):
+    """A transport failure that can be retried before any output is observed."""
+
+    def __init__(self, kind: str, message: str, retry_after: float | None = None):
+        super().__init__(message)
+        self.kind = kind
+        self.retry_after = retry_after
+
+
 class CompactionError(ModelError):
     """A completed compaction call supplied usage but no usable summary."""
 
-    def __init__(self, stop_reason: str, usage: dict, tokens: int, *, service_tier: str | None = None):
+    def __init__(self, stop_reason: str, usage: dict, tokens: int, *, service_tier: str | None = None, context_overflow: bool = False):
         """Keep the provider status and billed tokens available to the loop."""
         super().__init__(f"Compaction did not return a usable summary ({stop_reason}).")
         self.stop_reason = stop_reason
         self.usage = usage
         self.tokens = tokens
         self.service_tier = service_tier
+        self.context_overflow = context_overflow
 
 
 @dataclass(frozen=True)
@@ -168,7 +186,7 @@ class Conversation:
     messages: tuple[Message, ...]
     checkpoint: NativeContent | None = None
     # Track the definitions restored from before the current tool batches.
-    # Responses must resend them. Messages carries them in the signed checkpoint.
+    # The adapter chooses how to transmit them alongside its checkpoint.
     restored_tools: tuple["ToolDefinition", ...] = ()
 
     def loaded_tool_definitions(self) -> tuple["ToolDefinition", ...]:
@@ -186,6 +204,11 @@ class Conversation:
         message = task if isinstance(task, UserMessage) else UserMessage(task)
         return cls(message.text, (message,))
 
+    def latest_input(self) -> str | None:
+        """Return the most recent actual user message still in the window."""
+        return next((message.text for message in reversed(self.messages)
+                     if isinstance(message, UserMessage) and message.kind == "input"), None)
+
     def append(self, message: Message) -> "Conversation":
         """Create a snapshot without mutating history bound to a prepared request."""
         return replace(self, messages=(*self.messages, message))
@@ -196,13 +219,14 @@ class ModelReply:
     """One terminal model response with normalized control and raw metering."""
 
     message: AssistantMessage
-    stop_reason: str
+    stop_reason: Literal["end_turn", "tool_use", "max_tokens", "refusal", "incomplete", "context_limit", "error"]
     provider_stop_reason: str
     usage: dict[str, object] | None
     tokens: int | None
     provider_detail: str | None = None
     context_edits: dict[str, object] | None = None
     service_tier: str | None = None
+    input_tokens: int | None = None
 
 
 def content_fields(message: UserMessage | ToolResult, store: AttachmentStore | None, *, key: str = "content_blocks") -> dict:

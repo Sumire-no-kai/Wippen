@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import random
+import struct
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -8,19 +10,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from PIL import Image
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_repl import events_of, settings, workspace
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.core.context import InputCount, PreparedTurn
 from wippen.core.events import EventLog
+from wippen.core.loop import ModelSession
 from wippen.providers.media import INLINE_INPUTS, SessionMedia
 from wippen.core.media_submission import omit_unhandled_tool_media, validate_user_media
 from wippen.core.messages import (
-    AssistantMessage, Conversation, MediaRejected, ModelError, ModelReply, ToolCall, ToolResult, UserMessage,
+    AssistantMessage, ContextWindowError, Conversation, MediaRejected, ModelError, ModelReply, ToolCall, ToolResult, UserMessage,
 )
 from wippen.providers.presets import CHAT_PRESETS
 from wippen.repl.session import Repl
@@ -77,6 +82,70 @@ class MediaSubmissionTests(unittest.TestCase):
     def setUp(self):
         temporary, self.root = workspace()
         self.addCleanup(temporary.cleanup)
+
+    def test_one_shot_media_reference_enters_and_replays_the_existing_log_format(self):
+        (self.root / "work" / "notes.pdf").write_bytes(b"%PDF-1.4\nfixture")
+        model = Endpoint(answer())
+        stdout = io.StringIO()
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "offline"}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch("wippen.providers.openai_responses.ResponsesSession", return_value=model),
+            redirect_stdout(stdout), redirect_stderr(io.StringIO()),
+        ):
+            status = cli_main(["--provider", "openai", "--workdir", str(self.root / "work"),
+                               "--log-dir", str(self.root / "logs"), "Review @notes.pdf."])
+        self.assertEqual(status, 0)
+        path = Path(json.loads(stdout.getvalue())["event_log"])
+        started = events_of(path)[0]
+        self.assertEqual(started["version"], 2)
+        self.assertEqual(model.requests[0].messages[0].content_blocks[1], PdfBlock(b"%PDF-1.4\nfixture", name="notes.pdf"))
+        self.assertEqual(restore(path, started["data"]).conversation.messages[0], model.requests[0].messages[0])
+
+    def test_overflow_retries_once_and_withdraws_only_the_unaccepted_input(self):
+        for still_overflows in (False, True):
+            with self.subTest(still_overflows=still_overflows):
+                class OverflowSession(ModelSession):
+                    attempts = []
+
+                    def prepare(self, conversation, *, allow_tools):
+                        def send(mark, show):
+                            if conversation.task.startswith("Write a handoff"):
+                                self.attempts.append("summary")
+                                self.assert_no_tools(allow_tools)
+                                return answer("Keep the earlier answer.")
+                            self.attempts.append(conversation.messages[-1].text)
+                            if conversation.messages[-1].text == "new input" and (
+                                still_overflows or self.attempts.count("new input") == 1
+                            ):
+                                raise ContextWindowError("The input is too large.")
+                            return answer("model answer")
+
+                        return PreparedTurn(32, None, send)
+
+                    @staticmethod
+                    def assert_no_tools(allow_tools):
+                        if allow_tools:
+                            raise AssertionError("The handoff requested tools.")
+
+                model = OverflowSession()
+                repl = self.repl(model, lambda text: text)
+                repl._open_session()
+                try:
+                    repl.send("first input")
+                    before = repl.conversation
+                    repl.send("new input")
+                    self.assertEqual(model.attempts, ["first input", "new input", "summary", "new input"])
+                    rows = events_of(repl.log.path)
+                    terminal = [row["data"] for row in rows if row["event"] == "reply.finished"][-1]
+                    self.assertEqual(terminal.get("input_disposition"), "withdrawn" if still_overflows else None)
+                    if still_overflows:
+                        self.assertEqual(repl.conversation, before)
+                    restored = restore(repl.log.path, repl.settings.started)
+                    self.assertEqual((restored.conversation, restored.tokens), (repl.conversation, repl.tokens))
+                    self.assertEqual(repl.tokens, 14 if still_overflows else 21)
+                finally:
+                    repl._close_session()
 
     def repl(self, model, prepare=lambda _: MIXED, registry=None, max_turns=4):
         config = replace(settings(SimpleNamespace(session=lambda: model), self.root, max_turns=max_turns), prepare_input=prepare)
@@ -193,7 +262,7 @@ class MediaSubmissionTests(unittest.TestCase):
               patch.object(cli, "load_dotenv"), patch.object(cli, "expand_references", return_value=MIXED),
               patch("wippen.providers.openai_responses.ResponsesSession", return_value=model), redirect_stdout(stdout),
               redirect_stderr(stderr)):
-            status = cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
+            status = cli_main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                "--log-dir", str(self.root / "logs"), "describe"])
         self.assertEqual(status, 1)
         result = json.loads(stdout.getvalue())
@@ -226,7 +295,7 @@ class MediaSubmissionTests(unittest.TestCase):
               patch.object(cli, "load_dotenv"), patch.object(cli, "expand_references", return_value=MIXED),
               patch("wippen.providers.openai_responses.ResponsesSession", return_value=model),
               redirect_stdout(stdout), redirect_stderr(io.StringIO())):
-            status = cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
+            status = cli_main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                "--log-dir", str(directory), "describe"])
         self.assertEqual(status, 1)
         refusal = json.loads(stdout.getvalue())
@@ -243,7 +312,7 @@ class MediaSubmissionTests(unittest.TestCase):
               patch.object(cli, "load_dotenv"),
               patch("wippen.providers.openai_responses.ResponsesSession", return_value=Endpoint(answer("ok"))),
               redirect_stdout(success), redirect_stderr(io.StringIO())):
-            self.assertEqual(cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
+            self.assertEqual(cli_main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                        "--log-dir", str(directory), "describe"]), 0)
         self.assertEqual(json.loads(stdout.getvalue()).keys(), json.loads(success.getvalue()).keys())
 
@@ -253,7 +322,7 @@ class MediaSubmissionTests(unittest.TestCase):
         sibling = Mock(return_value="sibling text")
         registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}), preview),
                                  Tool(ToolDefinition("sibling", "sibling", {"type": "object"}), sibling)))
-        model = Endpoint(answer("", calls), denied(2, 1, "p"), answer("OK"))
+        model = Endpoint(answer("", calls), denied(2, 1, "p"), answer("OK"), answer("Next answer"))
         repl = self.repl(model, lambda text: text, registry)
         repl._open_session()
         try:
@@ -272,22 +341,27 @@ class MediaSubmissionTests(unittest.TestCase):
             sibling.assert_called_once()
             path = repl.log.path
             self.assertEqual(restore(path, repl.settings.started).conversation, repl.conversation)
+            original_conversation, original_tokens = repl.conversation, repl.tokens
+            repl.send("Next input")
+            self.assertEqual(repl.answer, "Next answer")
+            self.assertEqual(model.requests[-1].messages[2], after)
+            preview.assert_called_once()
         finally:
             repl._close_session()
         # A newer writer may append metadata to a replacement record.
         marker["data"]["result"]["future_field"] = {"metadata": True}
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        self.assertEqual(restore(path, repl.settings.started).conversation, repl.conversation)
+        self.assertEqual(restore(path, repl.settings.started).conversation, original_conversation)
         # The final model reply used seven tokens after the durable replacement.
         # An interrupt before reply.finished recovers the batch but counts both requests.
         cutoff = next(row["sequence"] for row in reversed(rows) if row["event"] == "model.finished")
         path.write_text("".join(json.dumps(row) + "\n" for row in rows[:cutoff]))
         interrupted = restore(path, repl.settings.started)
-        self.assertEqual((interrupted.conversation, interrupted.tokens), (model.requests[2], repl.tokens))
+        self.assertEqual((interrupted.conversation, interrupted.tokens), (model.requests[2], original_tokens))
         with EventLog.reopen(path, interrupted.session_id, interrupted.sequence, interrupted.read_size,
                              version=interrupted.version) as log:
             log.append("session.resumed", after_sequence=interrupted.sequence)
-        self.assertEqual(restore(path, repl.settings.started).tokens, repl.tokens)
+        self.assertEqual(restore(path, repl.settings.started).tokens, original_tokens)
         # Simulate the worker disappearing immediately after the durable replacement.
         path.write_text("".join(json.dumps(row) + "\n" for row in rows[:marker["sequence"]]))
         recovered = restore(path, repl.settings.started)
@@ -331,7 +405,11 @@ class MediaSubmissionTests(unittest.TestCase):
                 repl = self.repl(model, lambda text: text, registry, max_turns=2)
                 repl._open_session()
                 try:
-                    repl.send("preview")
+                    if preflight:
+                        with patch("wippen.core.context.ContextMeter.estimate", return_value=repl.settings.limits.window_tokens):
+                            repl.send("preview")
+                    else:
+                        repl.send("preview")
                     self.assertEqual(model.tool_policies, [True, False, False, False])
                     preview.assert_called_once()
                     rows = events_of(repl.log.path)
@@ -417,9 +495,91 @@ class MediaSubmissionTests(unittest.TestCase):
         finally:
             repl._close_session()
 
+    def test_tool_image_budget_and_corrupt_exif_still_commit_paired_results(self):
+        pixels = random.Random(0).randbytes(256 * 256 * 3)
+        stream = io.BytesIO()
+        with Image.frombytes("RGB", (256, 256), pixels) as picture:
+            picture.save(stream, format="PNG")
+        image = ImageBlock(stream.getvalue(), "image/png")
+        cases = (("remaining image payload", None), ("invalid EXIF", struct.error), ("invalid EXIF", TypeError))
+        for reason, exif_error in cases:
+            with self.subTest(exif_error=exif_error):
+                tool = Mock(return_value=(TextBlock("preview"), image))
+                registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}), tool),))
+                model = Endpoint(answer("", (ToolCall("p", "preview", {}),)), answer())
+                model.input_capabilities = replace(INLINE_INPUTS, image_request_bytes=1000)
+                repl = self.repl(model, lambda text: text, registry)
+                repl._open_session()
+                try:
+                    if exif_error is None:
+                        repl.send("Preview")
+                    else:
+                        with patch("PIL.ImageOps.exif_transpose", side_effect=exif_error):
+                            repl.send("Preview")
+                    tool.assert_called_once()
+                    result, = model.requests[1].messages[-1].results
+                    logged, = [row["data"] for row in events_of(repl.log.path) if row["event"] == "tool.finished"]
+                    self.assertEqual((logged["call_id"], logged["text"], logged["is_error"]), ("p", result.text, True))
+                    self.assertTrue(result.is_error)
+                    self.assertIn(reason, result.text)
+                    self.assertFalse(any(isinstance(part, ImageBlock) for part in result.content_blocks))
+                finally:
+                    repl._close_session()
+
+    def test_unattributed_refusal_only_suggests_handoff_if_it_would_drop_the_image(self):
+        registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}),
+                                      lambda _: (TextBlock("preview"), IMAGE)),))
+        for retained in (False, True):
+            with self.subTest(retained=retained):
+                refusal = ModelError("Provider rejected the request (HTTP 400).").rejected_http()
+                first = answer("", (ToolCall("p", "preview", {}),)) if retained else answer()
+                model = Endpoint(first, refusal, answer())
+                repl = self.repl(model, lambda text: text if retained or text == "Again" else MIXED, registry)
+                repl._open_session()
+                try:
+                    repl.send("Preview")
+                    if not retained:
+                        repl.send("Again")
+                    terminal = repl.display.output.stdout.getvalue()
+                    self.assertIn("/new to", terminal)
+                    self.assertEqual("Try /compact" in terminal, not retained)
+                finally:
+                    repl._close_session()
+
+    def test_one_shot_old_image_rejection_has_no_interactive_commands(self):
+        call = ToolCall("p", "read_file", {"path": "scores.csv"})
+        model = Endpoint(answer("", (call,)), denied())
+        stderr = io.StringIO()
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "offline"}, clear=True),
+            patch.object(cli, "load_dotenv"), patch.object(cli, "expand_references", return_value=MIXED),
+            patch("wippen.providers.openai_responses.ResponsesSession", return_value=model),
+            redirect_stdout(io.StringIO()), redirect_stderr(stderr),
+        ):
+            status = cli_main(["--provider", "openai", "--workdir", str(self.root / "work"),
+                               "--log-dir", str(self.root / "logs"), "Preview"])
+        self.assertEqual(status, 1)
+        self.assertIn("Unsupported image", stderr.getvalue())
+        self.assertNotIn("/new", stderr.getvalue())
+        self.assertNotIn("/compact", stderr.getvalue())
+
+    def test_manual_compaction_refusal_suggests_a_fresh_session_once(self):
+        repl = self.repl(Endpoint(answer()))
+        repl._open_session()
+        try:
+            repl.send("Preview")
+            with patch.object(repl, "_manual_compaction_budget", return_value=(1001, 1000)):
+                repl.compact()
+            terminal = repl.display.output.stdout.getvalue()
+            self.assertIn("images that cannot yet be cleared", terminal)
+            self.assertIn("Use /new", terminal)
+            self.assertNotIn("/compact", terminal)
+        finally:
+            repl._close_session()
+
     def test_adapter_without_media_contract_rejects_input_and_logs_omitted_tool_parts(self):
         with self.assertRaisesRegex(ModelError, "does not accept attachments"):
-            validate_user_media(MIXED, object(), Conversation.start(MIXED))
+            validate_user_media(MIXED, ModelSession(), Conversation.start(MIXED))
         result = ToolResult.from_blocks("call", (IMAGE, TextBlock("read"), PdfBlock(b"%PDF")))
         normalized = omit_unhandled_tool_media(result)
         self.assertTrue(normalized.is_error)

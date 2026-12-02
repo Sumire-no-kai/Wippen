@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from base64 import b64decode
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from hashlib import sha256
@@ -20,10 +21,13 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 from mcp.shared.message import SessionMessage
-from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, CallToolResult, TextContent
+from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, CallToolResult, ImageContent, TextContent
 
 from ..config import MCPServerConfig
+from ..core.attachments import ContentBlock, ImageBlock, TextBlock, text_projection
+from ..core.messages import ModelError
 from ..core.tool_registry import Tool, ToolDefinition, ToolError, ToolRegistry
+from .attachments import ATTACHMENT_LIMIT, image_from_bytes
 from .workspace import TEXT_LIMIT
 
 _SERVER_TIMEOUT = 15.0
@@ -127,19 +131,71 @@ async def _invoke(client: Client, name: str, arguments: dict, timeout: float) ->
     return await client.session.call_tool(name, arguments, read_timeout_seconds=timeout)
 
 
-def _result_text(result: CallToolResult) -> str:
-    """Present bounded text results while the content-block contract is pending."""
-    text = "\n".join(item.text for item in result.content if isinstance(item, TextContent))
-    if not text and result.structured_content is not None:
-        text = json.dumps(result.structured_content, ensure_ascii=False, allow_nan=False)
-    if any(not isinstance(item, TextContent) for item in result.content):
-        message = "MCP returned content that this version cannot attach."
-        text = f"{text}\n{message}" if text else message
-    if len(text) > TEXT_LIMIT:
-        text = text[:TEXT_LIMIT] + "\n[More MCP output omitted. Use a narrower or paginated request.]"
-    if result.is_error:
-        raise ToolError(text or "MCP server reported a tool error.")
-    return text
+def _image_content(item: ImageContent) -> ImageBlock:
+    """Bound decoding first. The adapter sizes valid image results against its request limits before logging."""
+    if len(item.data) > 4 * ((ATTACHMENT_LIMIT + 2) // 3):
+        raise ModelError("The image exceeds 20 MB.")
+    try:
+        decoded = b64decode(item.data, validate=True)
+    except ValueError as exc:
+        raise ModelError("The server supplied invalid base64.") from exc
+    image = image_from_bytes(decoded)
+    if image.media_type != item.mime_type.casefold():
+        raise ModelError("The image bytes do not match the declared media type.")
+    return image
+
+
+def _result_content(result: CallToolResult) -> str | tuple[ContentBlock, ...]:
+    """Preserve text and images in order, leaving endpoint policy to the result normalizer."""
+    parts: list[str | ImageBlock] = []
+    invalid_image = False
+    unsupported = False
+    has_text = False
+    has_text_item = False
+    for item in result.content:
+        if isinstance(item, TextContent):
+            parts.append(item.text)
+            has_text = has_text or has_text_item or bool(item.text)
+            has_text_item = True
+        elif isinstance(item, ImageContent):
+            try:
+                parts.append(_image_content(item))
+            except ModelError as exc:
+                invalid_image = True
+                parts.append(f"[MCP image omitted: {exc}]")
+        else:
+            unsupported = True
+    if not has_text:
+        parts = [part for part in parts if part != ""]
+        if result.structured_content is not None:
+            parts.insert(0, json.dumps(result.structured_content, ensure_ascii=False, allow_nan=False))
+    if unsupported:
+        parts.append("MCP returned content that this version cannot attach.")
+
+    blocks: list[ContentBlock] = []
+    used = 0
+    has_previous_text = False
+    for part in parts:
+        if isinstance(part, ImageBlock):
+            blocks.append(part)
+        elif used <= TEXT_LIMIT:
+            separator = "\n" if has_previous_text else ""
+            has_previous_text = True
+            available = TEXT_LIMIT - used
+            line = separator[:available] + part[:max(0, available - len(separator))]
+            used += len(separator) + len(part)
+            if used > TEXT_LIMIT:
+                line += "\n[More MCP output omitted. Use a narrower or paginated request.]"
+            blocks.append(TextBlock(line))
+    mixed = tuple(blocks)
+    text = text_projection(mixed)
+    has_image = any(isinstance(part, ImageBlock) for part in mixed)
+    if result.is_error or invalid_image:
+        if not text:
+            text = "MCP server reported a tool error."
+            mixed = (TextBlock(text), *mixed)
+        raise ToolError(text, content_blocks=mixed if has_image else ())
+    return mixed if has_image else text
 
 
 def _tool(
@@ -148,7 +204,7 @@ def _tool(
 ) -> Tool:
     name = _tool_name(server.name, spec.name)
 
-    def invoke(arguments: dict) -> str:
+    def invoke(arguments: dict) -> str | tuple[ContentBlock, ...]:
         running = portal.start_task_soon(_invoke, client, spec.name, arguments, timeout)
         try:
             result = running.result()
@@ -163,7 +219,7 @@ def _tool(
             if reason == "connection_closed":
                 raise ToolError(f"MCP server {server.name} disconnected.") from exc
             raise ToolError(f"MCP server {server.name} could not complete the request ({reason}).") from exc
-        return _result_text(result)
+        return _result_content(result)
 
     # Read-only server annotations are hints. Every external call uses the
     # same execution approval path as other side-effect tools.

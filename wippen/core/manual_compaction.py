@@ -155,12 +155,7 @@ def _excerpt(text: str) -> str:
 
 
 def check_plan(messages: Sequence[Message], plan: ManualCompaction) -> None:
-    """Reject a plan the protocols would refuse, before any request is sent.
-
-    Anthropic's on-demand compaction (checked 2026-12-01) requires the cut to
-    leave no tool call without its result on the same side, and the kept turns
-    to follow the summarized ones directly.
-    """
+    """Keep the archived and retained sides valid, with each tool call paired on its own side."""
     if type(plan.keep) is not int or not 0 <= plan.keep < len(messages):
         raise ValueError(f"keep must be between 0 and {len(messages) - 1}, so something is summarized.")
     cut = len(messages) - plan.keep

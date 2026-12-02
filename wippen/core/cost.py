@@ -4,8 +4,15 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
+from threading import Lock
+from typing import Protocol
 
-from ..providers.pricing import price_call
+
+class PriceCall(Protocol):
+    def __call__(
+        self, started: dict, usage: dict | None, when: datetime, *,
+        began: datetime | None, service_tier: str | None, compaction: bool,
+    ) -> Decimal | None: ...
 
 
 @dataclass(frozen=True)
@@ -50,6 +57,31 @@ class SessionCost:
         return amount + (" + unknown" if self.unpriced_calls else "")
 
 
+class SharedCostAllowance:
+    """Reserve a caller's remaining USD allowance while a child is using it."""
+
+    def __init__(self, remaining: Decimal) -> None:
+        self._initial = remaining
+        self._remaining = remaining
+        self._unknown = False
+        self._lock = Lock()
+
+    def reserve(self, slots: int = 1) -> Decimal:
+        """Give each of `slots` concurrent children an equal share of the batch's allowance."""
+        with self._lock:
+            amount = max(Decimal(0), min(self._remaining, self._initial / slots))
+            self._remaining -= amount
+            return amount
+
+    def settle(self, reserved: Decimal, cost: SessionCost) -> None:
+        with self._lock:
+            self._unknown = self._unknown or cost.unpriced_calls > 0
+            if self._unknown:
+                self._remaining = Decimal(0)
+            else:
+                self._remaining += reserved - cost.known_usd
+
+
 @dataclass(frozen=True)
 class CostLedger:
     """Follow one writer's event stream, including attempts left open by a crash."""
@@ -57,6 +89,7 @@ class CostLedger:
     started: dict = field(default_factory=dict)
     total: SessionCost = SessionCost()
     began: datetime | None = None
+    price: PriceCall | None = None
 
     @property
     def cost(self) -> SessionCost:
@@ -67,7 +100,7 @@ class CostLedger:
     def advance(self, event: str, data: dict, when: datetime) -> tuple["CostLedger", SessionCost | None]:
         """Compute the next state and the charge or summary to persist on this event."""
         if event in ("session.started", "session.resumed"):
-            return CostLedger(data, self.cost), None
+            return replace(self, started=data, total=self.cost, began=None), None
         if event in ("model.started", "context.compaction_started"):
             return replace(self, total=self.cost, began=when), None
         if event == "session.finished":
@@ -77,12 +110,15 @@ class CostLedger:
         if "cost" in data or event == "subagent.linked":
             # A child reports its own calls. On resume prefer the prices actually recorded.
             charge = SessionCost.from_record(data.get("cost"))
+        elif data.get("billing") == "http_rejected":
+            charge = SessionCost(Decimal(0), 1)
         elif event == "context.compacted" and data.get("request_sent") is False:
             return self, None
         else:
-            amount = price_call(self.started, data.get("usage"), when,
-                                began=self.began,
-                                service_tier=data.get("service_tier"), compaction=event == "context.compacted")
+            amount = None if self.price is None else self.price(
+                self.started, data.get("usage"), when, began=self.began,
+                service_tier=data.get("service_tier"), compaction=event == "context.compacted",
+            )
             charge = SessionCost(amount, 1) if amount is not None else SessionCost(unpriced_calls=1)
         return replace(self, total=self.total.plus(charge),
                        began=self.began if event == "subagent.linked" else None), charge
