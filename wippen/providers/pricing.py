@@ -10,13 +10,20 @@ from decimal import Decimal
 class Rates:
     """USD per million tokens. Strings keep the provider's decimal prices exact."""
 
+    effective_from: date
+    verified_through: date
     ordinary: str
     output: str
     cached: str
     short_write: str = "0"
     long_write: str = "0"
 
-    def cost(self, ordinary: int, output: int, cached: int, short: int = 0, long: int = 0) -> Decimal:
+    def cost(
+        self, dates: tuple[date, date], ordinary: int, output: int, cached: int, short: int = 0, long: int = 0,
+    ) -> Decimal:
+        first, last = dates
+        if not self.effective_from <= first <= last <= self.verified_through:
+            raise ValueError("The request falls outside the rate's verified dates.")
         if ordinary < 0:
             raise ValueError("Cache categories exceed the total input.")
         return (
@@ -26,33 +33,39 @@ class Rates:
         ) / 1_000_000
 
 
-# First checked snapshot. Dates are UTC. Add dated rows before updating rates,
-# so a reader can still price historical calls against the table for their date.
-CHECKED_FROM = date(2026, 12, 1)
+# The initial snapshot verifies one UTC date. Keep historical rate rows when
+# adding a new price, and extend a row only when its rates have been rechecked.
+DECEMBER_1 = date(2026, 12, 1)
 
 # claude-haiku-5-5, checked 2026-12-01. Write TTLs are 5 minutes and 1 hour.
 # https://platform.claude.com/docs/en/about-claude/pricing
-HAIKU = Rates("0.10", "0.50", "0.01", "0.125", "0.20")
-HAIKU_OVER_100K = Rates("0.50", "2.50", "0.05", "0.625", "1.00")
+HAIKU = Rates(DECEMBER_1, DECEMBER_1, "0.10", "0.50", "0.01", "0.125", "0.20")
+HAIKU_OVER_100K = Rates(DECEMBER_1, DECEMBER_1, "0.50", "2.50", "0.05", "0.625", "1.00")
 
 # gpt-6.2-sol, Standard, checked 2026-12-01. Write TTLs are 30 minutes and 12 hours.
 # https://developers.openai.com/api/docs/models/gpt-6.2-sol
-SOL = Rates("2", "10", "0.10", "2.50", "5")
-SOL_OVER_272K = Rates("4", "15", "0.20", "5", "10")
+SOL = Rates(DECEMBER_1, DECEMBER_1, "2", "10", "0.10", "2.50", "5")
+SOL_OVER_272K = Rates(DECEMBER_1, DECEMBER_1, "4", "15", "0.20", "5", "10")
 
 # Kimi USD table, checked 2026-12-01. Write TTLs are 5 minutes and 1 hour.
 # https://platform.kimi.ai/docs/pricing/chat
 KIMI = {
-    "kimi-k3.1-pro": Rates("2", "10", "0.20", "2", "4"),
-    "kimi-k3.1-pro-highspeed": Rates("4", "20", "0.20", "4", "8"),
-    "kimi-k3": Rates("3", "15", "0.30", "3", "6"),
+    "kimi-k3.1-pro": Rates(DECEMBER_1, DECEMBER_1, "2", "10", "0.20", "2", "4"),
+    "kimi-k3.1-pro-highspeed": Rates(DECEMBER_1, DECEMBER_1, "4", "20", "0.20", "4", "8"),
+    "kimi-k3": Rates(DECEMBER_1, DECEMBER_1, "3", "15", "0.30", "3", "6"),
 }
 
 # DeepSeek USD off-peak and peak rates, checked 2026-12-01.
 # https://api-docs.deepseek.com/quick_start/pricing/
 DEEPSEEK = {
-    "deepseek-flash": (Rates("0.15", "0.60", "0.003"), Rates("0.30", "1.20", "0.006")),
-    "deepseek-v4-pro": (Rates("0.66", "1.98", "0.022"), Rates("1.32", "3.96", "0.044")),
+    "deepseek-flash": (
+        Rates(DECEMBER_1, DECEMBER_1, "0.15", "0.60", "0.003"),
+        Rates(DECEMBER_1, DECEMBER_1, "0.30", "1.20", "0.006"),
+    ),
+    "deepseek-v4-pro": (
+        Rates(DECEMBER_1, DECEMBER_1, "0.66", "1.98", "0.022"),
+        Rates(DECEMBER_1, DECEMBER_1, "1.32", "3.96", "0.044"),
+    ),
 }
 # No holidays remain in 2026 after the snapshot starts. Published 2027
 # holiday periods (month, first day, last day). Weekends are always off-peak.
@@ -91,7 +104,7 @@ def _write_counts(details: Mapping, short_key: str, long_key: str, total: int) -
     return short, long
 
 
-def _anthropic(usage: Mapping, *, compaction: bool) -> Decimal:
+def _anthropic(usage: Mapping, dates: tuple[date, date], *, compaction: bool) -> Decimal:
     # A native compaction has its own per-iteration usage. Top-level counts
     # may be zero. A generation with iterations likewise uses them only once.
     # https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand#count-compaction-usage
@@ -122,11 +135,11 @@ def _anthropic(usage: Mapping, *, compaction: bool) -> Decimal:
                 _details(part, "cache_creation"), "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens", writes,
             )
         rates = HAIKU_OVER_100K if ordinary + hits + writes > 100_000 else HAIKU
-        total += rates.cost(ordinary, output, hits, short, long)
+        total += rates.cost(dates, ordinary, output, hits, short, long)
     return total * Decimal("1.1") if geo == "us" else total
 
 
-def _responses(usage: Mapping) -> Decimal:
+def _responses(usage: Mapping, dates: tuple[date, date]) -> Decimal:
     # https://developers.openai.com/api/docs/guides/prompt-caching#monitor-cache-performance
     # /responses/compact reports the same usage breakdown as generation.
     # https://developers.openai.com/api/reference/resources/responses/methods/compact
@@ -140,7 +153,7 @@ def _responses(usage: Mapping) -> Decimal:
             _details(detail, "cache_write_tokens_details"), "ttl_30m_tokens", "ttl_12h_tokens", writes,
         )
     rates = SOL_OVER_272K if inputs > 272_000 else SOL
-    return rates.cost(inputs - hits - writes, output, hits, short, long)
+    return rates.cost(dates, inputs - hits - writes, output, hits, short, long)
 
 
 def _peak(when: datetime) -> bool:
@@ -155,6 +168,13 @@ def _peak(when: datetime) -> bool:
 
 def _deepseek(model: str, usage: Mapping, start: datetime, end: datetime) -> Decimal:
     peak = _peak(start)
+    inputs, output = _io_counts(usage, "prompt_tokens", "completion_tokens")
+    hits = _count(usage, "prompt_cache_hit_tokens")
+    misses = _count(usage, "prompt_cache_miss_tokens")
+    if hits + misses != inputs:
+        raise ValueError("DeepSeek cache counts disagree with the total input.")
+    off_peak, on_peak = DEEPSEEK[model]
+    price = (on_peak if peak else off_peak).cost((start.date(), end.date()), misses, output, hits)
     # The provider does not specify which rate applies across a tariff change.
     # Check intermediate boundaries too, in case both endpoints are off-peak.
     for offset in range((end.date() - start.date()).days + 1):
@@ -163,16 +183,10 @@ def _deepseek(model: str, usage: Mapping, start: datetime, end: datetime) -> Dec
             boundary = day.replace(hour=hour, minute=0, second=0, microsecond=0)
             if start < boundary <= end and _peak(boundary) != peak:
                 raise ValueError("Request crossed a peak boundary.")
-    inputs, output = _io_counts(usage, "prompt_tokens", "completion_tokens")
-    hits = _count(usage, "prompt_cache_hit_tokens")
-    misses = _count(usage, "prompt_cache_miss_tokens")
-    if hits + misses != inputs:
-        raise ValueError("DeepSeek cache counts disagree with the total input.")
-    off_peak, on_peak = DEEPSEEK[model]
-    return (on_peak if peak else off_peak).cost(misses, output, hits)
+    return price
 
 
-def _kimi(model: str, usage: Mapping) -> Decimal:
+def _kimi(model: str, usage: Mapping, dates: tuple[date, date]) -> Decimal:
     # Wippen omits prompt_cache_options, selecting the default 5-minute
     # write price, equal to ordinary input. Only cache hits change the bill.
     # https://platform.kimi.ai/docs/guide/context-caching
@@ -180,7 +194,7 @@ def _kimi(model: str, usage: Mapping) -> Decimal:
     details = _details(usage, "prompt_tokens_details")
     hits = _count(details, "cached_tokens")
     writes = _count(details, "cache_write_tokens", 0)
-    return KIMI[model].cost(inputs - hits - writes, output, hits, writes)
+    return KIMI[model].cost(dates, inputs - hits - writes, output, hits, writes)
 
 
 def price_call(
@@ -199,23 +213,24 @@ def price_call(
         return None
     start = began.astimezone(timezone.utc) if began is not None else end
     config = started.get("configuration")
-    if start > end or start.date() < CHECKED_FROM or not isinstance(config, Mapping):
+    if start > end or not isinstance(config, Mapping):
         return None
     origin = config.get("endpoint_origin")
     provider = started.get("provider")
     model = started.get("model")
     if not isinstance(model, str) or service_tier not in (None, "standard", "default"):
         return None
+    dates = (start.date(), end.date())
     try:
         if provider == "anthropic" and origin == "https://api.anthropic.com" and model == "claude-haiku-5-5":
-            return _anthropic(usage, compaction=compaction)
+            return _anthropic(usage, dates, compaction=compaction)
         if provider == "openai" and origin == "https://api.openai.com" and model == "gpt-6.2-sol":
-            return _responses(usage)
+            return _responses(usage, dates)
         if provider == "chat-completions":
             if origin == "https://api.deepseek.com" and model in DEEPSEEK:
                 return _deepseek(model, usage, start, end)
             if origin == "https://api.moonshot.ai" and model in KIMI:
-                return _kimi(model, usage)
+                return _kimi(model, usage, dates)
     except ValueError:
         # Invalid billing facts are a gap in the report. The raw provider
         # usage remains in the event log and the model run can continue.
