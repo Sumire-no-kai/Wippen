@@ -114,6 +114,25 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(turns, sorted(set(turns)))
         self.assertEqual(resumed.tokens, restored.tokens + 25)
 
+    def test_pending_messages_survive_repeated_empty_resumes_after_the_first_input_is_abandoned(self):
+        announcement = {"role": "user", "kind": "input", "text": "An extra directory is available."}
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task=None, **STARTED)
+            log.append("workspace.directory_added", message=announcement, root={
+                "path": str(self.root / "work"), "load_config": False, "read_only": False,
+            })
+            log.append("user.message", text="Abandoned first question")
+            log.append("session.resumed", after_sequence=3, **STARTED)
+            log.append("session.resumed", after_sequence=4, **STARTED)
+            log.append("user.message", text="New first question")
+            log.append("reply.finished", answer="Done.", tokens=1)
+        restored = restore(log.path, STARTED)
+        self.assertEqual(restored.conversation.task, "New first question")
+        self.assertEqual([message.text for message in restored.conversation.messages],
+                         [announcement["text"], "New first question"])
+        self.assertEqual(restored.pending, ())
+        self.assertEqual(restored.exchanges, (("New first question", "Done."),))
+
     def test_resume_switches_sessions_from_the_list(self):
         mock = MockAnthropic(sse("end_turn", text="A."), sse("end_turn", text="B."), sse("end_turn", text="A again."))
         repl, shown = self.repl(mock, "First topic.\r/new\rSecond topic.\r/resume\r1\rBack to the first.\r/exit\r")
@@ -267,6 +286,42 @@ class ResumeTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_double_resume_sends_the_committed_prefix_after_an_abandoned_input(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        original = MockAnthropic(sse("end_turn", text="A reply"), sse("end_turn", text="B reply"))
+        first = MockAnthropic(sse("end_turn", text="C reply"))
+        second = MockAnthropic(sse("end_turn", text="D reply"))
+        args = ["--provider", "anthropic", "--workdir", str(root / "work"), "--log-dir", str(root / "logs")]
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root)}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch("anthropic.Anthropic", side_effect=[original.client, first.client, second.client]),
+            patch("wippen.repl.session.TerminalDisplay"), patch("wippen.repl.session.PromptSession") as prompt,
+        ):
+            prompt.return_value.prompt.side_effect = ["A", "B (abandoned)", "/exit"]
+            self.assertEqual(cli.main(args), 0)
+            (path,) = (root / "logs").glob("*.jsonl")
+            rows = events_of(path)
+            # Simulate process loss after B was billed and before the REPL committed its reply.
+            last_model = max(i for i, row in enumerate(rows) if row["event"] == "model.finished")
+            crashed_log = b"".join(path.read_bytes().splitlines(keepends=True)[:last_model + 1])
+            path.write_bytes(crashed_log)
+
+            prompt.return_value.prompt.side_effect = ["C", "/exit"]
+            self.assertEqual(cli.main([*args, "--continue"]), 0)
+            prompt.return_value.prompt.side_effect = ["D", "/exit"]
+            self.assertEqual(cli.main([*args, "--resume", rows[0]["session_id"]]), 0)
+
+        first_resume, second_resume = first.requests[0]["messages"], second.requests[0]["messages"]
+        self.assertEqual([msg["content"] for msg in first_resume if msg["role"] == "user"], ["A", "C"])
+        self.assertEqual(second_resume[:len(first_resume)], first_resume)
+        self.assertEqual([msg["content"] for msg in second_resume if msg["role"] == "user"], ["A", "C", "D"])
+        self.assertTrue(path.read_bytes().startswith(crashed_log))
+        restored = restore(path, rows[0]["data"])
+        self.assertEqual(restored.exchanges, (("A", "A reply"), ("C", "C reply"), ("D", "D reply")))
+        self.assertEqual(restored.cost.priced_calls + restored.cost.unpriced_calls, 4)
+
     def test_continue_and_resume_open_the_repl(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
