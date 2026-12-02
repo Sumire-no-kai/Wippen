@@ -18,7 +18,7 @@ from wippen.core.context import ContextLimits, ContextPolicy, InputCount, Prepar
 from wippen.repl.display import ReplyTiming
 from wippen.core.events import EventLog
 from wippen.repl.interaction import Approval, ApprovalChoice, ApprovalRequest, Command
-from wippen.core.loop import run
+from wippen.core.loop import ModelSession, run
 from wippen.core.messages import (
     FINAL_TURN, AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult,
     UserMessage,
@@ -233,7 +233,7 @@ class ApprovalTests(unittest.TestCase):
             self.answer("\x03", self.REQUEST)
 
 
-class ScriptedSession:
+class ScriptedSession(ModelSession):
     """Returns one prepared reply per turn without a provider."""
 
     def __init__(self, *replies):

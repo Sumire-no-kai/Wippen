@@ -12,7 +12,7 @@ from pathlib import Path
 from types import NoneType
 
 from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
-from .cost import CostLedger, SessionCost
+from .cost import CostLedger, PriceCall, SessionCost
 from .events import LOG_VERSION, block_locations, event_log_version, log_in_use
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
@@ -125,7 +125,7 @@ def _interrupted_results(
     ) for call in calls if call.id not in results)
 
 
-def restore(path: Path, started: dict) -> RestoredSession:
+def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> RestoredSession:
     """Rebuild a session's conversation and check that it can continue with `started`."""
     raw = path.read_bytes()
     records = _records(raw, AttachmentStore(path))
@@ -185,7 +185,7 @@ def restore(path: Path, started: dict) -> RestoredSession:
     results: dict[str, ToolResult] = {}
     started_calls: set[str] = set()
     loaded: tuple[ToolDefinition, ...] = ()
-    costs = CostLedger(started=first)
+    costs = CostLedger(started=first, price=price)
     for record in records[1:]:
         event, data = record["event"], record["data"]
         try:

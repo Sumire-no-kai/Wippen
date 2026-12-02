@@ -19,7 +19,8 @@ import test_chat_completions as chat_fixtures
 from wippen import cli
 from wippen.core.context import ContextLimits, InputCount, PreparedTurn
 from wippen.core.events import EventLog
-from wippen.core.loop import run
+from wippen.core.loop import ModelSession, run
+from wippen.providers.pricing import price_call
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolCall
 from wippen.tools.subagents import SubagentTool
 from wippen.core.tool_batches import execute_tool_batch
@@ -32,7 +33,7 @@ def reply(text="", calls=(), tokens=10, usage=None):
     return ModelReply(AssistantMessage(text, calls), stop, stop, usage or {"total_tokens": tokens}, tokens)
 
 
-class Session:
+class Session(ModelSession):
     tools = ()
 
     def __init__(self, *steps):
@@ -57,7 +58,7 @@ def make_tool(root, child_factory, *, model="mock-model", provider="openai", **o
     return SubagentTool(
         child_factory, read_tools, workdir=root, log_dir=root / "logs",
         model=model, provider=provider, system="Read-only fixture",
-        context_limits=ContextLimits(100), **options,
+        context_limits=ContextLimits(100), price=price_call, **options,
     )
 
 

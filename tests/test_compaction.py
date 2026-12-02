@@ -7,11 +7,11 @@ from wippen.core.tool_registry import ToolRegistry
 from wippen.tools.file_tools import read_file_tool
 from wippen.core.context import CompactedTurn, ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from wippen.core.events import EventLog
-from wippen.core.loop import run
+from wippen.core.loop import ModelSession, run
 from wippen.core.messages import AssistantMessage, CompactionError, Conversation, ModelError, ModelReply, NativeContent, ToolCall, ToolMessage
 
 
-class ScriptedSession:
+class ScriptedSession(ModelSession):
     """Recipe for one read followed by a generation that can use compacted history."""
 
     def __init__(self, *, recount_fails=False, compact_fails=False, cleared_count=None, raw_count=950, missing_usage=False):
@@ -31,6 +31,7 @@ class ScriptedSession:
         count = InputCount(
             self.cleared_count if self.cleared_count is not None else self.raw_count,
             self.raw_count if self.cleared_count is not None else None,
+            {"input_tokens_before_edits": self.raw_count} if self.cleared_count is not None else {},
         )
         return PreparedTurn(100, lambda: count, self.complete, self.compact)
 
@@ -154,7 +155,7 @@ class CompactionTests(unittest.TestCase):
 
     def test_billed_compaction_without_room_reports_context_limit_and_spend(self):
         usage = {"iterations": [{"type": "compaction", "input_tokens": 60}]}
-        failure = CompactionError("model_context_window_exceeded", usage, 60)
+        failure = CompactionError("model_context_window_exceeded", usage, 60, context_overflow=True)
         result, events = self.exercise(ContextPolicy(compact_after_turn=1), ScriptedSession(compact_fails=failure))
         self.assertEqual((result.stop_reason, result.tokens), ("context_limit", 140))
         compacted, = [event["data"] for event in events if event["event"] == "context.compacted"]

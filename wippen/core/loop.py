@@ -7,15 +7,16 @@ from pathlib import Path
 from time import monotonic_ns
 from typing import Protocol
 
-from .context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
+from .context import CompactedTurn, ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from .events import EventLog
+from .manual_compaction import ManualCompaction, check_plan
 from .media_submission import omit_unhandled_tool_media, recover_rejected_media
 from .messages import (
     FINAL_TURN, CompactionError, ContextWindowError, Conversation, MediaRejected, ModelError, ModelReply,
-    ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
+    Message, ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
 )
 from .tool_batches import execute_tool_batch, record_skipped
-from .tool_registry import ToolApproval, ToolRegistry
+from .tool_registry import ToolApproval, ToolDefinition, ToolRegistry
 
 
 @dataclass
@@ -26,10 +27,41 @@ class _ContextTiming:
     compact_ns: int = 0
 
 
-class ModelSession(Protocol):
+class DeferredTools(Protocol):
+    @property
+    def active(self) -> bool: ...
+
+    @property
+    def deferred_definitions(self) -> tuple[ToolDefinition, ...]: ...
+
+    def resolve_call(self, call: ToolCall, available: set[str]) -> tuple[ToolResult | None, ToolDefinition | None]: ...
+
+
+class ModelSession:
     """An adapter encodes a snapshot supplied by the loop."""
 
-    tools: Sequence[dict]
+    tools: Sequence[dict] = ()
+    tool_loading: DeferredTools | None = None
+    compact_window: Callable[[Conversation, int, str | None], CompactedTurn[ModelReply]] | None = None
+
+    def check_compaction_plan(self, messages: Sequence[Message], plan: ManualCompaction) -> None:
+        """Validate the adapter-independent window and reminder contract."""
+        check_plan(messages, plan)
+
+    def validate_input(self, message: UserMessage) -> None:
+        if message.content_blocks:
+            raise ModelError("This model session does not accept attachments.")
+
+    def validate_media_window(self, conversation: Conversation) -> None:
+        """Adapters can check limits that apply across the full input."""
+
+    def normalize_tool_result_in_window(
+        self, result: ToolResult, conversation: Conversation, earlier: Sequence[ToolResult],
+    ) -> ToolResult:
+        return self.normalize_tool_result(result)
+
+    def normalize_tool_result(self, result: ToolResult) -> ToolResult:
+        return omit_unhandled_tool_media(result)
 
     def prepare(
         self,
@@ -38,7 +70,7 @@ class ModelSession(Protocol):
         allow_tools: bool,
     ) -> PreparedTurn[ModelReply]:
         """Bind provider operations to the active conversation and turn settings."""
-        ...
+        raise NotImplementedError
 
 
 @dataclass(frozen=True)
@@ -55,6 +87,7 @@ class RunResult:
     conversation: Conversation
     last_turn: int
     input_error: str | None = None
+    model_error: str | None = None
 
 
 def run(
@@ -90,7 +123,8 @@ def run(
     new_results: dict[str, int] = {}
     input_error = None
     new_user = conversation.messages[-1] if input_sequence is not None and conversation.messages else None
-    tool_loading = getattr(session, "tool_loading", None)
+    model_error = None
+    tool_loading = session.tool_loading
 
     def over_budget() -> bool:
         return token_budget is not None and tokens >= token_budget
@@ -174,6 +208,7 @@ def run(
                 stop = "context_limit"
             else:
                 stop = "error"
+                model_error = str(exc)
             log.append(
                 "model.finished", turn=turn, stop_reason=None, normalized_stop_reason=stop,
                 message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
@@ -217,6 +252,10 @@ def run(
             )
             answer = message.text or answer
             stop = reply.stop_reason
+            if stop == "error":
+                model_error = f"Model stopped with {reply.provider_stop_reason!r}"
+                if reply.provider_detail:
+                    model_error += f" ({reply.provider_detail!r})"
             # Providers can report a complete call without reporting what the
             # request cost. A tool continuation must have a known budget.
             if stop == "tool_use" and reported_tokens is None:
@@ -239,11 +278,7 @@ def run(
                     return intercepted.get(call.id, (None, None))[0]
 
                 def normalize(result: ToolResult, earlier: Sequence[ToolResult]) -> ToolResult:
-                    in_window = getattr(session, "normalize_tool_result_in_window", None)
-                    if in_window is not None:
-                        return in_window(result, conversation, earlier)
-                    normalize_result = getattr(session, "normalize_tool_result", omit_unhandled_tool_media)
-                    return normalize_result(result)
+                    return session.normalize_tool_result_in_window(result, conversation, earlier)
 
                 batch = execute_tool_batch(
                     message.calls, registry, log, turn, approve=approve_tool, resolve=resolve,
@@ -289,7 +324,7 @@ def run(
         elif stop_reason != "retry_tool_media":
             break
 
-    return RunResult(answer, stop_reason, tokens, conversation, turn, input_error)
+    return RunResult(answer, stop_reason, tokens, conversation, turn, input_error, model_error)
 
 
 def _prepare_turn(
@@ -312,17 +347,14 @@ def _prepare_turn(
         if prepared.count_input is None:
             log.append(
                 "context.checked", turn=turn, status="unavailable", source=None, input_tokens=None,
-                input_tokens_before_edits=None, allowed_input_tokens=allowed,
+                allowed_input_tokens=allowed,
                 reserved_output_tokens=prepared.output_tokens, context_window_tokens=limits.window_tokens,
                 elapsed_ns=monotonic_ns() - started,
             )
             return prepared, conversation, "ok", 0
         count = _checked_count(prepared, timing)
         reason = policy.reason(turn, count.tokens, allowed, allow_tools=allow_tools)
-        # A provider's generation edits may shrink its effective input. The
-        # standalone compaction endpoint still receives the unedited history.
-        raw_count = max(count.tokens, count.before_edits or 0)
-        can_compact = raw_count <= limits.hard_input_limit()
+        can_compact = (count.compaction_tokens or count.tokens) <= limits.hard_input_limit()
         # The loop reaches a later turn only after every result from the
         # previous model call is paired. Never compact a partial tool batch.
         if (
@@ -340,7 +372,7 @@ def _prepare_turn(
             except (KeyboardInterrupt, ModelError) as exc:
                 stop = "cancelled" if isinstance(exc, KeyboardInterrupt) else "compaction_error"
                 billed = isinstance(exc, CompactionError)
-                if billed and exc.stop_reason == "model_context_window_exceeded":
+                if isinstance(exc, ContextWindowError) or billed and exc.context_overflow:
                     stop = "context_limit"
                 log.append(
                     "context.compacted", turn=turn, covers_through_turn=turn - 1,
@@ -383,6 +415,8 @@ def _prepare_turn(
             raise
         if isinstance(exc, KeyboardInterrupt):
             stop = "cancelled"
+        elif isinstance(exc, ContextWindowError):
+            stop = "context_limit"
         elif prepared is None:
             # The adapter failed to encode the request before its counter existed.
             stop = "error"
@@ -395,7 +429,7 @@ def _prepare_turn(
     stop = "ok" if count.tokens <= allowed else "context_limit"
     log.append(
         "context.checked", turn=turn, status=stop, source="provider", input_tokens=count.tokens,
-        input_tokens_before_edits=count.before_edits,
+        **count.diagnostics,
         allowed_input_tokens=allowed, reserved_output_tokens=prepared.output_tokens,
         context_window_tokens=limits.window_tokens, elapsed_ns=elapsed,
     )
@@ -413,10 +447,10 @@ def _checked_count(prepared: PreparedTurn[ModelReply], timing: _ContextTiming) -
         timing.count_ns += monotonic_ns() - started
     if type(count.tokens) is not int or count.tokens < 0:
         raise ModelError("The token counter did not return a nonnegative integer.")
-    if count.before_edits is not None and (
-        type(count.before_edits) is not int or count.before_edits < 0
+    if count.compaction_tokens is not None and (
+        type(count.compaction_tokens) is not int or count.compaction_tokens < 0
     ):
-        raise ModelError("The token counter did not return a valid pre-edit count.")
+        raise ModelError("The token counter did not return a valid compaction input count.")
     return count
 
 

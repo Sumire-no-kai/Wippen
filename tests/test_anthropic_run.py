@@ -51,6 +51,22 @@ def stream(block, stop_reason, *, finished=True, path="scores.csv", partial_json
 
 
 class AnthropicRunTests(unittest.TestCase):
+    def test_unknown_provider_stop_is_a_one_shot_error(self):
+        code, output, _, events, stderr = self.run_cli([stream({"type": "text", "text": ""}, "future_stop")])
+        self.assertEqual((code, output["stop_reason"]), (1, "error"))
+        self.assertIn("future_stop", stderr)
+        finished, = [row["data"] for row in events if row["event"] == "model.finished"]
+        self.assertEqual((finished["stop_reason"], finished["normalized_stop_reason"]), ("future_stop", "error"))
+
+    def test_context_overflow_is_distinct_from_a_generic_invalid_request(self):
+        for detail, expected in (("prompt is too long: 1200 tokens", "context_limit"), ("invalid field", "error")):
+            with self.subTest(detail=detail):
+                failure = httpx2.Response(400, json={
+                    "type": "error", "error": {"type": "invalid_request_error", "message": detail},
+                })
+                code, output, _, _, _ = self.run_cli([failure])
+                self.assertEqual((code, output["stop_reason"]), (1, expected))
+
     def run_cli(
         self, responses, *, file_exists=True, max_turns=2, token_budget=100_000,
         context_window=1_000_000, counted_tokens=250, count_status=200, flags=(), task="Read the score.",
@@ -245,7 +261,7 @@ class AnthropicRunTests(unittest.TestCase):
             first = session.prepare(conversation, allow_tools=True).send(lambda: None, self.fail)
             conversation = conversation.append(first.message).append(ToolMessage((ToolResult("call_read", "latest result"),)))
             prepared = session.prepare(conversation, allow_tools=True)
-            self.assertEqual(prepared.count_input().before_edits, 340)
+            self.assertEqual(prepared.count_input().compaction_tokens, 340)
             compacted = prepared.compact()
             self.assertEqual((compacted.tokens, compacted.retained_tool_batch), (100, True))
             self.assertEqual(compacted.prepared.count_input().tokens, 160)

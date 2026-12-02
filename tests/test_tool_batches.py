@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from wippen.core.context import ContextLimits, InputCount, PreparedTurn
 from wippen.core.events import EventLog
-from wippen.core.loop import run
+from wippen.core.loop import ModelSession, run
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall
 from wippen.core.tool_batches import _interval_union_ns, execute_tool_batch, plan_tool_groups
 from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
@@ -59,7 +59,7 @@ class ApprovalTimingTests(unittest.TestCase):
             ModelReply(AssistantMessage("Done.", (), NativeContent("anthropic", ())), "end_turn", "end_turn", {}, 10),
         ))
 
-        class Session:
+        class Session(ModelSession):
             tools = ()
 
             def prepare(self, conversation, *, allow_tools):

@@ -4,6 +4,7 @@ from base64 import b64encode
 from hashlib import sha256
 
 from ..core.attachments import ContentBlock, ImageBlock, MediaBlock, PdfBlock, TextBlock
+from ..core.loop import ModelSession
 from ..core.messages import ModelError, ToolResult, UserMessage, omitted_tool_media
 from .presets import InputCapabilities, STANDARD_IMAGE_TYPES
 
@@ -22,7 +23,7 @@ def pdf_name(block: PdfBlock) -> str:
     return block.name or f"attachment-{sha256(block.data).hexdigest()}.pdf"
 
 
-class SessionMedia:
+class SessionMedia(ModelSession):
     """Each adapter supplies its verified capabilities and its wire encoder."""
 
     native_tool_errors = False

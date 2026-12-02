@@ -1,7 +1,7 @@
 """Budget one outgoing request using the selected model's context limits."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
 from .messages import Conversation
@@ -32,10 +32,11 @@ class ContextLimits:
 
 @dataclass(frozen=True)
 class InputCount:
-    """Report the input the provider counted, including its pre-edit count when available."""
+    """Report the input the provider counted, including the input sent to compaction."""
 
     tokens: int
-    before_edits: int | None = None
+    compaction_tokens: int | None = None
+    diagnostics: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -79,15 +80,3 @@ class ContextPolicy:
         if self.compact_at is not None and input_tokens >= min(self.compact_at, allowed_input):
             return "automatic"
         return None
-
-
-# Model limits from the official model pages checked on 2026-11-30.
-MODEL_LIMITS = {
-    "claude-haiku-5-5": ContextLimits(1_000_000, max_output_tokens=128_000),
-    "gpt-6.2-sol": ContextLimits(1_050_000, 922_000, 128_000),
-    # Gemini 3 has independent input and output budgets. Using their sum here
-    # lets allowed_input reserve the output while keeping the entire input cap.
-    # https://aistudio.google.com/docs/models/gemini-3.8-flash and
-    # https://aistudio.google.com/docs/tokens#context-window, checked 2026-12-01.
-    "gemini-3.8-flash": ContextLimits(1_048_576 + 65_536, 1_048_576, 65_536),
-}

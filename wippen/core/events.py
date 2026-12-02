@@ -11,7 +11,7 @@ from typing import TextIO
 from uuid import uuid4
 
 from .attachments import AttachmentStore
-from .cost import CostLedger, SessionCost
+from .cost import CostLedger, PriceCall, SessionCost
 
 LOG_VERSION = 1
 REPLAY_EVENTS_V3 = frozenset({"tool.batch_recovered", "workspace.instructions_updated"})
@@ -62,7 +62,10 @@ def block_locations(event: str, data: dict) -> Iterator[tuple[dict, str, str]]:
 class EventLog:
     """A private JSONL file and its single in-process writer."""
 
-    def __init__(self, directory: Path, listeners: Sequence[Callable[[str, dict], None]] = ()):
+    def __init__(
+        self, directory: Path, listeners: Sequence[Callable[[str, dict], None]] = (), *,
+        price: PriceCall | None = None,
+    ):
         """Allocate an independent session ID without touching the filesystem.
 
         Each listener receives every event after it is written, which is how
@@ -71,7 +74,7 @@ class EventLog:
         self.session_id = uuid4().hex
         self.path = directory / f"{self.session_id}.jsonl"
         self.version = LOG_VERSION
-        self._costs = CostLedger()
+        self._costs = CostLedger(price=price)
         self._sequence = 0
         self._file: TextIO | None = None
         self._listeners = tuple(listeners)
@@ -81,16 +84,16 @@ class EventLog:
     def reopen(
         cls, path: Path, session_id: str, sequence: int, read_size: int,
         listeners: Sequence[Callable[[str, dict], None]] = (), *, version: int | None = None,
-        cost: SessionCost = SessionCost(),
+        cost: SessionCost = SessionCost(), price: PriceCall | None = None,
     ) -> "EventLog":
         """Continue a session's own log after it was read up to `read_size` bytes."""
-        log = cls(path.parent, listeners)
+        log = cls(path.parent, listeners, price=price)
         log.session_id = session_id
         log.path = path
         log.version = version
         log._sequence = sequence
         log._read_size = read_size
-        log._costs = CostLedger(total=cost)
+        log._costs = CostLedger(total=cost, price=price)
         return log
 
     @property

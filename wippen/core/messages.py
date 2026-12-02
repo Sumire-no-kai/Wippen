@@ -9,7 +9,7 @@ from .attachments import AttachmentStore, ContentBlock, ImageBlock, MediaBlock, 
 if TYPE_CHECKING:
     from .tool_registry import ToolDefinition
 
-ProtocolName = Literal["anthropic", "openai", "chat-completions", "gemini"]
+ProtocolName = str
 FINAL_TURN = "This is the last turn. Use the information you have, and say what is still missing."
 
 
@@ -79,13 +79,14 @@ class ContextWindowError(ModelError):
 class CompactionError(ModelError):
     """A completed compaction call supplied usage but no usable summary."""
 
-    def __init__(self, stop_reason: str, usage: dict, tokens: int, *, service_tier: str | None = None):
+    def __init__(self, stop_reason: str, usage: dict, tokens: int, *, service_tier: str | None = None, context_overflow: bool = False):
         """Keep the provider status and billed tokens available to the loop."""
         super().__init__(f"Compaction did not return a usable summary ({stop_reason}).")
         self.stop_reason = stop_reason
         self.usage = usage
         self.tokens = tokens
         self.service_tier = service_tier
+        self.context_overflow = context_overflow
 
 
 @dataclass(frozen=True)
@@ -168,7 +169,7 @@ class Conversation:
     messages: tuple[Message, ...]
     checkpoint: NativeContent | None = None
     # Track the definitions restored from before the current tool batches.
-    # Responses must resend them. Messages carries them in the signed checkpoint.
+    # The adapter chooses how to transmit them alongside its checkpoint.
     restored_tools: tuple["ToolDefinition", ...] = ()
 
     def loaded_tool_definitions(self) -> tuple["ToolDefinition", ...]:
@@ -196,7 +197,7 @@ class ModelReply:
     """One terminal model response with normalized control and raw metering."""
 
     message: AssistantMessage
-    stop_reason: str
+    stop_reason: Literal["end_turn", "tool_use", "max_tokens", "refusal", "incomplete", "context_limit", "error"]
     provider_stop_reason: str
     usage: dict[str, object] | None
     tokens: int | None

@@ -5,7 +5,7 @@ from dataclasses import replace
 from .attachments import ImageBlock, PdfBlock
 from .events import EventLog
 from .messages import (
-    Conversation, MediaRejected, ModelError, ToolMessage, ToolResult, UserMessage, replace_tool_media, result_record,
+    Conversation, MediaRejected, ToolMessage, ToolResult, UserMessage, replace_tool_media, result_record,
 )
 
 
@@ -13,12 +13,8 @@ def validate_user_media(message: UserMessage, session, conversation: Conversatio
     """Validate input before creating a log record or attachment blob."""
     if not message.content_blocks:
         return
-    if not hasattr(session, "validate_input"):
-        raise ModelError("This adapter does not accept attachments yet. Remove the attachments or switch models.")
     session.validate_input(message)
-    validate_window = getattr(session, "validate_media_window", None)
-    if validate_window is not None:
-        validate_window(conversation)
+    session.validate_media_window(conversation)
 
 
 def omit_unhandled_tool_media(result: ToolResult) -> ToolResult:

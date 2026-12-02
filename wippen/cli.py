@@ -13,13 +13,15 @@ from dotenv import load_dotenv
 from .providers import _fake_adapter
 from .tools.builtins import SessionTodos, builtin_registry, workspace_read_tools
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config
-from .core.context import DEFAULT_OUTPUT_TOKENS, MODEL_LIMITS, ContextLimits, ContextPolicy
+from .core.context import DEFAULT_OUTPUT_TOKENS, ContextLimits, ContextPolicy
 from .core.events import EventLog
 from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .core.loop import run
 from .core.media_submission import validate_user_media
 from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage
 from .core.session_open import CurrentLog, open_session, startup_fields
+from .providers.limits import MODEL_LIMITS
+from .providers.pricing import price_call
 from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.subagents import SubagentTool
@@ -269,7 +271,7 @@ def _run_provider(
     def child_tool() -> SubagentTool:
         return SubagentTool(
             child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
-            model=model, provider=args.provider, system=started["system"], context_limits=limits,
+            model=model, provider=args.provider, system=started["system"], context_limits=limits, price=price_call,
             log_configuration=lambda: {
                 key: started[key] for key in (
                     "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
@@ -357,7 +359,7 @@ def _run_provider(
                     registry=registry, approve_all=approve_yes, current_log=current_log,
                     close_extensions=close_extensions,
                     prepare_input=lambda text: expand_references(workspace, text),
-                    resume_session=resume_session,
+                    resume_session=resume_session, price=price_call,
                 ))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
                 return repl.run(resume="latest" if args.continue_session else args.resume)
@@ -387,6 +389,7 @@ def _run_provider(
                 # their shutdown events and the CLI writes session.finished.
                 opening = resources.enter_context(open_session(
                     directory, registry, lambda definitions: nullcontext(model_for(client, definitions)),
+                    price=price_call,
                 ))
                 log = opening.log
                 conversation = Conversation.start(message)
@@ -423,7 +426,8 @@ def _run_provider(
         print(f"wippen: {result.input_error} Remove the attachment and retry.", file=sys.stderr)
         return 1
     if result.stop_reason == "error":
-        print(f"wippen: model call failed. See {log.path} for details.", file=sys.stderr)
+        reason = result.model_error or "Model call failed"
+        print(f"wippen: {reason}. See {log.path} for details.", file=sys.stderr)
         return 1
     if result.stop_reason in {"context_limit", "context_count_error", "compaction_error", "usage_unavailable"}:
         print(f"wippen: {result.stop_reason}. See {log.path} for details.", file=sys.stderr)

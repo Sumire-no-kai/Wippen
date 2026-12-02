@@ -8,7 +8,7 @@ from threading import BoundedSemaphore
 from time import monotonic
 
 from ..core.context import ContextLimits
-from ..core.cost import SessionCost
+from ..core.cost import PriceCall, SessionCost
 from ..core.loop import ModelSession, run
 from ..core.messages import Conversation, ToolCall, UserMessage
 from ..core.session_open import open_session
@@ -45,6 +45,7 @@ class SubagentTool:
         system: str,
         context_limits: ContextLimits,
         log_configuration: Callable[[], dict] | dict | None = None,
+        price: PriceCall | None = None,
         max_turns: int = 4,
         token_budget: int = 10_000,
         max_concurrent: int = 2,
@@ -59,6 +60,7 @@ class SubagentTool:
         self._provider = provider
         self._system = system
         self._context_limits = context_limits
+        self._price = price
         # CLI workspaces change during a session. Embedders can still supply
         # a static configuration, snapshotted at construction as before.
         self._log_configuration = log_configuration if callable(log_configuration) else dict(log_configuration or {}).copy
@@ -120,7 +122,7 @@ class SubagentTool:
                 # total. Preserve the subtotal and flag the rest as unknown.
                 parent.report_child_cost(log.cost.plus(SessionCost.from_record(None)))
 
-        with open_session(self._log_dir, tools, self._session_factory, listeners=(report_cost,)) as opening:
+        with open_session(self._log_dir, tools, self._session_factory, listeners=(report_cost,), price=self._price) as opening:
             log = opening.log
             if parent.cancelled():
                 raise ToolError("Child session was cancelled by its parent.")

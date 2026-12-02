@@ -12,7 +12,7 @@ from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, Pre
 from .media import INLINE_INPUTS, SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
 from ..core.messages import (
-    FINAL_TURN, AssistantMessage, CompactionError, Conversation, ModelError, ModelReply, NativeContent,
+    FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError, ModelReply, NativeContent,
     ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from ..tools.tool_loading import ToolLoading
@@ -104,6 +104,8 @@ class ResponsesSession(SessionMedia):
             count = self._client.responses.input_tokens.count(truncation="disabled", **request)
             return InputCount(count.input_tokens)
         except openai.APIStatusError as exc:
+            if exc.code == "context_length_exceeded":
+                raise ContextWindowError("The request exceeded the model's input context window.") from exc
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"OpenAI token count returned HTTP {exc.status_code}.")) from exc
         except openai.APIError as exc:
@@ -158,6 +160,8 @@ class ResponsesSession(SessionMedia):
                 model=self._model, instructions=self._system, input=items,
             )
         except openai.APIStatusError as exc:
+            if exc.code == "context_length_exceeded":
+                raise ContextWindowError("The request exceeded the model's input context window.") from exc
             raise ModelError(f"OpenAI compaction returned HTTP {exc.status_code}.") from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI compaction failed ({type(exc).__name__}).") from exc
@@ -209,6 +213,8 @@ class ResponsesSession(SessionMedia):
                         break
                     if event.type == "error":
                         code = event.code
+                        if code == "context_length_exceeded":
+                            raise ContextWindowError("The request exceeded the model's input context window.")
                         detail = f" ({code})" if isinstance(code, str) and len(code) <= 80 and code.isidentifier() else ""
                         raise ModelError(f"OpenAI sent an error in the response stream{detail}.")
                     if event.type == "response.output_text.delta":
@@ -220,6 +226,8 @@ class ResponsesSession(SessionMedia):
                 else:
                     raise ModelError("OpenAI stream ended before a terminal response event.")
         except openai.APIStatusError as exc:
+            if exc.code == "context_length_exceeded":
+                raise ContextWindowError("The request exceeded the model's input context window.") from exc
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"OpenAI returned HTTP {exc.status_code}.")) from exc
         except openai.APIError as exc:
@@ -249,10 +257,10 @@ class ResponsesSession(SessionMedia):
         )
         if status == "incomplete":
             detail = response.incomplete_details.reason if response.incomplete_details else None
-            stop = {"max_output_tokens": "max_tokens", "content_filter": "refusal"}.get(detail, "incomplete")
+            stop = {"max_output_tokens": "max_tokens", "content_filter": "refusal"}.get(detail, "error")
         elif status == "failed":
             detail = response.error.code if response.error else None
-            stop = "error"
+            stop = "context_limit" if detail == "context_length_exceeded" else "error"
         elif invalid_calls:
             detail = "invalid_function_calls"
             stop = "error"

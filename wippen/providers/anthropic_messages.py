@@ -13,7 +13,7 @@ from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
 from .media import INLINE_INPUTS, SessionMedia, WireMedia
 from ..core.messages import (
-    FINAL_TURN, AssistantMessage, CompactionError, Conversation, ModelError,
+    FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from ..tools.tool_loading import ToolLoading
@@ -127,11 +127,13 @@ class AnthropicSession(SessionMedia):
         try:
             count = self._messages_api(request).count_tokens(**request)
             edits = getattr(count, "context_management", None)
-            return InputCount(count.input_tokens, getattr(edits, "original_input_tokens", None))
+            original = getattr(edits, "original_input_tokens", None)
+            # Standalone compaction receives the history before generation edits.
+            return InputCount(count.input_tokens, original, {"input_tokens_before_edits": original})
         except anthropic.APIStatusError as exc:
             # The documented InvalidRequestError has no verified media locator. Leave
             # the input pending rather than deriving a rollback index from free text.
-            raise ModelError(f"Anthropic token count returned HTTP {exc.status_code}.") from exc
+            raise _status_error(exc, "token count") from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic token count failed ({type(exc).__name__}).") from exc
 
@@ -195,7 +197,7 @@ class AnthropicSession(SessionMedia):
                 compaction={"type": "summarize"},
             )
         except anthropic.APIStatusError as exc:
-            raise ModelError(f"Anthropic compaction returned HTTP {exc.status_code}.") from exc
+            raise _status_error(exc, "compaction") from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic compaction failed ({type(exc).__name__}).") from exc
         usage = reply.usage.to_dict()
@@ -203,7 +205,10 @@ class AnthropicSession(SessionMedia):
         # generation in the top-level usage fields.
         tokens = sum(_usage_tokens(item) for item in usage.get("iterations") or [])
         if reply.stop_reason != "compaction" or len(reply.content) != 1:
-            raise CompactionError(reply.stop_reason or "unknown", usage, tokens)
+            raise CompactionError(
+                reply.stop_reason or "unknown", usage, tokens,
+                context_overflow=reply.stop_reason == "model_context_window_exceeded",
+            )
         block = reply.content[0].to_dict()
         if block.get("type") != "compaction" or not block.get("signature"):
             raise CompactionError("invalid_signature", usage, tokens)
@@ -233,7 +238,7 @@ class AnthropicSession(SessionMedia):
                 else:
                     raise ModelError("Anthropic stream ended before message_stop.")
         except anthropic.APIStatusError as exc:
-            raise ModelError(f"Anthropic returned HTTP {exc.status_code}.") from exc
+            raise _status_error(exc, "generation") from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic request failed ({type(exc).__name__}).") from exc
         except (ValueError, IndexError) as exc:
@@ -272,7 +277,11 @@ class AnthropicSession(SessionMedia):
                 "".join(block.text for block in message.content if block.type == "text"),
                 tuple(calls), NativeContent("anthropic", tuple(content)),
             ),
-            stop_reason=reason,
+            stop_reason={
+                "end_turn": "end_turn", "stop_sequence": "end_turn", "tool_use": "tool_use",
+                "max_tokens": "max_tokens", "refusal": "refusal", "pause_turn": "incomplete",
+                "model_context_window_exceeded": "context_limit",
+            }.get(reason, "error"),
             provider_stop_reason=reason,
             usage=usage_data,
             tokens=_usage_tokens(usage_data),
@@ -290,6 +299,16 @@ def _restored_tools(conversation: Conversation, block: dict) -> tuple[ToolDefini
         definition for definition in conversation.loaded_tool_definitions()
         if definition.name in compacted_tool_names
     )
+
+
+def _status_error(exc: anthropic.APIStatusError, operation: str) -> ModelError:
+    """Classify the documented 400 without surfacing provider-echoed input."""
+    body = exc.body if isinstance(exc.body, dict) else {}
+    error = body.get("error", body)
+    if (exc.status_code == 400 and isinstance(error, dict) and error.get("type") == "invalid_request_error"
+            and isinstance(error.get("message"), str) and error["message"].lower().startswith("prompt is too long")):
+        return ContextWindowError("The request exceeded the model's input context window.")
+    return ModelError(f"Anthropic {operation} returned HTTP {exc.status_code}.")
 
 
 def _encode_tool(tool: ToolDefinition) -> dict:
