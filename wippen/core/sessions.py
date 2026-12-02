@@ -29,6 +29,10 @@ class ResumeError(Exception):
     """A session cannot be resumed; the message says why."""
 
 
+class SessionNotFound(ResumeError):
+    """The explicit session ID has no selectable match."""
+
+
 @dataclass(frozen=True)
 class SessionSummary:
     """One earlier session, as shown in the list."""
@@ -63,7 +67,7 @@ class RestoredSession:
     retry_text: str | None = None
 
 
-def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -> list[SessionSummary]:
+def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = None) -> list[SessionSummary]:
     """Sessions for the same directory, provider and model, newest first.
 
     Child sessions, sessions without any input and sessions that another
@@ -78,7 +82,7 @@ def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -
         first = records[0]["data"] if records and records[0]["event"] == "session.started" else None
         if first is None or "parent_session_id" in first or records[0]["session_id"] == exclude:
             continue
-        if any(first.get(field) != started.get(field) for field in MATCHING_FIELDS):
+        if started is not None and any(first.get(field) != started.get(field) for field in MATCHING_FIELDS):
             continue
         withdrawn = {
             record["data"].get("input_sequence") for record in records
@@ -95,7 +99,7 @@ def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -
     return sorted(sessions, key=lambda session: session.updated, reverse=True)
 
 
-def find_session(log_dir: Path, started: dict, reference: str, *, exclude: str | None = None) -> SessionSummary:
+def find_session(log_dir: Path, started: dict | None, reference: str, *, exclude: str | None = None) -> SessionSummary:
     """The latest session for `reference="latest"`, or the one whose ID starts with `reference`."""
     sessions = list_sessions(log_dir, started, exclude=exclude)
     if reference == "latest":
@@ -103,12 +107,24 @@ def find_session(log_dir: Path, started: dict, reference: str, *, exclude: str |
             raise ResumeError("There is no earlier session for this directory and model.")
         return sessions[0]
     matches = [session for session in sessions if session.session_id.startswith(reference)]
+    if not matches:
+        raise SessionNotFound(f"No earlier session here starts with {reference}.")
     if len(matches) != 1:
-        raise ResumeError(
-            f"No earlier session here starts with {reference}." if not matches
-            else f"More than one session starts with {reference}; give more characters."
-        )
+        raise ResumeError(f"More than one session starts with {reference}; give more characters.")
     return matches[0]
+
+
+def session_start(path: Path) -> dict:
+    """Return validated start metadata for choosing a startup workspace."""
+    with path.open("rb") as stream:
+        records = _records(stream.readline())
+    if not records or records[0]["event"] != "session.started":
+        raise ResumeError("The log does not begin with session.started.")
+    data = records[0]["data"]
+    _field(data, "workdir", str)
+    if not Path(data["workdir"]).is_absolute() or "\x00" in data["workdir"]:
+        raise ResumeError("The saved working directory is invalid.")
+    return data
 
 
 def _tools_by_name(tools: object) -> dict[str, dict]:
@@ -158,6 +174,12 @@ def restore(path: Path, started: dict) -> RestoredSession:
     if not records or records[0]["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
     first = records[0]["data"]
+    if "workspace_roots" in first:
+        try:
+            for root in _field(first, "workspace_roots", list):
+                _workspace_root(root)
+        except ResumeError as exc:
+            raise ResumeError(f"Cannot resume at record 1: {exc}") from exc
     for field in (*MATCHING_FIELDS, *PREFIX_FIELDS):
         if first.get(field) != started.get(field):
             raise ResumeError(_resume_mismatch(field, first, started))

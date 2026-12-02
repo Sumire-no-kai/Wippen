@@ -82,6 +82,17 @@ class Workspace:
             raise ReadError("That directory is already in the workspace.")
         self._roots.append(root)
 
+    def reset_additional_roots(self, roots: Iterable[WorkspaceRoot]) -> None:
+        """Switch the file tools to the new session's directory grants in one step."""
+        additional = {root.path: root for root in roots if root.path != self.primary}
+        self._roots = [self._roots[0], *additional.values()]
+
+    def snapshot(self) -> "Workspace":
+        """Give a child read tools whose paths remain fixed if the parent switches."""
+        workspace = Workspace(self.primary)
+        workspace.reset_additional_roots(self.roots[1:])
+        return workspace
+
     def resolve(self, name: str, *, allow_missing: bool = False, write: bool = False) -> Path:
         """Resolve a path and check the canonical destination against every root."""
         if not name:

@@ -25,13 +25,6 @@ def add_directory(workspace: Workspace, log: EventLog, root: WorkspaceRoot) -> U
     return message
 
 
-def announce_directory(log: EventLog, root: WorkspaceRoot) -> UserMessage:
-    """Tell a new or resumed conversation about a root this process already added."""
-    message = directory_message(root)
-    log.append("workspace.directory_added", root=root.record(), message=message_record(message))
-    return message
-
-
 def directory_message(root: WorkspaceRoot) -> UserMessage:
     """The model input that grants file access to a root."""
     quoted_path = json.dumps(str(root.path), ensure_ascii=False)

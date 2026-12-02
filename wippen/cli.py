@@ -20,11 +20,12 @@ from .core.loop import run
 from .core.media_submission import validate_user_media
 from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage
 from .core.session_open import CurrentLog, open_session, startup_fields
+from .core.sessions import ResumeError, SessionNotFound, find_session, session_start
 from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
-from .tools.workspace import ReadError, Workspace, read_instructions
+from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol", "gemini": "gemini-3.8-flash"}
@@ -53,6 +54,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--base-url", help="Model API base URL, including a local proxy if selected")
     parser.add_argument("--workdir", type=Path, default=Path.cwd())
     parser.add_argument("--add-dir", type=Path, action="append", default=[], help="Add a workspace directory")
+    parser.add_argument("--allow-project-folder", type=Path, action="append", default=[], metavar="PATH",
+                        help="Approve a workspace directory declared by project configuration")
     parser.add_argument("--load-dir-config", action="store_true", help="Allow configuration from added directories")
     parser.add_argument("--log-dir", type=Path, help="Directory for session JSONL files")
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
@@ -78,9 +81,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--command-dir", dest="command_dirs", action="append", metavar="PATH",
                         help="Override slash command directories; repeat to set several")
     args = parser.parse_args(argv)
+    saved = None
     if not args.fake:
+        if args.resume not in (None, "pick", "latest") and args.task is None:
+            try:
+                candidate = find_session(_session_directory(args.log_dir), None, args.resume)
+                saved = session_start(candidate.path)
+            except SessionNotFound:
+                # The REPL retains its normal failed-resume handling in the current directory.
+                pass
+            except (ResumeError, OSError) as exc:
+                parser.error(f"Cannot locate the session: {exc}")
+            else:
+                original_start = args.workdir
+                args.workdir = Path(saved["workdir"])
+                args.resume = candidate.session_id
         try:
             workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config)
+            if saved is not None and workspace.primary != Path(saved["workdir"]):
+                raise ReadError("The saved directory now resolves elsewhere.")
+            if saved is not None and original_start.resolve() != workspace.primary:
+                print(f"wippen: resuming in {str(workspace.primary)!r}.", file=sys.stderr)
         except ReadError as exc:
             parser.error(f"Invalid --workdir or --add-dir: {exc}")
         try:
@@ -94,6 +115,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("Cannot resolve the configuration paths.")
         for key, value in config.options.items():
             setattr(args, key, value)
+        if saved is not None and args.provider is None and args.preset is None:
+            args.provider, args.preset = saved.get("provider"), saved.get("preset")
+            args.model = args.model or saved.get("model")
+        try:
+            _add_configured_folders(args, config, workspace)
+        except (ReadError, OSError, RuntimeError) as exc:
+            parser.error(f"Cannot add a configured workspace folder: {exc}")
     if args.preset:
         args.provider = "chat-completions"
     if not args.fake and args.provider is None:
@@ -134,11 +162,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.fake:
         print(json.dumps({"answer": _fake_adapter.complete(args.task)}))
         return 0
-    return _run_provider(args, parser, config, workspace)
+    original = saved.get("configuration") if saved is not None else None
+    saved_origin = original.get("endpoint_origin") if isinstance(original, dict) else None
+    return _run_provider(args, parser, config, workspace, saved_origin=saved_origin)
 
 
 def _run_provider(
     args: argparse.Namespace, parser: argparse.ArgumentParser, config: RuntimeConfig, workspace: Workspace,
+    *, saved_origin: str | None = None,
 ) -> int:
     """Configure one provider, run the core, and serialize the final result."""
     preset = CHAT_PRESETS.get(args.preset)
@@ -154,6 +185,8 @@ def _run_provider(
         base_url, endpoint = _resolve_endpoint(args, config)
     except ConfigError as exc:
         parser.error(str(exc))
+    if saved_origin is not None and saved_origin != endpoint_origin(endpoint):
+        parser.error("The saved session uses a different API origin. Configure the original endpoint before resuming.")
     project_servers = {server.name for server in config.mcp_servers if server.source == "project"}
     if set(args.allow_project_mcp) - project_servers:
         parser.error("--allow-project-mcp must name a server in the effective project configuration.")
@@ -194,8 +227,7 @@ def _run_provider(
         session_options = {}
 
     workdir = workspace.primary
-    state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-    directory = (args.log_dir or state_home / "wippen").resolve()
+    directory = _session_directory(args.log_dir)
 
     system = SYSTEM
     instructions = "no AGENTS.md in this directory"
@@ -266,7 +298,7 @@ def _run_provider(
 
     def child_tool() -> SubagentTool:
         return SubagentTool(
-            child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
+            child_session, lambda: workspace_read_tools(workspace.snapshot()), workdir=workdir, log_dir=directory,
             model=model, provider=args.provider, system=system, context_limits=limits,
             log_configuration=lambda: {
                 key: started[key] for key in (
@@ -399,6 +431,35 @@ def _run_provider(
         print(f"wippen: {result.stop_reason}. See {log.path} for details.", file=sys.stderr)
         return 1
     return 0
+
+
+def _session_directory(override: Path | None) -> Path:
+    state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return (override or state_home / "wippen").resolve()
+
+
+def _add_configured_folders(args: argparse.Namespace, config: RuntimeConfig, workspace: Workspace) -> None:
+    """Apply user folders directly and ask before granting each project folder."""
+    approved = {(workspace.primary / path.expanduser()).resolve() for path in args.allow_project_folder}
+    for path, source in config.workspace_dirs:
+        canonical = path.resolve()
+        if any(root.path == canonical for root in workspace.roots):
+            continue
+        if source == "project" and canonical not in approved:
+            accepted = False
+            if args.task is None and sys.stdin.isatty():
+                try:
+                    answer = input(f"Allow file access to project folder {str(canonical)!r}? [y/N] ")
+                    accepted = answer.strip().lower() in {"y", "yes"}
+                except (EOFError, KeyboardInterrupt):
+                    pass
+            if not accepted:
+                print(f"wippen: project folder {str(canonical)!r} requires --allow-project-folder; skipped.", file=sys.stderr)
+                continue
+        root = WorkspaceRoot.from_path(canonical)
+        if root.path != canonical:
+            raise ReadError("The approved directory now resolves elsewhere.")
+        workspace.add_root(root)
 
 
 def _one_shot_json(log: EventLog, todos: SessionTodos, answer: str, stop_reason: str, tokens: int) -> str:
