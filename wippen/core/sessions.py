@@ -204,9 +204,9 @@ def restore(path: Path, started: dict) -> RestoredSession:
                 withdrawable, open_input, one_shot_open = None, False, False
                 recovery = None
                 continue
-            if event == "session.resumed" and record["version"] == 2 and (open_input or recovery is not None):
-                # The new process made its next request from the recovered prefix. Close
-                # the abandoned input here as well when replaying a log that kept growing.
+            if event == "session.resumed" and (open_input or recovery is not None):
+                # The first resume applied the end-of-log recovery below. Replay
+                # that same boundary before consuming records from the new process.
                 if recovery is not None:
                     conversation = recovery
                     tokens += reply_tokens
