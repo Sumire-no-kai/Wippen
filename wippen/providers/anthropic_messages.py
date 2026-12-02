@@ -46,6 +46,7 @@ class AnthropicSession(SessionMedia):
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
         clear_old_at: int | None = None, prompt_cache: bool = False,
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
+        final_turn_prompt: str = FINAL_TURN,
     ):
         """Fix the client, model, system prompt and provider options for the run."""
         endpoint = str(getattr(client, "base_url", "")).rstrip("/")
@@ -54,6 +55,7 @@ class AnthropicSession(SessionMedia):
         self._model = model
         self._system = system
         self._output_tokens = output_tokens
+        self._final_turn_prompt = final_turn_prompt
         self._clear_old_at = clear_old_at
         self._prompt_cache = prompt_cache
         self.tool_loading = ToolLoading(
@@ -78,7 +80,7 @@ class AnthropicSession(SessionMedia):
             latest_batch = conversation.messages[-2] if len(conversation.messages) > 1 else None
         results = latest_batch.results if isinstance(latest_batch, ToolMessage) else ()
         if not allow_tools:
-            messages.append({"role": "system", "content": FINAL_TURN})
+            messages.append({"role": "system", "content": self._final_turn_prompt})
 
         request = {
             "model": self._model, "system": self._system, "tools": list(self.tools),

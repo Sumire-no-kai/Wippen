@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .events import EventLog
@@ -40,6 +40,7 @@ def startup_fields(model: ModelSession, fields: dict) -> dict:
     loading = getattr(model, "tool_loading", None)
     if loading is not None and loading.active:
         data["tool_loading"] = "inline"
+        data["deferred_tools"] = [asdict(tool) for tool in loading.deferred_definitions]
     return data
 
 
@@ -64,6 +65,9 @@ class SessionOpening:
         # resumable logs. Record the same snapshot at the write boundary.
         data = dict(fields) if "tools" in fields else startup_fields(self.model, fields)
         if self._restored is not None:
+            # Write the whole recovery as one record before announcing the
+            # resume. A process that stops here will not repeat the repair.
+            self._restored.record_recovery(self.log)
             self.log.append("session.resumed", after_sequence=self._restored.sequence, **data)
         else:
             if interactive:

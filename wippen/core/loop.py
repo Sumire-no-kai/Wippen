@@ -74,6 +74,7 @@ def run(
     approve_tool: Callable[[ToolCall], ToolApproval] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     on_usage: Callable[[int], None] | None = None,
+    final_turn_prompt: str = FINAL_TURN,
 ) -> RunResult:
     """Run admitted model turns and record model, tool, and control outcomes.
 
@@ -225,7 +226,7 @@ def run(
             if last_turn:
                 # The note preceded this reply in the request. Keep it in the
                 # conversation so a later request repeats the same prefix.
-                conversation = conversation.append(UserMessage(FINAL_TURN, kind="final_turn"))
+                conversation = conversation.append(UserMessage(final_turn_prompt, kind="final_turn"))
             conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
             if stop == "tool_use" and not last_turn and not over_budget():

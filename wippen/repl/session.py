@@ -36,9 +36,9 @@ from .interaction import (
 )
 from ..core.loop import ModelSession, run
 from ..core.media_submission import UnreadyAttachmentInput, validate_user_media
-from ..core.messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
+from ..core.messages import FINAL_TURN, CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
 from ..core.session_open import CurrentLog, open_session
-from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
+from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
 from ..core.tool_registry import ToolApproval, ToolRegistry
 from ..tools.attachments import read_attachment
 from ..tools.workspace import Workspace
@@ -69,6 +69,8 @@ class ReplSettings:
     prepare_input: Callable[[str], str | UserMessage] | None = None
     # Process-wide MCP servers emit their final events into the last open session.
     close_extensions: Callable[[], None] | None = None
+    # CLI adapters reconstruct the request prefix from the original record.
+    resume_session: Callable[[RestoredSession], tuple[ModelSession, ToolRegistry, dict]] | None = None
 
 
 class SlashCommands:
@@ -278,7 +280,6 @@ class Repl:
         input_sequence = self.log.sequence
         self._attachments.clear()
         self._retry_text = None
-        self._has_replacement = False
         self._refused_turn = None
         self._pending = []
         self._timing = ReplyTiming()
@@ -289,24 +290,22 @@ class Repl:
                 first_turn=self.turn + 1, input_sequence=input_sequence, context_limits=self.settings.limits,
                 max_turns=self.settings.max_turns, token_budget=self.settings.token_budget,
                 on_text=self.display.text, context_policy=self.settings.policy,
-                registry=self.settings.registry, approve_tool=self.settings.approve_all or self._approve_tool,
+                registry=self._registry, approve_tool=self.settings.approve_all or self._approve_tool,
+                final_turn_prompt=self._final_turn_prompt,
             )
         except KeyboardInterrupt:
-            # The loop turns ctrl+c inside model and tool calls into a stop. One
-            # that lands elsewhere leaves this run's state unknown, so the
-            # conversation stays as it was before the message.
+            # Outside the loop's normal cancellation path, the log determines
+            # which calls and billed usage already survived the interruption.
             self.turn = self._logged_turn
             self._pending = pending
-            self._log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
             self.display.after_interrupt()
-            if self._has_replacement:
-                try:
-                    self._restore_interrupted_input()
-                except (ResumeError, OSError) as exc:
-                    self.display.error(f"Closing the session because its interrupted tool batch could not be recovered: {exc}")
-                    self._exit_status = 1
-                    return
-            notice = ("stopped with ctrl+c; the completed tool batch was kept" if self._has_replacement
+            try:
+                kept_input = self._restore_interrupted_input()
+            except (ResumeError, OSError) as exc:
+                self.display.error(f"Closing the session because its interrupted input could not be recovered: {exc}")
+                self._exit_status = 1
+                return
+            notice = ("stopped with ctrl+c; the tool batch was kept" if kept_input
                       else "stopped with ctrl+c; this message was not added to the conversation")
             self.display.notice("─ " + notice)
             self.display.line()
@@ -378,11 +377,15 @@ class Repl:
             return False
         return answer.strip().casefold() in {"y", "yes"}
 
-    def _restore_interrupted_input(self) -> None:
+    def _restore_interrupted_input(self) -> bool:
         restored = restore(self.log.path, self.settings.started)
+        if not restored.record_recovery(self.log):
+            self.log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
+        kept_input = restored.conversation != self.conversation
         self.conversation = restored.conversation
         self._pending = list(restored.pending)
         self.tokens = restored.tokens
+        return kept_input
 
     def run_command(self, text: str) -> None:
         """Run `/name args`, or say that the command does not exist."""
@@ -551,12 +554,17 @@ class Repl:
         A restored session appends to its own log. Raises LogUnavailable when
         another process holds that log or it changed after it was read.
         """
+        registry, fields = self.settings.registry, self.settings.started
+        model = self.settings.new_session
+        if restored is not None and self.settings.resume_session is not None:
+            resumed_model, registry, fields = self.settings.resume_session(restored)
+            model = lambda: resumed_model
         with ExitStack() as resources:
             opening = resources.enter_context(open_session(
-                self.settings.log_dir, self.settings.registry, lambda _: nullcontext(self.settings.new_session()),
+                self.settings.log_dir, registry, lambda _: nullcontext(model()),
                 listeners=(self._on_event,), restored=restored,
             ))
-            opening.start(self.settings.started, interactive=True)
+            opening.start(fields, interactive=True)
             self._session_resources = resources.pop_all()
         self._log = opening.log
         self._allowed.clear()
@@ -571,7 +579,21 @@ class Repl:
         self._logged_turn = self.turn
         self._timing = ReplyTiming()
         self._model = opening.model
+        self._registry = opening.registry
+        self._final_turn_prompt = fields.get("final_turn_prompt", FINAL_TURN)
         self._pending = list(restored.pending) if restored else []
+        if restored is not None and "workspace_instructions" in self.settings.started:
+            current = self.settings.started["workspace_instructions"]
+            previous = restored.workspace_instructions
+            if previous is None:
+                # Older logs carry the instructions as the suffix of the system prompt.
+                system = restored.started.get("system", "")
+                markers = ("\n\nWorkspace instructions (AGENTS.md):", "\n\nInstructions from ")
+                start = min((index for marker in markers if (index := system.find(marker)) != -1), default=len(system))
+                previous = system[start:]
+            if current != previous:
+                self.log.append("workspace.instructions_updated", instructions=current)
+                self.add_message(instructions_message(current))
         if self.settings.current_log is not None:
             self.settings.current_log.attach(self._log)
         for hook in self.session_hooks:
@@ -633,9 +655,7 @@ class Repl:
 
     def _on_event(self, name: str, data: dict) -> None:
         """Keep what the status line shows, then let the display render the event."""
-        if name == "tool.result_replaced":
-            self._has_replacement = True
-        elif name == "turn.started":
+        if name == "turn.started":
             self._logged_turn = data["turn"]
         elif name == "turn.finished":
             self._timing.add(data)

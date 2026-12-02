@@ -87,6 +87,7 @@ class ChatCompletionsSession(SessionMedia):
         self, client: openai.OpenAI, model: str, system: str,
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
+        final_turn_prompt: str = FINAL_TURN, request_options: dict | None = None,
     ):
         """Keep the client, model, stable instructions and output reservation."""
         endpoint = str(getattr(client, "base_url", "")).rstrip("/")
@@ -98,6 +99,8 @@ class ChatCompletionsSession(SessionMedia):
         self._model = model
         self._system = system
         self._output_tokens = output_tokens
+        self._final_turn_prompt = final_turn_prompt
+        self._request_options = REQUEST_OPTIONS | (request_options or {})
         # Only the documented Kimi endpoint and exact models accept a
         # tools-only system message. Compatible proxies can differ.
         self.tool_loading = ToolLoading(
@@ -174,9 +177,9 @@ class ChatCompletionsSession(SessionMedia):
         media = WireMedia(self)
         messages = _encode_messages(conversation, self._system, media, inline_tools=self.tool_loading.active)
         if not allow_tools:
-            messages.append({"role": "user", "content": FINAL_TURN})
+            messages.append({"role": "user", "content": self._final_turn_prompt})
         request = {
-            **REQUEST_OPTIONS,
+            "stream": True, "stream_options": self._request_options["stream_options"],
             "model": self._model, "max_tokens": self._output_tokens,
             "messages": messages, "tools": list(self.tools), "tool_choice": "auto" if allow_tools else "none",
         }

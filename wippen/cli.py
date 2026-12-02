@@ -203,6 +203,7 @@ def _run_provider(
 
     system = SYSTEM
     instructions = "no AGENTS.md in this directory"
+    workspace_instructions = ""
     additional = workspace.roots[1:]
     if additional:
         paths = json.dumps([str(root.path) for root in additional], ensure_ascii=False)
@@ -216,14 +217,15 @@ def _run_provider(
                 else f"Instructions from {root.path / 'AGENTS.md'}"
             )
             agents = read_instructions(root.path)
-            system += f"\n\n{label}:\n" + agents
+            workspace_instructions += f"\n\n{label}:\n" + agents
             if root.path == workdir:
                 instructions = f"AGENTS.md · {len(agents):,} characters"
     except ReadError as exc:
         parser.error(f"Cannot load AGENTS.md: {exc}")
 
     started = {
-        "workdir": str(workdir), "provider": args.provider, "model": model, "system": system,
+        "workdir": str(workdir), "provider": args.provider, "model": model, "system": system + workspace_instructions,
+        "workspace_instructions": workspace_instructions,
         "final_turn_prompt": FINAL_TURN, "preset": args.preset,
         "request_options": {
             **REQUEST_OPTIONS,
@@ -260,7 +262,7 @@ def _run_provider(
 
     def model_for(client, definitions):
         """Apply the resolved CLI configuration to an already owned client."""
-        return Session(client, model, system, args.max_output_tokens, tools=definitions, **session_options)
+        return Session(client, model, started["system"], args.max_output_tokens, tools=definitions, **session_options)
 
     @contextmanager
     def child_session(definitions):
@@ -271,7 +273,7 @@ def _run_provider(
     def child_tool() -> SubagentTool:
         return SubagentTool(
             child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
-            model=model, provider=args.provider, system=system, context_limits=limits,
+            model=model, provider=args.provider, system=started["system"], context_limits=limits,
             log_configuration=lambda: {
                 key: started[key] for key in (
                     "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
@@ -323,6 +325,33 @@ def _run_provider(
                 def new_session():
                     return model_for(client, registry.definitions)
 
+                def resume_session(restored):
+                    saved = restored.started
+                    current_options = started["request_options"]
+                    request_options = current_options | saved.get("request_options", {})
+                    output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
+                    options = {key: saved.get(key, default) for key, default in session_options.items()}
+                    if args.provider in ("openai", "chat-completions"):
+                        options["request_options"] = request_options
+
+                    inline = saved.get("tool_loading") == "inline"
+                    declared, deferred = _recorded_tools(saved["tools"], registry.definitions, restored.deferred_tools)
+                    available = registry.restrict(declared | {tool.name for tool in deferred})
+                    resumed = Session(
+                        client, model, saved["system"], request_options[output_key],
+                        final_turn_prompt=saved["final_turn_prompt"], tools=available.definitions, **options,
+                    )
+                    resumed.tools = tuple(saved["tools"])
+                    resumed.tool_loading.restore_catalog(deferred, inline=inline)
+                    fields = {
+                        **started, **{key: saved[key] for key in (
+                            "system", "workspace_instructions", "final_turn_prompt", "tools", "tool_loading", "deferred_tools",
+                        ) if key in saved},
+                        "request_options": request_options,
+                        **{key: options[key] for key in session_options},
+                    }
+                    return resumed, available, fields
+
                 repl = Repl(ReplSettings(
                     new_session=new_session, log_dir=directory, workdir=workdir,
                     started=startup_fields(new_session(), started), limits=limits,
@@ -332,6 +361,7 @@ def _run_provider(
                     registry=registry, approve_all=approve_yes, current_log=current_log,
                     close_extensions=close_extensions,
                     prepare_input=lambda text: expand_references(workspace, text),
+                    resume_session=resume_session,
                 ))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
                 return repl.run(resume="latest" if args.continue_session else args.resume)
@@ -403,6 +433,33 @@ def _run_provider(
         print(f"wippen: {result.stop_reason}. See {log.path} for details.", file=sys.stderr)
         return 1
     return 0
+
+
+def _recorded_tools(native, current, deferred):
+    """Resolve advertised names without re-encoding saved wire declarations."""
+    declared = set()
+    catalog_names = set()
+    for tool in native:
+        if not isinstance(tool, dict):
+            continue
+        definition = tool.get("function", tool)
+        if not isinstance(definition, dict) or not isinstance(definition.get("name"), str):
+            continue
+        declared.add(definition["name"])
+        if deferred is None and definition["name"] == "load_tool":
+            # Before deferred_tools was recorded, only the names and summaries
+            # were durable. The live registry supplies those tools' schemas.
+            description = definition.get("description", "")
+            if isinstance(description, str) and " Catalog: " in description:
+                try:
+                    catalog = json.loads(description.split(" Catalog: ", 1)[1])
+                except ValueError:
+                    continue
+                if isinstance(catalog, dict):
+                    catalog_names.update(catalog)
+    if deferred is None:
+        deferred = tuple(tool for tool in current if tool.name in catalog_names)
+    return declared, deferred
 
 
 def _one_shot_json(log: EventLog, todos: SessionTodos, answer: str, stop_reason: str, tokens: int) -> str:
