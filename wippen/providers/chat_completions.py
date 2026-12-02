@@ -241,7 +241,7 @@ class ChatCompletionsSession(SessionMedia):
             if retry is not None:
                 raise retry from exc
             if exc.code == "context_length_exceeded":
-                raise ContextWindowError("Chat Completions rejected the input context length.") from exc
+                raise ContextWindowError(f"Chat Completions generation rejected the input context length (HTTP {exc.status_code}).") from exc
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"Chat Completions returned HTTP {exc.status_code}.")) from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:

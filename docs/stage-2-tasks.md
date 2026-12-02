@@ -34,7 +34,7 @@ Everything of Wippen on GitHub is in English (the author's decision on 2026-12-0
 
 - **What is sent to the model is only appended to, never modified.** The top-level system prompt, the tool list and earlier messages stay byte-for-byte the same for the whole conversation. Everything added mid-session is appended as a new message, including adding a directory, loading a skill, adding tools and changing permissions. Operations such as adding or removing tools or clearing images mid-session may only use the provider's documented ways that do not edit the prefix. Where a protocol has no such way, fall back to providing everything at once at the start of the session, and say so in the PR.
 - **Every tool call has a result**, including calls that were refused, skipped or timed out.
-- **The event log** stays at `version: 1`. New events or fields are added to `docs/session-format.md` first. Changing the meaning of an existing field must be confirmed by the author first; see task 2.
+- **The event log** starts at `version: 1` and advances only when older readers would rebuild the wrong conversation. New events or fields are added to `docs/session-format.md` first. Changing the meaning of an existing field must be confirmed by the author first; see task 2.
 - **Do not guess APIs.** For protocol behaviour, SDK parameters, the MCP specification and model capabilities, check the official documentation or the installed source, and give the source and the date checked in a code comment or the documentation.
 - **Do not state numbers that were not measured.**
 - **Add a dependency only when the existing ones cannot do the job.** Explain the reason in the PR and pin the version.

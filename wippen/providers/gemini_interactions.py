@@ -336,7 +336,9 @@ def _provider_error(error: object, status: int | None = None) -> ModelError:
     if status in (None, 400, 413) and ("input token count" in detail or "input context" in detail) and (
         "exceed" in detail or "too long" in detail or "only supports up to" in detail
     ):
-        return ContextWindowError(f"Gemini rejected the input context length{diagnostic}.")
+        operation = "generation stream" if status is None else "generation"
+        http = "" if status is None else f" (HTTP {status})"
+        return ContextWindowError(f"Gemini {operation} rejected the input context length{http}.")
     if status is not None:
         return ModelError(f"Gemini returned HTTP {status}{diagnostic}.")
     return ModelError(f"Gemini returned an error in the interaction stream{diagnostic}.")

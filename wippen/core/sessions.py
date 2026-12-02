@@ -210,10 +210,9 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
     media_sequences: dict[str, int] = {}
     recovery = None
     completed_tool_turn = None
-    # Historical cancellation and resume records kept a batch only after a
-    # media correction. Preserve that old decision when the marker is absent.
-    legacy_recovery = False
-    before_model = None
+    # Historical logs keep the media correction and later finished tools,
+    # but do not advance this boundary for a compaction or a final reply.
+    legacy_recovery = None
     reply_tokens = 0
     retry_text = None
     exchanges: list[list[str]] = [[task, ""]] if task is not None else []
@@ -245,28 +244,28 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 tokens += _field(data, "tokens", int)
                 exchanges.pop()
                 withdrawable, open_input, one_shot_open = None, False, False
-                recovery = None
+                recovery = legacy_recovery = None
                 continue
-            if event == "session.resumed" and (open_input or one_shot_open):
+            if event == "session.resumed" and (open_input or legacy_recovery is not None):
                 # The first resume applied the end-of-log recovery below. Replay
                 # that same boundary before consuming records from the new process.
-                if open_input:
-                    if legacy_recovery:
-                        conversation = recovery
-                    else:
-                        conversation, pending = before
-                        exchanges.pop()
-                elif calls:
-                    conversation = before_model
-                tokens += reply_tokens
-                open_input, one_shot_open, recovery, withdrawable = False, False, None, None
+                if legacy_recovery is not None:
+                    conversation = legacy_recovery
+                    tokens += reply_tokens
+                else:
+                    conversation, pending = before
+                    exchanges.pop()
+                    if record["version"] >= 3:
+                        tokens += reply_tokens
+                open_input, recovery, withdrawable = False, None, None
+                legacy_recovery = None
                 calls, results, loaded = (), {}, ()
             elif event == "user.message":
                 retry_text = None
                 withdrawable = record["sequence"]
                 withdrawable_media = bool(data.get("content_blocks"))
                 reply_tokens, recovery, media_sequences = 0, None, {}
-                completed_tool_turn, legacy_recovery = None, False
+                completed_tool_turn, legacy_recovery = None, None
                 before = (conversation, list(pending))
                 text = data["text"]
                 user = UserMessage(text, content_blocks=data.get("content_blocks", ()))
@@ -321,7 +320,6 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 withdrawable, media_sequences = None, {}
                 if conversation is None:
                     raise ResumeError("A model reply has no preceding input.")
-                before_model = conversation
                 meter.observe(conversation, _field(data, "input_tokens", int, NoneType, default=None))
                 if not allow_tools:
                     # The loop keeps the last-turn note before the reply it preceded.
@@ -347,19 +345,20 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
             elif event == "tool.loaded":
                 loaded = tuple(_definition(item) for item in _field(data, "definitions", list))
             elif event == "tool.batch_recovered":
-                missing = _field(data, "results", list)
-                expected = _interrupted_results(calls, results, started_calls)
-                if (conversation is None or not calls or not (started_calls or results)
-                        or not (open_input or one_shot_open) or _field(data, "turn", int) != last_turn
-                        or [(item.call_id, item.text, item.is_error) for item in expected] != [
-                            (_field(item, "call_id", str), _field(item, "text", str), _field(item, "is_error", bool))
-                            for item in missing
-                        ]):
+                recovered = tuple(
+                    ToolResult(_field(item, "call_id", str), _field(item, "text", str), _field(item, "is_error", bool))
+                    for item in _field(data, "results", list)
+                )
+                missing_ids = tuple(call.id for call in calls if call.id not in results)
+                if (conversation is None or not calls or not (open_input or one_shot_open)
+                        or _field(data, "turn", int) != last_turn
+                        or tuple(item.call_id for item in recovered) != missing_ids):
                     raise ResumeError("Invalid interrupted tool batch.")
-                results.update((item.call_id, item) for item in expected)
+                results.update((item.call_id, item) for item in recovered)
                 conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
                 tokens += reply_tokens
                 open_input, one_shot_open, recovery, withdrawable = False, False, None, None
+                legacy_recovery = None
                 calls, results, loaded = (), {}, ()
             elif event == "turn.finished" and calls:
                 if conversation is None or any(call.id not in results for call in calls):
@@ -367,6 +366,8 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
                 calls = ()
                 recovery, completed_tool_turn = conversation, last_turn
+                if legacy_recovery is not None:
+                    legacy_recovery = conversation
             elif event == "tool.result_replaced":
                 item = _field(data, "result", dict)
                 call_id = _field(item, "call_id", str)
@@ -388,14 +389,15 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 # A following crash may discard a partial answer, but paired calls and their
                 # durable replacement must survive so they never need to execute again.
                 recovery = conversation
-                legacy_recovery = True
+                legacy_recovery = conversation
             elif event == "input.tool_progress_retained":
                 if (not open_input or recovery is None or _field(data, "turn", int) != completed_tool_turn
-                        or calls and (started_calls or results)):
+                        or calls):
                     raise ResumeError("No matching completed tool batch to retain.")
                 conversation = recovery
                 tokens += reply_tokens
                 open_input, recovery, withdrawable = False, None, None
+                legacy_recovery = None
                 calls, results, loaded = (), {}, ()
             elif event == "reply.finished":
                 withdrawable = None
@@ -405,47 +407,51 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 spent = _field(data, "tokens", int, NoneType)
                 if reply is None and spent is None:
                     # The REPL kept the conversation from before an interrupted message.
-                    if not legacy_recovery:
+                    if legacy_recovery is None:
                         conversation, pending = before
                         exchanges.pop()
+                        if record["version"] >= 3:
+                            tokens += reply_tokens
                     else:
-                        conversation = recovery
-                    tokens += reply_tokens
+                        conversation = legacy_recovery
+                        tokens += reply_tokens
                 else:
                     if spent is None:
                         raise ResumeError("Missing token count for the reply.")
                     tokens += spent
                     answer = reply or answer
                     exchanges[-1][1] = reply or ""
-                open_input, recovery = False, None
+                open_input, recovery, legacy_recovery = False, None, None
             elif event == "session.finished" and one_shot_open:
                 if not exchanges:
                     raise ResumeError("A session summary has no preceding input.")
                 one_shot_open, withdrawable, recovery = False, None, None
+                legacy_recovery = None
                 tokens, answer = _field(data, "tokens", int), _field(data, "answer", str, NoneType) or ""
                 exchanges[-1][1] = answer
         except ResumeError as exc:
             raise ResumeError(f"Cannot resume at record {record['sequence']}: {exc}") from exc
     interrupted_batch = None
     retained_tool_turn = None
-    if calls and (started_calls or results) and conversation is not None and (open_input or one_shot_open):
+    if calls and conversation is not None and (open_input or one_shot_open):
         interrupted_batch = _interrupted_results(calls, results, started_calls)
         results.update((item.call_id, item) for item in interrupted_batch)
         conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
         tokens += reply_tokens
-    elif open_input or one_shot_open:
+    elif open_input:
+        if recovery is not None:
+            conversation = recovery
+            tokens += reply_tokens
+            if recovery is not legacy_recovery:
+                retained_tool_turn = completed_tool_turn
+        else:
+            conversation, pending = before
+            exchanges.pop()
+            if records[-1]["version"] >= 3:
+                tokens += reply_tokens
+    elif legacy_recovery is not None and one_shot_open:
+        conversation = legacy_recovery
         tokens += reply_tokens
-        if open_input:
-            if recovery is not None:
-                conversation = recovery
-                if not legacy_recovery:
-                    retained_tool_turn = completed_tool_turn
-            else:
-                # A partial stream does not belong in the next request.
-                conversation, pending = before
-                exchanges.pop()
-        elif calls:
-            conversation = before_model
     if conversation is not None:
         _check_pairs(conversation)
     return RestoredSession(

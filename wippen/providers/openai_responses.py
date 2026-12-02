@@ -107,7 +107,7 @@ class ResponsesSession(SessionMedia):
             return InputCount(count.input_tokens)
         except openai.APIStatusError as exc:
             if exc.code == "context_length_exceeded":
-                raise ContextWindowError("The request exceeded the model's input context window.") from exc
+                raise ContextWindowError(f"OpenAI token count exceeded the model's input context window (HTTP {exc.status_code}).") from exc
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"OpenAI token count returned HTTP {exc.status_code}.")) from exc
         except openai.APIError as exc:
@@ -163,7 +163,7 @@ class ResponsesSession(SessionMedia):
             )
         except openai.APIStatusError as exc:
             if exc.code == "context_length_exceeded":
-                raise ContextWindowError("The request exceeded the model's input context window.") from exc
+                raise ContextWindowError(f"OpenAI compaction exceeded the model's input context window (HTTP {exc.status_code}).") from exc
             raise ModelError(f"OpenAI compaction returned HTTP {exc.status_code}.") from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI compaction failed ({type(exc).__name__}).") from exc
@@ -216,7 +216,7 @@ class ResponsesSession(SessionMedia):
                     if event.type == "error":
                         code = event.code
                         if code == "context_length_exceeded":
-                            raise ContextWindowError("The request exceeded the model's input context window.")
+                            raise ContextWindowError("OpenAI generation stream exceeded the model's input context window.")
                         detail = f" ({code})" if isinstance(code, str) and len(code) <= 80 and code.isidentifier() else ""
                         raise ModelError(f"OpenAI sent an error in the response stream{detail}.")
                     if event.type == "response.output_text.delta":
@@ -230,7 +230,7 @@ class ResponsesSession(SessionMedia):
             if retry is not None:
                 raise retry from exc
             if exc.code == "context_length_exceeded":
-                raise ContextWindowError("The request exceeded the model's input context window.") from exc
+                raise ContextWindowError(f"OpenAI generation exceeded the model's input context window (HTTP {exc.status_code}).") from exc
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"OpenAI returned HTTP {exc.status_code}.")) from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
