@@ -6,12 +6,16 @@ redrawn. Other features extend the session through `wippen.repl.interaction`.
 """
 
 import json
+import os
+import select
+import termios
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from time import monotonic
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import Application, run_in_terminal
@@ -20,6 +24,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.filters import to_filter
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.input import Input
+from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import Dimension, Layout, Window
@@ -558,16 +563,44 @@ class Repl:
         bindings.add("escape", eager=True)(lambda event: event.app.exit(result="stop"))
         bindings.add("c-c")(lambda event: event.app.exit(result="stop"))
         choices = FormattedText([
+            ("class:dim", "      Text typed before this prompt was discarded.\n"),
             ("", "      "), ("class:bold", "y"), ("", " allow once · "), ("class:bold", "s"),
             ("", " allow for this session · "), ("class:bold", "n"), ("", " deny · "),
             ("class:bold", "esc"), ("", " stop the turn"),
         ])
+        first_render = True
+
+        def discard_pending(app: Application) -> None:
+            nonlocal first_render
+            if not first_render:
+                return
+            first_render = False
+            # This first render runs in raw mode, before the input reader
+            # can run. Clear any bytes queued while the prompt was drawn too.
+            try:
+                self._input.flush_keys()
+                fd = self._input.fileno()
+                if os.isatty(fd):
+                    termios.tcflush(fd, termios.TCIFLUSH)
+                else:
+                    # An injected pipe input has no terminal driver. Drain it
+                    # without waiting for more data or a continuously writing peer.
+                    deadline = monotonic() + 1
+                    while select.select([fd], [], [], 0)[0]:
+                        if monotonic() >= deadline or not os.read(fd, 4096):
+                            raise OSError("Could not drain the approval input")
+            except (OSError, ValueError, NotImplementedError, termios.error):
+                self.display.error("Could not discard pending input. Approval stopped.")
+                app.exit(result="stop")
+
         application = Application(
-            layout=Layout(Window(FormattedTextControl(choices), height=1)), key_bindings=bindings,
+            layout=Layout(Window(FormattedTextControl(choices), height=2)), key_bindings=bindings,
             style=STYLE, include_default_pygments_style=False, input=self._input, output=self._output,
-            erase_when_done=True,
+            erase_when_done=True, after_render=discard_pending,
         )
-        return application.run()
+        # prompt_toolkit 3.0.53 replays its decoded type-ahead queue after
+        # pre_run but before the first render, independently of the OS queue.
+        return application.run(pre_run=lambda: clear_typeahead(self._input))
 
     def _open_session(self, restored: RestoredSession | None = None) -> None:
         """Start a fresh model session with an empty conversation and a new log, or continue a restored one.

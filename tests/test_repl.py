@@ -1,14 +1,22 @@
+import asyncio
 import io
 import json
 import os
+import pty
+import termios
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import anthropic
 import httpx2
+from prompt_toolkit.application import Application
 from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.input.typeahead import store_typeahead
+from prompt_toolkit.input.vt100 import Vt100Input
+from prompt_toolkit.key_binding import KeyPress
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
@@ -177,6 +185,25 @@ class ReplSessionTests(unittest.TestCase):
         self.assertEqual(list(source.suggest("read /us")), [])
 
 
+@contextmanager
+def approval_keys(write, *responses):
+    """Send the fixture's response after the approval renderer has opened."""
+    pending = iter(responses)
+
+    def application(**kwargs):
+        app = Application(**kwargs)
+
+        def respond_after_first_render(current):
+            if current.render_counter == 1 and not current.is_done:
+                write(next(pending))
+
+        app.after_render += respond_after_first_render
+        return app
+
+    with patch("wippen.repl.session.Application", side_effect=application):
+        yield
+
+
 class ApprovalTests(unittest.TestCase):
     REQUEST = ApprovalRequest("call_1", "run_shell", "Run a shell command?", "pytest -q", "can change files")
 
@@ -184,8 +211,7 @@ class ApprovalTests(unittest.TestCase):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
         shown = io.StringIO()
-        with create_pipe_input() as keyboard:
-            keyboard.send_text(keys)
+        with create_pipe_input() as keyboard, approval_keys(keyboard.send_text, keys):
             repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput(),
                         display_output=PlainTextOutput(shown))
             return [repl.approve(request) for request in requests], shown.getvalue()
@@ -201,6 +227,62 @@ class ApprovalTests(unittest.TestCase):
 
         (denied,), _ = self.answer("nNot in this repository.\r", self.REQUEST)
         self.assertEqual(denied, Approval(ApprovalChoice.DENY, "Not in this repository."))
+
+    def test_prompt_toolkit_typeahead_cannot_approve_or_leak_into_the_next_prompt(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        shown = io.StringIO()
+        for key in ("y", "s"):
+            with self.subTest(key=key), create_pipe_input() as keyboard:
+                repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=PlainTextOutput(shown),
+                            display_output=PlainTextOutput(shown))
+                store_typeahead(keyboard, [KeyPress(char) for char in key + " from an old draft"])
+                with approval_keys(keyboard.send_text, "n\r"):
+                    self.assertEqual(repl.approve(self.REQUEST), Approval(ApprovalChoice.DENY))
+                keyboard.send_text("new input\r")
+                self.assertEqual(repl._prompt.prompt(), "new input")
+                self.assertFalse(repl._allowed)
+        self.assertIn("Text typed before this prompt was discarded.", shown.getvalue())
+
+    def test_tty_typeahead_cannot_approve_or_leak_into_the_next_prompt(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        for key in ("y", "s"):
+            with self.subTest(key=key):
+                master, slave = pty.openpty()
+                try:
+                    with os.fdopen(slave) as terminal:
+                        keyboard = Vt100Input(terminal)
+                        repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput(),
+                                    display_output=PlainTextOutput(io.StringIO()))
+                        os.write(master, (key + " from an old draft\n").encode())
+                        with approval_keys(lambda keys: os.write(master, keys.encode()), "n\r"):
+                            self.assertEqual(repl.approve(self.REQUEST), Approval(ApprovalChoice.DENY))
+
+                        def submit_new_input():
+                            asyncio.get_running_loop().call_soon(os.write, master, b"new input\r")
+
+                        self.assertEqual(repl._prompt.prompt(pre_run=submit_new_input), "new input")
+                        self.assertFalse(repl._allowed)
+                finally:
+                    os.close(master)
+
+    def test_a_failed_tty_flush_stops_the_approval(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        shown = io.StringIO()
+        master, slave = pty.openpty()
+        try:
+            with os.fdopen(slave) as terminal:
+                repl = Repl(settings(MockAnthropic(), root), input=Vt100Input(terminal), output=DummyOutput(),
+                            display_output=PlainTextOutput(shown))
+                os.write(master, b"s\n")
+                with patch("termios.tcflush", side_effect=termios.error("test failure")), self.assertRaises(KeyboardInterrupt):
+                    repl.approve(self.REQUEST)
+                self.assertFalse(repl._allowed)
+                self.assertIn("Could not discard pending input. Approval stopped.", shown.getvalue())
+        finally:
+            os.close(master)
 
     def test_new_and_resumed_sessions_require_fresh_approval(self):
         directory, root = workspace()
@@ -315,8 +397,7 @@ class ApprovalWiringTests(unittest.TestCase):
         mock = MockAnthropic()
         chosen = settings(mock, root)
         chosen = ReplSettings(**{**chosen.__dict__, "registry": registry})
-        with create_pipe_input() as keyboard:
-            keyboard.send_text("n\r")
+        with create_pipe_input() as keyboard, approval_keys(keyboard.send_text, "n\r"):
             repl = Repl(chosen, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(io.StringIO()))
             denied = repl._approve_tool(ToolCall("c1", "write_note", {"text": "hi"}))
         self.assertEqual(denied, ToolApproval(False, "user"))

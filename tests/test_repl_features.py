@@ -13,7 +13,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
-from test_repl import events_of, workspace
+from test_repl import approval_keys, events_of, workspace
 from catalog_fixture import cli_main
 from wippen import cli
 from wippen.providers.anthropic_messages import AnthropicSession
@@ -65,7 +65,7 @@ class FeatureRepl(unittest.TestCase):
         (self.root / "extra").mkdir()
         (self.root / "extra" / "notes.md").write_text("Extra notes.", encoding="utf-8")
 
-    def run_repl(self, keys, *responses, resume=None):
+    def run_repl(self, keys, *responses, resume=None, approvals=()):
         requests = []
         queue = iter(responses)
 
@@ -91,7 +91,7 @@ class FeatureRepl(unittest.TestCase):
             "system": "Answer briefly.", "tools": list(new_session().tools), "final_turn_prompt": FINAL_TURN,
         }
         shown = io.StringIO()
-        with create_pipe_input() as keyboard:
+        with create_pipe_input() as keyboard, approval_keys(keyboard.send_text, *approvals):
             keyboard.send_text(keys)
             repl = Repl(
                 ReplSettings(
@@ -205,10 +205,11 @@ class FeatureRepl(unittest.TestCase):
     def test_tools_ask_before_writing_and_keep_the_todo_list(self):
         todo = {"items": [{"text": "write the notes", "status": "completed"}]}
         repl, _, _, shown = self.run_repl(
-            "Make notes.\ry/todo\r/exit\r",
+            "Make notes.\r",
             sse("tool_use", tool=("t1", "update_todos", todo)),
             sse("tool_use", tool=("w1", "write_file", {"path": "notes.txt", "text": "hi\n"})),
             sse("end_turn", text="Done."),
+            approvals=("y/todo\r/exit\r",),
         )
         self.assertEqual((self.root / "work" / "notes.txt").read_text(encoding="utf-8"), "hi\n")
         self.assertIn("? Write a file?", shown)
@@ -221,11 +222,12 @@ class FeatureRepl(unittest.TestCase):
 
     def test_log_distinguishes_fresh_and_remembered_grants(self):
         _, _, _, shown = self.run_repl(
-            "Write the files.\rys/exit\r",
+            "Write the files.\r",
             sse("tool_use", tool=("a", "write_file", {"path": "a.txt", "text": "once"})),
             sse("tool_use", tool=("b", "write_file", {"path": "b.txt", "text": "first"})),
             sse("tool_use", tool=("c", "write_file", {"path": "b.txt", "text": "again"})),
             sse("end_turn", text="Done."),
+            approvals=("y", "s/exit\r"),
         )
         self.assertEqual(shown.count("? Write a file?"), 2)
         approvals = [e["data"] for e in events_of(self.logs()[0]) if e["event"] == "tool.approval"]
@@ -236,9 +238,10 @@ class FeatureRepl(unittest.TestCase):
 
     def test_a_denied_write_returns_the_reason_to_the_model_and_log(self):
         _, _, requests, _ = self.run_repl(
-            "Make notes.\rnKeep the workspace clean.\r/exit\r",
+            "Make notes.\r",
             sse("tool_use", tool=("w1", "write_file", {"path": "notes.txt", "text": "hi\n"})),
             sse("end_turn", text="Understood."),
+            approvals=("nKeep the workspace clean.\r/exit\r",),
         )
         self.assertFalse((self.root / "work" / "notes.txt").exists())
         events = events_of(self.logs()[0])
