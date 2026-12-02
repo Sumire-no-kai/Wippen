@@ -213,6 +213,22 @@ Updated on 2026-12-02 (night). Everything from the first two batches has merged,
 
 The main session runs the live checks for these PRs and merges `integration/stage-2` into `master` after them.
 
+**Sixth batch for the development agent (2026-12-02, late night): follow-ups from the fifth batch.** #150 to #153 are merged into `integration/stage-2`, and the main session counted rolled-back billed tokens in every log version (0e233e7). Live checks passed on 2026-12-02: interrupted-batch recovery after a killed one-shot run, resume by ID with the saved route and the mismatch errors, automatic compaction on Anthropic and Gemini with `--continue`, `--image` and MCP tool images on Anthropic, OpenAI and Gemini, and an Anthropic image shrunk from 9,000 to 8,000 px. Do two PRs **into `integration/stage-2`**, 22 stacked on 21.
+
+21. **Attachment follow-ups** (`tools/attachments.py`, `providers/media.py`, the adapters, `core/compaction.py`, `repl/attachments.py`):
+    - A multi-picture JPEG that needs resizing is refused as "animated". Treat `MPO` as a still image: resize its first frame and save it as JPEG.
+    - Restore the condition that an image lies before the cut when refusing for old images; widen only the trigger. Images in the kept suffix stay verbatim, so a window whose images are all kept can still be compacted. A refused `/compact` must not tell the user to use `/compact`.
+    - Malformed EXIF can raise `struct.error` or `TypeError` from `ImageOps.exif_transpose`. Turn it into a `ModelError` or skip the transpose, so a tool that already ran always gets its `tool.finished`.
+    - Anthropic names the rejected part. A live request on 2026-12-02 returned HTTP 400 with `messages.0.content.2.image.source.base64: image exceeds 10 MB maximum: 14420208 bytes > 10485760 bytes`. Attribute Anthropic media rejections from this path, as the OpenAI adapters do, and document the format with that date. Where a rejection still cannot be attributed (Gemini), the error names only what will help: `/new`, and `/compact` only when the handoff would drop that image. One-shot errors do not name REPL commands.
+    - Gemini's image page gives a 20 MB request limit for inline data and the file-input page gives 100 MB. Use 20 MB until a live check settles it, and record both pages with the date in `session-format.md`.
+    - Choose the image edge for a whole new tool result before admitting any of its images, as user intake does, so images past the many-image threshold are not turned into errors.
+    - When the request's remaining byte budget would shrink a new image below a useful size, give a paired error instead of a thumbnail. Propose the minimum in the PR.
+    - Declare OpenAI's per-image patch limit where its guide states it for the model family, or mark it as unverified for the configured model.
+    - Any token that starts with `@` means the message is not a list of bare paths (`a.png @b.png`).
+    - `trying-wippen.md` should not say every attachment fits every endpoint limit; PDFs and request totals are not checked against endpoint limits.
+    - The skipped old-image tests must fail for a body that returns `()` while images have to be cleared to fit.
+22. **The approval prompt must not read type-ahead** (`repl/session.py`, `_choose`). In a live check on 2026-12-02, text typed while the model was working went to the single-key approval prompt: the `s` in "What was…" allowed a shell command for the whole session, and the rest of the line became the next message without its first word. Discard input typed before the prompt appeared (prompt_toolkit's type-ahead buffer and the terminal's pending input), then read the key, and say that typed text was discarded. Check how Codex handles this at a pinned commit and cite it. Add a test where pre-typed text containing `y` or `s` does not approve.
+
 **The author** runs the two remaining live checks when convenient: #111 needs `DEEPSEEK_API_KEY`, and #115 needs one successful screenshot selection.
 
 **The main development session** reviews everything at the end of the batch and merges in dependency order, resolving conflicts.
