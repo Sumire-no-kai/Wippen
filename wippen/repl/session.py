@@ -163,7 +163,6 @@ class Repl:
             except ModelError as exc:
                 run_in_terminal(lambda detail=str(exc): self.display.error(detail))
                 return
-            event.app.quoted_insert = True  # Preserve the default when there is no clipboard image.
 
         self._prompt = PromptSession(
             input=input, output=output, key_bindings=bindings, style=STYLE,

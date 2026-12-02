@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from .attachments import ImageBlock, PdfBlock
 from .events import EventLog
 from .messages import (
-    Conversation, MediaRejected, ToolMessage, ToolResult, UserMessage, replace_tool_media, result_record,
+    Conversation, MediaRejected, ModelError, ToolMessage, ToolResult, UserMessage, replace_tool_media, result_record,
 )
 
 
@@ -20,9 +20,8 @@ def validate_user_media(message: UserMessage, session, conversation: Conversatio
     """Validate input before creating a log record or attachment blob."""
     if isinstance(message, UnreadyAttachmentInput):
         raise ModelError(message.attachment_error)
-    if not message.content_blocks:
-        return
-    session.validate_input(message)
+    if message.content_blocks:
+        session.validate_input(message)
     session.validate_media_window(conversation)
 
 

@@ -22,7 +22,7 @@ _REQUEST_REFUSAL = re.compile(r"\bHTTP (?:400|413|415|422)\b")
 def attachment_paths(workspace: Workspace, text: str) -> tuple[Path, ...] | None:
     """Recognize prompts made entirely of paths, including escaped terminal drops."""
     text = text.strip()
-    if not text:
+    if not text or text.startswith("@"):
         return None
     # A single unquoted path from a clipboard can contain spaces.
     if Path(text).suffix.casefold() in ATTACHMENT_SUFFIXES:
@@ -55,7 +55,9 @@ def clipboard_image() -> ImageBlock | None:
             return None
         with image, BytesIO() as output:
             image.save(output, format="PNG")
-            return image_from_bytes(output.getvalue(), name="clipboard.png")
+            return image_from_bytes(output.getvalue(), name="clipboard.png", resize_oversize=True)
+    except NotImplementedError as exc:
+        raise ModelError("Clipboard images are unavailable on this system.") from exc
     except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         return None
 

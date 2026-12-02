@@ -319,7 +319,7 @@ class MediaSubmissionTests(unittest.TestCase):
         sibling = Mock(return_value="sibling text")
         registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}), preview),
                                  Tool(ToolDefinition("sibling", "sibling", {"type": "object"}), sibling)))
-        model = Endpoint(answer("", calls), denied(2, 1, "p"), answer("OK"))
+        model = Endpoint(answer("", calls), denied(2, 1, "p"), answer("OK"), answer("Next answer"))
         repl = self.repl(model, lambda text: text, registry)
         repl._open_session()
         try:
@@ -338,22 +338,27 @@ class MediaSubmissionTests(unittest.TestCase):
             sibling.assert_called_once()
             path = repl.log.path
             self.assertEqual(restore(path, repl.settings.started).conversation, repl.conversation)
+            original_conversation, original_tokens = repl.conversation, repl.tokens
+            repl.send("Next input")
+            self.assertEqual(repl.answer, "Next answer")
+            self.assertEqual(model.requests[-1].messages[2], after)
+            preview.assert_called_once()
         finally:
             repl._close_session()
         # A newer writer may append metadata to a replacement record.
         marker["data"]["result"]["future_field"] = {"metadata": True}
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        self.assertEqual(restore(path, repl.settings.started).conversation, repl.conversation)
+        self.assertEqual(restore(path, repl.settings.started).conversation, original_conversation)
         # The final model reply used seven tokens after the durable replacement.
         # An interrupt before reply.finished recovers the batch but counts both requests.
         cutoff = next(row["sequence"] for row in reversed(rows) if row["event"] == "model.finished")
         path.write_text("".join(json.dumps(row) + "\n" for row in rows[:cutoff]))
         interrupted = restore(path, repl.settings.started)
-        self.assertEqual((interrupted.conversation, interrupted.tokens), (model.requests[2], repl.tokens))
+        self.assertEqual((interrupted.conversation, interrupted.tokens), (model.requests[2], original_tokens))
         with EventLog.reopen(path, interrupted.session_id, interrupted.sequence, interrupted.read_size,
                              version=interrupted.version) as log:
             log.append("session.resumed", after_sequence=interrupted.sequence)
-        self.assertEqual(restore(path, repl.settings.started).tokens, repl.tokens)
+        self.assertEqual(restore(path, repl.settings.started).tokens, original_tokens)
         # Simulate the worker disappearing immediately after the durable replacement.
         path.write_text("".join(json.dumps(row) + "\n" for row in rows[:marker["sequence"]]))
         recovered = restore(path, repl.settings.started)

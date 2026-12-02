@@ -132,7 +132,7 @@ async def _invoke(client: Client, name: str, arguments: dict, timeout: float) ->
 
 
 def _image_content(item: ImageContent) -> ImageBlock:
-    """Decode the MCP base64 field within the same size cap as user attachments."""
+    """Bound decoding first. The adapter sizes valid image results against its request limits before logging."""
     if len(item.data) > 4 * ((ATTACHMENT_LIMIT + 2) // 3):
         raise ModelError("The image exceeds 20 MB.")
     try:

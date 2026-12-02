@@ -5,7 +5,6 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
-from io import BytesIO
 
 import openai
 import httpx2
@@ -17,7 +16,7 @@ from .media import SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError,
-    ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, validate_tool_arguments,
+    ModelReply, NativeContent, ToolCall, ToolMessage, validate_tool_arguments,
 )
 from .presets import CHAT_PRESETS
 from ..tools.tool_loading import ToolLoading
@@ -112,68 +111,6 @@ class ChatCompletionsSession(SessionMedia):
             and str(getattr(client, "base_url", "")).rstrip("/") == CHAT_PRESETS["kimi"].base_url,
         )
         self.tools = tuple(_encode_tool(tool) for tool in self.tool_loading.startup_tools)
-
-    def validate_input(self, message: UserMessage) -> None:
-        super().validate_input(message)
-        self._validate_dimensions([part for part in message.content_blocks if isinstance(part, ImageBlock)])
-
-    def validate_media_window(self, conversation: Conversation) -> None:
-        """Count user and tool images across the exact history about to be sent."""
-        if not self.input_capabilities or not self.input_capabilities.image_edge_limits:
-            return
-        self._validate_dimensions(_window_images(conversation))
-
-    def _validate_dimensions(self, images: list[ImageBlock]) -> None:
-        edge = self._max_image_edge(len(images))
-        if edge is not None and any(_image_edge(block) > edge for block in images):
-            raise ModelError(f"This request allows at most {edge} pixels per image edge. Resize or remove the image.")
-
-    def _max_image_edge(self, count: int) -> int | None:
-        if self.input_capabilities is None:
-            return None
-        return min((edge for threshold, edge in self.input_capabilities.image_edge_limits if count >= threshold),
-                   default=None)
-
-    def normalize_tool_result(self, result: ToolResult) -> ToolResult:
-        return self._normalize_result(result, ())
-
-    def normalize_tool_result_in_window(
-        self, result: ToolResult, conversation: Conversation, earlier_results: Sequence[ToolResult],
-    ) -> ToolResult:
-        """Keep committed images intact if a new tool image would lower their allowed edge."""
-        caps = self.input_capabilities
-        if not caps or not caps.image_edge_limits or not any(isinstance(p, ImageBlock) for p in result.content_blocks):
-            return self.normalize_tool_result(result)
-        committed = _window_images(conversation)
-        for earlier in earlier_results:
-            committed.extend(part for part in earlier.content_blocks if isinstance(part, ImageBlock))
-        return self._normalize_result(result, committed)
-
-    def _normalize_result(self, result: ToolResult, committed: Sequence[ImageBlock]) -> ToolResult:
-        result = super().normalize_tool_result(result)
-        if not self.input_capabilities or not self.input_capabilities.image_edge_limits:
-            return result
-        count = len(committed)
-        largest = max((_image_edge(part) for part in committed), default=0)
-        blocks = []
-        for part in result.content_blocks:
-            if isinstance(part, ImageBlock):
-                edge = self._max_image_edge(count + 1)
-                try:
-                    size = _image_edge(part)
-                    if edge is not None and max(size, largest) > edge:
-                        # Keep earlier parts in order. Adding this part could make
-                        # an already accepted image exceed the tighter request bound.
-                        raise ModelError(f"Including this image would exceed the {edge}-pixel edge limit.")
-                except ModelError as exc:
-                    blocks.append(TextBlock(f"[Attachment omitted: {exc}]"))
-                    continue
-                largest = max(largest, size)
-                count += 1
-            blocks.append(part)
-        if tuple(blocks) == result.content_blocks:
-            return result
-        return ToolResult.from_blocks(result.call_id, tuple(blocks), is_error=True)
 
     def prepare_handoff(self, conversation: Conversation):
         return self.prepare(conversation, allow_tools=False, final_turn_note=False)
@@ -300,33 +237,6 @@ class ChatCompletionsSession(SessionMedia):
             stop, finish_reason, usage, tokens, provider_detail=detail, service_tier=service_tier,
             input_tokens=usage.get("prompt_tokens") if usage is not None else None,
         )
-
-
-def _window_images(conversation: Conversation) -> list[ImageBlock]:
-    images = []
-    for message in conversation.messages:
-        if isinstance(message, UserMessage):
-            images.extend(part for part in message.content_blocks if isinstance(part, ImageBlock))
-        elif isinstance(message, ToolMessage):
-            for result in message.results:
-                images.extend(part for part in result.content_blocks if isinstance(part, ImageBlock))
-    return images
-
-
-def _image_edge(block: ImageBlock) -> int:
-    # Inspect headers without decoding the pixels. DeepSeek checks the actual
-    # format, so restrict the parsers and check the declared MIME as well.
-    # Pillow loads only when an image needs measuring, so text-only Chat
-    # sessions do not import it.
-    from PIL import Image
-
-    try:
-        with Image.open(BytesIO(block.data), formats=("PNG", "JPEG", "GIF", "WEBP")) as image:
-            if Image.MIME[image.format] != block.media_type:
-                raise ModelError("The declared image type does not match its contents.")
-            return max(image.size)
-    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
-        raise ModelError("The image dimensions could not be read safely. Remove or replace the image.") from exc
 
 
 def _encode_tool(tool: ToolDefinition) -> dict:

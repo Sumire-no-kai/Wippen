@@ -19,8 +19,9 @@ from wippen import cli
 from wippen.core.attachments import TextBlock
 from wippen.core.messages import Conversation, ModelError, UserMessage
 from wippen.providers.presets import InputCapabilities
-from wippen.repl.attachments import screenshot
-from wippen.tools.attachments import image_from_bytes, read_attachment, resize_new_images
+from wippen.repl.attachments import attachment_paths, clipboard_image, screenshot
+from wippen.tools.attachments import image_from_bytes, image_size, read_attachment, resize_new_images
+from wippen.tools.workspace import Workspace
 
 
 def png(size):
@@ -62,14 +63,17 @@ class AttachmentIntakeTests(unittest.TestCase):
             work.mkdir()
             (root / "outside.png").write_bytes(png((2, 2)))
             (work / "doc.pdf").write_bytes(b"%PDF-1.4\n")
-            for path, expected in (("doc.pdf", "Use an @ reference"), ("../outside.png", "outside the working directory")):
+            for path, expected in (("doc.pdf", "Choose a PNG, JPEG, GIF or WebP image"), ("../outside.png", "outside the working directory")):
                 with (
                     self.subTest(path=path), patch.dict(os.environ, {"ANTHROPIC_API_KEY": "fixture"}, clear=True),
                     patch.object(cli, "load_dotenv"), patch("anthropic.Anthropic") as client,
-                    redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit),
+                    redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()) as output,
                 ):
-                    cli_main(["--provider", "anthropic", "--workdir", str(work), "--image", path, "Check."])
+                    code = cli_main(["--provider", "anthropic", "--workdir", str(work), "--image", path, "Check."])
                 self.assertIn(expected, stderr.getvalue())
+                self.assertNotIn("PDF", stderr.getvalue())
+                payload = json.loads(output.getvalue())
+                self.assertEqual((code, payload["stop_reason"], payload["event_log"]), (1, "input_refused", None))
                 client.assert_not_called()
     def test_byte_limit_shrinks_still_images_but_rejects_oversize_pdfs(self):
         with TemporaryDirectory() as directory:
@@ -102,6 +106,42 @@ class AttachmentIntakeTests(unittest.TestCase):
             self.assertEqual(image.size, (8, 4))
         self.assertIs(previous.messages[0], committed)
         self.assertIs(candidate.content_blocks[1], newest)
+
+    def test_mpo_is_jpeg_and_unknown_image_format_is_a_model_error(self):
+        with Image.new("RGB", (3, 3)) as first, Image.new("RGB", (3, 3), "red") as second, BytesIO() as stream:
+            first.save(stream, format="MPO", save_all=True, append_images=[second])
+            data = stream.getvalue()
+        with Image.open(BytesIO(data)) as image:
+            self.assertEqual(image.format, "MPO")
+        self.assertEqual(image_from_bytes(data).media_type, "image/jpeg")
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "multi.mpo"
+            path.write_bytes(data)
+            self.assertEqual(read_attachment(path, images_only=True).media_type, "image/jpeg")
+        with Image.new("RGB", (1, 1)) as picture, BytesIO() as stream:
+            picture.save(stream, format="BMP")
+            with self.assertRaisesRegex(ModelError, "readable"):
+                image_from_bytes(stream.getvalue())
+
+    def test_references_are_resolved_by_reference_expansion_and_not_bare_path_intake(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "@literal.png").write_bytes(png((2, 2)))
+            self.assertIsNone(attachment_paths(Workspace(root), "@literal.png @another.png"))
+            self.assertIsNone(attachment_paths(Workspace(root), "@literal.png"))
+
+    def test_clipboard_handles_missing_backend_and_resizes_large_still(self):
+        with patch("PIL.ImageGrab.grabclipboard", side_effect=NotImplementedError):
+            with self.assertRaisesRegex(ModelError, "Clipboard images are unavailable"):
+                clipboard_image()
+        with patch("PIL.ImageGrab.grabclipboard", return_value=None):
+            self.assertIsNone(clipboard_image())
+        pixels = random.Random(3).randbytes(32 * 32 * 3)
+        with patch("PIL.ImageGrab.grabclipboard", return_value=Image.frombytes("RGB", (32, 32), pixels)), \
+                patch("wippen.tools.attachments.ATTACHMENT_LIMIT", 400):
+            received = clipboard_image()
+        self.assertLessEqual(len(received.data), 400)
+        self.assertLess(max(image_size(received)), 32)
 
     def test_screenshot_reads_selected_bytes_and_removes_the_temporary_file(self):
         data = png((2, 2))

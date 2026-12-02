@@ -107,20 +107,25 @@ def compact_context(
             operation = lambda: native(target, plan.keep, plan.reminder)
         else:
             candidates = old_images.old_images(target)
+            cut = len(target.messages) - plan.keep
             if candidates:
                 try:
-                    selected_images = old_images.select_old_images(candidates, allowed_input)
+                    selected_images = old_images.select_old_images(
+                        candidates, cut=cut, input_tokens=before, allowed_input=allowed_input,
+                    )
                 except NotImplementedError:
-                    # Do not summarize away an image while recovering from
-                    # overflow without an explicit, implemented policy.
-                    cut = len(target.messages) - plan.keep
-                    if trigger == "overflow" and any(image.position.message_index < cut for image in candidates):
+                    if trigger == "overflow" or (before is not None and before > allowed_input):
                         return CompactionResult(
                             conversation, 0, "context_limit",
-                            error="The context contains images that cannot yet be cleared. Remove or reduce the images and try again.",
+                            error="The context is over its limit and contains images that cannot yet be cleared. "
+                                  "Use /compact after reducing the input, or start a fresh session with /new.",
                         )
-                if not set(selected_images) <= {image.position for image in candidates}:
-                    raise ValueError("The old-image decision selected a position outside the current window.")
+                retained_positions = {image.position for image in candidates if image.position.message_index >= cut}
+                if not set(selected_images) <= retained_positions:
+                    return CompactionResult(
+                        conversation, 0, "compaction_error",
+                        error="The old-image selection must identify images in the retained suffix.",
+                    )
             try:
                 prepared, summary_input, kept = _prepare_summary(session, target, plan, allowed_input)
             except ModelError as exc:

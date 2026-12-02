@@ -126,6 +126,13 @@ class FeatureRepl(unittest.TestCase):
         self.assertEqual(user["version"], 2)
         self.assertEqual([part["type"] for part in user["data"]["content_blocks"]], ["text", "image", "pdf"])
 
+    def test_ctrl_v_without_image_does_not_quote_the_next_key(self):
+        with patch("wippen.repl.session.clipboard_image", return_value=None):
+            _, _, requests, _ = self.run_repl(
+                "Discard me\x16\x03Plain text.\r/exit\r", sse("end_turn", text="Done."),
+            )
+        self.assertEqual(requests[0]["messages"][-1]["content"], "Plain text.")
+
     def test_clipboard_and_screenshot_are_staged_with_session_scope(self):
         path = self.root / "work" / "capture.png"
         with Image.new("RGB", (3, 4)) as image:

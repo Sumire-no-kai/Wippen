@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from .attachments import ContentBlock, ImageBlock, TextBlock, text_projection
-from .messages import Conversation, ToolMessage, ToolResult, UserMessage
+from .messages import Conversation, ToolMessage, UserMessage
 
 PLACEHOLDER = "[Image omitted from this context.]"
 
@@ -28,8 +28,16 @@ class OldImage:
     media_type: str
 
 
-def select_old_images(images: Sequence[OldImage], threshold: int) -> tuple[ImagePosition, ...]:
-    """Choose positions to clear given the current window's usable input token threshold."""
+def select_old_images(
+    images: Sequence[OldImage], *, cut: int, input_tokens: int | None, allowed_input: int,
+) -> tuple[ImagePosition, ...]:
+    """Choose additional substitutions for the retained suffix of a local handoff.
+
+    Positions use the original window's message and block indexes. Only
+    images at or after the cut can be substituted. Earlier images are already
+    outside the retained suffix. An empty tuple clears no retained images.
+    The current input count can be unknown. The allowed input is the usable budget.
+    """
     # TODO: The author decides which old images to clear.
     raise NotImplementedError
 
@@ -86,7 +94,7 @@ def replace_in_managed_window(
             results = []
             for result in message.results:
                 blocks = substitute(result.content_blocks, index, result.call_id)
-                results.append(ToolResult.from_blocks(result.call_id, blocks, is_error=result.is_error)
+                results.append(replace(result, text=text_projection(blocks), content_blocks=blocks)
                                if blocks != result.content_blocks else result)
             message = replace(message, results=tuple(results))
         messages.append(message)

@@ -13,7 +13,7 @@ import httpx2
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
 from .retries import http_retry, stream_retry, transport_retry
-from .media import INLINE_INPUTS, SessionMedia, WireMedia
+from .media import MESSAGES_INPUTS, SessionMedia, WireMedia
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
@@ -52,7 +52,7 @@ class AnthropicSession(SessionMedia):
     ):
         """Fix the client, model, system prompt and provider options for the run."""
         endpoint = str(getattr(client, "base_url", "")).rstrip("/")
-        super().__init__(INLINE_INPUTS if endpoint == "https://api.anthropic.com" and model == "claude-haiku-5-5" else None)
+        super().__init__(MESSAGES_INPUTS if endpoint == "https://api.anthropic.com" and model == "claude-haiku-5-5" else None)
         self._client = client
         self._model = model
         self._system = system
@@ -77,6 +77,7 @@ class AnthropicSession(SessionMedia):
         final_turn_note: bool = True,
     ) -> PreparedTurn[ModelReply]:
         """Encode the core's snapshot once, including any retained signed summary."""
+        self.validate_media_window(conversation)
         media = WireMedia(self)
         messages = _encode_messages(conversation, media, inline_tools=self.tool_loading.active)
         tail = conversation.messages[-1] if conversation.messages else None

@@ -16,7 +16,7 @@ from wippen.core.messages import (
     AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
     content_fields, message_record,
 )
-from wippen.core.old_images import ImagePosition, PLACEHOLDER, old_images, replace_in_managed_window
+from wippen.core.old_images import ImagePosition, PLACEHOLDER, old_images, replace_in_managed_window, select_old_images
 from wippen.core.sessions import restore
 
 IMAGE = ImageBlock(b"fixture pixels", "image/png")
@@ -67,6 +67,41 @@ class OldImageTests(unittest.TestCase):
         self.assertEqual((result.status, session.requests), ("context_limit", 0))
         self.assertIs(result.conversation, conversation)
 
+    def test_above_limit_manual_or_automatic_compaction_refuses_when_policy_is_missing(self):
+        conversation = Conversation.start(UserMessage.from_blocks((IMAGE,))).append(AssistantMessage("Past answer."))
+        for trigger in ("automatic", "user"):
+            with self.subTest(trigger=trigger), TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+                session = SummarySession()
+                result = compact_context(session, conversation, log, turn=2, trigger=trigger,
+                                         before=1001, allowed_input=1000, allow_tools=True, budget=None)
+                self.assertEqual((result.status, session.requests), ("context_limit", 0))
+                self.assertIn("/new", result.error)
+                self.assertIn("/compact", result.error)
+
+    def test_rejects_selector_position_before_cut(self):
+        conversation = Conversation("First", (UserMessage.from_blocks((IMAGE,)), AssistantMessage("First answer"),
+                                             UserMessage("Second"), AssistantMessage("Second answer")))
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log, patch(
+            "wippen.core.old_images.select_old_images", return_value=(ImagePosition(0, 0),),
+        ):
+            result = compact_context(SummarySession(), conversation, log, turn=2, trigger="user",
+                                     before=300, allowed_input=1000, allow_tools=True, budget=None)
+        self.assertEqual(result.status, "compaction_error")
+        self.assertIn("retained suffix", result.error)
+
+    @unittest.skip("Enable when the author supplies the old-image selection policy.")
+    def test_author_selector_returns_only_effective_positions(self):
+        conversation = Conversation("First", (UserMessage.from_blocks((IMAGE,)), UserMessage.from_blocks((IMAGE,))))
+        candidates = old_images(conversation)
+        picked = select_old_images(candidates, cut=1, input_tokens=1001, allowed_input=1000)
+        self.assertIsInstance(picked, tuple)
+        self.assertLessEqual(set(picked), {candidates[1].position})
+
+    @unittest.skip("Enable when the author supplies the old-image selection policy.")
+    def test_author_selector_cannot_choose_a_summarized_image(self):
+        conversation = Conversation.start(UserMessage.from_blocks((IMAGE,)))
+        self.assertEqual(select_old_images(old_images(conversation), cut=1, input_tokens=1001, allowed_input=1000), ())
+
     def test_managed_substitution_is_durable_and_keeps_the_original_blob(self):
         first = UserMessage("First")
         recent = UserMessage.from_blocks((TextBlock("Recent"), IMAGE))
@@ -83,7 +118,7 @@ class OldImageTests(unittest.TestCase):
             with patch("wippen.core.old_images.select_old_images", return_value=(ImagePosition(2, 1),)) as select:
                 result = compact_context(SummarySession(), conversation, log, turn=2, trigger="user",
                                          before=250, allowed_input=1000, allow_tools=True, budget=None)
-            select.assert_called_once_with(old_images(conversation), 1000)
+            select.assert_called_once_with(old_images(conversation), cut=2, input_tokens=250, allowed_input=1000)
             last = json.loads(log.path.read_text().splitlines()[-1])["data"]
             self.assertEqual(last["media_replacements"][0]["message_index"], 2)
             self.assertEqual(last["media_replacements"][0]["block_index"], 1)

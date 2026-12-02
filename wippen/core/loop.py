@@ -29,6 +29,7 @@ class _ContextTiming:
 
     count_ns: int = 0
     compact_ns: int = 0
+    input_error: str | None = None
 
 
 class DeferredTools(Protocol):
@@ -164,7 +165,7 @@ def run(
 
     def recover_overflow(allow_tools: bool, current: PreparedTurn[ModelReply] | None) -> bool:
         """One bounded recovery per input, while no rejected output has been admitted."""
-        nonlocal conversation, tokens, overflow_retried, overflow_turn, model_error
+        nonlocal conversation, tokens, overflow_retried, overflow_turn, model_error, input_error
         if overflow_retried or over_budget() or cost_stop() or current is None:
             return False
         overflow_retried = True
@@ -192,6 +193,8 @@ def run(
         conversation = compacted.conversation
         if compacted.status == "ok":
             meter.compacted(conversation, compacted.input_tokens)
+        if compacted.error and compacted.status == "context_limit":
+            input_error = compacted.error
         model_error = compacted.error or model_error
         return compacted.status == "ok" and not over_budget() and cost_stop() is None
 
@@ -226,6 +229,8 @@ def run(
             _record_timing(log, turn, turn_started, context_timing)
             if stop_reason == "input_refused":
                 input_error = str(exc)
+            elif stop_reason == "error":
+                model_error = f"{exc} Try /compact, or use /new to continue without the rejected attachment."
             if stop_reason == "retry_tool_media":
                 continue
             break
@@ -235,6 +240,7 @@ def run(
         cancel_requested = should_cancel is not None and should_cancel()
         limit = cost_stop()
         if context_stop != "ok" or over_budget() or cancel_requested or limit:
+            input_error = context_timing.input_error or input_error
             stop_reason = "cancelled" if cancel_requested else limit or ("token_budget" if over_budget() else context_stop)
             if stop_reason == "context_limit" and recover_overflow(not last_turn, prepared):
                 _record_timing(log, turn, turn_started, context_timing)
@@ -332,6 +338,8 @@ def run(
                 )
                 if stop == "input_refused":
                     input_error = str(exc)
+                elif stop == "error":
+                    model_error = f"{exc} Try /compact, or use /new to continue without the rejected attachment."
 
             stop_reason = stop
             if first_output_ns is not None:
@@ -464,7 +472,7 @@ def run(
 
     withdrawn = stop_reason == "input_refused" or (stop_reason == "context_limit" and new_user is not None)
     if withdrawn and stop_reason == "context_limit":
-        input_error = model_error or "This input does not fit in the model's context window after checking for compaction."
+        input_error = input_error or model_error or "This input does not fit in the model's context window after checking for compaction."
     return RunResult(answer, stop_reason, tokens, conversation, turn, input_error, model_error, withdrawn)
 
 
@@ -533,6 +541,8 @@ def _prepare_turn(
                 meter.compacted(conversation, replacement.input_tokens)
             if replacement.status not in {"ok", "unavailable"}:
                 if replacement.error:
+                    if replacement.status == "context_limit":
+                        timing.input_error = replacement.error
                     log.append("context.checked", turn=turn, status=replacement.status, error=replacement.error,
                                elapsed_ns=monotonic_ns() - started)
                 return prepared, conversation, replacement.status, spent
