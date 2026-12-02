@@ -75,7 +75,7 @@ class ConfigTests(unittest.TestCase):
         for flags, expected in (
             ((), 128_000),
             (("--max-output-tokens", "6000"), 6000),
-            (("--context-window", "4300"), 4096),
+            (("--context-window", "4300"), 128_000),
         ):
             with self.subTest(flags=flags):
                 _, data, _ = self.run_cli("--provider", "anthropic", *flags)

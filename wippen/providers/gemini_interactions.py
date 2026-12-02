@@ -17,7 +17,7 @@ import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
-from .retries import http_retry, transport_retry
+from .retries import http_retry, stream_retry, transport_retry
 from .media import SessionMedia, WireMedia
 from .presets import InputCapabilities
 from ..core.messages import (
@@ -73,7 +73,10 @@ class GeminiSession(SessionMedia):
             "parameters": deepcopy(tool.parameters),
         } for tool in tools)
 
-    def prepare(self, conversation: Conversation, *, allow_tools: bool) -> PreparedTurn[ModelReply]:
+    def prepare_handoff(self, conversation: Conversation):
+        return self.prepare(conversation, allow_tools=False, final_turn_note=False)
+
+    def prepare(self, conversation: Conversation, *, allow_tools: bool, final_turn_note: bool = True) -> PreparedTurn[ModelReply]:
         """Bind a single request. Gemini has no exact count endpoint for native step history."""
         if conversation.checkpoint is not None or conversation.restored_tools:
             raise ModelError("Gemini cannot replay a compaction checkpoint.")
@@ -102,7 +105,7 @@ class GeminiSession(SessionMedia):
                     raise ModelError("Gemini assistant message is missing its native steps.")
                 steps.extend(message.native.for_protocol("gemini"))
                 call_names = {call.id: call.name for call in message.calls}
-        if not allow_tools:
+        if not allow_tools and final_turn_note:
             steps.append(_user_input(self._final_turn_prompt))
         request = {
             **REQUEST_OPTIONS, "model": self._model, "system_instruction": self._system,
@@ -111,7 +114,13 @@ class GeminiSession(SessionMedia):
                 "max_output_tokens": self._output_tokens, "tool_choice": "auto" if allow_tools else "none",
             },
         }
-        return PreparedTurn(self._output_tokens, None, partial(self._send, request))
+        return PreparedTurn(
+            self._output_tokens, None, partial(self._send, request),
+            send_at_limit=lambda limit, mark, show: self._send(
+                request | {"generation_config": request["generation_config"] | {"max_output_tokens": limit}},
+                mark, show,
+            ),
+        )
 
     def _send(self, request: dict, on_output: Callable[[], None], on_text: Callable[[str], None]) -> ModelReply:
         """Read through the terminal event before making a tool call available to the loop."""
@@ -130,7 +139,7 @@ class GeminiSession(SessionMedia):
                     except ValueError:
                         body = None
                     error = body.get("error") if isinstance(body, dict) else None
-                    raise _provider_error(error, response.status_code)
+                    raise _provider_error(error, response.status_code).rejected_http()
                 for event in httpx2.EventSource(response):
                     if event.data == "[DONE]":
                         break
@@ -148,7 +157,10 @@ class GeminiSession(SessionMedia):
                     if kind == "error":
                         raise _provider_error(payload.get("error"))
                     if kind == "interaction.completed":
-                        return _finish(steps, payload.get("interaction"))
+                        interaction = payload.get("interaction")
+                        if isinstance(interaction, dict) and interaction.get("status") == "failed" and interaction.get("error"):
+                            raise _provider_error(interaction["error"])
+                        return _finish(steps, interaction)
                     if kind not in ("step.start", "step.delta", "step.stop"):
                         _LOG.debug("Skipping unknown Gemini stream event: %r", _error_code(kind))
                         continue
@@ -330,6 +342,8 @@ def _provider_error(error: object, status: int | None = None) -> ModelError:
         code = _error_code(error.get("code")) or _error_code(error.get("status"))
         message = error.get("message")
         detail = message.lower() if isinstance(message, str) else ""
+    if status is None and (retry := stream_retry(code.lower() if code else None)) is not None:
+        return retry
     diagnostic = f" ({code})" if code else ""
     # The live HTTP validation envelope uses invalid_request (PR #68).
     # The exact message for oversized input still needs live confirmation.

@@ -175,19 +175,25 @@ class ChatCompletionsSession(SessionMedia):
             return result
         return ToolResult.from_blocks(result.call_id, tuple(blocks), is_error=True)
 
-    def prepare(self, conversation: Conversation, *, allow_tools: bool) -> PreparedTurn[ModelReply]:
+    def prepare_handoff(self, conversation: Conversation):
+        return self.prepare(conversation, allow_tools=False, final_turn_note=False)
+
+    def prepare(self, conversation: Conversation, *, allow_tools: bool, final_turn_note: bool = True) -> PreparedTurn[ModelReply]:
         """Bind one chat request, which has no portable token count or compaction endpoint."""
         self.validate_media_window(conversation)
         media = WireMedia(self)
         messages = _encode_messages(conversation, self._system, media, inline_tools=self.tool_loading.active)
-        if not allow_tools:
+        if not allow_tools and final_turn_note:
             messages.append({"role": "user", "content": self._final_turn_prompt})
         request = {
             "stream": True, "stream_options": self._request_options["stream_options"],
             "model": self._model, "max_tokens": self._output_tokens,
             "messages": messages, "tools": list(self.tools), "tool_choice": "auto" if allow_tools else "none",
         }
-        return PreparedTurn(self._output_tokens, None, partial(self._send, request, media))
+        return PreparedTurn(
+            self._output_tokens, None, partial(self._send, request, media),
+            send_at_limit=lambda limit, mark, show: self._send(request | {"max_tokens": limit}, media, mark, show),
+        )
 
     def _send(
         self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
@@ -241,9 +247,9 @@ class ChatCompletionsSession(SessionMedia):
             if retry is not None:
                 raise retry from exc
             if exc.code == "context_length_exceeded":
-                raise ContextWindowError(f"Chat Completions generation rejected the input context length (HTTP {exc.status_code}).") from exc
+                raise ContextWindowError(f"Chat Completions generation rejected the input context length (HTTP {exc.status_code}).").rejected_http() from exc
             rejection = classify_media_rejection(exc, request, media.locations)
-            raise (rejection or ModelError(f"Chat Completions returned HTTP {exc.status_code}.")) from exc
+            raise (rejection or ModelError(f"Chat Completions returned HTTP {exc.status_code}.")).rejected_http() from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
             raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
         except openai.APIConnectionError as exc:
@@ -335,6 +341,10 @@ def _encode_messages(conversation: Conversation, system: str, media: WireMedia, 
     if conversation.checkpoint is not None:
         raise ModelError("Chat Completions cannot replay a native compaction checkpoint.")
     messages = [{"role": "system", "content": system}]
+    if conversation.restored_tools:
+        if not inline_tools:
+            raise ModelError("This Chat Completions session cannot replay inline tool definitions.")
+        messages.append({"role": "system", "tools": [_encode_tool(tool) for tool in conversation.restored_tools]})
     for index, message in enumerate(conversation.messages):
         if isinstance(message, AssistantMessage):
             if message.native is None:

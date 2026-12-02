@@ -9,15 +9,16 @@ from time import monotonic_ns, sleep
 from typing import Protocol
 
 from .context import CompactedTurn, ContextLimits, ContextMeter, ContextPolicy, InputCount, PreparedTurn
-from .compaction import compact_context
+from .compaction import compact_context, count_with_retries
 from .cost import SharedCostAllowance
 from .events import EventLog
 from .manual_compaction import ManualCompaction, check_plan
 from .media_submission import omit_unhandled_tool_media, recover_rejected_media
 from .messages import (
-    FINAL_TURN, CompactionError, ContextWindowError, Conversation, MediaRejected, ModelError, ModelReply,
+    FINAL_TURN, ContextWindowError, Conversation, MediaRejected, ModelError, ModelReply,
     Message, RetryableModelError, ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
 )
+from .retries import billing_failure, retry_delay, wait_for_retry
 from .tool_batches import execute_tool_batch, record_skipped
 from .tool_registry import ToolApproval, ToolDefinition, ToolRegistry
 
@@ -65,6 +66,9 @@ class ModelSession:
 
     def normalize_tool_result(self, result: ToolResult) -> ToolResult:
         return omit_unhandled_tool_media(result)
+
+    def prepare_handoff(self, conversation: Conversation) -> PreparedTurn[ModelReply]:
+        return self.prepare(conversation, allow_tools=False)
 
     def prepare(
         self,
@@ -132,6 +136,7 @@ def run(
     last_message = conversation.messages[-1] if conversation.messages else None
     protected_input = last_message if isinstance(last_message, UserMessage) and last_message.kind == "input" else None
     new_user = protected_input if input_sequence is not None else None
+    active_input = conversation.latest_input()
     model_error = None
     tool_loading = session.tool_loading
     meter = context_meter if context_meter is not None else ContextMeter()
@@ -170,7 +175,12 @@ def run(
             return False
         compacted = compact_context(
             session, conversation, log, turn=turn, trigger="overflow",
-            before=None, allowed_input=context_limits.allowed_input(current.output_tokens),
+            before=meter.estimate(conversation, tuple(session.tools), context_prefix),
+            allowed_input=context_limits.allowed_input(context_limits.reserve(current.output_tokens)
+                                                       if current.send_at_limit else current.output_tokens),
+            hard_input_limit=context_limits.hard_input_limit(), should_cancel=should_cancel,
+            limits=context_limits, active_input=active_input,
+            estimate=lambda window: meter.estimate(window, tuple(session.tools), context_prefix),
             allow_tools=allow_tools, budget=None if token_budget is None else token_budget - tokens,
             protected=protected_input, recount=False,
         )
@@ -180,6 +190,8 @@ def run(
         context_timing.compact_ns += compacted.elapsed_ns
         context_timing.count_ns += compacted.count_ns
         conversation = compacted.conversation
+        if compacted.status == "ok":
+            meter.compacted(conversation, compacted.input_tokens)
         model_error = compacted.error or model_error
         return compacted.status == "ok" and not over_budget() and cost_stop() is None
 
@@ -205,7 +217,7 @@ def run(
                 session, log, turn, conversation, not last_turn, context_limits, context_policy, context_timing,
                 logical_turn=logical_turn, meter=meter, prefix=context_prefix, protected=protected_input,
                 budget=None if token_budget is None else token_budget - tokens,
-                compact_now=logical_turn != overflow_turn,
+                compact_now=logical_turn != overflow_turn, should_cancel=should_cancel, active_input=active_input,
             )
         except MediaRejected as exc:
             stop_reason, conversation = recover_rejected_media(
@@ -270,30 +282,31 @@ def run(
             while True:
                 if should_cancel is not None and should_cancel():
                     raise KeyboardInterrupt
-                log.append("model.started", turn=turn, attempt=attempt)
+                log.append("model.started", turn=turn, attempt=attempt, max_output_tokens=prepared.output_tokens)
                 attempt_open = True
                 attempt_started = monotonic_ns()
                 try:
                     reply = prepared.send(mark_output, show)
                     break
                 except RetryableModelError as exc:
-                    if first_output_ns is not None or attempt == 5:
+                    delay = retry_delay(exc, attempt)
+                    if first_output_ns is not None or delay is None:
                         raise
                     log.append(
                         "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason="error",
-                        message=None, partial_text="", usage=None, tokens=None, error=str(exc),
+                        message=None, partial_text="", usage=None, tokens=None, error=str(exc), billing=billing_failure(exc),
                         elapsed_ns=monotonic_ns() - attempt_started, first_output_ns=None, first_text_ns=None,
                     )
                     attempt_open = False
-                    retried_unpriced += 1
+                    if not exc.http_rejected:
+                        retried_unpriced += 1
                     if cost_stop():
                         raise ModelError(model_error or "The cost limit was reached.") from exc
-                    delay = max(2 ** (attempt - 1), exc.retry_after or 0)
                     log.append("model.retry", turn=turn, attempt=attempt + 1, error_class=exc.kind, delay_seconds=delay)
                     if should_cancel is None:
                         sleep(delay)
                     else:
-                        _wait_for_retry(delay, should_cancel)
+                        wait_for_retry(delay, should_cancel)
                     attempt += 1
         except (KeyboardInterrupt, ModelError) as exc:
             model_ns = monotonic_ns() - model_started - display_ns
@@ -308,6 +321,7 @@ def run(
                 log.append(
                     "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason=stop,
                     message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
+                    billing=billing_failure(exc) if first_output_ns is None else "unknown",
                     elapsed_ns=monotonic_ns() - attempt_started - display_ns,
                     first_output_ns=first_output_ns - (attempt_started - model_started) if first_output_ns is not None else None,
                     first_text_ns=first_text_ns - (attempt_started - model_started) if first_text_ns is not None else None,
@@ -454,17 +468,6 @@ def run(
     return RunResult(answer, stop_reason, tokens, conversation, turn, input_error, model_error, withdrawn)
 
 
-def _wait_for_retry(delay: float, should_cancel: Callable[[], bool]) -> None:
-    """Delay until the server's deadline while honoring cancellation in child runs."""
-    deadline = monotonic_ns() + int(delay * 1_000_000_000)
-    remaining = delay
-    while remaining > 0:
-        if should_cancel():
-            raise KeyboardInterrupt
-        sleep(min(remaining, 0.1))
-        remaining = (deadline - monotonic_ns()) / 1_000_000_000
-
-
 def _prepare_turn(
     session: ModelSession,
     log: EventLog,
@@ -481,6 +484,8 @@ def _prepare_turn(
     protected: UserMessage | None,
     budget: int | None,
     compact_now: bool,
+    should_cancel: Callable[[], bool] | None,
+    active_input: str | None,
 ) -> tuple[PreparedTurn[ModelReply] | None, Conversation, str, int]:
     """Estimate first, count only near the limit, and admit the exact next request."""
     started = monotonic_ns()
@@ -489,7 +494,8 @@ def _prepare_turn(
     count = None
     try:
         prepared = session.prepare(conversation, allow_tools=allow_tools)
-        allowed = limits.allowed_input(prepared.output_tokens)
+        reserve = limits.reserve(prepared.output_tokens) if prepared.send_at_limit else prepared.output_tokens
+        allowed = limits.allowed_input(reserve)
         estimated = meter.estimate(conversation, tuple(session.tools), prefix)
         source = "estimate"
         input_tokens = estimated
@@ -498,7 +504,7 @@ def _prepare_turn(
         near = estimated >= max(1, policy.threshold(allowed) - max(1, allowed // 10))
         forced = policy.compact_after_turn == logical_turn - 1
         if prepared.count_input is not None and (near or forced):
-            count = _checked_count(prepared, timing)
+            count = _checked_count(prepared, timing, log, turn, should_cancel)
             input_tokens, source = count.tokens, "provider"
             meter.observe(conversation, input_tokens)
         threshold = allowed if prepared.count_input is not None else allowed * 95 // 100
@@ -506,17 +512,25 @@ def _prepare_turn(
         operation = None
         if conversation.messages and isinstance(conversation.messages[-1], ToolMessage):
             operation = prepared.compact
-        raw_input = (count.compaction_tokens or count.tokens) if count is not None else input_tokens
-        if compact_now and reason is not None and (protected is not None or raw_input <= limits.hard_input_limit()):
+        raw_input = (count.compaction_tokens if count.compaction_tokens is not None else count.tokens) if count else input_tokens
+        baseline = meter.last_compaction_tokens
+        if reason == "automatic" and baseline is not None and input_tokens - baseline < max(1, allowed // 10):
+            reason = None
+        if compact_now and reason is not None:
             replacement = compact_context(
                 session, conversation, log, turn=turn, trigger=reason, before=input_tokens, allowed_input=allowed,
                 allow_tools=allow_tools, budget=budget, protected=protected, operation=operation,
+                raw_input=raw_input, hard_input_limit=limits.hard_input_limit(), should_cancel=should_cancel,
+                limits=limits, active_input=active_input,
+                estimate=lambda window: meter.estimate(window, tuple(session.tools), prefix),
                 recount=prepared.count_input is not None and protected is None,
             )
             timing.compact_ns += replacement.elapsed_ns
             timing.count_ns += replacement.count_ns
             spent = replacement.tokens
             conversation = replacement.conversation
+            if replacement.input_tokens is not None:
+                meter.compacted(conversation, replacement.input_tokens)
             if replacement.status not in {"ok", "unavailable"}:
                 if replacement.error:
                     log.append("context.checked", turn=turn, status=replacement.status, error=replacement.error,
@@ -525,8 +539,8 @@ def _prepare_turn(
             if replacement.status == "ok":
                 prepared = replacement.prepared
                 if replacement.input_tokens is not None:
-                    meter.observe(conversation, replacement.input_tokens)
-                    input_tokens, source = replacement.input_tokens, "provider"
+                    input_tokens = replacement.input_tokens
+                    source = "provider" if replacement.measured else "estimate"
                 else:
                     input_tokens, source = meter.estimate(conversation, tuple(session.tools), prefix), "estimate"
                 count = None
@@ -547,22 +561,24 @@ def _prepare_turn(
         return prepared, conversation, stop, spent
 
     stop = "ok" if input_tokens <= threshold else "context_limit"
+    prepared = prepared.with_output_limit(limits.fit_output(prepared.output_tokens, input_tokens, measured=source == "provider"))
     log.append(
         "context.checked", turn=turn, status=stop, source=source, input_tokens=input_tokens,
         **(count.diagnostics if count is not None else {}),
-        allowed_input_tokens=allowed, reserved_output_tokens=prepared.output_tokens,
+        allowed_input_tokens=allowed, reserved_output_tokens=reserve, max_output_tokens=prepared.output_tokens,
         context_window_tokens=limits.window_tokens, elapsed_ns=monotonic_ns() - started,
     )
     return prepared, conversation, stop, spent
 
 
-def _checked_count(prepared: PreparedTurn[ModelReply], timing: _ContextTiming) -> InputCount:
+def _checked_count(prepared: PreparedTurn[ModelReply], timing: _ContextTiming, log: EventLog, turn: int,
+                   should_cancel: Callable[[], bool] | None) -> InputCount:
     """Reject incomplete token counts rather than admitting an unmeasured request."""
     if prepared.count_input is None:
         raise ModelError("A compacted request requires a provider token counter.")
     started = monotonic_ns()
     try:
-        count = prepared.count_input()
+        count = count_with_retries(prepared.count_input, log, turn, should_cancel)
     finally:
         timing.count_ns += monotonic_ns() - started
     if type(count.tokens) is not int or count.tokens < 0:

@@ -1,14 +1,16 @@
 import json
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wippen.core.tool_registry import ToolRegistry
 from wippen.tools.file_tools import read_file_tool
-from wippen.core.context import CompactedTurn, ContextLimits, ContextPolicy, InputCount, PreparedTurn
+from wippen.core.context import CompactedTurn, ContextLimits, ContextMeter, ContextPolicy, InputCount, PreparedTurn
+from wippen.core.compaction import compact_context
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession, run
-from wippen.core.messages import AssistantMessage, CompactionError, Conversation, ModelError, ModelReply, NativeContent, ToolCall, ToolMessage
+from wippen.core.messages import AssistantMessage, CompactionError, Conversation, ModelError, ModelReply, NativeContent, RetryableModelError, ToolCall, ToolMessage, UserMessage
 
 
 class ScriptedSession(ModelSession):
@@ -79,6 +81,47 @@ class CompactionTests(unittest.TestCase):
             events = [json.loads(line) for line in log.path.read_text().splitlines()]
         return result, events
 
+    def test_handoff_compacts_above_native_ceiling_and_drops_previous_reminder(self):
+        class Handoff(ModelSession):
+            def prepare(self, conversation, *, allow_tools):
+                return PreparedTurn(100, None, lambda *_: ModelReply(
+                    AssistantMessage("summary"), "end_turn", "end_turn", {}, 3,
+                ))
+
+        session = Handoff()
+        messages = (UserMessage("old"), AssistantMessage("a"), UserMessage("latest"),
+                    AssistantMessage("b"), UserMessage("stale reminder", kind="compaction_resume"))
+        conversation = Conversation("old", messages)
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log, patch.object(
+            session, "prepare_handoff", wraps=session.prepare_handoff,
+        ) as handoff:
+            result = compact_context(session, conversation, log, turn=2, trigger="automatic",
+                                     before=1500, raw_input=1500, allowed_input=900, hard_input_limit=1000,
+                                     allow_tools=True, budget=None)
+        self.assertEqual(result.status, "ok")
+        self.assertNotIn("stale reminder", handoff.call_args.args[0].messages[0].text)
+        self.assertIn("latest", [m.text for m in result.conversation.messages])
+
+    def test_compaction_retries_same_operation_and_records_zero_charge(self):
+        failure = RetryableModelError("rate_limit", "HTTP 429").rejected_http()
+        session = ScriptedSession()
+        with patch("wippen.core.retries.sleep") as pause, patch.object(
+            session, "compact", side_effect=[failure, session.compact()],
+        ):
+            result, events = self.exercise(ContextPolicy(compact_after_turn=1), session)
+        compacted = [row["data"] for row in events if row["event"] == "context.compacted"]
+        self.assertEqual([event["status"] for event in compacted], ["compaction_error", "ok"])
+        self.assertEqual(compacted[0]["cost"]["total_usd"], "0")
+        self.assertEqual(result.answer, "result")
+        pause.assert_called_once_with(1.0)
+
+    def test_output_limit_fits_remaining_room_with_small_admission_reserve(self):
+        limits = ContextLimits(100_000)
+        self.assertEqual(limits.reserve(32_000), 1024)
+        self.assertEqual(limits.fit_output(32_000, 90_000, measured=True), 9000)
+        self.assertEqual(limits.fit_output(32_000, 90_000, measured=False), 1024)
+        self.assertEqual(limits.fit_output(512, 90_000, measured=False), 512)
+
     def test_manual_compaction_recounts_and_charges_usage(self):
         session = ScriptedSession()
         result, events = self.exercise(ContextPolicy(compact_after_turn=1), session)
@@ -147,7 +190,7 @@ class CompactionTests(unittest.TestCase):
         result, events = self.exercise(ContextPolicy(compact_after_turn=1), session)
         self.assertEqual((result.stop_reason, result.tokens, session.sent), ("context_count_error", 1280, ["first"]))
         compacted, = [event["data"] for event in events if event["event"] == "context.compacted"]
-        self.assertEqual((compacted["status"], compacted["input_tokens_after"], compacted["usage"]["output"]), ("ok", None, 250))
+        self.assertEqual((compacted["status"], compacted["input_tokens_after"], compacted["usage"]["output"]), ("ok", 8, 250))
 
     def test_compaction_budget_prevents_a_subsequent_generation(self):
         session = ScriptedSession()

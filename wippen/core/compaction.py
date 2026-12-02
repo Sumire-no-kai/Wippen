@@ -2,15 +2,16 @@
 
 import json
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from time import monotonic_ns
 from typing import TYPE_CHECKING
 
-from .context import CompactedTurn, PreparedTurn
+from .context import CompactedTurn, ContextLimits, InputCount, PreparedTurn
 from .events import EventLog
 from . import manual_compaction, old_images
+from .retries import billing_failure, retry_delay, wait_for_retry
 from .messages import (
-    AssistantMessage, CompactionError, ContextWindowError, Conversation, Message, ModelError, ModelReply,
+    RetryableModelError, AssistantMessage, CompactionError, ContextWindowError, Conversation, Message, ModelError, ModelReply,
     ToolMessage, UserMessage, message_record,
 )
 
@@ -43,6 +44,7 @@ class CompactionResult:
     input_tokens: int | None = None
     error: str | None = None
     prepared: PreparedTurn[ModelReply] | None = None
+    measured: bool = False
 
 
 def compact_context(
@@ -51,6 +53,12 @@ def compact_context(
     allow_tools: bool, budget: int | None, protected: UserMessage | None = None,
     operation: Callable[[], CompactedTurn[ModelReply]] | None = None,
     recount: bool = True,
+    raw_input: int | None = None,
+    hard_input_limit: int | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    estimate: Callable[[Conversation], int] | None = None,
+    limits: ContextLimits | None = None,
+    active_input: str | None = None,
 ) -> CompactionResult:
     """Build, charge and record one replacement, while retaining an unsent input verbatim."""
     if budget is not None and budget <= 0:
@@ -58,8 +66,18 @@ def compact_context(
     if not conversation.messages:
         return CompactionResult(conversation, 0, "unavailable")
     target = conversation
-    if protected is not None and conversation.messages[-1] is protected:
-        target = Conversation(conversation.task, conversation.messages[:-1], conversation.checkpoint, conversation.restored_tools)
+    retained_input = protected if conversation.messages[-1] is protected else None
+    if retained_input is not None:
+        target = replace(conversation, messages=conversation.messages[:-1])
+    if target.messages and isinstance(tail := target.messages[-1], UserMessage) and (
+        tail.kind == "compaction_resume" and not tail.text.startswith("Earlier session handoff:\n\n")
+    ):
+        target = replace(target, messages=target.messages[:-1])
+        operation = None  # The bound native operation includes the old reminder.
+    native_input = (raw_input if raw_input is not None else before) if target is conversation else (estimate(target) if estimate else None)
+    uses_native = operation is not None or session.compact_window is not None
+    if uses_native and hard_input_limit is not None and native_input is not None and native_input > hard_input_limit:
+        return CompactionResult(conversation, 0, "unavailable")
     if not target.messages:
         return CompactionResult(conversation, 0, "unavailable")
 
@@ -78,6 +96,8 @@ def compact_context(
             plan = manual_compaction.plan_manual_compaction(target.messages)
         except NotImplementedError:
             return CompactionResult(conversation, 0, "unavailable")
+        except ValueError as exc:
+            return CompactionResult(conversation, 0, "compaction_error", error=str(exc))
         try:
             session.check_compaction_plan(target.messages, plan)
         except ValueError as exc:
@@ -102,19 +122,42 @@ def compact_context(
                 if not set(selected_images) <= {image.position for image in candidates}:
                     raise ValueError("The old-image decision selected a position outside the current window.")
             try:
-                prepared, kept = _prepare_summary(session, target, plan, allowed_input)
+                prepared, summary_input, kept = _prepare_summary(session, target, plan, allowed_input)
             except ModelError as exc:
                 return CompactionResult(conversation, 0, "compaction_error", error=str(exc))
+            if limits is not None and estimate is not None:
+                prepared = prepared.with_output_limit(limits.fit_output(
+                    prepared.output_tokens, estimate(summary_input), measured=False,
+                ))
             operation = lambda: _summarize(session, prepared, target, kept, plan.reminder, allow_tools, manage_window)
-            prepared_for_turn = target is conversation
+            prepared_for_turn = retained_input is None
 
     record = {"turn": turn, "trigger": trigger, "input_tokens_before": before}
     if plan is not None:
         record["kept_messages"] = plan.keep
-    log.append("context.compaction_started", turn=turn, trigger=trigger)
     started = monotonic_ns()
+    attempt = 1
+    attempt_open = False
     try:
-        compacted = operation()
+        while True:
+            log.append("context.compaction_started", turn=turn, trigger=trigger, attempt=attempt)
+            attempt_started = monotonic_ns()
+            attempt_open = True
+            try:
+                compacted = operation()
+                break
+            except RetryableModelError as exc:
+                delay = retry_delay(exc, attempt)
+                if delay is None:
+                    raise
+                log.append("context.compacted", **record, attempt=attempt, status="compaction_error",
+                           elapsed_ns=monotonic_ns() - attempt_started, billing=billing_failure(exc),
+                           stop_reason=None, usage=None, tokens=None, error=str(exc))
+                attempt_open = False
+                log.append("context.retry", turn=turn, operation="compaction", attempt=attempt + 1,
+                           error_class=exc.kind, delay_seconds=delay)
+                wait_for_retry(delay, should_cancel)
+                attempt += 1
     except (KeyboardInterrupt, ModelError) as exc:
         elapsed = monotonic_ns() - started
         billed = isinstance(exc, CompactionError)
@@ -124,8 +167,11 @@ def compact_context(
         elif isinstance(exc, ContextWindowError) or billed and exc.context_overflow:
             status = "context_limit"
         tokens = exc.tokens if billed else 0
+        if not attempt_open:
+            return CompactionResult(conversation, 0, status, elapsed, error=str(exc))
         log.append(
-            "context.compacted", **record, status=status, elapsed_ns=elapsed,
+            "context.compacted", **record, attempt=attempt, status=status, elapsed_ns=monotonic_ns() - attempt_started,
+            **({"billing": billing_failure(exc)} if not billed else {}),
             stop_reason=exc.stop_reason if billed else None,
             usage=exc.usage if billed else None, tokens=tokens if billed else None, error=str(exc),
             **({"service_tier": exc.service_tier} if billed and exc.service_tier is not None else {}),
@@ -133,19 +179,25 @@ def compact_context(
         return CompactionResult(conversation, tokens, status, elapsed, error=str(exc))
 
     elapsed = monotonic_ns() - started
+    attempt_elapsed = monotonic_ns() - attempt_started
     window = compacted.conversation
-    if target is not conversation:
-        window = window.append(protected)
+    if active_input and retained_input is None and target.latest_input() is None and isinstance(target.messages[-1], ToolMessage):
+        window = window.append(UserMessage(f"Continue the latest request:\n{active_input[:300]}", kind="compaction_resume"))
+        prepared_for_turn = False
+    if retained_input is not None:
+        window = window.append(retained_input)
     after = None
     count_ns = 0
     count_error = None
+    measured = False
     prepared = None
     started = monotonic_ns()
     try:
         prepared = compacted.prepared if prepared_for_turn else session.prepare(window, allow_tools=allow_tools)
         if recount:
             if prepared.count_input is not None:
-                after = prepared.count_input().tokens
+                after = count_with_retries(prepared.count_input, log, turn, should_cancel).tokens
+                measured = True
                 if type(after) is not int or after < 0:
                     raise ModelError("The token counter returned an invalid count after compaction.")
     except (KeyboardInterrupt, ModelError) as exc:
@@ -155,12 +207,16 @@ def compact_context(
         if recount:
             count_ns = monotonic_ns() - started
 
+    if after is None and estimate is not None:
+        after = estimate(window)
+
     # The new window is committed before the next model request, including
     # when a follow-up count is unavailable. Replay uses this exact snapshot.
     log.append(
-        "context.compacted", **record, status="ok", elapsed_ns=elapsed,
+        "context.compacted", **record, attempt=attempt, status="ok", elapsed_ns=attempt_elapsed,
         covers_through_turn=turn if trigger == "user" else turn - (2 if compacted.retained_tool_batch else 1),
         retained_tool_batch=compacted.retained_tool_batch, input_tokens_after=after,
+        input_tokens_after_source=("provider" if measured else "estimate") if after is not None else None,
         usage=compacted.usage, tokens=compacted.tokens, stop_reason=compacted.stop_reason,
         **({"service_tier": compacted.service_tier} if compacted.service_tier is not None else {}),
         **({"media_replacements": replacements} if replacements else {}),
@@ -174,12 +230,30 @@ def compact_context(
               "context_limit" if isinstance(count_error, ContextWindowError) else
               "context_count_error" if count_error is not None else "ok")
     return CompactionResult(window, compacted.tokens, status, elapsed, count_ns, after,
-                            str(count_error) if count_error else None, prepared)
+                            str(count_error) if count_error else None, prepared, measured)
 
+
+def count_with_retries(
+    count_input: Callable[[], InputCount], log: EventLog, turn: int, should_cancel: Callable[[], bool] | None,
+) -> InputCount:
+    """Retry the same count payload without opening a generation charge."""
+    for attempt in range(1, 6):
+        if should_cancel is not None and should_cancel():
+            raise KeyboardInterrupt
+        try:
+            return count_input()
+        except RetryableModelError as exc:
+            delay = retry_delay(exc, attempt)
+            if delay is None:
+                raise
+            log.append("context.retry", turn=turn, operation="token_count", attempt=attempt + 1,
+                       error_class=exc.kind, delay_seconds=delay)
+            wait_for_retry(delay, should_cancel)
+    raise AssertionError("Retry loop must return or raise")
 
 def _prepare_summary(
     session: "ModelSession", conversation: Conversation, plan: manual_compaction.ManualCompaction, allowed_input: int,
-) -> tuple[PreparedTurn[ModelReply], tuple[Message, ...]]:
+) -> tuple[PreparedTurn[ModelReply], Conversation, tuple[Message, ...]]:
     """Send a compact text projection, keeping enough room for the handoff itself."""
     cut = len(conversation.messages) - plan.keep
     source = []
@@ -200,7 +274,9 @@ def _prepare_summary(
         transcript = (raw[:half].decode("utf-8", "ignore") + "\n[Middle of transcript omitted due to request size]\n"
                       + raw[-half:].decode("utf-8", "ignore"))
     summary = Conversation.start(UserMessage(HANDOFF_PROMPT + "\n\nTranscript data:\n" + transcript))
-    return session.prepare(summary, allow_tools=False), conversation.messages[cut:]
+    prepare = getattr(session, "prepare_handoff", None)
+    prepared = prepare(summary) if prepare else session.prepare(summary, allow_tools=False)
+    return prepared, summary, conversation.messages[cut:]
 
 
 def _summarize(
@@ -209,7 +285,18 @@ def _summarize(
     manage_window: Callable[[Conversation], Conversation],
 ) -> CompactedTurn[ModelReply]:
     """Accept a complete, billable summary and leave the actual conversation untouched until commit."""
-    reply = prepared.send(lambda: None, lambda _: None)
+    output_seen = False
+
+    def mark_output() -> None:
+        nonlocal output_seen
+        output_seen = True
+
+    try:
+        reply = prepared.send(mark_output, lambda _: mark_output())
+    except RetryableModelError as exc:
+        if output_seen:
+            raise ModelError(str(exc)) from exc
+        raise
     if reply.stop_reason != "end_turn" or reply.message.calls or not reply.message.text.strip() or reply.tokens is None:
         raise CompactionError(
             reply.provider_stop_reason, reply.usage, reply.tokens or 0,

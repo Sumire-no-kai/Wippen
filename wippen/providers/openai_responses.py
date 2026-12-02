@@ -10,7 +10,7 @@ import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
-from .retries import http_retry, transport_retry
+from .retries import http_retry, stream_retry, transport_retry
 from .media import INLINE_INPUTS, SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
 from ..core.messages import (
@@ -65,16 +65,20 @@ class ResponsesSession(SessionMedia):
         )
         self.tools = tuple(_encode_tool(tool) for tool in self.tool_loading.startup_tools)
 
+    def prepare_handoff(self, conversation: Conversation):
+        return self.prepare(conversation, allow_tools=False, final_turn_note=False)
+
     def prepare(
         self,
         conversation: Conversation,
         *,
         allow_tools: bool,
+        final_turn_note: bool = True,
     ) -> PreparedTurn[ModelReply]:
         """Prepare one stateless input array for both counting and generation."""
         media = WireMedia(self)
         items = _encode_input(conversation, media, inline_tools=self.tool_loading.active)
-        if not allow_tools:
+        if not allow_tools and final_turn_note:
             items.append({"role": "developer", "content": self._final_turn_prompt})
 
         request = {
@@ -87,17 +91,18 @@ class ResponsesSession(SessionMedia):
             items.insert(0, {"role": "developer", "content": self._system})
         else:
             request["instructions"] = self._system
-        return self._prepared(request, media, conversation.task, conversation.loaded_tool_definitions())
+        return self._prepared(request, media, conversation, conversation.loaded_tool_definitions())
 
     def _prepared(
-        self, request: dict, media: WireMedia, task: str | None = None, loaded_tools: tuple[ToolDefinition, ...] = (),
+        self, request: dict, media: WireMedia, source: Conversation | None = None, loaded_tools: tuple[ToolDefinition, ...] = (),
     ) -> PreparedTurn[ModelReply]:
         """Bind count, generation, and compaction to one Responses input array."""
         return PreparedTurn(
             self._output_tokens,
             partial(self._count_input, request, media),
             partial(self._send, request, media),
-            partial(self._compact, request, task, loaded_tools) if task is not None else None,
+            partial(self._compact, request, source, loaded_tools) if source is not None else None,
+            send_at_limit=lambda limit, mark, show: self._send(request, media, mark, show, output_tokens=limit),
         )
 
     def _count_input(self, request: dict, media: WireMedia) -> InputCount:
@@ -106,15 +111,20 @@ class ResponsesSession(SessionMedia):
             count = self._client.responses.input_tokens.count(truncation="disabled", **request)
             return InputCount(count.input_tokens)
         except openai.APIStatusError as exc:
+            retry = http_retry(exc.status_code, exc.response.headers, operation="token count")
+            if retry is not None:
+                raise retry from exc
             if exc.code == "context_length_exceeded":
-                raise ContextWindowError(f"OpenAI token count exceeded the model's input context window (HTTP {exc.status_code}).") from exc
+                raise ContextWindowError(f"OpenAI token count exceeded the model's input context window (HTTP {exc.status_code}).").rejected_http() from exc
             rejection = classify_media_rejection(exc, request, media.locations)
-            raise (rejection or ModelError(f"OpenAI token count returned HTTP {exc.status_code}.")) from exc
+            raise (rejection or ModelError(f"OpenAI token count returned HTTP {exc.status_code}.")).rejected_http() from exc
+        except openai.APIConnectionError as exc:
+            raise transport_retry(timeout=isinstance(exc, openai.APITimeoutError)) from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI token count failed ({type(exc).__name__}).") from exc
 
     def _compact(
-        self, request: dict, task: str, loaded_tools: tuple[ToolDefinition, ...],
+        self, request: dict, source: Conversation, loaded_tools: tuple[ToolDefinition, ...],
     ) -> CompactedTurn[ModelReply]:
         """Replace the history with the complete canonical window returned by OpenAI."""
         history = request["input"]
@@ -129,8 +139,10 @@ class ResponsesSession(SessionMedia):
         # The standalone summary omits the effect of earlier additional_tools
         # items. Re-declare them after the replacement without changing the
         # top-level tool list, and retain the definitions for later compaction.
+        latest = source.latest_input()
+        reminder = (UserMessage(f"Continue the latest request:\n{latest[:300]}", kind="compaction_resume"),) if latest else ()
         next_window = Conversation(
-            task, (), NativeContent("openai", tuple(replacement)), restored_tools=loaded_tools,
+            source.task, reminder, NativeContent("openai", tuple(replacement)), restored_tools=loaded_tools,
         )
         return CompactedTurn(
             self.prepare(next_window, allow_tools=not closing), next_window, usage, tokens, "compaction",
@@ -162,9 +174,14 @@ class ResponsesSession(SessionMedia):
                 model=self._model, instructions=self._system, input=items,
             )
         except openai.APIStatusError as exc:
+            retry = http_retry(exc.status_code, exc.response.headers, operation="compaction")
+            if retry is not None:
+                raise retry from exc
             if exc.code == "context_length_exceeded":
-                raise ContextWindowError(f"OpenAI compaction exceeded the model's input context window (HTTP {exc.status_code}).") from exc
-            raise ModelError(f"OpenAI compaction returned HTTP {exc.status_code}.") from exc
+                raise ContextWindowError(f"OpenAI compaction exceeded the model's input context window (HTTP {exc.status_code}).").rejected_http() from exc
+            raise ModelError(f"OpenAI compaction returned HTTP {exc.status_code}.").rejected_http() from exc
+        except openai.APIConnectionError as exc:
+            raise transport_retry(timeout=isinstance(exc, openai.APITimeoutError)) from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI compaction failed ({type(exc).__name__}).") from exc
         # The canonical window can contain input_text inside retained user
@@ -201,22 +218,30 @@ class ResponsesSession(SessionMedia):
 
     def _send(
         self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
+        *, output_tokens: int | None = None,
     ) -> ModelReply:
         """Stream a terminal response and keep opaque output items for continuation."""
         try:
             with self._client.responses.create(
-                stream=True, truncation="disabled", max_output_tokens=self._output_tokens,
+                stream=True, truncation="disabled", max_output_tokens=output_tokens or self._output_tokens,
                 store=False, include=self._request_options["include"], **request,
             ) as stream:
                 for event in stream:
                     if event.type in TERMINAL_EVENTS:
                         response = event.response
+                        error = getattr(response, "error", None)
+                        code = getattr(error, "code", None)
+                        if event.type == "response.failed" and (retry := stream_retry(code)) is not None:
+                            raise retry
                         status = event.type.removeprefix("response.")
                         break
                     if event.type == "error":
                         code = event.code
                         if code == "context_length_exceeded":
                             raise ContextWindowError("OpenAI generation stream exceeded the model's input context window.")
+                        retry = stream_retry(code if isinstance(code, str) else None)
+                        if retry is not None:
+                            raise retry
                         detail = f" ({code})" if isinstance(code, str) and len(code) <= 80 and code.isidentifier() else ""
                         raise ModelError(f"OpenAI sent an error in the response stream{detail}.")
                     if event.type == "response.output_text.delta":
@@ -230,9 +255,9 @@ class ResponsesSession(SessionMedia):
             if retry is not None:
                 raise retry from exc
             if exc.code == "context_length_exceeded":
-                raise ContextWindowError(f"OpenAI generation exceeded the model's input context window (HTTP {exc.status_code}).") from exc
+                raise ContextWindowError(f"OpenAI generation exceeded the model's input context window (HTTP {exc.status_code}).").rejected_http() from exc
             rejection = classify_media_rejection(exc, request, media.locations)
-            raise (rejection or ModelError(f"OpenAI returned HTTP {exc.status_code}.")) from exc
+            raise (rejection or ModelError(f"OpenAI returned HTTP {exc.status_code}.")).rejected_http() from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
             raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
         except openai.APIConnectionError as exc:

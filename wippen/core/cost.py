@@ -110,6 +110,8 @@ class CostLedger:
         if "cost" in data or event == "subagent.linked":
             # A child reports its own calls. On resume prefer the prices actually recorded.
             charge = SessionCost.from_record(data.get("cost"))
+        elif data.get("billing") == "http_rejected":
+            charge = SessionCost(Decimal(0), 1)
         elif event == "context.compacted" and data.get("request_sent") is False:
             return self, None
         else:

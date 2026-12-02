@@ -79,6 +79,27 @@ class AnthropicRunTests(unittest.TestCase):
             code, _, requests, _, _ = self.run_cli([incomplete])
         self.assertEqual((code, len(requests), sleep.call_count), (1, 1, 0))
 
+    def test_long_retry_after_fails_immediately_and_http_rejection_costs_zero(self):
+        rejection = httpx2.Response(429, headers={"Retry-After": "121"}, json={"error": {"message": "retry later"}})
+        with patch("wippen.core.loop.sleep") as wait:
+            code, output, requests, events, _ = self.run_cli([rejection])
+        self.assertEqual((code, len(requests), output["cost"]["total_usd"]), (1, 1, "0"))
+        wait.assert_not_called()
+        failed, = [event["data"] for event in events if event["event"] == "model.finished"]
+        self.assertEqual(failed["billing"], "http_rejected")
+
+    def test_overloaded_stream_retries_before_output_with_unknown_charge(self):
+        body = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"omitted"}}\n\n'
+        failed = httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+        success = stream({"type": "text", "text": "ok"}, "end_turn")
+        with patch("wippen.core.loop.sleep") as wait:
+            code, output, requests, events, _ = self.run_cli([failed, success])
+        self.assertEqual((code, len(requests), output["answer"]), (0, 2, "ok78.75"))
+        self.assertEqual(requests[0], requests[1])
+        wait.assert_called_once_with(1.0)
+        first = next(event["data"] for event in events if event["event"] == "model.finished")
+        self.assertEqual(first["billing"], "unknown")
+
     def test_unknown_provider_stop_is_a_one_shot_error(self):
         code, output, _, events, stderr = self.run_cli([stream({"type": "text", "text": ""}, "future_stop")])
         self.assertEqual((code, output["stop_reason"]), (1, "error"))
@@ -339,14 +360,16 @@ class AnthropicRunTests(unittest.TestCase):
         self.assertEqual((code, output["stop_reason"], len(requests)), (0, "token_budget", 0))
 
     def test_oversize_input_reserves_output_and_never_calls_generation(self):
-        code, output, requests, events, _ = self.run_cli([], context_window=4300, counted_tokens=250)
+        code, output, requests, events, _ = self.run_cli([], context_window=4300, counted_tokens=3500, flags=("--compact-at", "1"))
         self.assertEqual((code, output["stop_reason"], requests), (1, "context_limit", []))
         checked, = [event["data"] for event in events if event["event"] == "context.checked"]
-        self.assertEqual((checked["input_tokens"], checked["allowed_input_tokens"]), (250, 204))
+        self.assertEqual((checked["input_tokens"], checked["allowed_input_tokens"]), (3500, 3276))
         self.assertFalse(any(event["event"] == "model.finished" for event in events))
 
     def test_failed_token_count_is_logged_without_a_generation_attempt(self):
-        code, output, requests, events, _ = self.run_cli([], count_status=503, flags=("--compact-at", "1"))
+        with patch("wippen.core.retries.sleep") as wait:
+            code, output, requests, events, _ = self.run_cli([], count_status=503, flags=("--compact-at", "1"))
+        self.assertEqual(wait.call_count, 4)
         self.assertEqual((code, output["stop_reason"], requests), (1, "context_count_error", []))
         checked, = [event["data"] for event in events if event["event"] == "context.checked"]
         self.assertIn("HTTP 503", checked["error"])

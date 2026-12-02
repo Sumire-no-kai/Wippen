@@ -14,7 +14,7 @@ from .providers import _fake_adapter
 from .tools.builtins import SessionTodos, builtin_registry, workspace_read_tools
 from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config, parse_cost_limit
 from .core.attachments import ImageBlock, TextBlock
-from .core.context import DEFAULT_OUTPUT_TOKENS, ContextLimits, ContextPolicy
+from .core.context import MAX_DEFAULT_OUTPUT, UNKNOWN_MODEL_OUTPUT, DEFAULT_OUTPUT_TOKENS, ContextLimits, ContextPolicy
 from .core.events import EventLog
 from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .core.loop import run
@@ -75,7 +75,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a read-only child session")
     parser.add_argument("--child-timeout", type=int, help="Set a read-only child session deadline in seconds")
     parser.add_argument("--max-output-tokens", type=int,
-                        help="Reserve this many tokens for each response")
+                        help="Cap output tokens for each response")
     parser.add_argument("--context-window", type=int, help="Set a lower context window or declare one for a custom model")
     parser.add_argument("--compact-after-turn", type=int, help="Compact after this completed tool turn")
     parser.add_argument("--compact-at", type=int, help="Automatically compact at this many input tokens")
@@ -220,15 +220,9 @@ def _run_provider(
     if limits is None:
         parser.error("Use --context-window for a model whose context limit is unknown.")
     if args.max_output_tokens is None:
-        proposed = limits.max_output_tokens
-        if proposed is not None and limits.allowed_input(proposed) > 0:
-            args.max_output_tokens = proposed
-        else:
-            # A reduced test window or a catalog row whose output equals its
-            # total window still needs useful room for an input.
-            args.max_output_tokens = max(1, min(DEFAULT_OUTPUT_TOKENS, limits.window_tokens - 1))
-    if limits.allowed_input(args.max_output_tokens) < 1:
-        parser.error("The context window must leave room for input after the output reservation.")
+        args.max_output_tokens = min(limits.max_output_tokens or UNKNOWN_MODEL_OUTPUT, MAX_DEFAULT_OUTPUT)
+    if limits.window_tokens < 2:
+        parser.error("The context window must leave room for input and output.")
     if limits.max_output_tokens is not None and args.max_output_tokens > limits.max_output_tokens:
         parser.error(f"--max-output-tokens exceeds the model's cap of {limits.max_output_tokens}.")
     if args.max_cost is not None and not price_is_known(args.provider, origin, model):
