@@ -183,7 +183,7 @@ Other features plug in through the types in `wippen/repl/interaction.py` and do 
 
 Compaction usage counts toward the session's cumulative tokens, and the `trigger` of `context.compacted` is recorded as `user`.
 
-The status line displays the session cost derived from dated provider rates, including known child and compaction charges. Pasting images waits for the attachment implementation.
+The status line displays the session cost estimated from the current models.dev catalog, including known child and compaction charges. Pasting images waits for the attachment implementation.
 
 ## Where tools, safety and multiple agents plug in
 

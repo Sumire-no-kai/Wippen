@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import httpx2
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.config import ConfigError, cli_overrides, load_config
 from wippen.core.loop import RunResult
@@ -48,7 +49,7 @@ class ConfigTests(unittest.TestCase):
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
-            code = cli.main(["--workdir", str(self.workdir), "--log-dir", str(self.logs), *flags, "task"])
+            code = cli_main(["--workdir", str(self.workdir), "--log-dir", str(self.logs), *flags, "task"])
         self.assertEqual(code, 0)
         self.assertEqual(len(stdout.getvalue().splitlines()), 1)
         path = Path(json.loads(stdout.getvalue())["event_log"])
@@ -70,7 +71,7 @@ class ConfigTests(unittest.TestCase):
             redirect_stderr(stderr),
         ):
             repl.return_value.run.return_value = 0
-            code = cli.main(["--workdir", str(self.workdir), "--max-turns", "4", "--yes"])
+            code = cli_main(["--workdir", str(self.workdir), "--max-turns", "4", "--yes"])
         self.assertEqual(code, 0)
         settings = repl.call_args.args[0]
         self.assertEqual(settings.max_turns, 4)
@@ -153,7 +154,7 @@ class ConfigTests(unittest.TestCase):
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) as exc,
         ):
-            cli.main(["--workdir", str(self.workdir), "task"])
+            cli_main(["--workdir", str(self.workdir), "task"])
         self.assertEqual(exc.exception.code, 2)
         client.assert_not_called()
         self.assertIn("--allow-project-base-url", stderr.getvalue())
@@ -189,7 +190,7 @@ class ConfigTests(unittest.TestCase):
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) as exc,
         ):
-            cli.main(["--workdir", str(self.workdir), "task"])
+            cli_main(["--workdir", str(self.workdir), "task"])
         self.assertEqual(exc.exception.code, 2)
         client.assert_not_called()
         self.assertIn("https://proxy.invalid", stderr.getvalue())
@@ -248,7 +249,7 @@ class ConfigTests(unittest.TestCase):
                     patch("httpx2.HTTPTransport", return_value=httpx2.MockTransport(redirect)) as transport,
                     redirect_stdout(stdout), redirect_stderr(stderr),
                 ):
-                    code = cli.main(["--workdir", str(self.workdir), "--log-dir", str(self.logs), "test"])
+                    code = cli_main(["--workdir", str(self.workdir), "--log-dir", str(self.logs), "test"])
                 self.assertEqual(code, 1)
                 transport.assert_called_once_with(retries=0)
                 request, = requests
@@ -271,7 +272,7 @@ class ConfigTests(unittest.TestCase):
             patch("httpx2.Client") as client,
             redirect_stderr(stderr), self.assertRaises(SystemExit) as error,
         ):
-            cli.main(["--workdir", str(self.workdir), "test"])
+            cli_main(["--workdir", str(self.workdir), "test"])
         self.assertEqual(error.exception.code, 2)
         self.assertIn("--allow-project-base-url", stderr.getvalue())
         self.assertNotIn("local-only-test-value", stderr.getvalue())

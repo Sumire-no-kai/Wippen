@@ -17,6 +17,7 @@ import anthropic
 import httpx2
 from openai import OpenAI
 
+from catalog_fixture import cli_main
 from fixtures.mcp_server import IMAGE_DATA, VERSION, response
 from test_chat_completions import USAGE, chunk, stream
 from test_repl_features import sse
@@ -110,7 +111,7 @@ class MCPToolsTests(unittest.TestCase):
                         redirect_stdout(stdout),
                         redirect_stderr(stderr),
                     ):
-                        code = cli.main(["--workdir", directory, "--log-dir", str(root / "logs"), *options, "task"])
+                        code = cli_main(["--workdir", directory, "--log-dir", str(root / "logs"), *options, "task"])
 
                     self.assertEqual(code, 0)
                     log_path = Path(json.loads(stdout.getvalue())["event_log"])

@@ -56,9 +56,9 @@ class SessionCostTests(unittest.TestCase):
         finished, _ = ledger.advance("context.compacted", {"usage": USAGE}, STAMP)
         self.assertEqual(finished.cost, SessionCost(Decimal("0.000035"), 1))
 
-    def test_legacy_cost_uses_event_time_and_requires_known_origin(self):
+    def test_legacy_cost_has_no_date_cutoff_and_requires_known_origin(self):
         for when, started, expected in [
-            (STAMP, START, "complete"), (STAMP.replace(year=2025), START, "unknown"),
+            (STAMP, START, "complete"), (STAMP.replace(year=2025), START, "complete"),
             (STAMP, {"model": START["model"]}, "unknown"),
         ]:
             ledger = CostLedger(started=started)

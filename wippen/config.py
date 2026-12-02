@@ -30,6 +30,7 @@ _RUN_DEFAULTS: dict[str, object] = {
     "compact_at": None,
     "clear_old_at": None,
     "anthropic_prompt_cache": False,
+    "model_catalog_refresh": True,
 }
 _NAME = re.compile(r"[A-Za-z0-9_-]+")
 _EXTENSION_FOLDERS = {"skill_dirs": "skills", "command_dirs": "commands"}
@@ -200,7 +201,7 @@ def _validate_run_options(layer: Mapping[str, object]) -> None:
                 raise ConfigError("Unknown provider in configuration.")
             if key == "preset" and value not in CHAT_PRESETS:
                 raise ConfigError("Unknown preset in configuration.")
-        elif key == "anthropic_prompt_cache":
+        elif key in {"anthropic_prompt_cache", "model_catalog_refresh"}:
             if type(value) is not bool:
                 raise ConfigError(f"{key} must be a boolean.")
         elif type(value) is not int:

@@ -12,6 +12,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.providers.anthropic_messages import AnthropicSession
 from wippen.core.context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
@@ -331,13 +332,13 @@ class CliTests(unittest.TestCase):
             patch("wippen.repl.session.Repl") as repl,
         ):
             repl.return_value.run.return_value = 0
-            code = cli.main(["--provider", "anthropic", "--workdir", str(root / "work"), "--log-dir", str(root / "logs")])
+            code = cli_main(["--provider", "anthropic", "--workdir", str(root / "work"), "--log-dir", str(root / "logs")])
         self.assertEqual(code, 0)
         chosen = repl.call_args.args[0]
         self.assertEqual((chosen.model, chosen.protocol, chosen.max_turns), ("claude-haiku-5-5", "anthropic", None))
         self.assertNotIn("test-key", json.dumps(chosen.started))
         with patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):
-            cli.main(["--fake"])
+            cli_main(["--fake"])
         self.assertIn("--fake needs a task", stderr.getvalue())
 
 
