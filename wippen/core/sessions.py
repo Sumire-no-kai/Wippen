@@ -13,7 +13,7 @@ from types import NoneType
 
 from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
 from .cost import CostLedger, SessionCost
-from .events import LOG_VERSION, block_locations, log_in_use
+from .events import LOG_VERSION, block_locations, event_log_version, log_in_use
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
 )
@@ -320,7 +320,8 @@ def restore(path: Path, started: dict) -> RestoredSession:
                     raise ResumeError("A tool call in the log has no result.")
                 conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
                 calls = ()
-                recovery = conversation
+                if recovery is not None:
+                    recovery = conversation
             elif event == "tool.result_replaced":
                 item = _field(data, "result", dict)
                 call_id = _field(item, "call_id", str)
@@ -410,7 +411,7 @@ def _records(raw: bytes, store: AttachmentStore | None = None) -> list[dict]:
         sequence = raw.count(b"\n") + 1
         raise ResumeError(f"The log ends with an incomplete record {sequence}.")
     records = []
-    # A log stays on v1 until the first record that references media, then stays on v2.
+    # A log only promotes at a record which requires a newer reader.
     version = LOG_VERSION
     for index, line in enumerate(raw.splitlines(), 1):
         try:
@@ -435,15 +436,14 @@ def _records(raw: bytes, store: AttachmentStore | None = None) -> list[dict]:
             locations = tuple(block_locations(record["event"], data))
         except (KeyError, TypeError, ValueError) as exc:
             raise ResumeError(f"Cannot decode record {index}: {exc}") from exc
-        if locations:
-            version = 2
+        version = event_log_version(version, record["event"], bool(locations))
         recorded = record.get("version")
         if type(recorded) is not int or recorded != version:
             label = f" {recorded}" if type(recorded) is int else ""
             raise ResumeError(f"The log uses an unexpected format version{label} at record {index}.")
         if store is not None:
             try:
-                if version == 2 and record["session_id"] != store.log_path.stem:
+                if locations and record["session_id"] != store.log_path.stem:
                     raise ValueError("The media archive does not match the logged session ID.")
                 for owner, field, projection in locations:
                     owner[field] = decode_blocks(owner[field], owner[projection], store)

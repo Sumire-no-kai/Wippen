@@ -193,7 +193,10 @@ class ResumeTests(unittest.TestCase):
         restored = restore(log.path, started)
         self.assertEqual(restored.conversation, resumed.conversation)
         self.assertEqual(restored.tokens, 25)
-        self.assertEqual([row["event"] for row in events_of(log.path)].count("tool.batch_recovered"), 1)
+        rows = events_of(log.path)
+        recovered, = [row for row in rows if row["event"] == "tool.batch_recovered"]
+        self.assertEqual(recovered["version"], 3)
+        self.assertTrue(all(row["version"] == 3 for row in rows[recovered["sequence"] - 1:]))
 
     def test_workspace_metadata_alone_does_not_block_resume(self):
         with EventLog(self.root / "logs") as log:
