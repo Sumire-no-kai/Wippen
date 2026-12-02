@@ -13,7 +13,9 @@ from .interaction import Command, Suggestion, TodoItem
 from ..tools.references import reference_candidates
 from .session import Repl
 from ..core.sessions import RestoredSession
+from ..core.messages import ModelError
 from ..tools.workspace import ReadError, Workspace, WorkspaceRoot
+from .attachments import screenshot
 from .workspace_commands import add_directory, announce_directory
 
 
@@ -41,6 +43,7 @@ class ReferenceSource:
 def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, commands: CommandCatalog) -> None:
     """Register the features on `repl`. Directories added here stay for the whole process."""
     added: list[WorkspaceRoot] = []
+    repl.attachment_workspace = workspace
 
     repl.todos = lambda: [TodoItem(item["text"], item["status"]) for item in todos.items]
     repl.completion_sources.append(ReferenceSource(workspace))
@@ -61,6 +64,19 @@ def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, c
         session.display.line()
 
     repl.add_command(Command("add-dir", "give the model file access to another directory", add_dir))
+
+    def capture(session: Repl, args: str) -> None:
+        if args:
+            session.display.error("Use /screenshot without arguments.")
+            return
+        try:
+            session.stage_attachments((screenshot(),))
+        except ModelError as exc:
+            session.display.error(str(exc))
+            return
+        session.display.notice("Screenshot attached to the next message.")
+
+    repl.add_command(Command("screenshot", "attach a macOS screenshot", capture))
 
     for name in commands.names:
         if name in repl.commands:

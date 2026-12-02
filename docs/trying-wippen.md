@@ -125,7 +125,11 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 | `/usage` | Session tokens, context use, the last reply's timings and the log path |
 | `/<name> text` | Run a custom command |
 
-`@` accepts `@src/app.py`, `@"notes with spaces.md"` and `@src/app.py#20-45` for a line range. A UTF-8 text file up to 256 KB is included in full, and a directory adds a one-level listing. Larger files, images and PDFs are passed by path only.
+`@` accepts `@src/app.py`, `@"notes with spaces.md"` and `@src/app.py#20-45` for a line range. A UTF-8 text file up to 256 KB is included in full, and a directory adds a one-level listing. Larger text files are passed by path only. PNG, JPEG, GIF, WebP and PDF references attach the file instead.
+
+In the REPL, paste or drop a supported path from the workspace, or enter the path on its own. Add paths outside the primary workspace with `/add-dir` first. Press Ctrl+V to attach a clipboard image when the terminal delivers that key to Wippen and the clipboard backend supports images. On macOS, `/screenshot` starts the system's area or window selection. The status line shows the number attached. Add text or press Enter to send just the attachments. Ctrl+C clears a pending draft and its attachments.
+
+Each sent attachment fits within 20 MB. Wippen recompresses oversized still images before sending. In the REPL it also resizes newly attached still images to the model's declared edge limit. Resize oversized animated images yourself to preserve their frames. If the provider rejects the first request and cannot identify the attachment, the REPL asks whether to drop the new attachments and return to the text draft.
 
 `/add-dir` takes a path relative to `--workdir` and keeps the directory until you quit. It does not load that directory's `AGENTS.md` or configuration. For that, start with `--add-dir PATH --load-dir-config`.
 
@@ -210,6 +214,6 @@ The status line and `/usage` show the estimated session cost in USD, including n
 
 ## Known limits
 
-- No attachments or screenshots yet. `@` on an image or PDF passes only its path, and there is no `/screenshot`.
+- The `--image` flag and old-image cleanup are still pending. One-shot references reject images that exceed a model's edge limit.
 - `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions has no native compaction.
 - There is no sandbox or permission system yet. Both are planned for stage 3.
