@@ -7,7 +7,7 @@ from io import BytesIO
 from pathlib import Path
 
 from ..core.attachments import ImageBlock, MediaBlock, PdfBlock
-from ..core.messages import ModelError
+from ..core.messages import Conversation, ModelError, ToolMessage, UserMessage
 
 
 ATTACHMENT_LIMIT = 20_000_000
@@ -100,3 +100,24 @@ def _resize_image(stream, *, name: str | None, edge: int | None = None, original
                         resized.thumbnail((next_edge, next_edge), Image.Resampling.LANCZOS)
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise ModelError("The image could not be resized. Choose a smaller image.") from exc
+
+
+def resize_new_images(message: UserMessage, previous: Conversation | None, session) -> UserMessage:
+    """Select the bound for this window but change only the uncommitted input."""
+    caps = getattr(session, "input_capabilities", None)
+    if caps is None or not caps.image_edge_limits:
+        return message
+    count = sum(isinstance(part, ImageBlock) for part in message.content_blocks)
+    if not count:
+        return message
+    for earlier in previous.messages if previous is not None else ():
+        if isinstance(earlier, UserMessage):
+            count += sum(isinstance(part, ImageBlock) for part in earlier.content_blocks)
+        elif isinstance(earlier, ToolMessage):
+            count += sum(isinstance(part, ImageBlock) for result in earlier.results for part in result.content_blocks)
+    edge = caps.image_edge_limit(count)
+    if edge is None:
+        return message
+    return UserMessage.from_blocks(tuple(
+        shrink_image(part, edge) if isinstance(part, ImageBlock) else part for part in message.content_blocks
+    ))

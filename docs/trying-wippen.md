@@ -131,6 +131,8 @@ In the REPL, paste or drop a supported path from the workspace, or enter the pat
 
 Each sent attachment fits within 20 MB. Wippen recompresses oversized still images before sending. In the REPL it also resizes newly attached still images to the model's declared edge limit. Resize oversized animated images yourself to preserve their frames. If the provider rejects the first request and cannot identify the attachment, the REPL asks whether to drop the new attachments and return to the text draft.
 
+On a one-shot task, repeat `--image PATH` to send images in the given order. Paths resolve relative to `--workdir` and must be inside the workspace or an added directory. Use an `@` reference for PDFs. One-shot and REPL input use the same image size and provider capability checks.
+
 `/add-dir` takes a path relative to `--workdir` and keeps the directory until you quit. It does not load that directory's `AGENTS.md` or configuration. For that, start with `--add-dir PATH --load-dir-config`.
 
 The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. The duration and the timings that close each reply leave out time spent waiting for you to approve a tool call; that wait is shown on its own after them, as `approval wait`. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
@@ -214,6 +216,6 @@ The status line and `/usage` show the estimated session cost in USD, including n
 
 ## Known limits
 
-- The `--image` flag and old-image cleanup are still pending. One-shot references reject images that exceed a model's edge limit.
+- Old-image cleanup is still pending.
 - `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions has no native compaction.
 - There is no sandbox or permission system yet. Both are planned for stage 3.

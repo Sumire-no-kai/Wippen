@@ -1,5 +1,10 @@
+import io
+import json
+import os
 import random
 import unittest
+from base64 import b64decode
+from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,11 +13,13 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from test_repl import MockAnthropic, events_of, sse
+from wippen import cli
 from wippen.core.attachments import TextBlock
 from wippen.core.messages import Conversation, ModelError, UserMessage
 from wippen.providers.presets import InputCapabilities
-from wippen.repl.attachments import resize_new_images, screenshot
-from wippen.tools.attachments import image_from_bytes, read_attachment
+from wippen.repl.attachments import screenshot
+from wippen.tools.attachments import image_from_bytes, read_attachment, resize_new_images
 
 
 def png(size):
@@ -22,6 +29,47 @@ def png(size):
 
 
 class AttachmentIntakeTests(unittest.TestCase):
+    def test_one_shot_image_flags_preserve_order_in_wire_and_archive(self):
+        mock = MockAnthropic(sse("end_turn", text="Compared."))
+        images = (png((2, 2)), png((3, 3)))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, data in zip(("a.png", "b.png"), images):
+                (root / name).write_bytes(data)
+            output = io.StringIO()
+            with (
+                patch.dict(os.environ, {"ANTHROPIC_API_KEY": "fixture"}, clear=True),
+                patch.object(cli, "load_dotenv"), patch("anthropic.Anthropic", return_value=mock.client),
+                redirect_stdout(output), redirect_stderr(io.StringIO()),
+            ):
+                code = cli.main([
+                    "--provider", "anthropic", "--workdir", tmp, "--log-dir", str(root / "logs"),
+                    "--image", "b.png", "--image", "a.png", "Compare these images.",
+                ])
+            self.assertEqual(code, 0)
+            content = mock.requests[0]["messages"][0]["content"]
+            self.assertEqual(content[0], {"type": "text", "text": "Compare these images."})
+            self.assertEqual([b64decode(block["source"]["data"]) for block in content[1:]], [images[1], images[0]])
+            first = events_of(Path(json.loads(output.getvalue())["event_log"]))[0]
+            self.assertEqual(first["version"], 2)
+            self.assertEqual([block["name"] for block in first["data"]["task_blocks"][1:]], ["b.png", "a.png"])
+
+    def test_image_flag_rejects_nonimage_or_outside_file_before_opening_client(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            (root / "outside.png").write_bytes(png((2, 2)))
+            (work / "doc.pdf").write_bytes(b"%PDF-1.4\n")
+            for path, expected in (("doc.pdf", "Use an @ reference"), ("../outside.png", "outside the working directory")):
+                with (
+                    self.subTest(path=path), patch.dict(os.environ, {"ANTHROPIC_API_KEY": "fixture"}, clear=True),
+                    patch.object(cli, "load_dotenv"), patch("anthropic.Anthropic") as client,
+                    redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit),
+                ):
+                    cli.main(["--provider", "anthropic", "--workdir", str(work), "--image", path, "Check."])
+                self.assertIn(expected, stderr.getvalue())
+                client.assert_not_called()
     def test_byte_limit_shrinks_still_images_but_rejects_oversize_pdfs(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

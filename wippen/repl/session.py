@@ -36,13 +36,14 @@ from .interaction import (
 )
 from ..core.loop import ModelSession, run
 from ..core.media_submission import UnreadyAttachmentInput, validate_user_media
+from ..tools.attachments import resize_new_images
 from ..core.messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
 from ..core.session_open import CurrentLog, open_session
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
 from ..core.tool_registry import ToolApproval, ToolRegistry
 from ..tools.attachments import read_attachment
 from ..tools.workspace import Workspace
-from .attachments import attachment_paths, clipboard_image, is_request_refusal, resize_new_images
+from .attachments import attachment_paths, clipboard_image, is_request_refusal
 
 
 @dataclass(frozen=True)
