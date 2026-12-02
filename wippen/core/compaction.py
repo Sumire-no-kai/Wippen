@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from .context import CompactedTurn, PreparedTurn
 from .events import EventLog
-from . import manual_compaction
+from . import manual_compaction, old_images
 from .messages import (
     AssistantMessage, CompactionError, ContextWindowError, Conversation, Message, ModelError, ModelReply,
     ToolMessage, UserMessage, message_record,
@@ -64,7 +64,15 @@ def compact_context(
         return CompactionResult(conversation, 0, "unavailable")
 
     plan = None
+    selected_images = ()
+    replacements = ()
     prepared_for_turn = operation is not None
+
+    def manage_window(window: Conversation) -> Conversation:
+        nonlocal replacements
+        window, replacements = old_images.replace_in_managed_window(target, window, selected_images)
+        return window
+
     if operation is None:
         try:
             plan = manual_compaction.plan_manual_compaction(target.messages)
@@ -78,11 +86,26 @@ def compact_context(
         if native is not None:
             operation = lambda: native(target, plan.keep, plan.reminder)
         else:
+            candidates = old_images.old_images(target)
+            if candidates:
+                try:
+                    selected_images = old_images.select_old_images(candidates, allowed_input)
+                except NotImplementedError:
+                    # Do not summarize away an image while recovering from
+                    # overflow without an explicit, implemented policy.
+                    cut = len(target.messages) - plan.keep
+                    if trigger == "overflow" and any(image.position.message_index < cut for image in candidates):
+                        return CompactionResult(
+                            conversation, 0, "context_limit",
+                            error="The context contains images that cannot yet be cleared. Remove or reduce the images and try again.",
+                        )
+                if not set(selected_images) <= {image.position for image in candidates}:
+                    raise ValueError("The old-image decision selected a position outside the current window.")
             try:
                 prepared, kept = _prepare_summary(session, target, plan, allowed_input)
             except ModelError as exc:
                 return CompactionResult(conversation, 0, "compaction_error", error=str(exc))
-            operation = lambda: _summarize(session, prepared, target, kept, plan.reminder, allow_tools)
+            operation = lambda: _summarize(session, prepared, target, kept, plan.reminder, allow_tools, manage_window)
             prepared_for_turn = target is conversation
 
     record = {"turn": turn, "trigger": trigger, "input_tokens_before": before}
@@ -140,6 +163,7 @@ def compact_context(
         retained_tool_batch=compacted.retained_tool_batch, input_tokens_after=after,
         usage=compacted.usage, tokens=compacted.tokens, stop_reason=compacted.stop_reason,
         **({"service_tier": compacted.service_tier} if compacted.service_tier is not None else {}),
+        **({"media_replacements": replacements} if replacements else {}),
         window={
             "checkpoint": asdict(window.checkpoint) if window.checkpoint else None,
             "messages": [message_record(message, log.attachments) for message in window.messages],
@@ -182,6 +206,7 @@ def _prepare_summary(
 def _summarize(
     session: "ModelSession", prepared: PreparedTurn[ModelReply], conversation: Conversation,
     kept: tuple[Message, ...], reminder: str | None, allow_tools: bool,
+    manage_window: Callable[[Conversation], Conversation],
 ) -> CompactedTurn[ModelReply]:
     """Accept a complete, billable summary and leave the actual conversation untouched until commit."""
     reply = prepared.send(lambda: None, lambda _: None)
@@ -195,6 +220,9 @@ def _summarize(
     if reminder:
         messages = (*messages, UserMessage(reminder, kind="compaction_resume"))
     replacement = Conversation(conversation.task, messages, restored_tools=conversation.loaded_tool_definitions())
+    # Only the fallback owns these messages. Apply the author's selection
+    # before preparing them, without changing the archived source window.
+    replacement = manage_window(replacement)
     return CompactedTurn(
         session.prepare(replacement, allow_tools=allow_tools), replacement, reply.usage, reply.tokens,
         reply.provider_stop_reason, service_tier=reply.service_tier,
