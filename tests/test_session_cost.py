@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from wippen.providers.pricing import price_call
 from wippen.core.cost import CostLedger, SessionCost
 from wippen.core.events import EventLog
 from wippen.core.sessions import restore
@@ -21,7 +22,7 @@ class SessionCostTests(unittest.TestCase):
     def test_durable_total_ignores_summaries_and_prices_child_once(self):
         with TemporaryDirectory() as tmp, patch("wippen.core.events.datetime") as clock:
             clock.now.return_value = STAMP
-            with EventLog(Path(tmp)) as log:
+            with EventLog(Path(tmp), price=price_call) as log:
                 log.append("session.started", task=None, **START)
                 log.append("model.started", turn=1)
                 log.append("model.finished", turn=1, message=None, usage=USAGE)
@@ -49,7 +50,7 @@ class SessionCostTests(unittest.TestCase):
         self.assertEqual(SessionCost(Decimal("0.0000003"), 1).display(), "<$0.000001")
 
     def test_compaction_start_survives_a_crash_and_settles_only_once(self):
-        ledger, _ = CostLedger(started=START).advance("context.compaction_started", {}, STAMP)
+        ledger, _ = CostLedger(started=START, price=price_call).advance("context.compaction_started", {}, STAMP)
         self.assertEqual(ledger.cost.unpriced_calls, 1)
         resumed, _ = ledger.advance("session.resumed", START, STAMP)
         self.assertEqual(resumed.cost.unpriced_calls, 1)
@@ -61,7 +62,7 @@ class SessionCostTests(unittest.TestCase):
             (STAMP, START, "complete"), (STAMP.replace(year=2025), START, "complete"),
             (STAMP, {"model": START["model"]}, "unknown"),
         ]:
-            ledger = CostLedger(started=started)
+            ledger = CostLedger(started=started, price=price_call)
             ledger, charge = ledger.advance("model.finished", {"usage": USAGE}, when)
             self.assertEqual(charge.record()["status"], expected)
             self.assertEqual(ledger.cost, charge)

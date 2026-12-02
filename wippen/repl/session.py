@@ -28,6 +28,7 @@ from prompt_toolkit.output import Output, create_output
 
 from ..core import manual_compaction
 from ..core.attachments import MediaBlock, TextBlock
+from ..core.cost import PriceCall
 from ..core.context import ContextLimits, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
 from ..core.events import EventLog, LogUnavailable
@@ -70,6 +71,7 @@ class ReplSettings:
     # Process-wide MCP servers emit their final events into the last open session.
     close_extensions: Callable[[], None] | None = None
     # CLI adapters reconstruct the request prefix from the original record.
+    price: PriceCall | None = None
     resume_session: Callable[[RestoredSession], tuple[ModelSession, ToolRegistry, dict]] | None = None
 
 
@@ -339,6 +341,8 @@ class Repl:
         self.answer = result.answer or self.answer
         self.last_timing = self._timing
         self._log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+        if result.model_error:
+            self.display.error(result.model_error)
         self.display.reply_end(result.stop_reason, result.tokens, self._timing)
 
     def _prepare_attachment_message(self, message: UserMessage) -> tuple[UserMessage, Conversation]:
@@ -378,7 +382,7 @@ class Repl:
         return answer.strip().casefold() in {"y", "yes"}
 
     def _restore_interrupted_input(self) -> bool:
-        restored = restore(self.log.path, self.settings.started)
+        restored = restore(self.log.path, self.settings.started, price=self.settings.price)
         if not restored.record_recovery(self.log):
             self.log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
         kept_input = restored.conversation != self.conversation
@@ -410,7 +414,7 @@ class Repl:
                 summary = self._pick("enter keeps this session", exclude=current)
                 if summary is None:
                     return
-            restored = restore(summary.path, self.settings.started)
+            restored = restore(summary.path, self.settings.started, price=self.settings.price)
         except ResumeError as exc:
             self.display.error(str(exc))
             return
@@ -428,9 +432,9 @@ class Repl:
         if self.conversation is None or not self.conversation.messages:
             self.display.notice("There is nothing new to compact yet.")
             return
-        compact_window = getattr(self._model, "compact_window", None)
+        compact_window = self._model.compact_window
         if compact_window is None:
-            self.display.error("This protocol has no native compaction, so /compact is not available.")
+            self.display.error("This model session does not support /compact.")
             return
         messages = self.conversation.messages
         try:
@@ -439,7 +443,7 @@ class Repl:
             self.display.notice("Compacting between messages is not supported yet.")
             return
         try:
-            manual_compaction.check_plan(messages, plan)
+            self._model.check_compaction_plan(messages, plan)
         except ValueError as exc:
             self.display.error(f"The /compact plan cannot be used: {exc}")
             return
@@ -562,7 +566,7 @@ class Repl:
         with ExitStack() as resources:
             opening = resources.enter_context(open_session(
                 self.settings.log_dir, registry, lambda _: nullcontext(model()),
-                listeners=(self._on_event,), restored=restored,
+                listeners=(self._on_event,), restored=restored, price=self.settings.price,
             ))
             opening.start(fields, interactive=True)
             self._session_resources = resources.pop_all()
@@ -608,7 +612,7 @@ class Repl:
                     return None
             else:
                 summary = find_session(self.settings.log_dir, self.settings.started, resume)
-            return restore(summary.path, self.settings.started)
+            return restore(summary.path, self.settings.started, price=self.settings.price)
         except ResumeError as exc:
             self.display.error(f"{exc} Starting a new session.")
             return None

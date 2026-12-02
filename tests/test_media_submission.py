@@ -18,6 +18,7 @@ from wippen import cli
 from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.core.context import InputCount, PreparedTurn
 from wippen.core.events import EventLog
+from wippen.core.loop import ModelSession
 from wippen.providers.media import INLINE_INPUTS, SessionMedia
 from wippen.core.media_submission import omit_unhandled_tool_media, validate_user_media
 from wippen.core.messages import (
@@ -439,7 +440,7 @@ class MediaSubmissionTests(unittest.TestCase):
 
     def test_adapter_without_media_contract_rejects_input_and_logs_omitted_tool_parts(self):
         with self.assertRaisesRegex(ModelError, "does not accept attachments"):
-            validate_user_media(MIXED, object(), Conversation.start(MIXED))
+            validate_user_media(MIXED, ModelSession(), Conversation.start(MIXED))
         result = ToolResult.from_blocks("call", (IMAGE, TextBlock("read"), PdfBlock(b"%PDF")))
         normalized = omit_unhandled_tool_media(result)
         self.assertTrue(normalized.is_error)

@@ -11,6 +11,7 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_repl import MockAnthropic, events_of, settings, sse, workspace
 from wippen.providers.anthropic_messages import COMPACTION_BETA
+from wippen.core.loop import ModelSession
 from wippen.core.manual_compaction import ManualCompaction, check_plan, plan_manual_compaction
 from wippen.core.messages import (
     AssistantMessage, Conversation, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage,
@@ -244,11 +245,11 @@ class ReplCompactTests(unittest.TestCase):
         class NoCompaction(MockAnthropic):
             def session(self):
                 session = super().session()
-                return type("ChatLike", (), {"prepare": session.prepare, "tools": session.tools})()
+                return type("ChatLike", (ModelSession,), {"prepare": session.prepare, "tools": session.tools})()
 
         mock = NoCompaction(sse("end_turn", text="Hi."))
         _, _, shown = self.drive(mock, "Hello.\r/compact\r/exit\r")
-        self.assertIn("This protocol has no native compaction", shown)
+        self.assertIn("This model session does not support /compact", shown)
         self.assertEqual(len(mock.requests), 1)
 
 

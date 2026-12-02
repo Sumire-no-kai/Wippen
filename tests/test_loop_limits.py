@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 from wippen.core.context import ContextLimits, InputCount, PreparedTurn
 from wippen.core.events import EventLog
-from wippen.core.loop import run
+from wippen.core.loop import ModelSession, run
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall
 from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
 
@@ -15,7 +15,7 @@ class UnlimitedRunTests(unittest.TestCase):
         rounds = 12
         allowed = []
 
-        class Session:
+        class Session(ModelSession):
             tools = ()
 
             def prepare(self, conversation, *, allow_tools):

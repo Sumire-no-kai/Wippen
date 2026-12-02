@@ -4,8 +4,14 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
+from typing import Protocol
 
-from ..providers.pricing import price_call
+
+class PriceCall(Protocol):
+    def __call__(
+        self, started: dict, usage: dict | None, when: datetime, *,
+        began: datetime | None, service_tier: str | None, compaction: bool,
+    ) -> Decimal | None: ...
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,7 @@ class CostLedger:
     started: dict = field(default_factory=dict)
     total: SessionCost = SessionCost()
     began: datetime | None = None
+    price: PriceCall | None = None
 
     @property
     def cost(self) -> SessionCost:
@@ -67,7 +74,7 @@ class CostLedger:
     def advance(self, event: str, data: dict, when: datetime) -> tuple["CostLedger", SessionCost | None]:
         """Compute the next state and the charge or summary to persist on this event."""
         if event in ("session.started", "session.resumed"):
-            return CostLedger(data, self.cost), None
+            return replace(self, started=data, total=self.cost, began=None), None
         if event in ("model.started", "context.compaction_started"):
             return replace(self, total=self.cost, began=when), None
         if event == "session.finished":
@@ -80,9 +87,10 @@ class CostLedger:
         elif event == "context.compacted" and data.get("request_sent") is False:
             return self, None
         else:
-            amount = price_call(self.started, data.get("usage"), when,
-                                began=self.began,
-                                service_tier=data.get("service_tier"), compaction=event == "context.compacted")
+            amount = None if self.price is None else self.price(
+                self.started, data.get("usage"), when, began=self.began,
+                service_tier=data.get("service_tier"), compaction=event == "context.compacted",
+            )
             charge = SessionCost(amount, 1) if amount is not None else SessionCost(unpriced_calls=1)
         return replace(self, total=self.total.plus(charge),
                        began=self.began if event == "subagent.linked" else None), charge

@@ -5,6 +5,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .cost import PriceCall
 from .events import EventLog
 from .loop import ModelSession
 from .messages import UserMessage, content_fields
@@ -37,7 +38,7 @@ class CurrentLog:
 def startup_fields(model: ModelSession, fields: dict) -> dict:
     """Use the native tool list for both resume matching and startup records."""
     data = {**fields, "tools": list(model.tools)}
-    loading = getattr(model, "tool_loading", None)
+    loading = model.tool_loading
     if loading is not None and loading.active:
         data["tool_loading"] = "inline"
         data["deferred_tools"] = [asdict(tool) for tool in loading.deferred_definitions]
@@ -85,6 +86,7 @@ def open_session(
     *,
     listeners: Sequence[Callable[[str, dict], None]] = (),
     restored: RestoredSession | None = None,
+    price: PriceCall | None = None,
 ) -> Iterator[SessionOpening]:
     """Share session setup while allowing the caller to keep process-owned resources alive.
 
@@ -96,11 +98,11 @@ def open_session(
         # Resume claims the original log's lock before opening a replacement
         # model session. Keep the original byte boundary, archive version and cost.
         if restored is None:
-            log = EventLog(directory, listeners)
+            log = EventLog(directory, listeners, price=price)
         else:
             log = EventLog.reopen(
                 restored.path, restored.session_id, restored.sequence, restored.read_size,
-                listeners, version=restored.version, cost=restored.cost,
+                listeners, version=restored.version, cost=restored.cost, price=price,
             )
             resources.enter_context(log)
         model = resources.enter_context(open_model(registry.definitions))
