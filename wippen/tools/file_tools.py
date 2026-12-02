@@ -40,14 +40,13 @@ def _line_range(path: Path, start: int, end: int | None) -> str:
 
 
 class FileTools:
-    """Hold only the file versions explicitly observed in this session."""
+    """Read and update files within the same workspace boundary."""
 
     def __init__(self, workspace: Workspace):
         self._workspace = workspace
-        self._seen: dict[Path, tuple[int, int, int, int, int]] = {}
 
     def read(self, args: dict) -> str:
-        """Read the selected page and remember its file version for a later edit."""
+        """Read the selected page and check that the file stayed the same."""
         start, end = args.get("start_line"), args.get("end_line")
         offset = args.get("offset") or 0
         if offset and (start is not None or end is not None):
@@ -69,17 +68,18 @@ class FileTools:
             raise ToolError("File is not valid UTF-8 text.") from exc
         except OSError as exc:
             raise ToolError("Unable to read this file.") from exc
-        self._seen[target] = _version(initial)
         return text
 
     def edit(self, args: dict) -> str:
-        """Replace a single exact occurrence in a previously read, unchanged file."""
+        """Replace a single exact occurrence in the current file."""
         try:
             target = self._write_target(args["path"])
-            self._require_fresh_read(target, target.stat())
+            if not stat.S_ISREG(target.stat().st_mode):
+                raise ToolError("Path must name a regular file.")
             with target.open(encoding="utf-8", newline="") as stream:
                 version = os.fstat(stream.fileno())
-                self._require_fresh_read(target, version)
+                if not stat.S_ISREG(version.st_mode):
+                    raise ToolError("Path must name a regular file.")
                 content = stream.read()
             old, new = args["old_text"], args["new_text"]
             offset = content.find(old)
@@ -95,8 +95,7 @@ class FileTools:
             raise ToolError("File or replacement is not valid UTF-8 text.") from exc
         except OSError as exc:
             raise ToolError("Unable to edit this file.") from exc
-        self._seen.pop(target, None)
-        return "Replaced one occurrence. Read the file again before another edit."
+        return "Replaced one occurrence."
 
     def write(self, args: dict) -> str:
         """Create or replace a whole file without exposing a partial write."""
@@ -113,8 +112,7 @@ class FileTools:
             raise ToolError("Replacement is not valid UTF-8 text.") from exc
         except OSError as exc:
             raise ToolError("Unable to write this file.") from exc
-        self._seen.pop(target, None)
-        return "Wrote the file. Read it before using edit_file."
+        return "Wrote the file."
 
     def _write_target(self, path: str, *, allow_missing: bool = False) -> Path:
         target = self._workspace.resolve(path, allow_missing=allow_missing, write=True)
@@ -123,12 +121,6 @@ class FileTools:
         if not target.parent.is_dir():
             raise ToolError("The target's parent directory must already exist.")
         return target
-
-    def _require_fresh_read(self, target: Path, info: os.stat_result) -> None:
-        if target not in self._seen:
-            raise ToolError("Read the file in this session before editing it.")
-        if self._seen[target] != _version(info):
-            raise ToolError("The file changed after it was read. Read it again before editing.")
 
 
 def _replace_file(workspace: Workspace, target: Path, text: str, previous: os.stat_result | None) -> None:
