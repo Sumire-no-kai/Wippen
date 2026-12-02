@@ -304,6 +304,31 @@ class SubagentTests(unittest.TestCase):
             if row["is_error"]:
                 self.assertRegex(row["text"], "budget|limit")
 
+    def test_two_unlimited_children_share_a_bounded_parent_budget(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            starts = []
+
+            @contextmanager
+            def factory(_):
+                starts.append(1)
+                yield Session(reply("child", tokens=10))
+
+            tool = make_tool(root, factory)
+            tool.parallel_safe = True
+            calls = tuple(ToolCall(str(i), tool.definition.name, {"task": "Read."}) for i in range(2))
+            with EventLog(root / "logs") as log:
+                run(
+                    Session(reply(calls=calls, tokens=9), reply("done", tokens=1)), log, root,
+                    conversation=Conversation.start("Parent task."), first_turn=1,
+                    max_turns=2, token_budget=100, context_limits=ContextLimits(100), on_text=lambda _: None,
+                    registry=ToolRegistry((tool,)),
+                )
+            parent = entries(log.path)
+        self.assertEqual(len(starts), 2)
+        finished = [row["data"] for row in parent if row["event"] == "tool.finished"]
+        self.assertEqual([row["is_error"] for row in finished], [False, False])
+
     def test_parent_budget_stops_sibling_calls_after_a_child_uses_the_allowance(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

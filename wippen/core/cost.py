@@ -61,13 +61,15 @@ class SharedCostAllowance:
     """Reserve a caller's remaining USD allowance while a child is using it."""
 
     def __init__(self, remaining: Decimal) -> None:
+        self._initial = remaining
         self._remaining = remaining
         self._unknown = False
         self._lock = Lock()
 
-    def reserve(self) -> Decimal:
+    def reserve(self, slots: int = 1) -> Decimal:
+        """Give each of `slots` concurrent children an equal share of the batch's allowance."""
         with self._lock:
-            amount = max(Decimal(0), self._remaining)
+            amount = max(Decimal(0), min(self._remaining, self._initial / slots))
             self._remaining -= amount
             return amount
 

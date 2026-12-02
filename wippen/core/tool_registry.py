@@ -47,13 +47,19 @@ class ToolBudget:
     """Reserve parent token budget across child calls in the same batch."""
 
     def __init__(self, remaining: int):
+        self._initial = remaining
         self._remaining = remaining
         self._lock = Lock()
 
-    def reserve(self, limit: int | None) -> int:
-        """Give a child at most the still-unreserved allowance."""
+    def reserve(self, limit: int | None, slots: int = 1) -> int:
+        """Give a child at most the still-unreserved allowance.
+
+        A child without its own limit gets an equal share of what the batch
+        started with, so `slots` children can run at the same time.
+        """
         with self._lock:
-            reserved = max(0, self._remaining if limit is None else min(self._remaining, limit))
+            cap = -(-self._initial // slots) if limit is None else limit  # Round up so a small allowance is still usable.
+            reserved = max(0, min(self._remaining, cap))
             self._remaining -= reserved
             return reserved
 

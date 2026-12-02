@@ -69,6 +69,7 @@ class SubagentTool:
         self._log_configuration = log_configuration if callable(log_configuration) else dict(log_configuration or {}).copy
         self._max_turns = max_turns
         self._token_budget = token_budget
+        self._max_concurrent = max_concurrent
         self._slots = BoundedSemaphore(max_concurrent)
         self._timeout = timeout
 
@@ -81,9 +82,9 @@ class SubagentTool:
         if not self._slots.acquire(blocking=False):
             raise ToolError("The child-session limit is reached. Retry after the other children finish.")
         budget = context.budget
-        reserved = budget.reserve(self._token_budget) if budget is not None else self._token_budget
+        reserved = budget.reserve(self._token_budget, self._max_concurrent) if budget is not None else self._token_budget
         cost_allowance = context.cost_allowance
-        reserved_cost = cost_allowance.reserve() if cost_allowance is not None else None
+        reserved_cost = cost_allowance.reserve(self._max_concurrent) if cost_allowance is not None else None
         spent = 0
         cost = SessionCost()
 
