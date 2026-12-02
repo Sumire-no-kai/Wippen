@@ -59,6 +59,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-turns", type=int, help="Stop each message after this many turns (default: no limit)")
     parser.add_argument("--token-budget", type=int,
                         help="Stop each message before another call after this many tokens (default: no limit)")
+    parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for read-only child sessions")
+    parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a read-only child session")
+    parser.add_argument("--child-timeout", type=int, help="Set a read-only child session deadline in seconds")
     parser.add_argument("--max-output-tokens", type=int,
                         help="Reserve this many tokens for each response")
     parser.add_argument("--context-window", type=int, help="Set a lower context window or declare one for a custom model")
@@ -107,6 +110,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--continue and --resume open an interactive session; leave out the task.")
     if any(limit is not None and limit < 0 for limit in (args.max_turns, args.token_budget)):
         parser.error("--max-turns and --token-budget must be nonnegative.")
+    if any(limit is not None and limit < 0 for limit in (args.child_max_turns, args.child_token_budget)):
+        parser.error("--child-max-turns and --child-token-budget must be nonnegative.")
+    if args.child_timeout is not None and args.child_timeout < 1:
+        parser.error("--child-timeout must be positive.")
     if args.max_output_tokens < 1 or (args.context_window is not None and args.context_window < 1):
         parser.error("--max-output-tokens and --context-window must be positive.")
     for field in ("compact_after_turn", "compact_at", "clear_old_at"):
@@ -268,6 +275,7 @@ def _run_provider(
         return SubagentTool(
             child_session, lambda: workspace_read_tools(workspace), workdir=workdir, log_dir=directory,
             model=model, provider=args.provider, system=system, context_limits=limits,
+            max_turns=args.child_max_turns, token_budget=args.child_token_budget, timeout=args.child_timeout,
             log_configuration=lambda: {
                 key: started[key] for key in (
                     "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",

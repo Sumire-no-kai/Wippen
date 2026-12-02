@@ -24,6 +24,9 @@ _RUN_DEFAULTS: dict[str, object] = {
     # No limit unless a layer sets one (author's decision, 2026-12-01).
     "max_turns": None,
     "token_budget": None,
+    "child_max_turns": None,
+    "child_token_budget": None,
+    "child_timeout": None,
     "max_output_tokens": DEFAULT_OUTPUT_TOKENS,
     "context_window": None,
     "compact_after_turn": None,

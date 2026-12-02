@@ -66,6 +66,31 @@ def entries(path):
 
 
 class SubagentTests(unittest.TestCase):
+    def test_child_without_explicit_limits_passes_old_turn_and_token_ceiling(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            child = Session(
+                *(reply(calls=(ToolCall(str(n), "search_files", {}),), tokens=3000) for n in range(5)),
+                reply("All checks complete.", tokens=3000),
+            )
+
+            @contextmanager
+            def factory(_):
+                yield child
+
+            tool = make_tool(root, factory)
+            reports = []
+            result = ToolRegistry((tool,)).execute(
+                ToolCall("x", tool.definition.name, {"task": "Inspect all six steps."}),
+                context=ToolContext("parent", 1, lambda: False, lambda *data: reports.append(data) or True),
+            )
+            self.assertEqual((result.text, result.is_error), ("All checks complete.", False))
+            child_id, tokens = reports[-1]
+            self.assertEqual(tokens, 18_000)
+            data = entries(root / "logs" / f"{child_id}.jsonl")[0]["data"]
+            self.assertEqual(tuple(data[key] for key in ("max_turns", "token_budget", "session_timeout_seconds")),
+                             (None, None, None))
+
     def test_noninteractive_cli_routes_children_through_fresh_clients(self):
         usage = chat_fixtures.USAGE
         call = {

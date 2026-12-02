@@ -133,6 +133,8 @@ The status line under the input shows the model, the context use (`ctx`), the se
 
 By default a message has no turn or token limit: the model works until it answers, you press Ctrl+C, or the context window runs out (automatic compaction helps with the last). To bound a message, use `--max-turns` and `--token-budget`, or the matching configuration keys. With a turn limit, the last turn has tools switched off and the model answers with what it has.
 
+Read-only children also have no extra turn, token or session deadline by default. Configure them with `--child-max-turns`, `--child-token-budget` or `--child-timeout` (seconds), or the matching underscore-separated configuration keys. Children always share a bounded parent's available token allowance.
+
 ## Configuration
 
 Wippen reads two JSON files:

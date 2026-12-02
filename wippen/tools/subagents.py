@@ -45,12 +45,14 @@ class SubagentTool:
         system: str,
         context_limits: ContextLimits,
         log_configuration: Callable[[], dict] | dict | None = None,
-        max_turns: int = 4,
-        token_budget: int = 10_000,
+        max_turns: int | None = None,
+        token_budget: int | None = None,
         max_concurrent: int = 2,
-        timeout: float = 120,
+        timeout: float | None = None,
     ):
-        """Set bounded defaults shared by the children of this parent only."""
+        """Keep explicit limits and the concurrency cap for this parent."""
+        if max_concurrent not in (1, 2):
+            raise ValueError("A parent can allow one or two concurrent children.")
         self._session_factory = session_factory
         self._read_tools = read_tools
         self._workdir = workdir
@@ -86,15 +88,15 @@ class SubagentTool:
             return context.report_child(session_id, tokens)
 
         try:
-            if not reserved:
-                raise ToolError("No parent token budget remains for a child session.")
+            if reserved == 0:
+                raise ToolError("No token budget remains for this child session.")
             return self._run_child(call, replace(context, report_child=report_child), reserved)
         finally:
-            if budget is not None:
+            if budget is not None and reserved is not None:
                 budget.settle(reserved, spent)
             self._slots.release()
 
-    def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int) -> str:
+    def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int | None) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
         tools = tuple(
@@ -104,10 +106,10 @@ class SubagentTool:
         )
         if not tools:
             raise ToolError("No read-only file tools are available to the child.")
-        deadline = monotonic() + self._timeout
+        deadline = monotonic() + self._timeout if self._timeout is not None else None
 
         def cancelled() -> bool:
-            return parent.cancelled() or monotonic() >= deadline
+            return parent.cancelled() or (deadline is not None and monotonic() >= deadline)
 
         def report_cost(event: str, _data: dict) -> None:
             if parent.report_child_cost is None:
@@ -134,7 +136,7 @@ class SubagentTool:
                 workdir=str(self._workdir), provider=self._provider,
                 model=self._model, system=self._system, parent_session_id=parent.session_id,
                 parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
-                token_budget=token_budget, **self._log_configuration(),
+                token_budget=token_budget, session_timeout_seconds=self._timeout, **self._log_configuration(),
             ), message=message)
             result = run(
                 opening.model, log, self._workdir, conversation=Conversation.start(message), first_turn=1,
@@ -149,7 +151,7 @@ class SubagentTool:
 
         if parent.cancelled():
             raise ToolError("Child session was cancelled by its parent.")
-        if monotonic() >= deadline:
+        if deadline is not None and monotonic() >= deadline:
             raise ToolError("Child session timed out.")
         if result.stop_reason == "cancelled":
             # A real Ctrl+C on a serial child was caught by its loop. Relay
