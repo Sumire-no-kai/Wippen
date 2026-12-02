@@ -1,12 +1,46 @@
 """Read UTF-8 files and update them atomically after tool approval."""
 
 import os
+import re
 import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ..core.tool_registry import ToolError
 from .workspace import ReadError, TEXT_LIMIT, Workspace, read_text
+
+
+# A CRLF is one newline, even when searching for an overlapping second match.
+_NEWLINE = re.compile(r"\r\n|\r(?!\n)|(?<!\r)\n")
+
+
+def _edit_text(content: str, old: str, new: str) -> str:
+    """Match logical text and splice into the original file's character offsets."""
+    bom = "\ufeff" if content.startswith("\ufeff") else ""
+    includes_bom = bool(bom and old.startswith(bom))
+    if bom:
+        content = content[1:]
+        old = old.removeprefix(bom)
+    # Escape each literal fragment so only its line breaks can match different
+    # bytes. Using original offsets leaves every untouched line ending alone.
+    newline_pattern = f"(?:{_NEWLINE.pattern})"
+    pattern = re.compile(newline_pattern.join(re.escape(part) for part in _NEWLINE.split(old)))
+    match = None
+    if old:
+        # An explicitly copied BOM describes the beginning of the file.
+        match = pattern.match(content) if includes_bom else pattern.search(content)
+    if match is None:
+        raise ToolError("The original text occurs zero times. Read the file and specify exact text.")
+    if not includes_bom and pattern.search(content, match.start() + 1) is not None:
+        raise ToolError("The original text occurs more than once. Include more surrounding text.")
+    if match.start() == 0:
+        new = new.lstrip("\ufeff")
+    line_end = _NEWLINE.search(content, match.start(), match.end()) or _NEWLINE.search(content, match.end())
+    if line_end is None:
+        line_end = _NEWLINE.search(content)
+    if line_end is not None:
+        new = _NEWLINE.sub(lambda _: line_end.group(), new)
+    return bom + content[:match.start()] + new + content[match.end():]
 
 
 def _version(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -71,7 +105,7 @@ class FileTools:
         return text
 
     def edit(self, args: dict) -> str:
-        """Replace a single exact occurrence in the current file."""
+        """Replace one occurrence after normalizing newlines and a leading BOM."""
         try:
             target = self._write_target(args["path"])
             # Reject known devices before opening them. An entry can still change afterwards.
@@ -86,13 +120,9 @@ class FileTools:
                 if not stat.S_ISREG(version.st_mode):
                     raise ToolError("Path must name a regular file.")
                 content = stream.read()
-            old, new = args["old_text"], args["new_text"]
-            offset = content.find(old)
-            if offset < 0:
-                raise ToolError("The original text occurs zero times. Read the file and specify exact text.")
-            if content.find(old, offset + 1) >= 0:
-                raise ToolError("The original text occurs more than once. Include more surrounding text.")
-            updated = content[:offset] + new + content[offset + len(old):]
+            updated = _edit_text(content, args["old_text"], args["new_text"])
+            if updated == content:
+                return "No changes were needed."
             _replace_file(self._workspace, target, updated, version)
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
