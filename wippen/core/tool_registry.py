@@ -194,8 +194,16 @@ class ToolRegistry:
                     # handler failures below, keep only the exception type.
                     decision = ToolApproval(False, "policy", error=f"The approval prompt failed ({type(exc).__name__}).")
                 else:
-                    if isinstance(proposed, ToolApproval) and proposed.by in ("--yes", "user"):
+                    # Only the registry decides by policy, and the log records
+                    # `approved` as given, so anything else is a broken interface.
+                    if (isinstance(proposed, ToolApproval) and isinstance(proposed.approved, bool)
+                            and proposed.by in ("--yes", "user")):
                         decision = proposed
+                    else:
+                        decision = ToolApproval(
+                            False, "policy",
+                            error=f"The approval prompt returned an invalid decision ({type(proposed).__name__}).",
+                        )
             if on_approval is not None:
                 on_approval(decision)
             if decision.approved is not True:

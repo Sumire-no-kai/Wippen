@@ -96,6 +96,29 @@ class ToolRegistryTests(unittest.TestCase):
         self.assertFalse(registry.execute(call, approve=approve).is_error)
         handler.assert_called_once_with({"name": "original"})
 
+    def test_an_invalid_approval_decision_is_denied_with_its_type(self):
+        handler = Mock(return_value="saved")
+        registry = ToolRegistry((
+            Tool(ToolDefinition("write", "A side effect", SCHEMA, read_only=False), handler),
+        ))
+        for returned, name in (
+            (None, "NoneType"),
+            (True, "bool"),
+            # Only the registry may decide by policy, even to allow.
+            (ToolApproval(True, "policy"), "ToolApproval"),
+            (ToolApproval(1, "user"), "ToolApproval"),
+        ):
+            with self.subTest(returned=returned):
+                decisions = []
+                denied = registry.execute(
+                    ToolCall("call", "write", {"name": "a"}), approve=Mock(return_value=returned),
+                    on_approval=decisions.append,
+                )
+                failure = f"The approval prompt returned an invalid decision ({name})."
+                self.assertEqual(decisions, [ToolApproval(False, "policy", error=failure)])
+                self.assertEqual(denied.text, f"Tool was not approved and was not executed. {failure}")
+        handler.assert_not_called()
+
     def test_handler_cannot_modify_the_saved_tool_arguments(self):
         def modify(arguments):
             arguments["name"] = "modified"
