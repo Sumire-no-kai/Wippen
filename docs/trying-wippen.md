@@ -104,7 +104,7 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 
 `--yes` approves every such call without asking, in a session and in a one-shot run. No configuration key does this.
 
-**There is no sandbox yet.** An approved command runs with your own user's permissions. The file tools check paths, but a shell command can reach anything your account can. Commands get no standard input, their output is cut at 10,000 bytes, and environment variables whose names end in `API_KEY` or `API_TOKEN` are removed from their environment.
+**There is no sandbox yet.** An approved command runs with your own user's permissions. The file tools check paths, but a shell command can reach anything your account can. Commands get no standard input. For output longer than 10,000 bytes, Wippen keeps up to the first and last 5,000 bytes at UTF-8 character boundaries and reports the number of omitted bytes. Commands do not inherit environment variables whose names end in `API_KEY` or `API_TOKEN`.
 
 ## Everyday commands and keys
 

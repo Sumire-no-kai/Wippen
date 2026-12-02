@@ -158,13 +158,35 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertFalse(result.is_error)
         self.assertIn("Exit code: 7", result.text)
         self.assertIn("key present False", result.text)
-        huge = shlex.quote(f"print('x' * {TEXT_LIMIT + 19})")
-        truncated = self.call("run_command", {"command": f"{interpreter} -c {huge}"})
-        self.assertIn("Omitted the last 20 output bytes", truncated.text)
         sleeper = shlex.quote("import time; time.sleep(5)")
         timed_out = self.call("run_command", {"command": f"{interpreter} -c {sleeper}", "timeout_seconds": 1})
         self.assertTrue(timed_out.is_error)
         self.assertIn("timed out", timed_out.text)
+
+    def test_shell_keeps_the_head_and_final_stderr_at_the_output_limit(self):
+        script = shlex.quote(f"import os; os.write(1, b'start\\n' + b'x' * {TEXT_LIMIT}); os.write(2, b'\\nfinal')")
+        result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
+        head, tail = result.text.removeprefix("Exit code: 0\n").split(
+            "\n[Omitted 12 output bytes from the middle. Run a more specific command to see them.]\n",
+        )
+        self.assertEqual(head, "start\n" + "x" * (TEXT_LIMIT // 2 - 6))
+        self.assertEqual(tail, "x" * (TEXT_LIMIT - TEXT_LIMIT // 2 - 6) + "\nfinal")
+
+    def test_shell_does_not_split_utf8_in_untruncated_output(self):
+        script = shlex.quote(f"print('x' * {TEXT_LIMIT // 2 - 1} + '\u00e9')")
+        result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
+        self.assertEqual(result.text, "Exit code: 0\n" + "x" * (TEXT_LIMIT // 2 - 1) + "\u00e9\n")
+
+    def test_shell_counts_partial_utf8_characters_as_omitted_at_both_cuts(self):
+        script = shlex.quote(r"import os; os.write(1, b'>' + b'\xe2\x82\xac' * 4000 + b'<')")
+        result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
+        self.assertFalse(result.is_error)
+        self.assertEqual(
+            result.text,
+            "Exit code: 0\n>" + "\u20ac" * 1666
+            + "\n[Omitted 2004 output bytes from the middle. Run a more specific command to see them.]\n"
+            + "\u20ac" * 1666 + "<",
+        )
 
     def test_search_respects_nested_gitignores_workspace_boundaries_and_limits(self):
         (self.project / ".gitignore").write_text("*.txt\nprivate/\n")
