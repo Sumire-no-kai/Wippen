@@ -142,7 +142,16 @@ Updated on 2026-12-02. Everything from the first two batches has merged, includi
 8. **Task 32, prices and model limits from an online catalog**, after #113 merges (it replaces the Gemini prices of issue #71).
 9. **Stage 3 research, docs only**: how Codex, OpenCode and Claude Code implement sandboxing (macOS Seatbelt, Linux bubblewrap or Landlock), permission rules and modes, hooks, and the environment passed to commands, each claim with a commit SHA or a dated documentation link. Write it as `docs/stage-3-research.md` for the author's stage 3 decisions; it decides nothing. Start from the stage 3 items in [stage-3-6-candidates.md](stage-3-6-candidates.md) and verify them.
 
-**The main development session** reviews and merges these PRs, resolves conflicts, and afterwards takes task 28, task 29, the optional cost limit from task 18, task 31's output limits, and task 11's `--image` flag and old-image clearing skeleton.
+**Third batch for the development agent (2026-12-02, afternoon).** To avoid waiting on merges, each task branches from the PR it depends on and states its base in the description; the main development session reviews the whole stack at the end and merges it from the bottom up.
+
+10. **Address the open reviews first**: #103 (keep task 5's history note, comment the file-type checks), #105 (the doubled byte order mark and the `edit_file` description), #109 (cut on UTF-8 character boundaries, the trial guide).
+11. **The rest of the core chain, stacked**: task 22 on #122, task 24 on task 22, task 25 on task 24, task 26 on task 25.
+12. **Task 32** (prices from models.dev) from `master`, which now has #113.
+13. **Then, stacked where they touch the same files**: task 28 and task 29 (on #122), the optional cost limit from task 18, task 31's output limits (on tasks 24 and 32), and task 11's `--image` flag (on #122) and old-image clearing skeleton (on task 25; the author writes the decision function).
+
+**The author** runs the two remaining live checks when convenient: #111 needs `DEEPSEEK_API_KEY`, and #115 needs one successful screenshot selection.
+
+**The main development session** reviews everything at the end of the batch and merges in dependency order, resolving conflicts.
 
 **Later**: task 14's final pass at M2.
 
