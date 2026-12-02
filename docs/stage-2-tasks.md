@@ -226,7 +226,7 @@ Every tool gives the model a clear description and, on error, returns informatio
   - PDF reading is connected in task 11.
 - **Edit file**: exact replacement.
   - The text to be replaced must appear exactly once in the file; zero or several occurrences return an error explaining which;
-  - the edit checks that the file has not changed between reading its contents and replacing it;
+  - following Claude Code: the file must have been read earlier in this session; if it was changed externally after being read, the edit is refused and the model is told to read it again. *Superseded on 2026-12-01: task 23 removes this rule.*
   - It is a side-effecting tool.
 - **Write file**: create a new file or overwrite one entirely.
   - Writes are atomic: write a temporary file, then rename it;
