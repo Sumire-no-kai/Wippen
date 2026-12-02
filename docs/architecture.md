@@ -213,7 +213,7 @@ Shell commands start after the execution layer approves them, with a timeout and
 
 ### Text references
 
-The non-interactive entry point first expands custom commands, then handles `@` text references, and finally submits the initial user message. Short text comes with its path and content, line ranges count from 1, directories list one level only, and large files and media are kept as paths. Paths go through the same workspace boundary check. Interface completion can call `reference_candidates`, which reuses the Git ignore rules of search. The expanded text is the same as what `session.started.task` records, so replay can rebuild the input as it was.
+The non-interactive entry point first expands custom commands, then handles `@` text references, and finally submits the initial user message. Short text comes with its path and content, line ranges count from 1, directories list one level only, and large text files are kept as paths. Image and PDF references share the attachment intake with explicitly supplied REPL paths. The REPL also accepts clipboard images and macOS screenshot selection. Intake checks size and format before a message is logged. Paths go through the same workspace boundary check. Interface completion can call `reference_candidates`, which reuses the Git ignore rules of search. The expanded text is the same as what `session.started.task` records, so replay can rebuild the input as it was.
 
 ### Run configuration and trusted sources
 

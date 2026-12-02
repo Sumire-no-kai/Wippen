@@ -13,18 +13,20 @@ from pathlib import Path
 from time import monotonic_ns
 
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import Application
+from prompt_toolkit.application import Application, run_in_terminal
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import to_filter
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.input import Input
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import Dimension, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import Output, create_output
 
 from ..core import manual_compaction
+from ..core.attachments import MediaBlock, TextBlock
 from ..core.context import ContextLimits, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
 from ..core.events import EventLog, LogUnavailable
@@ -32,10 +34,13 @@ from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
 )
 from ..core.loop import ModelSession, run
-from ..core.media_submission import validate_user_media
+from ..core.media_submission import UnreadyAttachmentInput, validate_user_media
 from ..core.messages import CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, list_sessions, restore
 from ..core.tool_registry import ToolApproval, ToolRegistry
+from ..tools.attachments import read_attachment
+from ..tools.workspace import Workspace
+from .attachments import attachment_paths, clipboard_image, is_request_refusal, resize_new_images
 
 
 class CurrentLog:
@@ -148,12 +153,38 @@ class Repl:
         self.session_hooks: list[Callable[["Repl", RestoredSession | None], None]] = []
         self._allowed: set[tuple[str, str]] = set()
         self._pending: list[Message] = []
+        self.attachment_workspace: Workspace | None = None
+        self._attachments: list[MediaBlock] = []
+        self._refused_turn: int | None = None
         bindings = KeyBindings()
 
         @bindings.add("escape", "enter")
         @bindings.add("c-j")
         def _new_line(event) -> None:
             event.current_buffer.insert_text("\n")
+
+        @bindings.add(Keys.BracketedPaste)
+        def _paste_paths(event) -> None:
+            try:
+                if self._stage_paths(event.data):
+                    return
+            except ModelError as exc:
+                run_in_terminal(lambda detail=str(exc): self.display.error(detail))
+                return
+            # Match prompt_toolkit's handling for normal multiline terminal paste.
+            event.current_buffer.insert_text(event.data.replace("\r\n", "\n").replace("\r", "\n"))
+
+        @bindings.add("c-v")
+        def _paste_image(event) -> None:
+            try:
+                image = clipboard_image()
+                if image is not None:
+                    self.stage_attachments((image,))
+                    return
+            except ModelError as exc:
+                run_in_terminal(lambda detail=str(exc): self.display.error(detail))
+                return
+            event.app.quoted_insert = True  # Preserve the default when there is no clipboard image.
 
         self._prompt = PromptSession(
             input=input, output=output, key_bindings=bindings, style=STYLE,
@@ -215,12 +246,19 @@ class Repl:
                     )
                 except KeyboardInterrupt:
                     self._retry_text = None
+                    self._attachments.clear()
                     continue
                 except EOFError:
                     break
                 self._retry_text = None
                 entry = text.strip()
-                if not entry:
+                if not entry and not self._attachments:
+                    continue
+                try:
+                    if draft is None and self._stage_paths(entry):
+                        continue
+                except ModelError as exc:
+                    self.display.error(str(exc))
                     continue
                 if entry.startswith("/"):
                     self.run_command(entry)
@@ -247,23 +285,26 @@ class Repl:
         source = typed if expanded is None else expanded
         prepared = source if text_only or self.settings.prepare_input is None else self.settings.prepare_input(source)
         message = prepared if isinstance(prepared, UserMessage) else UserMessage(prepared)
-        text = message.text
         previous, pending = self.conversation, list(self._pending)
-        if previous is None:
-            conversation = Conversation(text, (*pending, message))
-        else:
-            conversation = previous.append(message)
         try:
-            validate_user_media(message, self._model, conversation)
+            if isinstance(message, UnreadyAttachmentInput):
+                raise ModelError(message.attachment_error)
+            if self._attachments:
+                blocks = message.content_blocks or (TextBlock(message.text),)
+                message = UserMessage.from_blocks((*blocks, *self._attachments))
+            message, conversation = self._prepare_attachment_message(message)
         except ModelError as exc:
             self.display.error(str(exc))
             return
+        text = message.text
         # The log keeps what was sent, so a resumed session sends it again.
         self._log.append("user.message", turn=self.turn + 1, text=text, **content_fields(message, self.log.attachments),
                          **({"typed": typed} if typed != text else {}))
         input_sequence = self.log.sequence
+        self._attachments.clear()
         self._retry_text = None
         self._has_replacement = False
+        self._refused_turn = None
         self._pending = []
         self._timing = ReplyTiming()
         self.display.begin_reply()
@@ -295,7 +336,15 @@ class Repl:
             self.display.notice("─ " + notice)
             self.display.line()
             return
-        if result.stop_reason == "input_refused":
+        attributed = result.stop_reason == "input_refused"
+        # The attachment can only be withdrawn before the first attempt added
+        # anything to this conversation. Later failures keep the accepted prefix.
+        ambiguous = (
+            bool(message.content_blocks) and result.conversation is conversation
+            and result.stop_reason in {"error", "context_count_error"}
+            and result.last_turn == self.turn + 1 == self._refused_turn
+        )
+        if attributed or (ambiguous and self._confirm_attachment_retry()):
             self.log.append("reply.finished", answer=None, stop_reason="input_refused", tokens=result.tokens,
                             input_disposition="withdrawn", input_sequence=input_sequence)
             self._pending = pending
@@ -303,7 +352,12 @@ class Repl:
             self.tokens += result.tokens
             self.last_timing = self._timing
             self._retry_text = message.text or None
-            self.display.error(f"{result.input_error} The message was not added. Edit the text to send it again.")
+            if attributed:
+                self.display.error(f"{result.input_error} The message was not added. Edit the text to send it again.")
+            elif self._retry_text:
+                self.display.notice("Attachments dropped. Press Enter to resend the text or edit it first.")
+            else:
+                self.display.notice("Attachments dropped.")
             return
         self.conversation = result.conversation
         self.turn = result.last_turn
@@ -312,6 +366,42 @@ class Repl:
         self.last_timing = self._timing
         self._log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
         self.display.reply_end(result.stop_reason, result.tokens, self._timing)
+
+    def _prepare_attachment_message(self, message: UserMessage) -> tuple[UserMessage, Conversation]:
+        """Validate and resize the new input before writing either its log or media."""
+        previous = self.conversation
+        message = resize_new_images(message, previous, self._model)
+        if previous is None:
+            conversation = Conversation(message.text, (*self._pending, message))
+        else:
+            conversation = previous.append(message)
+        validate_user_media(message, self._model, conversation)
+        return message, conversation
+
+    def stage_attachments(self, blocks: tuple[MediaBlock, ...]) -> None:
+        """Check an explicit addition now, before queuing it for the next message."""
+        attachments = (*self._attachments, *blocks)
+        self._prepare_attachment_message(UserMessage.from_blocks(attachments))
+        self._attachments.extend(blocks)
+
+    def _stage_paths(self, text: str) -> bool:
+        if self.attachment_workspace is None:
+            return False
+        paths = attachment_paths(self.attachment_workspace, text)
+        if paths is None:
+            return False
+        self.stage_attachments(tuple(read_attachment(path) for path in paths))
+        return True
+
+    def _confirm_attachment_retry(self) -> bool:
+        """Use a separate prompt so Enter alone never authorizes withdrawal."""
+        try:
+            answer = PromptSession(input=self._input, output=self._output).prompt(
+                "The request with attachments was rejected. Drop the new attachments? [y/N] ",
+            )
+        except (KeyboardInterrupt, EOFError):
+            return False
+        return answer.strip().casefold() in {"y", "yes"}
 
     def _restore_interrupted_input(self) -> None:
         restored = restore(self.log.path, self.settings.started)
@@ -495,6 +585,7 @@ class Repl:
             )
         self._log = log.__enter__()
         self._allowed.clear()
+        self._attachments.clear()
         self.conversation: Conversation | None = restored.conversation if restored else None
         self.turn = restored.last_turn if restored else 0
         self.tokens = restored.tokens if restored else 0
@@ -579,6 +670,8 @@ class Repl:
             self._timing.add(data)
         elif name == "context.checked" and isinstance(data.get("input_tokens"), int):
             self.context = (data["input_tokens"], data["context_window_tokens"])
+        if is_request_refusal(name, data):
+            self._refused_turn = data["turn"]
         self.display.event(name, data)
 
     def _banner(self) -> BannerInfo:
@@ -620,6 +713,8 @@ class Repl:
         if todos:
             done = sum(item.status == "completed" for item in todos)
             parts.append(f"todo {done}/{len(todos)}")
+        if self._attachments:
+            parts.insert(1, f"{len(self._attachments)} attached")
         right = "/help "
         left = _fit(" " + " · ".join(parts), columns - len(right) - 1)
         gap = max(1, columns - len(left) - len(right))

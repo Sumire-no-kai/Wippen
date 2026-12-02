@@ -2,6 +2,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from PIL import Image
+
+from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
+from wippen.core.media_submission import UnreadyAttachmentInput
 from wippen.tools.references import INLINE_LIMIT, expand_references, reference_candidates
 from wippen.tools.workspace import Workspace
 
@@ -26,14 +30,25 @@ class ReferenceTests(unittest.TestCase):
         self.assertTrue(result.endswith("second\n"))
         self.assertNotIn("third", result)
 
-    def test_large_and_media_references_keep_paths_without_reading_into_context(self):
+    def test_media_references_attach_bytes_and_large_text_keeps_its_path(self):
         (self.primary / "large.txt").write_bytes(b"x" * (INLINE_LIMIT + 1))
-        (self.primary / "document.pdf").write_text("fixture PDF")
-        result = expand_references(self.workspace, "Use @large.txt and @document.pdf.")
-        self.assertIn('Referenced path "large.txt".', result)
-        self.assertIn('Referenced path "document.pdf".', result)
-        self.assertNotIn("fixture PDF", result)
-        self.assertLess(len(result), 180)
+        document = b"%PDF-1.4\nfixture"
+        (self.primary / "document.pdf").write_bytes(document)
+        with Image.new("RGB", (2, 2)) as picture:
+            picture.save(self.primary / "figure.png")
+        result = expand_references(self.workspace, "Use @large.txt, @document.pdf and @figure.png with @figure.png.")
+        text, pdf, image = result.content_blocks
+        self.assertEqual(text, TextBlock(result.text))
+        self.assertIn('Referenced path "large.txt".', result.text)
+        self.assertEqual(pdf, PdfBlock(document, name="document.pdf"))
+        self.assertEqual(image, ImageBlock((self.primary / "figure.png").read_bytes(), "image/png", "figure.png"))
+        self.assertLess(len(result.text), 180)
+
+    def test_invalid_media_is_reported_before_sending(self):
+        (self.primary / "document.pdf").write_text("not a PDF")
+        result = expand_references(self.workspace, "Use @document.pdf.")
+        self.assertIsInstance(result, UnreadyAttachmentInput)
+        self.assertIn("not a PDF", result.attachment_error)
 
     def test_directory_lists_one_level_and_suppresses_private_targets(self):
         (self.primary / "dir").mkdir()
