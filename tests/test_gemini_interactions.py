@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import httpx2
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.core.events import EventLog
@@ -114,7 +115,7 @@ class GeminiInteractionsTests(unittest.TestCase):
             patch.object(cli, "load_dotenv"), patch.object(httpx2, "Client", side_effect=local_client),
             redirect_stdout(out), redirect_stderr(io.StringIO()),
         ):
-            code = cli.main(["--provider", "gemini", "--base-url", BASE_URL, "--workdir", str(self.root),
+            code = cli_main(["--provider", "gemini", "--base-url", BASE_URL, "--workdir", str(self.root),
                              "--log-dir", str(self.root / "logs"), "--max-turns", "2", *args])
         return code, out.getvalue()
 

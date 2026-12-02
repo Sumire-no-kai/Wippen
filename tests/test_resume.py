@@ -11,6 +11,7 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_compaction import ScriptedSession as CompactingSession
 from test_repl import MockAnthropic, ScriptedSession, calling, events_of, settings, sse, workspace
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.context import ContextLimits, ContextPolicy
 from wippen.core.events import EventLog, LogUnavailable
@@ -314,7 +315,7 @@ class CliTests(unittest.TestCase):
             patch("wippen.repl.session.TerminalDisplay"), patch("wippen.repl.session.PromptSession") as prompt,
         ):
             prompt.return_value.prompt.side_effect = ["A", "B (abandoned)", "/exit"]
-            self.assertEqual(cli.main(args), 0)
+            self.assertEqual(cli_main(args), 0)
             (path,) = (root / "logs").glob("*.jsonl")
             rows = events_of(path)
             # Simulate process loss after B was billed and before the REPL committed its reply.
@@ -323,9 +324,9 @@ class CliTests(unittest.TestCase):
             path.write_bytes(crashed_log)
 
             prompt.return_value.prompt.side_effect = ["C", "/exit"]
-            self.assertEqual(cli.main([*args, "--continue"]), 0)
+            self.assertEqual(cli_main([*args, "--continue"]), 0)
             prompt.return_value.prompt.side_effect = ["D", "/exit"]
-            self.assertEqual(cli.main([*args, "--resume", rows[0]["session_id"]]), 0)
+            self.assertEqual(cli_main([*args, "--resume", rows[0]["session_id"]]), 0)
 
         first_resume, second_resume = first.requests[0]["messages"], second.requests[0]["messages"]
         self.assertEqual([msg["content"] for msg in first_resume if msg["role"] == "user"], ["A", "C"])
@@ -381,10 +382,10 @@ class CliTests(unittest.TestCase):
                 patch("wippen.repl.session.Repl") as repl,
             ):
                 repl.return_value.run.return_value = 0
-                self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"), *flags]), 0)
+                self.assertEqual(cli_main(["--provider", "anthropic", "--workdir", str(root / "work"), *flags]), 0)
                 repl.return_value.run.assert_called_once_with(resume=expected)
         with patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):
-            cli.main(["--provider", "anthropic", "--continue", "Do it."])
+            cli_main(["--provider", "anthropic", "--continue", "Do it."])
         self.assertIn("leave out the task", stderr.getvalue())
 
 

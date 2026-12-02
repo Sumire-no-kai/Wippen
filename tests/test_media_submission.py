@@ -13,6 +13,7 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_repl import events_of, settings, workspace
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.core.context import InputCount, PreparedTurn
@@ -239,7 +240,7 @@ class MediaSubmissionTests(unittest.TestCase):
               patch.object(cli, "load_dotenv"), patch.object(cli, "expand_references", return_value=MIXED),
               patch("wippen.providers.openai_responses.ResponsesSession", return_value=model), redirect_stdout(stdout),
               redirect_stderr(stderr)):
-            status = cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
+            status = cli_main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                "--log-dir", str(self.root / "logs"), "describe"])
         self.assertEqual(status, 1)
         result = json.loads(stdout.getvalue())
@@ -272,7 +273,7 @@ class MediaSubmissionTests(unittest.TestCase):
               patch.object(cli, "load_dotenv"), patch.object(cli, "expand_references", return_value=MIXED),
               patch("wippen.providers.openai_responses.ResponsesSession", return_value=model),
               redirect_stdout(stdout), redirect_stderr(io.StringIO())):
-            status = cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
+            status = cli_main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                "--log-dir", str(directory), "describe"])
         self.assertEqual(status, 1)
         refusal = json.loads(stdout.getvalue())
@@ -289,7 +290,7 @@ class MediaSubmissionTests(unittest.TestCase):
               patch.object(cli, "load_dotenv"),
               patch("wippen.providers.openai_responses.ResponsesSession", return_value=Endpoint(answer("ok"))),
               redirect_stdout(success), redirect_stderr(io.StringIO())):
-            self.assertEqual(cli.main(["--provider", "openai", "--workdir", str(self.root / "work"),
+            self.assertEqual(cli_main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                        "--log-dir", str(directory), "describe"]), 0)
         self.assertEqual(json.loads(stdout.getvalue()).keys(), json.loads(success.getvalue()).keys())
 

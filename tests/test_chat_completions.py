@@ -13,6 +13,7 @@ from unittest.mock import patch
 import httpx2
 from openai import OpenAI
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.tools.builtins import SessionTodos
 from wippen.core.messages import FINAL_TURN
@@ -94,7 +95,7 @@ class ChatCompletionsTests(unittest.TestCase):
                 patch("openai.OpenAI", return_value=client) as constructor,
                 redirect_stdout(stdout), redirect_stderr(stderr),
             ):
-                code = cli.main([
+                code = cli_main([
                     *mode, "--model", "fixture-model", "--context-window", "16000", "--max-turns", "2",
                     "--workdir", directory, "--log-dir", str(root / "logs"), *extra_args, "Read scores.csv.",
                 ])

@@ -15,6 +15,7 @@ from openai import OpenAI
 from test_anthropic_run import stream as anthropic_stream
 from test_chat_completions import USAGE as CHAT_USAGE, chunk as chat_chunk, stream as chat_stream
 from test_openai_responses import ANSWER, CALL, REASONING, USAGE, sse, terminal
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.providers.anthropic_messages import COMPACTION_BETA, INLINE_TOOLS_BETA, AnthropicSession
 from wippen.providers.chat_completions import ChatCompletionsSession
@@ -290,7 +291,7 @@ class DeferredLoadingTests(unittest.TestCase):
                 patch.object(cli, "load_dotenv"), patch("anthropic.Anthropic", return_value=client),
                 redirect_stdout(output), redirect_stderr(io.StringIO()),
             ):
-                code = cli.main([
+                code = cli_main([
                     "--provider", "anthropic", "--workdir", directory, "--log-dir", str(root / "logs"),
                     "--max-turns", "4", "--mcp-server", f"fixture={server}", "--yes", "Echo the message",
                 ])

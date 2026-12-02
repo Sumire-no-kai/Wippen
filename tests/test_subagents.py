@@ -16,6 +16,7 @@ from openai import OpenAI
 
 import test_chat_completions as chat_fixtures
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.context import ContextLimits, InputCount, PreparedTurn
 from wippen.core.events import EventLog
@@ -97,7 +98,7 @@ class SubagentTests(unittest.TestCase):
                 patch.object(cli, "load_dotenv"), patch("openai.OpenAI", side_effect=client) as constructor,
                 redirect_stdout(stdout), redirect_stderr(io.StringIO()),
             ):
-                code = cli.main([
+                code = cli_main([
                     "--provider", "chat-completions", "--base-url", "http://test.invalid/v1",
                     "--model", "fixture-model", "--context-window", "16000", "--max-turns", "3",
                     "--workdir", tmp, "--log-dir", str(root / "logs"), "Parent task.",

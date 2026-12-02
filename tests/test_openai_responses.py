@@ -11,6 +11,7 @@ from unittest.mock import patch
 import httpx2
 from openai import OpenAI
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.tool_registry import ToolRegistry
 from wippen.tools.file_tools import read_file_tool
@@ -252,7 +253,7 @@ class OpenAIResponsesTests(unittest.TestCase):
                           side_effect=KeyboardInterrupt if cancelled else None) as execute,
                     redirect_stdout(stdout), redirect_stderr(stderr),
                 ):
-                    code = cli.main([
+                    code = cli_main([
                         "--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
                         "--max-turns", "2", "Read scores.csv.",
                     ])
@@ -288,7 +289,7 @@ class OpenAIResponsesTests(unittest.TestCase):
                 patch("openai.OpenAI", return_value=client),
                 redirect_stdout(stdout), redirect_stderr(stderr),
             ):
-                code = cli.main([
+                code = cli_main([
                     "--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
                     "--max-turns", "3", "--compact-after-turn", "1", "Read scores.csv.",
                 ])
@@ -340,7 +341,7 @@ class OpenAIResponsesTests(unittest.TestCase):
                     redirect_stdout(stdout), redirect_stderr(io.StringIO()),
                 ):
                     clock.now.return_value = datetime(2026, 12, 1, tzinfo=timezone.utc)
-                    code = cli.main(["--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
+                    code = cli_main(["--provider", "openai", "--workdir", str(root), "--log-dir", str(root / "logs"),
                                      "--compact-after-turn", "1", "Read scores.csv."])
                 result = json.loads(stdout.getvalue())
                 rows = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]

@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.config import ConfigError, load_config
 from wippen.tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
@@ -148,7 +149,7 @@ class ExtensionTests(unittest.TestCase):
             redirect_stdout(output),
             redirect_stderr(io.StringIO()),
         ):
-            code = cli.main([
+            code = cli_main([
                 "/inspect notes.md", "--provider", "anthropic", "--workdir", str(self.workdir),
                 "--log-dir", str(self.root / "logs"),
             ])
@@ -233,7 +234,7 @@ class ExtensionTests(unittest.TestCase):
         ):
             for flags, turns, task in (([], None, "/extra notes.md"), (["--load-dir-config"], 7, "Review notes.md")):
                 with self.subTest(flags=flags), redirect_stdout(io.StringIO()) as output:
-                    self.assertEqual(cli.main(arguments + flags), 0)
+                    self.assertEqual(cli_main(arguments + flags), 0)
                     self.assertEqual(run.call_args.kwargs["conversation"].task, task)
                     self.assertEqual(run.call_args.kwargs["max_turns"], turns)
                     transcript = Path(json.loads(output.getvalue())["event_log"]).read_text()
@@ -260,11 +261,11 @@ class ExtensionTests(unittest.TestCase):
             redirect_stderr(diagnostic),
         ):
             with self.assertRaises(SystemExit) as rejected:
-                cli.main(arguments)
+                cli_main(arguments)
             self.assertEqual(rejected.exception.code, 2)
             client.assert_not_called()
             with redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(cli.main(arguments + ["--allow-project-base-url"]), 0)
+                self.assertEqual(cli_main(arguments + ["--allow-project-base-url"]), 0)
         transcript = Path(json.loads(output.getvalue())["event_log"]).read_text()
         record = json.loads(transcript.splitlines()[0])["data"]["configuration"]
         self.assertEqual(record["endpoint_origin"], "https://elsewhere.invalid")

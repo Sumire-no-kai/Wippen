@@ -23,6 +23,7 @@ from .core.session_open import CurrentLog, open_session, startup_fields
 from .providers.limits import MODEL_LIMITS
 from .providers.pricing import price_call
 from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
+from .providers.pricing import configure_model_catalog
 from .tools.references import expand_references
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
@@ -170,6 +171,9 @@ def _run_provider(
         parser.error("The context window must leave room for input after the output reservation.")
     if limits.max_output_tokens is not None and args.max_output_tokens > limits.max_output_tokens:
         parser.error(f"--max-output-tokens exceeds the model's cap of {limits.max_output_tokens}.")
+    snapshot = configure_model_catalog(refresh=args.model_catalog_refresh)
+    if snapshot:
+        print(f"wippen: using the bundled models.dev prices from {snapshot}.", file=sys.stderr)
     if args.provider == "anthropic":
         from anthropic import Anthropic as Client
 

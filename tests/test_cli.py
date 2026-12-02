@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from catalog_fixture import cli_main
 from wippen import cli
 from wippen.tools.workspace import TEXT_LIMIT
 
@@ -34,7 +35,7 @@ class CliTests(unittest.TestCase):
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
-            exit_code = cli.main(["--fake", "读一下 scores.csv"])
+            exit_code = cli_main(["--fake", "读一下 scores.csv"])
 
         self.assertEqual(exit_code, 0)
         complete.assert_called_once_with("读一下 scores.csv")
@@ -62,7 +63,7 @@ class CliTests(unittest.TestCase):
                 patch.object(cli._fake_adapter, "complete", side_effect=answer_from_environment),
                 redirect_stdout(stdout),
             ):
-                self.assertEqual(cli.main(["--fake", "test"]), 0)
+                self.assertEqual(cli_main(["--fake", "test"]), 0)
 
         self.assertEqual(json.loads(stdout.getvalue()), {"answer": "loaded from-shell"})
 
@@ -75,7 +76,7 @@ class CliTests(unittest.TestCase):
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) as exit_error,
         ):
-            cli.main(["Read scores.csv"])
+            cli_main(["Read scores.csv"])
 
         self.assertEqual(exit_error.exception.code, 2)
         self.assertEqual(stdout.getvalue(), "")
@@ -97,7 +98,7 @@ class CliTests(unittest.TestCase):
             with self.subTest(flags=flags):
                 stderr = io.StringIO()
                 with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
-                    cli.main(["--provider", provider, *flags, "test"])
+                    cli_main(["--provider", provider, *flags, "test"])
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn(message, stderr.getvalue())
 
@@ -112,7 +113,7 @@ class CliTests(unittest.TestCase):
             with self.subTest(flags=flags):
                 stderr = io.StringIO()
                 with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
-                    cli.main([*flags, "Read scores.csv."])
+                    cli_main([*flags, "Read scores.csv."])
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn(message, stderr.getvalue())
 
@@ -127,7 +128,7 @@ class CliTests(unittest.TestCase):
                 redirect_stderr(stderr),
                 self.assertRaises(SystemExit) as error,
             ):
-                cli.main(["--provider", "anthropic", "--workdir", directory, "test"])
+                cli_main(["--provider", "anthropic", "--workdir", directory, "test"])
         self.assertEqual(error.exception.code, 2)
         self.assertIn("AGENTS.md exceeds", stderr.getvalue())
         self.assertNotIn("next_offset", stderr.getvalue())
@@ -146,7 +147,7 @@ class CliTests(unittest.TestCase):
                     patch.object(cli, "load_dotenv"), patch("httpx2.Client") as client,
                     redirect_stderr(stderr), self.assertRaises(SystemExit) as error,
                 ):
-                    cli.main(["--provider", "gemini", "--workdir", directory, *flags, "test"])
+                    cli_main(["--provider", "gemini", "--workdir", directory, *flags, "test"])
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn(expected, stderr.getvalue())
                 client.assert_not_called()

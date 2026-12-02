@@ -76,7 +76,7 @@ Sessions with MCP deferred loading enabled append `tool.loaded`, and the log ver
 
 ### Estimated cost
 
-Each `model.finished` and submitted `context.compacted` event carries a `cost` object. The estimate uses the provider, endpoint origin, exact model, date and reported usage. A response's optional `service_tier` is recorded separately from the native usage. A manual compaction that fails before its request goes out records `request_sent: false` and contributes no charge.
+Each `model.finished` and submitted `context.compacted` event carries a `cost` object. The estimate uses the provider, official endpoint origin, exact model and reported usage with one process-stable models.dev catalog. A response's optional `service_tier` is recorded separately from the native usage. A manual compaction that fails before its request goes out records `request_sent: false` and contributes no charge.
 
 | Field | Meaning |
 |---|---|
@@ -86,7 +86,11 @@ Each `model.finished` and submitted `context.compacted` event carries a `cost` o
 | `priced_calls`, `unpriced_calls` | Counts of priced calls and gaps, including an unfinished attempt or child whose final cost is unavailable |
 | `status` | `complete`, `partial` (some charges known) or `unknown` (no charge could be priced) |
 
-`subagent.linked.cost` records the child's contribution once. `session.finished.cost` and the one-shot final JSON report the cumulative estimate. Resume sums the individual events, including native compaction and linked children, and ignores session and reply summaries to prevent double counting. Earlier logs without cost fields can be priced only when their timestamp, origin, model and usage match verified rates. A started generation without a completion is a gap. The optional v1 event `context.compaction_started` records the turn and trigger immediately before a compaction request. An unmatched start contributes one unpriced call on resume. The price table and its official sources are in [the pricing module](../wippen/providers/pricing.py). The table is a dated snapshot. Before a release, recheck the provider sources and add effective-dated rows for confirmed changes. Keep previous rates for historical calls and keep prices of existing recorded events on resume. Terminal views round to six decimal places. The JSON and JSONL retain the exact decimal values.
+`subagent.linked.cost` records the child's contribution once. `session.finished.cost` and the one-shot final JSON report the cumulative estimate. Resume sums the individual events, including native compaction and linked children, and ignores session and reply summaries to prevent double counting. Earlier logs without cost fields can use the selected catalog when their origin, model and metering are known. A generation or compaction start without a completion contributes one billing gap. Terminal views round to six decimal places. JSON and JSONL keep decimal amounts without terminal rounding.
+
+The models.dev API and schema were checked on 2026-12-02. Wippen maps the Anthropic and Responses adapters to `anthropic` and `openai`, Gemini Interactions to `google`, and the official DeepSeek and Kimi Chat endpoints to `deepseek` and `moonshotai`. Compatible proxies, custom endpoints and unreported rates stay unpriced. The same catalog provides published context, input and output limits. [Catalog API](https://models.dev/api.json) · [Source and MIT license](https://github.com/anomalyco/models.dev) · [Schema](https://github.com/anomalyco/models.dev/blob/dev/packages/core/src/schema-v2.ts) · [Gemini usage fields](https://aistudio.google.com/api-reference/interactions-api)
+
+Rates are USD per million tokens. The selected context tier is the largest advertised threshold strictly below total input, including cached input. Cache reads, writes and explicitly priced reasoning are charged once. The catalog does not represent DeepSeek's hourly rates, cache-write duration tiers or effective-dated Gemini price changes. Recorded costs stay unchanged across refreshes and resumes. A fresh cache or the packaged dated snapshot is used immediately. A stale cache is refreshed atomically in the background for the next invocation.
 
 Known usage from an interrupted input is counted even when replay rolls back its messages. When a model completion carries `input_tokens`, the restored context meter can estimate continued growth from that input.
 
@@ -153,7 +157,7 @@ Chat Completions is tested with a mock HTTP transport for the OpenAI SDK, coveri
 
 ## Attachments and content blocks
 
-The attachment contract was approved in #21. The writer stores media in a private sidecar and the reader validates both v1 and v2. Text-only sessions retain their original v1 representation.
+The attachment contract was approved in #21. All four adapters use the same core content blocks. The encodings are listed below. The writer stores media in a private sidecar and the reader validates both v1 and v2. Text-only sessions retain their original v1 representation.
 
 ### Log versions and resume
 
