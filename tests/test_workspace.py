@@ -53,6 +53,29 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ReadError, "existing directories"):
             Workspace(self.primary, [self.extra / "data.txt"])
 
+    def test_standard_environment_templates_are_readable_but_other_names_are_private(self):
+        setup = Workspace(self.primary)
+        for name in (".env.example", ".env.sample", ".ENV.TEMPLATE", ".env.dist"):
+            (self.primary / name).write_text("VARIABLE=placeholder")
+            with self.subTest(name=name):
+                self.assertEqual(read_text(setup, name), "VARIABLE=placeholder")
+        for name in (".env", ".env.local", ".env.example.private"):
+            (self.primary / name).write_text("fixture")
+            with self.subTest(name=name), self.assertRaisesRegex(ReadError, "private"):
+                read_text(setup, name)
+
+    def test_template_alias_cannot_expose_private_files_or_directory_contents(self):
+        secret = self.primary / ".env.local"
+        secret.write_text("fixture")
+        (self.primary / ".env.example").symlink_to(secret)
+        template_directory = self.primary / ".env.sample"
+        template_directory.mkdir()
+        (template_directory / "settings").write_text("fixture")
+        setup = Workspace(self.primary)
+        for path in (".env.example", ".env.sample/settings"):
+            with self.subTest(path=path), self.assertRaisesRegex(ReadError, "private"):
+                read_text(setup, path)
+
     def test_read_only_nested_root_cannot_be_written_through_the_primary_root(self):
         nested = self.primary / "reference"
         nested.mkdir()
