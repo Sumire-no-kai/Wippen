@@ -80,9 +80,14 @@ class ToolRegistryTests(unittest.TestCase):
             Tool(ToolDefinition("write", "A side effect", SCHEMA, read_only=False), handler),
         ))
         call = ToolCall("call", "write", {"name": "original"})
-        denied = registry.execute(call, approve=Mock(side_effect=RuntimeError("unavailable")))
+        decisions = []
+        denied = registry.execute(call, approve=Mock(side_effect=RuntimeError("secret detail")), on_approval=decisions.append)
         self.assertTrue(denied.is_error)
         handler.assert_not_called()
+        # The denial says the prompt failed, without echoing the exception's message.
+        failure = "The approval prompt failed (RuntimeError)."
+        self.assertEqual(decisions, [ToolApproval(False, "policy", error=failure)])
+        self.assertEqual(denied.text, f"Tool was not approved and was not executed. {failure}")
 
         def approve(copied_call):
             copied_call.arguments["name"] = "replacement"

@@ -52,6 +52,18 @@ class ApprovalTimingTests(unittest.TestCase):
         self.assertEqual(finished["approval_ns"], result.approval_ns)
         self.assertLess(finished["elapsed_ns"], 50_000_000)
 
+    def test_a_failed_approval_prompt_is_logged_with_its_cause(self):
+        def approve(call):
+            raise AttributeError("not shown")
+
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            registry = ToolRegistry((tool("write", lambda arguments: "written", read_only=False),))
+            execute_tool_batch([ToolCall("w", "write", {})], registry, log, 1, approve=approve)
+            approval, = [json.loads(line)["data"] for line in log.path.read_text().splitlines()
+                         if json.loads(line)["event"] == "tool.approval"]
+        self.assertEqual((approval["approved"], approval["by"]), (False, "policy"))
+        self.assertEqual(approval["error"], "The approval prompt failed (AttributeError).")
+
     def test_a_turn_keeps_the_wait_out_of_its_four_parts(self):
         call = ToolCall("w", "write", {})
         replies = iter((

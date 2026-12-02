@@ -105,6 +105,9 @@ class ToolApproval:
     by: Literal["--yes", "user", "policy"]
     reason: str | None = None
     scope: Literal["once", "session", "remembered_session"] | None = None
+    # Why the approval interface itself failed, so a crash is not mistaken
+    # for an ordinary policy denial.
+    error: str | None = None
 
 
 class ToolRegistry:
@@ -186,17 +189,21 @@ class ToolRegistry:
             if approve is not None:
                 try:
                     proposed = approve(deepcopy(call))
-                except Exception:
-                    # An unavailable approval interface must fail closed.
-                    proposed = decision
-                if isinstance(proposed, ToolApproval) and proposed.by in ("--yes", "user"):
-                    decision = proposed
+                except Exception as exc:
+                    # An unavailable approval interface must fail closed. As for
+                    # handler failures below, keep only the exception type.
+                    decision = ToolApproval(False, "policy", error=f"The approval prompt failed ({type(exc).__name__}).")
+                else:
+                    if isinstance(proposed, ToolApproval) and proposed.by in ("--yes", "user"):
+                        decision = proposed
             if on_approval is not None:
                 on_approval(decision)
             if decision.approved is not True:
                 message = "Tool was not approved and was not executed."
                 if decision.reason:
                     message += f" Reason: {decision.reason}"
+                if decision.error:
+                    message += f" {decision.error}"
                 return ToolResult(call.id, message, True)
 
         try:
