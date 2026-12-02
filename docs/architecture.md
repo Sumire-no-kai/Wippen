@@ -127,7 +127,7 @@ The current code supports manually or automatically triggered native compaction 
 
 ## How the event log supports replay and evaluation
 
-Stage 2 logs use `version: 1`, and messages are written to disk together with the protocol continuation data. Stage 1 `version: 0` logs are kept as historical records. For fields and samples, see [Messages and event log](session-format.md#v1-events). The format must meet these requirements:
+Stage 2 logs start at `version: 1` and advance to v2 or v3 at the first event that requires the newer reader, and messages are written to disk together with the protocol continuation data. Stage 1 `version: 0` logs are kept as historical records. For fields and samples, see [Messages and event log](session-format.md#v1-events). The format must meet these requirements:
 - Each record identifies which session it belongs to, its position in the log, what happened and when. When it relates to a turn or a tool call, it can be matched to that turn and that call ID.
 - The format will change later, so old logs must be able to identify their own version.
 - Each session appends records from only one place, and the CLI can show progress while it runs.
@@ -245,7 +245,7 @@ The author reviewed the architecture on 2026-12-01 in four areas: the event log 
 
 **Event log and resume**
 - *Read-before-edit is dropped* (task 23). The read state lived only in process memory: a resumed session in a new process could never edit, and the state leaked across `/new`. Neither Codex nor OpenCode keeps such state; both rely on matching the text being replaced, as `old_string` already must match exactly once.
-- *A call with a start but no result* (a crash mid-tool) gets an error result "interrupted; it may have run, check before repeating", written as an event on resume; the input is kept and the run does not continue by itself (task 22, implemented). Codex inserts "aborted" outputs; OpenCode marks the call failed.
+- *A call with a start but no result* (a crash mid-tool) gets the error result “Interrupted: this call may or may not have run. Check before repeating it.”, written as an event on resume; the input is kept and the run does not continue by itself (task 22, implemented). Codex inserts "aborted" outputs; OpenCode marks the call failed.
 - *Resume uses the recorded prefix* (task 22, implemented): the system prompt, tool list and request-shaping settings (prompt cache, server-side clearing, request options) come from the log, so the prefix stays byte-identical. A changed `AGENTS.md` is appended as a message, as Codex does; new skills or MCP tools are available after `/new`; a removed tool returns "unknown tool". Provider and model must still match. Per-run limits and compaction thresholds come from the current start.
 - *Event rules* (task 22, implemented): every event states its replay effect in `session-format.md`; readers ignore unknown fields and unknown events with no replay effect; the version changes only when an older reader would rebuild a wrong conversation.
 - *Billed usage of an interrupted message counts* toward token totals, so tokens and cost cover the same calls (task 22, implemented).

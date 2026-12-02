@@ -319,7 +319,7 @@ def _status_error(exc: anthropic.APIStatusError, operation: str) -> ModelError:
     error = body.get("error", body)
     if (exc.status_code == 400 and isinstance(error, dict) and error.get("type") == "invalid_request_error"
             and isinstance(error.get("message"), str) and error["message"].lower().startswith("prompt is too long")):
-        return ContextWindowError("The request exceeded the model's input context window.")
+        return ContextWindowError(f"Anthropic {operation} exceeded the model's input context window (HTTP {exc.status_code}).")
     return ModelError(f"Anthropic {operation} returned HTTP {exc.status_code}.")
 
 

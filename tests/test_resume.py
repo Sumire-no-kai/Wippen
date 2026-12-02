@@ -2,6 +2,8 @@ import io
 import json
 import os
 import unittest
+from shutil import copytree
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest.mock import patch
 
@@ -221,7 +223,59 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(restored.tokens, 25)
         self.assertEqual(mock.requests, [])
         marker, = [row for row in events_of(log.path) if row["event"] == "input.tool_progress_retained"]
-        self.assertEqual((marker["version"], marker["data"]["turn"]), (4, 1))
+        self.assertEqual((marker["version"], marker["data"]["turn"]), (3, 1))
+
+    def test_legacy_replacement_boundaries_match_master(self):
+        fixture = Path(__file__).parent / "fixtures" / "legacy-e5688c7"
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "log"
+            copytree(fixture, root)
+            for name, tokens in (("one-shot", 10), ("interactive", 12)):
+                with self.subTest(name=name):
+                    restored = restore(root / f"{name}.jsonl", STARTED)
+                    self.assertEqual(restored.tokens, tokens)
+                    self.assertEqual(restored.version, 2)
+                    self.assertIsInstance(restored.conversation.messages[-1], ToolMessage)
+                    self.assertIn("Attachment omitted", restored.conversation.messages[-1].results[0].text)
+            path = root / "interactive.jsonl"
+            # Cut before the old writer's resume. A new writer keeps the
+            # completed compaction only by recording a v3 recovery boundary.
+            path.write_bytes(b"".join(path.read_bytes().splitlines(keepends=True)[:-1]))
+            recovered = restore(path, STARTED)
+            self.assertEqual(recovered.conversation.messages[-1].text, "Compacted window")
+            with EventLog.reopen(path, recovered.session_id, recovered.sequence, recovered.read_size,
+                                 version=recovered.version) as log:
+                self.assertTrue(recovered.record_recovery(log))
+                log.append("session.resumed", after_sequence=recovered.sequence)
+            self.assertEqual(restore(path, STARTED).conversation, recovered.conversation)
+            self.assertEqual(events_of(path)[-2]["version"], 3)
+
+    def test_undispatched_calls_are_recovered_and_recorded_wording_is_authoritative(self):
+        for task in (None, "Read"):
+            for ids in (("first", "second"), ("second", "first"), ("first", "first")):
+                with self.subTest(task=task, ids=ids):
+                    calls = tuple(ToolCall(key, "read_file", {}) for key in ("first", "second"))
+                    with EventLog(self.root / "logs") as log:
+                        log.append("session.started", task=task, **STARTED)
+                        if task is None:
+                            log.append("user.message", text="Read")
+                        log.append("turn.started", turn=1, allow_tools=True)
+                        log.append("model.finished", message=message_record(AssistantMessage("", calls)), tokens=7)
+                    restored = restore(log.path, STARTED)
+                    self.assertEqual(tuple(item.call_id for item in restored.interrupted_batch), ("first", "second"))
+                    with EventLog.reopen(log.path, restored.session_id, restored.sequence, restored.read_size,
+                                         version=restored.version) as reopened:
+                        reopened.append("tool.batch_recovered", turn=1, results=[
+                            {"call_id": key, "text": "historical wording", "is_error": False} for key in ids
+                        ])
+                    if ids == ("first", "second"):
+                        restored = restore(log.path, STARTED)
+                        self.assertEqual(restored.conversation.messages[-1].results,
+                                         tuple(ToolResult(key, "historical wording") for key in ids))
+                        self.assertEqual(restored.tokens, 7)
+                    else:
+                        with self.assertRaisesRegex(ResumeError, "Invalid interrupted tool batch"):
+                            restore(log.path, STARTED)
 
     def test_workspace_metadata_alone_does_not_block_resume(self):
         with EventLog(self.root / "logs") as log:
@@ -381,7 +435,7 @@ class CliTests(unittest.TestCase):
         restored = restore(path, rows[0]["data"])
         self.assertEqual(restored.exchanges, (("A", "A reply"), ("C", "C reply"), ("D", "D reply")))
         self.assertEqual(restored.cost.priced_calls + restored.cost.unpriced_calls, 4)
-        self.assertEqual(restored.tokens, 100)
+        self.assertEqual(restored.tokens, 75)  # v1 rolls back billed tokens from B, but not its cost.
 
     def test_changed_instructions_extend_the_recorded_request_and_keep_cache_and_output_options(self):
         directory, root = workspace()

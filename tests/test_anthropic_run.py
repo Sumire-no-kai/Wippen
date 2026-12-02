@@ -92,8 +92,11 @@ class AnthropicRunTests(unittest.TestCase):
                 failure = httpx2.Response(400, json={
                     "type": "error", "error": {"type": "invalid_request_error", "message": detail},
                 })
-                code, output, _, _, _ = self.run_cli([failure])
+                code, output, _, events, _ = self.run_cli([failure])
                 self.assertEqual((code, output["stop_reason"]), (1, expected))
+                error = next(row["data"]["error"] for row in events if row["event"] == "model.finished")
+                self.assertIn("HTTP 400", error)
+                self.assertNotIn(detail, error)
 
     def run_cli(
         self, responses, *, file_exists=True, max_turns=2, token_budget=100_000,
