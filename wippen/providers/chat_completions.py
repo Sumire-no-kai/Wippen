@@ -58,7 +58,12 @@ class _CallFragments:
         if not self.id or not self.id.strip() or not name.strip():
             raise ModelError("Chat Completions finished with an incomplete tool call.")
         arguments = "".join(self.arguments)
-        parsed = validate_tool_arguments(json.loads(arguments))
+        try:
+            parsed = validate_tool_arguments(json.loads(arguments))
+        except (ValueError, RecursionError):
+            # A complete call still owns its ID. The registry rejects non-object
+            # arguments before approval or execution and returns a paired error.
+            parsed = None
         return ToolCall(self.id, name, parsed), {
             "id": self.id, "type": "function", "function": {"name": name, "arguments": arguments},
         }
