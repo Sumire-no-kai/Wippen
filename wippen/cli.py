@@ -119,9 +119,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--compact-after-turn must leave a subsequent generation turn.")
     if args.provider != "anthropic" and (args.clear_old_at is not None or args.anthropic_prompt_cache):
         parser.error("--clear-old-at and --anthropic-prompt-cache require --provider anthropic.")
-    if args.provider in ("chat-completions", "gemini"):
-        if args.compact_at is not None or args.compact_after_turn is not None:
-            parser.error("Native compaction requires --provider anthropic or --provider openai.")
     if args.provider == "chat-completions":
         if not args.model or args.context_window is None:
             parser.error("Chat Completions requires --model and --context-window.")

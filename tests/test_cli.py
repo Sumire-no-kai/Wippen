@@ -90,8 +90,6 @@ class CliTests(unittest.TestCase):
             ("anthropic", ["--compact-after-turn", "2", "--max-turns", "2"], "subsequent generation"),
             ("openai", ["--clear-old-at", "10"], "require --provider anthropic"),
             ("openai", ["--anthropic-prompt-cache"], "require --provider anthropic"),
-            ("gemini", ["--compact-at", "100"], "Native compaction requires"),
-            ("gemini", ["--compact-after-turn", "1"], "Native compaction requires"),
         ]
         for provider, flags, message in cases:
             with self.subTest(flags=flags):
@@ -106,7 +104,6 @@ class CliTests(unittest.TestCase):
         cases = (
             (["--preset", "deepseek"], "requires --model and --context-window"),
             (["--provider", "chat-completions", *base], "Use --base-url"),
-            (["--preset", "kimi", *base, "--compact-at", "100"], "Native compaction requires"),
         )
         for flags, message in cases:
             with self.subTest(flags=flags):
@@ -115,6 +112,12 @@ class CliTests(unittest.TestCase):
                     cli.main([*flags, "Read scores.csv."])
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn(message, stderr.getvalue())
+
+    def test_handoff_providers_accept_compaction_flags(self):
+        for flags in (["--provider", "gemini"], ["--preset", "kimi", "--model", "example", "--context-window", "16000"]):
+            with self.subTest(flags=flags), patch.object(cli, "load_dotenv"), patch.object(cli, "_run_provider", return_value=0) as run:
+                self.assertEqual(cli.main([*flags, "--compact-at", "100", "--compact-after-turn", "2", "test"]), 0)
+                self.assertEqual((run.call_args.args[0].compact_at, run.call_args.args[0].compact_after_turn), (100, 2))
 
     def test_oversized_workspace_instructions_fail_before_provider_requests(self):
         with TemporaryDirectory() as directory:
