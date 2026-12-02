@@ -70,6 +70,31 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertEqual(path.read_text(), "changed on disk")
         self.assertEqual(list(self.project.iterdir()), [path])
 
+    def test_multiline_edit_preserves_the_bom_and_uses_local_line_endings(self):
+        path = self.project / "sample.txt"
+        path.write_bytes(b"\xef\xbb\xbf[first]\r\nsecond\r\nthird\nuntouched\r\n")
+        result = self.call("edit_file", {
+            "path": path.name, "old_text": "[first]\nsecond", "new_text": "updated\nanother\nline",
+        })
+        self.assertFalse(result.is_error)
+        self.assertEqual(path.read_bytes(), b"\xef\xbb\xbfupdated\r\nanother\r\nline\r\nthird\nuntouched\r\n")
+
+    def test_edit_counts_equivalent_line_endings_as_multiple_matches(self):
+        path = self.project / "sample.txt"
+        original = b"a\r\nb\na\nb"
+        path.write_bytes(original)
+        result = self.call("edit_file", {"path": path.name, "old_text": "a\nb", "new_text": "updated"})
+        self.assertTrue(result.is_error)
+        self.assertIn("more than once", result.text)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_edit_treats_crlf_as_one_newline(self):
+        path = self.project / "sample.txt"
+        path.write_bytes(b"one\r\ntwo")
+        result = self.call("edit_file", {"path": path.name, "old_text": "\n", "new_text": " "})
+        self.assertFalse(result.is_error)
+        self.assertEqual(path.read_bytes(), b"one two")
+
     def test_atomic_writes_require_approval_and_respect_roots(self):
         path = self.extra / "file.txt"
         args = {"path": str(path), "text": "complete"}

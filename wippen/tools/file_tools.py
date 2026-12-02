@@ -1,12 +1,38 @@
 """Read UTF-8 files and update them atomically after tool approval."""
 
 import os
+import re
 import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ..core.tool_registry import ToolError
 from .workspace import ReadError, TEXT_LIMIT, Workspace, read_text
+
+
+# A CRLF is one newline, even when searching for an overlapping second match.
+_NEWLINE = re.compile(r"\r\n|\r(?!\n)|(?<!\r)\n")
+
+
+def _edit_text(content: str, old: str, new: str) -> str:
+    """Match logical text and splice into the original file's character offsets."""
+    bom = "\ufeff" if content.startswith("\ufeff") else ""
+    if bom:
+        content = content[1:]
+        old = old.removeprefix(bom)
+    # Escape each literal fragment so only its line breaks can match different
+    # bytes. Using original offsets leaves every untouched line ending alone.
+    newline_pattern = f"(?:{_NEWLINE.pattern})"
+    pattern = re.compile(newline_pattern.join(re.escape(part) for part in _NEWLINE.split(old)))
+    match = pattern.search(content) if old else None
+    if match is None:
+        raise ToolError("The original text occurs zero times. Read the file and specify exact text.")
+    if pattern.search(content, match.start() + 1) is not None:
+        raise ToolError("The original text occurs more than once. Include more surrounding text.")
+    line_end = _NEWLINE.search(match.group()) or _NEWLINE.search(content)
+    if line_end is not None:
+        new = _NEWLINE.sub(lambda _: line_end.group(), new)
+    return bom + content[:match.start()] + new + content[match.end():]
 
 
 def _version(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -81,13 +107,7 @@ class FileTools:
                 if not stat.S_ISREG(version.st_mode):
                     raise ToolError("Path must name a regular file.")
                 content = stream.read()
-            old, new = args["old_text"], args["new_text"]
-            offset = content.find(old)
-            if offset < 0:
-                raise ToolError("The original text occurs zero times. Read the file and specify exact text.")
-            if content.find(old, offset + 1) >= 0:
-                raise ToolError("The original text occurs more than once. Include more surrounding text.")
-            updated = content[:offset] + new + content[offset + len(old):]
+            updated = _edit_text(content, args["old_text"], args["new_text"])
             _replace_file(self._workspace, target, updated, version)
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
