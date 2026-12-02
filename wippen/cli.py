@@ -22,7 +22,9 @@ from .core.media_submission import UnreadyAttachmentInput, validate_user_media
 from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage
 from .core.session_open import CurrentLog, open_session, startup_fields
 from .providers.limits import MODEL_LIMITS
-from .providers.pricing import configure_model_catalog, model_limits, price_call, price_is_known
+from .providers.pricing import (
+    catalog_refresh_error, configure_model_catalog, model_limits, price_call, price_is_known,
+)
 from .core.sessions import ResumeError, SessionNotFound, find_session, session_start
 from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
@@ -209,6 +211,9 @@ def _run_provider(
     snapshot = configure_model_catalog(refresh=args.model_catalog_refresh)
     if snapshot:
         print(f"wippen: using the bundled models.dev prices from {snapshot}.", file=sys.stderr)
+    refresh_error = catalog_refresh_error()
+    if refresh_error:
+        print(f"wippen: the last models.dev price refresh failed ({refresh_error}).", file=sys.stderr)
     origin = endpoint_origin(endpoint)
     known = model_limits(args.provider, origin, model) or MODEL_LIMITS.get((args.provider, model))
     limits = _resolve_limits(known, args.context_window)

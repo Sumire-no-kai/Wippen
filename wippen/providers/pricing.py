@@ -24,6 +24,11 @@ def _bundled_catalog() -> Catalog:
     return packaged_catalog()
 
 
+def catalog_refresh_error() -> str | None:
+    """Report why the last background refresh failed, if the pinned catalog knows."""
+    return _catalog.refresh_error if _catalog is not None else None
+
+
 def model_limits(provider: str, origin: str, model: str):
     """Read request limits from the same snapshot used for billing."""
     return (_catalog or _bundled_catalog()).limits(provider, origin, model)
@@ -123,6 +128,9 @@ def _check_total(usage: Mapping, tokens: int) -> None:
 
 
 def _anthropic(model: str, usage: Mapping, compaction: bool) -> tuple[Usage, ...]:
+    # The catalog lists standard-speed rates only, so fast mode stays unpriced.
+    if usage.get("speed") not in (None, "standard"):
+        raise ValueError("Unpriced Anthropic speed.")
     if usage.get("inference_geo") not in (None, "global", "us"):
         raise ValueError("Unpriced inference geography.")
     iterations = usage.get("iterations")
@@ -203,7 +211,11 @@ def price_call(
         return None
     try:
         if provider == "anthropic":
-            return sum((part.estimate(base) for part in _anthropic(model, usage, compaction)), Decimal(0))
+            total = sum((part.estimate(base) for part in _anthropic(model, usage, compaction)), Decimal(0))
+            # US-only inference costs 1.1 times the listed rates, which the
+            # catalog does not carry. Source and check as in the earlier
+            # hand-kept table: https://platform.claude.com/docs/en/about-claude/pricing
+            return total * Decimal("1.1") if usage.get("inference_geo") == "us" else total
         if provider == "openai":
             return _responses(usage, _context_prices(base, _count(usage, "input_tokens"))).estimate(base)
         if provider == "gemini":

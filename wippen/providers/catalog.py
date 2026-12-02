@@ -2,20 +2,24 @@
 
 import json
 import os
-from dataclasses import dataclass
+from http.client import HTTPException
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from importlib.resources import files
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Thread
 from time import time
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from ..core.context import ContextLimits
 
 SOURCE = "https://models.dev/api.json"
 CACHE_SECONDS = 24 * 60 * 60
 DOWNLOAD_LIMIT = 24 * 1024 * 1024
+# models.dev sits behind Cloudflare, which refuses urllib's default
+# User-Agent with HTTP 403 (checked 2026-12-02). A plain product name works.
+USER_AGENT = "wippen"
 ENDPOINTS = {
     ("anthropic", "https://api.anthropic.com"): "anthropic",
     ("openai", "https://api.openai.com"): "openai",
@@ -30,6 +34,8 @@ RATE_KEYS = ("input", "output", "cache_read", "cache_write", "reasoning")
 class Catalog:
     models: dict
     snapshot_date: str | None = None
+    # Why the most recent background refresh failed, until one succeeds.
+    refresh_error: str | None = None
 
     def lookup(self, provider: str, origin: str, model: str) -> dict | None:
         """Match the original serving origin before accepting a model's metadata."""
@@ -104,6 +110,7 @@ def open_catalog(*, refresh: bool = True, root: Path | None = None) -> Catalog:
         configured = Path(os.getenv("XDG_CACHE_HOME") or ".")
         root = (configured if configured.is_absolute() else Path.home() / ".cache") / "wippen"
     cache = root / "models-dev.json"
+    failure = _failure_path(cache)
     try:
         with cache.open("rb") as source:
             raw = source.read(DOWNLOAD_LIMIT + 1)
@@ -116,13 +123,24 @@ def open_catalog(*, refresh: bool = True, root: Path | None = None) -> Catalog:
         catalog = Catalog(data)
     except (OSError, ValueError):
         catalog, age = packaged_catalog(), CACHE_SECONDS
+    try:
+        with failure.open(encoding="utf-8") as source:
+            catalog = replace(catalog, refresh_error=source.read(200).strip() or "unknown reason")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        catalog = replace(catalog, refresh_error="unreadable failure record")
     if refresh and (age < 0 or age >= CACHE_SECONDS):
         Thread(target=_refresh_cache, args=(cache,), name="models-dev-refresh", daemon=True).start()
     return catalog
 
 
+def _failure_path(cache: Path) -> Path:
+    return cache.with_name(cache.stem + ".failed")
+
+
 def _download_catalog() -> dict:
-    with urlopen(SOURCE, timeout=8) as response:
+    with urlopen(Request(SOURCE, headers={"User-Agent": USER_AGENT}), timeout=8) as response:
         raw = response.read(DOWNLOAD_LIMIT + 1)
     if len(raw) > DOWNLOAD_LIMIT:
         raise ValueError("Model catalog exceeds the download limit.")
@@ -139,12 +157,39 @@ def _refresh_cache(cache: Path) -> None:
             temporary = Path(output.name)
             json.dump(data, output, default=str, allow_nan=False, separators=(",", ":"))
         temporary.replace(cache)
-    except (OSError, ValueError):
-        # Startup already selected usable cached or bundled data.
-        pass
+        _failure_path(cache).unlink(missing_ok=True)
+    except (OSError, ValueError, HTTPException) as exc:
+        # Startup already selected usable cached or bundled data. Leave the
+        # reason for the next invocation to report instead of failing silently.
+        try:
+            cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _failure_path(cache).write_text(f"{type(exc).__name__}: {exc}"[:200], encoding="utf-8")
+        except OSError:
+            pass
     finally:
         if temporary is not None:
             try:
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def write_snapshot(path: Path, date: str) -> None:
+    """Regenerate the bundled snapshot: one model per line keeps price diffs readable."""
+    models = _download_catalog()
+    lines = ["{", f'  "date": {json.dumps(date)},', '  "models": {']
+    for index, (provider, entries) in enumerate(sorted(models.items())):
+        lines.append(f"    {json.dumps(provider)}: {{")
+        rows = [f"      {json.dumps(name)}: {json.dumps(entry, default=str, separators=(', ', ': '))}"
+                for name, entry in sorted(entries.items())]
+        lines.append(",\n".join(rows))
+        lines.append("    }" + ("," if index < len(models) - 1 else ""))
+    lines += ["  }", "}", ""]
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    # python -m wippen.providers.catalog YYYY-MM-DD  (run before a release to refresh offline prices)
+    import sys
+
+    write_snapshot(Path(__file__).with_name("models-dev-snapshot.json"), sys.argv[1])

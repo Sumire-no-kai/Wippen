@@ -218,7 +218,7 @@ A log holds the system prompt with `AGENTS.md`, every message as sent (including
 
 The status line and `/usage` show the estimated session cost in USD, including native compaction and child sessions. The one-shot JSON includes `cost.total_usd`. When a rate or usage is missing, this is `null`, and `cost.known_usd` gives the priced subtotal. The status line shows “cost unknown” or a subtotal followed by “+ unknown”.
 
-Wippen reads [models.dev](https://models.dev/) prices for official Anthropic, OpenAI, Gemini, DeepSeek and Kimi endpoints. With no cache, it reports the bundled snapshot date. A cache older than 24 hours is refreshed in the background for the next invocation. Set `"model_catalog_refresh": false` in your configuration to use the cache or bundled data offline.
+Wippen reads [models.dev](https://models.dev/) prices for official Anthropic, OpenAI, Gemini, DeepSeek and Kimi endpoints. With no cache, it reports the bundled snapshot date. A cache older than 24 hours is refreshed in the background for the next invocation. Set `"model_catalog_refresh": false` in your configuration to use the cache or bundled data offline. If a refresh fails, the next start says why. To update the bundled snapshot itself, run `python -m wippen.providers.catalog YYYY-MM-DD` with that day's date.
 
 Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen checks the recorded charge before further generation, compaction, or child work. A single in-flight request can cross the limit because its exact usage arrives at completion. An unsupported model or origin cannot start with a USD limit. If submitted usage cannot be priced, the message stops before making another provider call.
 

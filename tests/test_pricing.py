@@ -78,6 +78,12 @@ class PriceTests(unittest.TestCase):
             with self.subTest(account=account, metering=metering):
                 self.assertIsNone(self.price(account, metering))
 
+    def test_anthropic_us_inference_and_fast_mode(self):
+        usage = {"input_tokens": 1000, "output_tokens": 100}
+        standard = self.price(HAIKU, usage)
+        self.assertEqual(self.price(HAIKU, usage | {"inference_geo": "us"}), standard * Decimal("1.1"))
+        self.assertIsNone(self.price(HAIKU, usage | {"speed": "fast"}))
+
     def test_compaction_and_multiple_iterations_use_the_reported_model(self):
         usage = {"input_tokens": 0, "output_tokens": 0}
         self.assertIsNone(self.price(HAIKU, usage, compaction=True))
@@ -99,6 +105,30 @@ class CatalogTests(unittest.TestCase):
             self.assertIsNotNone(catalog.snapshot_date)
             self.assertIsNotNone(catalog.lookup("anthropic", "https://api.anthropic.com", "claude-haiku-5-5"))
             download.assert_not_called()
+
+    def test_refresh_sends_a_user_agent_and_reports_a_failure_until_it_succeeds(self):
+        from urllib.error import HTTPError
+
+        from wippen.providers import catalog as module
+
+        with TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "models-dev.json"
+            requests = []
+
+            def refused(request, timeout):
+                requests.append(request)
+                raise HTTPError(module.SOURCE, 403, "Forbidden", {}, None)
+
+            with patch("wippen.providers.catalog.urlopen", side_effect=refused):
+                module._refresh_cache(cache)
+            self.assertEqual(requests[0].get_header("User-agent"), module.USER_AGENT)
+            self.assertFalse(cache.exists())
+            self.assertIn("403", open_catalog(root=Path(tmp), refresh=False).refresh_error)
+
+            with patch("wippen.providers.catalog._download_catalog", return_value=DATA):
+                module._refresh_cache(cache)
+            self.assertTrue(cache.exists())
+            self.assertIsNone(open_catalog(root=Path(tmp), refresh=False).refresh_error)
 
     def test_stale_refresh_does_not_block_or_replace_the_current_snapshot(self):
         with TemporaryDirectory() as tmp:
