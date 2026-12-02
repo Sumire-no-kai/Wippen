@@ -165,6 +165,7 @@ def execute_tool_batch(
                         "tool.approval", turn=turn, call_id=call.id, approved=decision.approved, by=decision.by,
                         **({"scope": decision.scope} if decision.scope is not None else {}),
                         **({"reason": decision.reason} if decision.approved is not True and decision.reason else {}),
+                        **({"error": decision.error} if decision.error else {}),
                     ),
                     context=context,
                 )
