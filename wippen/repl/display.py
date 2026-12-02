@@ -55,6 +55,7 @@ Fragments = list[tuple[str, str]]
 _STOP_NOTES = {
     "max_turns": "stopped at the turn limit",
     "token_budget": "stopped at the token budget",
+    "cost_limit": "stopped at the cost limit",
     "cancelled": "stopped with ctrl+c",
     "refusal": "the model declined",
     "max_tokens": "the reply reached the output limit",

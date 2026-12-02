@@ -138,6 +138,9 @@ def run(
     overflow_retried = False
     overflow_turn = None
     start_cost = log.cost
+    # Attempts that failed before any output and were retried. Their charge is
+    # recorded as unknown, but they do not stop a cost-limited message.
+    retried_unpriced = 0
 
     def over_budget() -> bool:
         return token_budget is not None and tokens >= token_budget
@@ -147,7 +150,7 @@ def run(
         if max_cost is None:
             return None
         current = log.cost
-        if current.unpriced_calls > start_cost.unpriced_calls:
+        if current.unpriced_calls - retried_unpriced > start_cost.unpriced_calls:
             model_error = "The cost of a call in this message is unknown. The USD budget cannot be enforced."
             return "error"
         if current.known_usd - start_cost.known_usd >= max_cost:
@@ -282,6 +285,7 @@ def run(
                         elapsed_ns=monotonic_ns() - attempt_started, first_output_ns=None, first_text_ns=None,
                     )
                     attempt_open = False
+                    retried_unpriced += 1
                     if cost_stop():
                         raise ModelError(model_error or "The cost limit was reached.") from exc
                     delay = max(2 ** (attempt - 1), exc.retry_after or 0)
@@ -383,7 +387,9 @@ def run(
                 conversation = conversation.append(UserMessage(final_turn_prompt, kind="final_turn"))
             conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
-            stop = cost_stop() or stop
+            # A finished answer keeps its own stop reason, as with the token budget.
+            if stop == "tool_use":
+                stop = cost_stop() or stop
             if stop == "tool_use" and not last_turn and not over_budget():
                 loaded_names = {definition.name for definition in conversation.loaded_tool_definitions()}
                 intercepted = {

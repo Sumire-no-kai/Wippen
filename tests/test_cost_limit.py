@@ -102,3 +102,35 @@ class CostLimitTests(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 2)
         self.assertIn("--max-cost requires catalog pricing", stderr.getvalue())
         client.assert_not_called()
+
+
+class CostLimitRetryAndAnswerTests(unittest.TestCase):
+    def test_a_retry_before_output_and_a_finished_answer_under_a_limit(self):
+        from wippen.core.messages import RetryableModelError
+
+        class Session(ModelSession):
+            calls = 0
+
+            def prepare(self, conversation, *, allow_tools):
+                def send(*_):
+                    Session.calls += 1
+                    if Session.calls == 1:
+                        raise RetryableModelError("rate_limit", "429 before output", retry_after=0)
+                    return ModelReply(AssistantMessage("done"), "end_turn", "end_turn", {"usd": "0.09"}, 1)
+
+                return PreparedTurn(50, None, send)
+
+        def price(_start, usage, *_args, **_kw):
+            return Decimal(usage["usd"]) if usage else None
+
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp), price=price) as log, \
+                patch("wippen.core.loop.sleep"):
+            result = run(
+                Session(), log, Path(tmp), conversation=Conversation.start("A task"),
+                context_limits=ContextLimits(10_000), max_turns=None, token_budget=None,
+                max_cost=Decimal("0.05"), on_text=lambda _: None, registry=ToolRegistry(()),
+            )
+        # The failed attempt is retried, and the finished answer keeps its own stop reason
+        # although it crossed the limit; the unknown charge stays visible in the total.
+        self.assertEqual((Session.calls, result.stop_reason, result.answer), (2, "end_turn", "done"))
+        self.assertEqual((log.cost.known_usd, log.cost.unpriced_calls), (Decimal("0.09"), 1))
