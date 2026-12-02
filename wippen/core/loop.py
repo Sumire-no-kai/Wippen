@@ -444,7 +444,7 @@ def run(
 
     withdrawn = stop_reason == "input_refused" or (stop_reason == "context_limit" and new_user is not None)
     if withdrawn and stop_reason == "context_limit":
-        input_error = "This input does not fit in the model's context window after checking for compaction."
+        input_error = model_error or "This input does not fit in the model's context window after checking for compaction."
     return RunResult(answer, stop_reason, tokens, conversation, turn, input_error, model_error, withdrawn)
 
 
