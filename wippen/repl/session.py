@@ -578,8 +578,10 @@ class Repl:
             # This first render runs in raw mode, before the input reader
             # can run. Clear any bytes queued while the prompt was drawn too.
             try:
-                self._input.flush_keys()
-                fd = self._input.fileno()
+                # Use the input the application resolved: in a real terminal
+                # `self._input` is None and prompt_toolkit opens the default one.
+                app.input.flush_keys()
+                fd = app.input.fileno()
                 if os.isatty(fd):
                     termios.tcflush(fd, termios.TCIFLUSH)
                 else:
@@ -600,7 +602,7 @@ class Repl:
         )
         # prompt_toolkit 3.0.53 replays its decoded type-ahead queue after
         # pre_run but before the first render, independently of the OS queue.
-        return application.run(pre_run=lambda: clear_typeahead(self._input))
+        return application.run(pre_run=lambda: clear_typeahead(application.input))
 
     def _open_session(self, restored: RestoredSession | None = None) -> None:
         """Start a fresh model session with an empty conversation and a new log, or continue a restored one.

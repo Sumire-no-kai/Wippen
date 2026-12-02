@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import anthropic
 import httpx2
-from prompt_toolkit.application import Application
+from prompt_toolkit.application import Application, create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.input.typeahead import store_typeahead
 from prompt_toolkit.input.vt100 import Vt100Input
@@ -227,6 +227,15 @@ class ApprovalTests(unittest.TestCase):
 
         (denied,), _ = self.answer("nNot in this repository.\r", self.REQUEST)
         self.assertEqual(denied, Approval(ApprovalChoice.DENY, "Not in this repository."))
+
+    def test_the_default_terminal_input_can_answer(self):
+        # A real terminal session passes no input, so prompt_toolkit resolves its own.
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        with create_pipe_input() as keyboard, create_app_session(input=keyboard, output=DummyOutput()), \
+                approval_keys(keyboard.send_text, "y"):
+            repl = Repl(settings(MockAnthropic(), root), display_output=PlainTextOutput(io.StringIO()))
+            self.assertEqual(repl.approve(self.REQUEST), Approval(ApprovalChoice.ALLOW_ONCE))
 
     def test_prompt_toolkit_typeahead_cannot_approve_or_leak_into_the_next_prompt(self):
         directory, root = workspace()
