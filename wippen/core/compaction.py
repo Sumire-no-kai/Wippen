@@ -90,13 +90,32 @@ def compact_context(
         return CompactionResult(conversation, 0, "unavailable")
 
     plan = None
-    selected_images = ()
+    candidates = ()
     replacements = ()
     prepared_for_turn = operation is not None
+    continuation = None
+    if active_input and retained_input is None and target.latest_input() is None and isinstance(target.messages[-1], ToolMessage):
+        continuation = UserMessage(f"Continue the latest request:\n{active_input[:300]}", kind="compaction_resume")
 
     def manage_window(window: Conversation) -> Conversation:
         nonlocal replacements
-        window, replacements = old_images.replace_in_managed_window(target, window, selected_images)
+        if not candidates:
+            return window
+        # Size the window that will be sent, with its summary and any input it
+        # keeps, so retained images do not pay for history the summary replaced.
+        sent = window
+        for message in (continuation, retained_input):
+            if message is not None:
+                sent = sent.append(message)
+        selected = old_images.select_old_images(
+            candidates, cut=cut, input_tokens=estimate(sent) if estimate is not None else None,
+            allowed_input=allowed_input,
+        )
+        if not set(selected) <= retained_positions:
+            # Only a defective selector reaches this. The summary has been
+            # charged by then, and this path records its billing as unknown.
+            raise ModelError("The old-image selection must identify images in the retained suffix.")
+        window, replacements = old_images.replace_in_managed_window(target, window, selected)
         return window
 
     if operation is None:
@@ -114,20 +133,12 @@ def compact_context(
         if native is not None:
             operation = lambda: native(target, plan.keep, plan.reminder)
         else:
+            # This branch owns the new handoff window. Its placeholders can
+            # only replace images in messages that survive the cut, and are
+            # chosen once the summary exists (see `manage_window`).
             candidates = old_images.old_images(target)
             cut = len(target.messages) - plan.keep
-            if candidates:
-                # This branch owns the new handoff window. Its placeholders
-                # can only replace images in messages that survive the cut.
-                selected_images = old_images.select_old_images(
-                    candidates, cut=cut, input_tokens=before, allowed_input=allowed_input,
-                )
-                retained_positions = {image.position for image in candidates if image.position.message_index >= cut}
-                if not set(selected_images) <= retained_positions:
-                    return CompactionResult(
-                        conversation, 0, "compaction_error",
-                        error="The old-image selection must identify images in the retained suffix.",
-                    )
+            retained_positions = {image.position for image in candidates if image.position.message_index >= cut}
             try:
                 prepared, summary_input, kept = _prepare_summary(session, target, plan, allowed_input)
             except ModelError as exc:
@@ -188,8 +199,8 @@ def compact_context(
     elapsed = monotonic_ns() - started
     attempt_elapsed = monotonic_ns() - attempt_started
     window = compacted.conversation
-    if active_input and retained_input is None and target.latest_input() is None and isinstance(target.messages[-1], ToolMessage):
-        window = window.append(UserMessage(f"Continue the latest request:\n{active_input[:300]}", kind="compaction_resume"))
+    if continuation is not None:
+        window = window.append(continuation)
         prepared_for_turn = False
     if retained_input is not None:
         window = window.append(retained_input)

@@ -76,13 +76,44 @@ class OldImageTests(unittest.TestCase):
         recent = UserMessage.from_blocks((TextBlock("Recent"), IMAGE))
         conversation = Conversation("First", (UserMessage("First"), AssistantMessage("First answer"),
                                              recent, AssistantMessage("Second answer")))
-        for trigger, before in (("automatic", 999), ("user", 1000), ("overflow", None)):
+        meter = ContextMeter()
+        measure = lambda window: meter.estimate(window, (), "")
+        # The new window (summary, image and reply) is about 2,100 tokens.
+        for trigger, estimate, allowed in (("automatic", measure, 3000), ("user", measure, 3000), ("overflow", None, 1000)):
             with self.subTest(trigger=trigger), TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
                 session = SummarySession()
-                result = compact_context(session, conversation, log, turn=2, trigger=trigger,
-                                         before=before, allowed_input=1000, allow_tools=True, budget=None)
+                result = compact_context(session, conversation, log, turn=2, trigger=trigger, before=None,
+                                         allowed_input=allowed, allow_tools=True, budget=None, estimate=estimate)
                 self.assertEqual((result.status, session.requests), ("ok", 1))
                 self.assertIs(result.conversation.messages[1], recent)
+
+    def test_selection_sizes_the_new_window_not_the_summarized_history(self):
+        meter = ContextMeter()
+        measure = lambda window: meter.estimate(window, (), "")
+        recent = UserMessage.from_blocks((TextBlock("Look at this"), IMAGE))
+        conversation = Conversation("x", (UserMessage("x" * 30_000), AssistantMessage("ok"),
+                                          recent, AssistantMessage("Seen.")))
+        # About 12,000 tokens before compaction, but the history goes into the
+        # summary and the new window of about 2,100 tokens fits.
+        before = measure(conversation)
+        self.assertGreater(before, 4000)
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            result = compact_context(SummarySession(), conversation, log, turn=2, trigger="automatic", before=before,
+                                     allowed_input=4000, allow_tools=True, budget=None, estimate=measure)
+        self.assertEqual(result.status, "ok")
+        self.assertIs(result.conversation.messages[1], recent)
+
+        # An unsent input stays in the new window, so its image counts there,
+        # but only the retained suffix can be replaced.
+        pending = UserMessage.from_blocks((TextBlock("And this"), IMAGE))
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            result = compact_context(SummarySession(), conversation.append(pending), log, turn=2, trigger="automatic",
+                                     before=None, allowed_input=4000, allow_tools=True, budget=None, protected=pending,
+                                     estimate=measure)
+        self.assertEqual(result.status, "ok")
+        self.assertIn(PLACEHOLDER, result.conversation.messages[1].text)
+        self.assertIs(result.conversation.messages[-1], pending)
+        self.assertLessEqual(result.input_tokens, 4000)
 
     def test_rejects_selector_position_before_cut(self):
         conversation = Conversation("First", (UserMessage.from_blocks((IMAGE,)), AssistantMessage("First answer"),

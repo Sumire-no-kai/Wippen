@@ -454,7 +454,7 @@ Implemented as in the plan's "Attachments and file references" section, with the
 **Clearing old images**
 
 - A local handoff can replace images in its retained suffix with single-line placeholders. Original logged messages and attachment blobs remain available for replay.
-- The author approved the policy on 2026-12-03. For a known input overage, choose the oldest retained images first, estimating 2,048 tokens each until the estimated savings cover the overage or there are no eligible images left. Keep the retained images when the count is unknown or within the budget.
+- The author approved the policy on 2026-12-03. When the estimated new window (summary, retained messages and any unsent input) exceeds the input budget, choose the oldest retained images first, estimating 2,048 tokens each until the estimated savings cover the overage or there are no eligible images left. Keep the retained images when the count is unknown or within the budget.
 - The contract and replay checks are in `tests/test_old_images.py`.
 
 **Depends on**: task 2; `@` references depend on tasks 4 and 5; PDF reading depends on task 5.

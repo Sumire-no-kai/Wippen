@@ -529,21 +529,22 @@ class MediaSubmissionTests(unittest.TestCase):
     def test_unattributed_refusal_only_suggests_handoff_if_it_would_drop_the_image(self):
         registry = ToolRegistry((Tool(ToolDefinition("preview", "preview", {"type": "object"}),
                                       lambda _: (TextBlock("preview"), IMAGE)),))
-        for retained, before, suggests_compaction in ((False, 999, True), (True, 999, False), (True, 1001, True)):
-            with self.subTest(retained=retained, before=before):
+        for retained in (False, True):
+            with self.subTest(retained=retained):
                 refusal = ModelError("Provider rejected the request (HTTP 400).").rejected_http()
                 first = answer("", (ToolCall("p", "preview", {}),)) if retained else answer()
                 model = Endpoint(first, refusal, answer())
                 repl = self.repl(model, lambda text: text if retained or text == "Again" else MIXED, registry)
                 repl._open_session()
                 try:
-                    with patch.object(repl, "_manual_compaction_budget", return_value=(before, 1000)):
-                        repl.send("Preview")
-                        if not retained:
-                            repl.send("Again")
+                    repl.send("Preview")
+                    if not retained:
+                        repl.send("Again")
                     terminal = repl.display.output.stdout.getvalue()
                     self.assertIn("/new to", terminal)
-                    self.assertEqual("Try /compact" in terminal, suggests_compaction)
+                    # A retained image is replaced only if the new window is
+                    # over budget, which the hint cannot know before the summary.
+                    self.assertEqual("Try /compact" in terminal, not retained)
                 finally:
                     repl._close_session()
 

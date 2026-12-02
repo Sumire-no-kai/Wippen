@@ -38,8 +38,11 @@ def select_old_images(
     zero-based positions from that window. The cut is the first message
     that stays after the summary. Images before it already leave the window.
 
-    The input count is from before compaction and may be unknown. The
-    allowed input is the budget after reserving room for the reply. Use the
+    The input count estimates the new window: the summary, the retained
+    messages and any input kept for the next request. It is unknown when the
+    caller has no estimator. The count before compaction would also charge
+    for the summarized history. The allowed input is the budget after
+    reserving room for the reply. Use the
     context meter's flat media estimate as the savings per selected image.
     The actual savings depend on the model and the new window's contents.
     """

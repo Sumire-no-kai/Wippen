@@ -227,6 +227,6 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
 
 ## Known limits
 
-- A local handoff can replace retained images with text placeholders when the known input count exceeds its budget. It starts with the oldest retained images and keeps the originals in the session archive.
+- A local handoff can replace retained images with text placeholders when the new window would still exceed the input budget after the summary. It starts with the oldest retained images and keeps the originals in the session archive.
 - Chat Completions and Gemini use a same-model handoff for compaction. Their input estimates are approximate, and very large attachments can trigger provider limits that the local estimate cannot predict.
 - There is no sandbox or permission system yet. Both are planned for stage 3.
