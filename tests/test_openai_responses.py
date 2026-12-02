@@ -76,7 +76,10 @@ class OpenAIResponsesTests(unittest.TestCase):
                 return httpx2.Response(200, content=compacted)
             self.assertEqual(str(request.url), "http://tapedeck.test/v1/responses")
             sent = json.loads(request.content)
-            self.assertEqual(counts[-1], {key: sent[key] for key in counts[-1]})
+            if counts:
+                counted = counts[-1]
+                counts.clear()
+                self.assertEqual(counted, {key: sent[key] for key in counted})
             requests.append(sent)
             return next(queue)
 

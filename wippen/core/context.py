@@ -1,10 +1,11 @@
 """Budget one outgoing request using the selected model's context limits."""
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
-from .messages import Conversation
+from .messages import AssistantMessage, Conversation, ToolMessage, UserMessage, message_record
 
 Reply = TypeVar("Reply")
 DEFAULT_OUTPUT_TOKENS = 4096
@@ -77,6 +78,46 @@ class ContextPolicy:
             return "manual"
         if not allow_tools and input_tokens <= allowed_input:
             return None
-        if self.compact_at is not None and input_tokens >= min(self.compact_at, allowed_input):
+        if input_tokens >= self.threshold(allowed_input):
             return "automatic"
         return None
+
+    def threshold(self, allowed_input: int) -> int:
+        return min(self.compact_at, allowed_input) if self.compact_at is not None else max(1, allowed_input * 9 // 10)
+
+
+class ContextMeter:
+    """Anchor a local estimate to the last known input size in this conversation."""
+
+    def __init__(self) -> None:
+        self._anchor: Conversation | None = None
+        self._input_tokens: int = 0
+
+    def observe(self, conversation: Conversation, tokens: int | None) -> None:
+        if type(tokens) is int and tokens >= 0:
+            self._anchor, self._input_tokens = conversation, tokens
+
+    def estimate(self, conversation: Conversation, tools: tuple[dict, ...], prefix: str) -> int:
+        anchor = self._anchor
+        if (anchor is not None and anchor.checkpoint is conversation.checkpoint
+                and len(anchor.messages) <= len(conversation.messages)
+                and all(old is new for old, new in zip(anchor.messages, conversation.messages))):
+            return self._input_tokens + sum(_message_tokens(message) for message in conversation.messages[len(anchor.messages):])
+        checkpoint = _text_tokens(json.dumps(conversation.checkpoint.items, ensure_ascii=False)) if conversation.checkpoint else 0
+        return (
+            _text_tokens(prefix) + _text_tokens(json.dumps(tools, ensure_ascii=False)) + checkpoint
+            + sum(_message_tokens(message) for message in conversation.messages)
+        )
+
+
+def _text_tokens(text: str) -> int:
+    return (len(text.encode("utf-8")) + 2) // 3
+
+
+def _message_tokens(message: UserMessage | AssistantMessage | ToolMessage) -> int:
+    """Estimate text and protocol framing. Media absence is never assumed."""
+    if isinstance(message, UserMessage):
+        return 8 + _text_tokens(message.text) + 2048 * len(message.content_blocks)
+    if isinstance(message, ToolMessage):
+        return 8 + sum(8 + _text_tokens(result.text) + 2048 * len(result.content_blocks) for result in message.results)
+    return 8 + _text_tokens(json.dumps(message_record(message), ensure_ascii=False))

@@ -307,6 +307,7 @@ def _finish(steps: dict[int, _Step], interaction: object) -> ModelReply:
         AssistantMessage(text, calls, NativeContent("gemini", items)), stop, status, usage,
         tokens if type(tokens) is int and tokens >= 0 else None,
         service_tier=tier,
+        input_tokens=usage.get("total_input_tokens") if usage is not None else None,
     )
 
 

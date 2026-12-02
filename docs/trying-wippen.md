@@ -211,5 +211,5 @@ The status line and `/usage` show the estimated session cost in USD, including n
 ## Known limits
 
 - No attachments or screenshots yet. `@` on an image or PDF passes only its path, and there is no `/screenshot`.
-- `/compact`, `--compact-at` and `--compact-after-turn` work only with `--provider anthropic` or `--provider openai`. Chat Completions has no native compaction.
+- Chat Completions and Gemini use a same-model handoff for compaction. Their input estimates are approximate, and very large attachments can trigger provider limits that the local estimate cannot predict.
 - There is no sandbox or permission system yet. Both are planned for stage 3.

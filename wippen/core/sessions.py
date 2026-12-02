@@ -6,12 +6,13 @@ loop changes the conversation.
 """
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import NoneType
 
 from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
+from .context import ContextMeter
 from .cost import CostLedger, PriceCall, SessionCost
 from .events import LOG_VERSION, block_locations, event_log_version, log_in_use
 from .messages import (
@@ -63,6 +64,7 @@ class RestoredSession:
     interrupted_batch: tuple[ToolResult, ...] | None = None
     workspace_instructions: str | None = None
     deferred_tools: tuple[ToolDefinition, ...] | None = None
+    context_meter: ContextMeter = field(default_factory=ContextMeter)
 
 
 def list_sessions(log_dir: Path, started: dict, *, exclude: str | None = None) -> list[SessionSummary]:
@@ -170,7 +172,8 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
     roots: list[dict] = []
     open_input = False
     one_shot_open = task is not None
-    withdrawable = 1 if first.get("task_blocks") else None
+    withdrawable = 1 if task is not None else None
+    withdrawable_media = bool(first.get("task_blocks"))
     media_sequences: dict[str, int] = {}
     recovery = None
     before_model = None
@@ -186,6 +189,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
     started_calls: set[str] = set()
     loaded: tuple[ToolDefinition, ...] = ()
     costs = CostLedger(started=first, price=price)
+    meter = ContextMeter()
     for record in records[1:]:
         event, data = record["event"], record["data"]
         try:
@@ -194,7 +198,9 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 reply_tokens += _field(data, "tokens", int, NoneType, default=None) or 0
             if event in {"reply.finished", "session.finished"} and "input_disposition" in data:
                 expected = "reply.finished" if open_input else "session.finished" if one_shot_open else None
-                if (event != expected or data["input_disposition"] != "withdrawn" or data.get("stop_reason") != "input_refused"
+                if (event != expected or data["input_disposition"] != "withdrawn"
+                        or data.get("stop_reason") not in {"input_refused", "context_limit"}
+                        or data.get("stop_reason") == "input_refused" and not withdrawable_media
                         or withdrawable is None or data.get("input_sequence") != withdrawable or conversation is None):
                     raise ResumeError("Invalid input withdrawal.")
                 retry_text = conversation.messages[-1].text or None
@@ -220,7 +226,8 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 calls, results, loaded = (), {}, ()
             elif event == "user.message":
                 retry_text = None
-                withdrawable = record["sequence"] if data.get("content_blocks") else None
+                withdrawable = record["sequence"]
+                withdrawable_media = bool(data.get("content_blocks"))
                 reply_tokens, recovery, media_sequences = 0, None, {}
                 before = (conversation, list(pending))
                 text = data["text"]
@@ -277,6 +284,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
                 if conversation is None:
                     raise ResumeError("A model reply has no preceding input.")
                 before_model = conversation
+                meter.observe(conversation, _field(data, "input_tokens", int, NoneType, default=None))
                 if not allow_tools:
                     # The loop keeps the last-turn note before the reply it preceded.
                     if not isinstance(first.get("final_turn_prompt"), str):
@@ -396,6 +404,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> Res
         tuple((user, reply) for user, reply in exchanges), records[-1]["sequence"], len(raw),
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=records[-1]["version"], retry_text=retry_text,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
+        context_meter=meter,
     )
 
 

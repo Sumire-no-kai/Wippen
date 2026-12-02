@@ -11,7 +11,6 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from time import monotonic_ns
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import Application
@@ -25,9 +24,9 @@ from prompt_toolkit.layout import Dimension, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import Output, create_output
 
-from ..core import manual_compaction
+from ..core.compaction import compact_context
 from ..core.cost import PriceCall
-from ..core.context import ContextLimits, ContextPolicy
+from ..core.context import ContextLimits, ContextMeter, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
 from ..core.events import EventLog, LogUnavailable
 from .interaction import (
@@ -35,7 +34,7 @@ from .interaction import (
 )
 from ..core.loop import ModelSession, run
 from ..core.media_submission import validate_user_media
-from ..core.messages import FINAL_TURN, CompactionError, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
+from ..core.messages import FINAL_TURN, Conversation, Message, ModelError, ToolCall, UserMessage, content_fields, message_record
 from ..core.session_open import CurrentLog, open_session
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
 from ..core.tool_registry import ToolApproval, ToolRegistry
@@ -253,6 +252,7 @@ class Repl:
                 on_text=self.display.text, context_policy=self.settings.policy,
                 registry=self._registry, approve_tool=self.settings.approve_all or self._approve_tool,
                 final_turn_prompt=self._final_turn_prompt,
+                context_meter=self._context_meter, context_prefix=self._context_prefix,
             )
         except KeyboardInterrupt:
             # Outside the loop's normal cancellation path, the log determines
@@ -271,8 +271,8 @@ class Repl:
             self.display.notice("─ " + notice)
             self.display.line()
             return
-        if result.stop_reason == "input_refused":
-            self.log.append("reply.finished", answer=None, stop_reason="input_refused", tokens=result.tokens,
+        if result.input_withdrawn:
+            self.log.append("reply.finished", answer=None, stop_reason=result.stop_reason, tokens=result.tokens,
                             input_disposition="withdrawn", input_sequence=input_sequence)
             self._pending = pending
             self.turn = result.last_turn
@@ -342,68 +342,32 @@ class Repl:
         self.display.recap(restored.session_id, restored.exchanges)
 
     def compact(self) -> None:
-        """Summarize the conversation between two inputs, keeping what the author's rule chooses."""
+        """Compact the active window without spending outside the message budget."""
         if self.conversation is None or not self.conversation.messages:
             self.display.notice("There is nothing new to compact yet.")
             return
-        compact_window = self._model.compact_window
-        if compact_window is None:
-            self.display.error("This model session does not support /compact.")
-            return
-        messages = self.conversation.messages
         try:
-            plan = manual_compaction.plan_manual_compaction(messages)
-        except NotImplementedError:
-            self.display.notice("Compacting between messages is not supported yet.")
+            prepared = self._model.prepare(self.conversation, allow_tools=True)
+        except ModelError as exc:
+            self.display.error(str(exc))
             return
-        try:
-            self._model.check_compaction_plan(messages, plan)
-        except ValueError as exc:
-            self.display.error(f"The /compact plan cannot be used: {exc}")
-            return
-        record = {"turn": self.turn, "covers_through_turn": self.turn, "trigger": "user", "kept_messages": plan.keep}
-        started = monotonic_ns()
-        sent = False
-        try:
-            before = self._model.prepare(self.conversation, allow_tools=True).count_input().tokens
-            self._log.append("context.compaction_started", turn=self.turn, trigger="user")
-            sent = True
-            compacted = compact_window(self.conversation, plan.keep, plan.reminder)
-        except (KeyboardInterrupt, ModelError) as exc:
-            billed = isinstance(exc, CompactionError)
-            if billed:
-                self.tokens += exc.tokens
-            self._log.append(
-                "context.compacted", **record, status="cancelled" if isinstance(exc, KeyboardInterrupt) else "error",
-                elapsed_ns=monotonic_ns() - started, usage=exc.usage if billed else None,
-                tokens=exc.tokens if billed else None, error=str(exc), request_sent=sent,
-                **({"service_tier": exc.service_tier} if billed and exc.service_tier is not None else {}),
-            )
-            self.display.line()
-            return
-        elapsed = monotonic_ns() - started
-        try:
-            after = compacted.prepared.count_input().tokens
-        except ModelError:
-            after = None
-        self.tokens += compacted.tokens
-        self.conversation = compacted.conversation
-        window = compacted.conversation
-        self._log.append(
-            # The window is used even if the recount fails, so the status
-            # stays "ok" and the missing count is recorded as null.
-            "context.compacted", **record, status="ok",
-            input_tokens_before=before, input_tokens_after=after, elapsed_ns=elapsed, usage=compacted.usage,
-            **({"service_tier": compacted.service_tier} if compacted.service_tier is not None else {}),
-            tokens=compacted.tokens, stop_reason=compacted.stop_reason,
-            window={
-                "checkpoint": asdict(window.checkpoint) if window.checkpoint else None,
-                "messages": [message_record(message, self.log.attachments) for message in window.messages],
-                **({"restored_tools": [asdict(tool) for tool in window.restored_tools]} if window.restored_tools else {}),
-            },
+        replacement = compact_context(
+            self._model, self.conversation, self.log, turn=self.turn, trigger="user",
+            before=self._context_meter.estimate(self.conversation, tuple(self._model.tools), self._context_prefix),
+            allowed_input=self.settings.limits.allowed_input(prepared.output_tokens),
+            allow_tools=True, budget=self.settings.token_budget,
         )
-        if after is not None:
-            self.context = (after, self.settings.limits.window_tokens)
+        self.tokens += replacement.tokens
+        self.conversation = replacement.conversation
+        if replacement.input_tokens is not None:
+            self._context_meter.observe(self.conversation, replacement.input_tokens)
+            self.context = (replacement.input_tokens, self.settings.limits.window_tokens)
+        if replacement.status == "unavailable":
+            self.display.notice("Compacting between messages is not supported yet.")
+        elif replacement.status == "token_budget":
+            self.display.error("The token budget prevents compaction.")
+        elif replacement.error:
+            self.display.error(replacement.error)
         self.display.line()
 
     def new_session(self) -> None:
@@ -498,6 +462,8 @@ class Repl:
         self._model = opening.model
         self._registry = opening.registry
         self._final_turn_prompt = fields.get("final_turn_prompt", FINAL_TURN)
+        self._context_prefix = fields.get("system", "")
+        self._context_meter = restored.context_meter if restored is not None else ContextMeter()
         self._pending = list(restored.pending) if restored else []
         if restored is not None and "workspace_instructions" in self.settings.started:
             current = self.settings.started["workspace_instructions"]

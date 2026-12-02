@@ -7,7 +7,8 @@ from pathlib import Path
 from time import monotonic_ns
 from typing import Protocol
 
-from .context import CompactedTurn, ContextLimits, ContextPolicy, InputCount, PreparedTurn
+from .context import CompactedTurn, ContextLimits, ContextMeter, ContextPolicy, InputCount, PreparedTurn
+from .compaction import compact_context
 from .events import EventLog
 from .manual_compaction import ManualCompaction, check_plan
 from .media_submission import omit_unhandled_tool_media, recover_rejected_media
@@ -88,6 +89,7 @@ class RunResult:
     last_turn: int
     input_error: str | None = None
     model_error: str | None = None
+    input_withdrawn: bool = False
 
 
 def run(
@@ -108,6 +110,8 @@ def run(
     should_cancel: Callable[[], bool] | None = None,
     on_usage: Callable[[int], None] | None = None,
     final_turn_prompt: str = FINAL_TURN,
+    context_meter: ContextMeter | None = None,
+    context_prefix: str = "",
 ) -> RunResult:
     """Run admitted model turns and record model, tool, and control outcomes.
 
@@ -122,12 +126,43 @@ def run(
     turn = first_turn - 1
     new_results: dict[str, int] = {}
     input_error = None
-    new_user = conversation.messages[-1] if input_sequence is not None and conversation.messages else None
+    last_message = conversation.messages[-1] if conversation.messages else None
+    protected_input = last_message if isinstance(last_message, UserMessage) and last_message.kind == "input" else None
+    new_user = protected_input if input_sequence is not None else None
     model_error = None
     tool_loading = session.tool_loading
+    meter = context_meter if context_meter is not None else ContextMeter()
+    overflow_retried = False
+    overflow_turn = None
 
     def over_budget() -> bool:
         return token_budget is not None and tokens >= token_budget
+
+    def recover_overflow(allow_tools: bool, current: PreparedTurn[ModelReply] | None) -> bool:
+        """One bounded recovery per input, while no rejected output has been admitted."""
+        nonlocal conversation, tokens, overflow_retried, overflow_turn, model_error
+        if overflow_retried or over_budget() or current is None:
+            return False
+        overflow_retried = True
+        overflow_turn = logical_turn
+        # A bound tool-batch operation needs the full unedited input. If
+        # it has no alternate entry point, a count rejection cannot fit it.
+        if current.compact is not None and session.compact_window is None:
+            return False
+        compacted = compact_context(
+            session, conversation, log, turn=turn, trigger="overflow",
+            before=None, allowed_input=context_limits.allowed_input(current.output_tokens),
+            allow_tools=allow_tools, budget=None if token_budget is None else token_budget - tokens,
+            protected=protected_input, recount=False,
+        )
+        tokens += compacted.tokens
+        if compacted.tokens and on_usage is not None:
+            on_usage(tokens)
+        context_timing.compact_ns += compacted.elapsed_ns
+        context_timing.count_ns += compacted.count_ns
+        conversation = compacted.conversation
+        model_error = compacted.error or model_error
+        return compacted.status == "ok" and not over_budget()
 
     # A metadata-attributed rejection did not produce a model decision. Give its
     # corrected continuation a distinct audit turn, with the same tool/limit policy.
@@ -146,6 +181,9 @@ def run(
         try:
             prepared, conversation, context_stop, compaction_tokens = _prepare_turn(
                 session, log, turn, conversation, not last_turn, context_limits, context_policy, context_timing,
+                logical_turn=logical_turn, meter=meter, prefix=context_prefix, protected=protected_input,
+                budget=None if token_budget is None else token_budget - tokens,
+                compact_now=logical_turn != overflow_turn,
             )
         except MediaRejected as exc:
             stop_reason, conversation = recover_rejected_media(
@@ -161,8 +199,13 @@ def run(
         if compaction_tokens and on_usage is not None:
             on_usage(tokens)
         cancel_requested = should_cancel is not None and should_cancel()
-        if prepared is None or over_budget() or cancel_requested:
-            stop_reason = "cancelled" if cancel_requested else context_stop if prepared is None else "token_budget"
+        if context_stop != "ok" or over_budget() or cancel_requested:
+            stop_reason = "cancelled" if cancel_requested else "token_budget" if over_budget() else context_stop
+            if stop_reason == "context_limit" and recover_overflow(not last_turn, prepared):
+                _record_timing(log, turn, turn_started, context_timing)
+                continue
+            if stop_reason == "context_limit" and over_budget():
+                stop_reason = "token_budget"
             _record_timing(log, turn, turn_started, context_timing)
             break
 
@@ -214,7 +257,7 @@ def run(
                 message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
                 elapsed_ns=model_ns, first_output_ns=first_output_ns, first_text_ns=first_text_ns,
             )
-            if isinstance(exc, MediaRejected) and first_output_ns is None and not context_timing.compact_ns:
+            if isinstance(exc, MediaRejected) and first_output_ns is None:
                 stop, conversation = recover_rejected_media(
                     exc, conversation, log, turn, submitted_user=new_user, new_results=new_results,
                 )
@@ -222,8 +265,16 @@ def run(
                     input_error = str(exc)
 
             stop_reason = stop
+            if first_output_ns is not None:
+                new_user = None
+                protected_input = None
+            if stop_reason == "context_limit" and first_output_ns is None and recover_overflow(not last_turn, prepared):
+                _record_timing(log, turn, turn_started, context_timing, model_ns=model_ns)
+                continue
+            if stop_reason == "context_limit" and over_budget():
+                stop_reason = "token_budget"
         else:
-            new_user, new_results = None, {}
+            meter.observe(conversation, reply.input_tokens)
             model_ns = monotonic_ns() - model_started - display_ns
             reported_tokens = reply.tokens
             if type(reported_tokens) is not int or reported_tokens < 0:
@@ -233,6 +284,7 @@ def run(
                 if on_usage is not None:
                     on_usage(tokens)
             message = reply.message
+            rejected = reply.stop_reason == "context_limit" and first_output_ns is None and not (message.text or message.calls)
             # The model's stop reason and the harness's eventual stop reason
             # can differ, such as when the last requested turn ends normally.
             log.append(
@@ -242,14 +294,26 @@ def run(
                 normalized_stop_reason=reply.stop_reason,
                 provider_detail=reply.provider_detail,
                 usage=reply.usage,
+                input_tokens=reply.input_tokens,
                 **({"service_tier": reply.service_tier} if reply.service_tier is not None else {}),
                 tokens=reported_tokens,
-                message=message_record(message),
+                message=None if rejected else message_record(message),
                 context_edits=reply.context_edits,
                 elapsed_ns=model_ns,
                 first_output_ns=first_output_ns,
                 first_text_ns=first_text_ns,
             )
+            if rejected:
+                stop_reason = "context_limit"
+                recovered = recover_overflow(not last_turn, prepared)
+                if over_budget():
+                    stop_reason = "token_budget"
+                _record_timing(log, turn, turn_started, context_timing, model_ns=model_ns)
+                if recovered:
+                    continue
+                break
+            new_user, new_results = None, {}
+            protected_input = None
             answer = message.text or answer
             stop = reply.stop_reason
             if stop == "error":
@@ -324,7 +388,10 @@ def run(
         elif stop_reason != "retry_tool_media":
             break
 
-    return RunResult(answer, stop_reason, tokens, conversation, turn, input_error, model_error)
+    withdrawn = stop_reason == "input_refused" or (stop_reason == "context_limit" and new_user is not None)
+    if withdrawn and stop_reason == "context_limit":
+        input_error = "This input does not fit in the model's context window after checking for compaction."
+    return RunResult(answer, stop_reason, tokens, conversation, turn, input_error, model_error, withdrawn)
 
 
 def _prepare_turn(
@@ -336,78 +403,62 @@ def _prepare_turn(
     limits: ContextLimits,
     policy: ContextPolicy,
     timing: _ContextTiming,
+    *,
+    logical_turn: int,
+    meter: ContextMeter,
+    prefix: str,
+    protected: UserMessage | None,
+    budget: int | None,
+    compact_now: bool,
 ) -> tuple[PreparedTurn[ModelReply] | None, Conversation, str, int]:
-    """Count, optionally compact complete history, then admit the exact next request."""
+    """Estimate first, count only near the limit, and admit the exact next request."""
     started = monotonic_ns()
     spent = 0
     prepared = None
+    count = None
     try:
         prepared = session.prepare(conversation, allow_tools=allow_tools)
         allowed = limits.allowed_input(prepared.output_tokens)
-        if prepared.count_input is None:
-            log.append(
-                "context.checked", turn=turn, status="unavailable", source=None, input_tokens=None,
-                allowed_input_tokens=allowed,
-                reserved_output_tokens=prepared.output_tokens, context_window_tokens=limits.window_tokens,
-                elapsed_ns=monotonic_ns() - started,
+        estimated = meter.estimate(conversation, tuple(session.tools), prefix)
+        source = "estimate"
+        input_tokens = estimated
+        # Start counting a tenth of the usable window before the compaction
+        # threshold. An explicit turn trigger always requests an exact count.
+        near = estimated >= max(1, policy.threshold(allowed) - max(1, allowed // 10))
+        forced = policy.compact_after_turn == logical_turn - 1
+        if prepared.count_input is not None and (near or forced):
+            count = _checked_count(prepared, timing)
+            input_tokens, source = count.tokens, "provider"
+            meter.observe(conversation, input_tokens)
+        threshold = allowed if prepared.count_input is not None else allowed * 95 // 100
+        reason = policy.reason(logical_turn, input_tokens, allowed, allow_tools=allow_tools)
+        operation = None
+        if conversation.messages and isinstance(conversation.messages[-1], ToolMessage):
+            operation = prepared.compact
+        raw_input = (count.compaction_tokens or count.tokens) if count is not None else input_tokens
+        if compact_now and reason is not None and (protected is not None or raw_input <= limits.hard_input_limit()):
+            replacement = compact_context(
+                session, conversation, log, turn=turn, trigger=reason, before=input_tokens, allowed_input=allowed,
+                allow_tools=allow_tools, budget=budget, protected=protected, operation=operation,
+                recount=prepared.count_input is not None and protected is None,
             )
-            return prepared, conversation, "ok", 0
-        count = _checked_count(prepared, timing)
-        reason = policy.reason(turn, count.tokens, allowed, allow_tools=allow_tools)
-        can_compact = (count.compaction_tokens or count.tokens) <= limits.hard_input_limit()
-        # The loop reaches a later turn only after every result from the
-        # previous model call is paired. Never compact a partial tool batch.
-        if (
-            reason is not None and can_compact and conversation.messages
-            and isinstance(conversation.messages[-1], ToolMessage)
-            and prepared.compact is not None
-        ):
-            log.append("context.compaction_started", turn=turn, trigger=reason)
-            compact_started = monotonic_ns()
-            try:
-                try:
-                    compacted = prepared.compact()
-                finally:
-                    timing.compact_ns = monotonic_ns() - compact_started
-            except (KeyboardInterrupt, ModelError) as exc:
-                stop = "cancelled" if isinstance(exc, KeyboardInterrupt) else "compaction_error"
-                billed = isinstance(exc, CompactionError)
-                if isinstance(exc, ContextWindowError) or billed and exc.context_overflow:
-                    stop = "context_limit"
-                log.append(
-                    "context.compacted", turn=turn, covers_through_turn=turn - 1,
-                    trigger=reason, status=stop, input_tokens_before=count.tokens,
-                    elapsed_ns=timing.compact_ns, usage=exc.usage if billed else None,
-                    tokens=exc.tokens if billed else None,
-                    **({"service_tier": exc.service_tier} if billed and exc.service_tier is not None else {}),
-                    stop_reason=exc.stop_reason if billed else None, error=str(exc),
-                )
-                return None, conversation, stop, exc.tokens if billed else 0
-            spent = compacted.tokens
-            prepared = compacted.prepared
-            after = None
-            try:
-                after = _checked_count(prepared, timing)
-            finally:
-                log.append(
-                    "context.compacted", turn=turn,
-                    covers_through_turn=turn - (2 if compacted.retained_tool_batch else 1),
-                    retained_tool_batch=compacted.retained_tool_batch, trigger=reason,
-                    status="ok" if after is not None else "recount_unavailable",
-                    input_tokens_before=count.tokens,
-                    input_tokens_after=after.tokens if after is not None else None,
-                    elapsed_ns=timing.compact_ns, usage=compacted.usage, tokens=spent,
-                    **({"service_tier": compacted.service_tier} if compacted.service_tier is not None else {}),
-                    stop_reason=compacted.stop_reason,
-                    window={
-                        "checkpoint": asdict(compacted.conversation.checkpoint) if compacted.conversation.checkpoint else None,
-                        "messages": [message_record(message, log.attachments) for message in compacted.conversation.messages],
-                        **({"restored_tools": [asdict(tool) for tool in compacted.conversation.restored_tools]}
-                           if compacted.conversation.restored_tools else {}),
-                    },
-                )
-            count = after
-            conversation = compacted.conversation
+            timing.compact_ns += replacement.elapsed_ns
+            timing.count_ns += replacement.count_ns
+            spent = replacement.tokens
+            conversation = replacement.conversation
+            if replacement.status not in {"ok", "unavailable"}:
+                if replacement.error:
+                    log.append("context.checked", turn=turn, status=replacement.status, error=replacement.error,
+                               elapsed_ns=monotonic_ns() - started)
+                return prepared, conversation, replacement.status, spent
+            if replacement.status == "ok":
+                prepared = replacement.prepared
+                if replacement.input_tokens is not None:
+                    meter.observe(conversation, replacement.input_tokens)
+                    input_tokens, source = replacement.input_tokens, "provider"
+                else:
+                    input_tokens, source = meter.estimate(conversation, tuple(session.tools), prefix), "estimate"
+                count = None
     except (KeyboardInterrupt, ModelError) as exc:
         elapsed = monotonic_ns() - started
         if isinstance(exc, MediaRejected) and not timing.compact_ns:
@@ -418,22 +469,20 @@ def _prepare_turn(
         elif isinstance(exc, ContextWindowError):
             stop = "context_limit"
         elif prepared is None:
-            # The adapter failed to encode the request before its counter existed.
             stop = "error"
         else:
             stop = "context_count_error"
         log.append("context.checked", turn=turn, status=stop, elapsed_ns=elapsed, error=str(exc))
-        return None, conversation, stop, spent
+        return prepared, conversation, stop, spent
 
-    elapsed = monotonic_ns() - started
-    stop = "ok" if count.tokens <= allowed else "context_limit"
+    stop = "ok" if input_tokens <= threshold else "context_limit"
     log.append(
-        "context.checked", turn=turn, status=stop, source="provider", input_tokens=count.tokens,
-        **count.diagnostics,
+        "context.checked", turn=turn, status=stop, source=source, input_tokens=input_tokens,
+        **(count.diagnostics if count is not None else {}),
         allowed_input_tokens=allowed, reserved_output_tokens=prepared.output_tokens,
-        context_window_tokens=limits.window_tokens, elapsed_ns=elapsed,
+        context_window_tokens=limits.window_tokens, elapsed_ns=monotonic_ns() - started,
     )
-    return (prepared if stop == "ok" else None), conversation, stop, spent
+    return prepared, conversation, stop, spent
 
 
 def _checked_count(prepared: PreparedTurn[ModelReply], timing: _ContextTiming) -> InputCount:
