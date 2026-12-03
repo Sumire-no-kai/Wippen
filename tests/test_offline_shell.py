@@ -34,6 +34,21 @@ class OfflineConfigTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_config(root, {})
 
+    def test_a_one_way_gitfile_cannot_grant_an_external_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            work = base / "work"
+            work.mkdir()
+            common = base / "external"
+            admin = common / "worktrees" / "trial"
+            admin.mkdir(parents=True)
+            for name in ("objects", "refs"):
+                (common / name).mkdir()
+            (admin / "commondir").write_text("../..")
+            (admin / "gitdir").write_text(str(base / "another" / ".git"))
+            (work / ".git").write_text(f"gitdir: {admin}")
+            self.assertEqual(Workspace(work).shell_scope().writable, (work,))
+
     def test_unavailable_backend_never_starts_the_host_shell(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Workspace(Path(tmp))
@@ -107,18 +122,38 @@ class OfflineShellTests(unittest.TestCase):
         (self.work / "first").write_text("one")
         self.command(git, "add", "first")
         self.command(git, "commit", "-qm", "first")
+        for branch in ("config", "feature/config", "hooks", "gitdir"):
+            self.command(git, "branch", branch)
+        self.command(git, "tag", "config")
         linked = self.lab / "linked"
         host("worktree", "add", "-q", "-b", "test-linked", str(linked))
-        # Git keeps the linked checkout's index and shared objects outside the
-        # checkout. The test grants that administration tree explicitly.
-        linked_ws = Workspace(linked, writable=[self.work / ".git"])
+        linked_ws = Workspace(linked)
         (linked / "second").write_text("two")
         self.command(git, "add", "second", workspace=linked_ws)
         self.command(git, "commit", "-qm", "second", workspace=linked_ws)
         self.assertEqual(host("log", "-1", "--format=%s", "test-linked"), "second")
+        private_admin = Path(subprocess.check_output([git, "-C", linked, "rev-parse", "--absolute-git-dir"], text=True).strip())
+        self.command("touch", private_admin / "config.worktree", workspace=linked_ws, success=False)
+        self.command("touch", linked / ".git", workspace=linked_ws, success=False)
+        self.command("mv", self.work / ".git", self.work / "renamed", success=False)
         for ws in (self.ws, linked_ws):
             for name in ("config", "config.worktree", "hooks/test-hook"):
                 self.command("touch", self.work / ".git" / name, workspace=ws, success=False)
+
+    def test_repository_in_private_temporary_directory(self):
+        self.command("/bin/sh", "-ec", 'git init -q "$TMPDIR/fixture"; git -C "$TMPDIR/fixture" status --porcelain')
+
+    def test_nested_protected_ancestors_stay_in_place(self):
+        first = self.work / "cache"
+        second = first / "project"
+        state = second / "state"
+        second.mkdir(parents=True)
+        self.ws.protected_write = (state,)
+        self.command("touch", state, success=False)
+        for parent in (second, first):
+            self.command("mv", parent, parent.with_name("renamed"), success=False)
+            self.assertTrue(parent.is_dir())
+        self.assertFalse(state.exists())
 
     def test_timeout_and_background_cleanup(self):
         marker = self.work / "late"

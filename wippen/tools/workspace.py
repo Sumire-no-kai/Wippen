@@ -176,12 +176,26 @@ class Workspace:
 
     def shell_scope(self) -> ShellScope:
         """Freeze current grants after approval, including physical targets of protected aliases."""
-        writable = tuple(root.path for root in self.roots if not root.read_only and not self._read_only_at(root.path))
+        writable = {root.path for root in self.roots if not root.read_only and not self._read_only_at(root.path)}
         read_only = set(self._read_only_ceiling) | {root.path for root in self.roots if root.read_only}
         protected = set(self.protected_write) | {root.path / ".wippen" for root in self.roots}
         protected.update(folder / "config.json" for folder in tuple(protected))
-        protected.update(self._git_controls())
-        return ShellScope(writable, tuple(sorted(read_only)), _physical_paths(protected), _physical_paths(self.private_paths))
+        for root, marker, admin, common in self._checkout_layouts():
+            protected.update(self._checkout_controls(marker, admin, common))
+            # A gitfile is repository content. Only a reciprocal registration in
+            # the common directory can authorize writes outside the working tree.
+            if (root.path in writable and marker.is_file() and not marker.is_symlink()
+                    and admin.parent == common / "worktrees"
+                    and (common / "objects").is_dir() and (common / "refs").is_dir()
+                    and (admin / "gitdir").is_file()
+                    and self._git_pointer(admin / "gitdir") == marker):
+                for location in (admin, common):
+                    self.check_private(location)
+                    if not self._read_only_at(location):
+                        writable.add(location)
+                # Other linked checkouts own their own index and configuration.
+                protected.update(path for path in admin.parent.iterdir() if path != admin)
+        return ShellScope(tuple(sorted(writable)), tuple(sorted(read_only)), _physical_paths(protected), _physical_paths(self.private_paths))
 
     def check_private(self, target: Path) -> None:
         """Apply global file-content restrictions even to separately granted skill bundles."""
@@ -201,7 +215,10 @@ class Workspace:
 
     def _git_controls(self):
         """Include common Git directories and physical hook targets of each workspace checkout."""
-        visited = set()
+        for _, marker, admin, common in self._checkout_layouts():
+            yield from self._checkout_controls(marker, admin, common)
+
+    def _checkout_layouts(self):
         for root in self.roots:
             for directory in (root.path, *root.path.parents):
                 marker = directory / ".git"
@@ -211,21 +228,33 @@ class Workspace:
                     admin = self._git_pointer(marker, prefix="gitdir: ")
                 else:
                     continue
-                common = admin / "commondir"
-                admins = (admin, self._git_pointer(common)) if common.is_file() else (admin,)
-                for location in admins:
-                    if location in visited:
-                        continue
-                    visited.add(location)
-                    for name in ("config", "config.worktree", "hooks", "commondir", "gitdir"):
-                        yield location / name
-                    hooks = location / "hooks"
-                    if hooks.is_dir():
-                        self.check_private(hooks.resolve())
-                        yield from (hook for hook in hooks.iterdir() if hook.is_symlink())
-                if marker.is_file():
-                    yield marker
+                pointer = admin / "commondir"
+                common = self._git_pointer(pointer) if pointer.is_file() else admin
+                yield root, marker, admin, common
                 break
+
+    def _checkout_controls(self, marker, admin, common):
+        locations = {admin, common}
+        worktrees = common / "worktrees"
+        if worktrees.is_dir():
+            locations.update(path for path in worktrees.iterdir() if path.is_dir() and not path.is_symlink())
+        # A submodule name can have multiple path components. Identify real
+        # admin roots, then skip their refs/logs and descend only into modules.
+        modules = common / "modules"
+        if modules.is_dir():
+            for base, children, files in os.walk(modules, onerror=_raise_walk_error):
+                if "HEAD" in files and "objects" in children:
+                    locations.add(Path(base))
+                    children[:] = [name for name in children if name == "modules"]
+        for location in locations:
+            for name in ("config", "config.worktree", "hooks", "commondir", "gitdir"):
+                yield location / name
+            hooks = location / "hooks"
+            if hooks.is_dir():
+                self.check_private(hooks.resolve())
+                yield from (hook for hook in hooks.iterdir() if hook.is_symlink())
+        if marker.is_file():
+            yield marker
 
     def _git_pointer(self, marker: Path, prefix: str = "") -> Path:
         """Read bounded Git path metadata without running a repository command."""
@@ -248,6 +277,10 @@ class Workspace:
             if within(target, folder.resolve(), restrictive=True) or within(target, (folder / "config.json").resolve(), restrictive=True):
                 return True
         return False
+
+
+def _raise_walk_error(error):
+    raise error
 
 
 def _physical_paths(paths: Iterable[Path]) -> tuple[Path, ...]:

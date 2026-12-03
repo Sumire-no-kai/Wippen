@@ -34,12 +34,12 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False) -> s
         key: value for key, value in os.environ.items()
         if not key.upper().endswith(("API_KEY", "API_TOKEN"))
     }
-    launch = offline_launch(workspace, directory, command) if offline else nullcontext((["/bin/sh", "-c", command], environment))
-    with launch as (argv, env):
-        return _execute(argv, directory, env, timeout, offline=offline)
+    launch = offline_launch(workspace, directory, command) if offline else nullcontext((["/bin/sh", "-c", command], environment, ()))
+    with launch as (argv, env, descriptors):
+        return _execute(argv, directory, env, timeout, offline=offline, descriptors=descriptors)
 
 
-def _execute(argv, directory, environment, timeout, *, offline: bool):
+def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple):
     head = bytearray()
     tail = bytearray()
     head_limit = TEXT_LIMIT // 2
@@ -50,7 +50,7 @@ def _execute(argv, directory, environment, timeout, *, offline: bool):
         with subprocess.Popen(
             argv, cwd=directory, env=environment,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            start_new_session=True,
+            start_new_session=True, pass_fds=descriptors,
         ) as process:
             try:
                 with selectors.DefaultSelector() as selector:
