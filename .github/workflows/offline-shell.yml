@@ -1,0 +1,14 @@
+name: Offline shell qualification
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install the distribution sandbox
+        run: sudo apt-get install -y bubblewrap
+      - name: Qualify unprivileged namespaces and a read-only host mount
+        run: |
+          bwrap --version
+          bwrap --unshare-all --die-with-parent --ro-bind / / --proc /proc --dev /dev -- /bin/true
