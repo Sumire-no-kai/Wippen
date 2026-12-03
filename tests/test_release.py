@@ -66,6 +66,13 @@ class ReleaseTests(unittest.TestCase):
 
 
 class SetupTests(unittest.TestCase):
+    def setUp(self):
+        # An editable checkout loads its real .env, whose keys would replace the
+        # test's and could reach the network.
+        dotenv = patch.object(cli, "load_dotenv")
+        dotenv.start()
+        self.addCleanup(dotenv.stop)
+
     def test_setup_stores_key_separately_and_keeps_unrelated_settings(self):
         with TemporaryDirectory() as directory:
             config = Path(directory) / "config.json"
@@ -196,7 +203,6 @@ class SetupTests(unittest.TestCase):
         with (
             TemporaryDirectory() as directory, TemporaryDirectory() as added,
             patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True),
-            patch.object(cli, "load_dotenv"),
             patch.object(sys.stdin, "isatty", return_value=True),
             patch.object(credentials, "load_saved_key", return_value=None),
             patch.object(credentials, "_credential_store", return_value=Mock()),
@@ -221,7 +227,6 @@ class SetupTests(unittest.TestCase):
         with (
             TemporaryDirectory() as directory,
             patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True),
-            patch.object(cli, "load_dotenv"),
             patch.object(sys.stdin, "isatty", return_value=True),
             patch.object(credentials, "load_saved_key", return_value=FIXTURE_KEY) as key,
             patch.object(provider_dialog, "choose_provider") as choose,
