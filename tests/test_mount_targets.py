@@ -1,5 +1,6 @@
 """Independent harness processes can lease the same host mount target."""
 
+from contextlib import nullcontext
 import multiprocessing
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from wippen.core.tool_registry import ToolError
 from wippen.safety.mount_targets import mount_target
 
 
@@ -89,6 +91,37 @@ class MountTargetTests(unittest.TestCase):
                     self.assertEqual(target.read_bytes(), b".")
                 self.assertTrue(target.exists())
             self.assertFalse(target.exists())
+
+    def test_host_pointers_installed_during_cleanup_are_preserved(self):
+        for second_update in (False, True):
+            with self.subTest(second_update=second_update), tempfile.TemporaryDirectory() as tmp:
+                runtime = Path(tmp).resolve()
+                target = runtime / "commondir"
+                replacement = runtime / "host-update"
+                replacement.write_bytes(b"../..")
+                expected_inode = replacement.stat().st_ino
+                rename = os.replace
+
+                def host_updates_first(src, dst, **kwargs):
+                    rename(replacement, target)
+                    rename(src, dst, **kwargs)
+                    if second_update:
+                        target.write_bytes(b"newer")
+
+                outcome = self.assertRaisesRegex(ToolError, "earlier pointer") if second_update else nullcontext()
+                with patch("wippen.safety.mount_targets.os.replace", side_effect=host_updates_first), outcome:
+                    with mount_target(runtime, target, git_self_pointer=True):
+                        self.assertEqual(target.read_bytes(), b".")
+                saved = list(runtime.glob(".wippen-retire-*"))
+                if second_update:
+                    self.assertEqual(target.read_bytes(), b"newer")
+                    self.assertEqual(len(saved), 1)
+                    earlier = saved[0]
+                else:
+                    self.assertEqual(saved, [])
+                    earlier = target
+                self.assertEqual(earlier.read_bytes(), b"../..")
+                self.assertEqual(earlier.stat().st_ino, expected_inode)
 
     def test_preexisting_edited_and_replaced_targets_survive(self):
         with tempfile.TemporaryDirectory() as tmp:
