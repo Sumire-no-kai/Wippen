@@ -40,6 +40,5 @@ Most items come from an external research draft written on 2026-12-01 and kept o
 
 - Diagnostics from a language server after an edit (reported for OpenCode).
 - Tolerant matching for `edit_file` (whitespace and indentation) while still requiring a unique match (reported for OpenCode). Line-ending and byte-order-mark handling is already task 31.
-- A repository map ranked by symbol references (reported for Aider).
 - Path-scoped rule files loaded only when matching files are touched (reported for Claude Code).
 - A fast path through `rg` for search when it is installed, keeping `.gitignore` semantics.
