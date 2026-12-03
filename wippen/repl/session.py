@@ -50,6 +50,7 @@ from ..core.old_images import ImagePosition, old_images
 from ..core.session_open import CurrentLog, open_session
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
 from ..core.tool_registry import ToolApproval, ToolRegistry
+from ..safety.policy import EDIT_ACTIONS
 from ..tools.attachments import read_attachment, resize_new_images
 from ..tools.workspace import Workspace
 from .attachments import attachment_paths, clipboard_image, is_request_refusal
@@ -550,9 +551,13 @@ class Repl:
     def _approve_tool(self, call: ToolCall) -> ToolApproval:
         """Ask about a side effect and carry the user's denial reason into the tool result."""
         title, subject, effect = _approval_text(call)
-        # The displayed subject may omit the shell directory or shorten the
-        # payload. Reuse a grant only for the same canonical arguments.
-        grant_key = json.dumps(call.arguments, sort_keys=True, separators=(",", ":"))
+        # A file edit grant covers the canonical path the prompt shows, whatever
+        # the later contents. For other tools the displayed subject may omit the
+        # shell directory or shorten the payload, so reuse needs the same arguments.
+        if call.name in EDIT_ACTIONS and isinstance(call.arguments.get("path"), str):
+            grant_key = call.arguments["path"]
+        else:
+            grant_key = json.dumps(call.arguments, sort_keys=True, separators=(",", ":"))
         approval = self.approve(ApprovalRequest(call.id, call.name, title, subject, effect, grant_key))
         if approval.choice is ApprovalChoice.DENY:
             return ToolApproval(False, "user", approval.reason)

@@ -103,7 +103,7 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 Wait until the choices appear before pressing an approval key. The prompt clears both decoded type-ahead and unread terminal input at the boundary. The referenced terminal input implementation also drains both sources before accepting protected input and checks for partial control sequences. [Pinned implementation](https://github.com/openai/codex/blob/258e04a50ad3a60f37d3c300fc12dc1a87256842/codex-rs/tui/src/tui/input_boundary.rs#L28-L67)
 
 - `y` runs this call.
-- `s` allows the same tool with the same canonical arguments in the current workspace scope. Changing the contents of a proposed write or the working directory of a command requires a fresh grant. After `/new` or a successful `/resume`, Wippen asks again, even when returning to a session you used earlier.
+- `s` allows the same tool for the rest of the session in the current workspace scope. For `edit_file` and `write_file` the grant covers that file, whatever the new contents. Other tools need the same canonical arguments, so the same command in another working directory asks again. After `/new` or a successful `/resume`, Wippen asks again, even when returning to a session you used earlier.
 - `n` denies it. You can type a reason for the model or press Enter to leave it blank. Wippen includes the reason in the tool error and the session log.
 - `esc` or Ctrl+C stops the turn before the call runs.
 

@@ -221,15 +221,35 @@ class FeatureRepl(unittest.TestCase):
         self.assertEqual([e["data"]["items"] for e in events if e["event"] == "todo.updated"], [todo["items"]])
 
     def test_log_distinguishes_fresh_and_remembered_grants(self):
+        # A file grant covers the path, so new contents for the same file reuse it.
         _, _, _, shown = self.run_repl(
             "Write the files.\r",
-            sse("tool_use", tool=("a", "write_file", {"path": "b.txt", "text": "first"})),
+            sse("tool_use", tool=("a", "write_file", {"path": "a.txt", "text": "once"})),
             sse("tool_use", tool=("b", "write_file", {"path": "b.txt", "text": "first"})),
-            sse("tool_use", tool=("c", "write_file", {"path": "b.txt", "text": "changed"})),
+            sse("tool_use", tool=("c", "write_file", {"path": "b.txt", "text": "again"})),
+            sse("end_turn", text="Done."),
+            approvals=("y", "s/exit\r"),
+        )
+        self.assertEqual(shown.count("? Write a file?"), 2)
+        self.assertEqual((self.root / "work" / "b.txt").read_text(), "again")
+        approvals = [e["data"] for e in events_of(self.logs()[0]) if e["event"] == "tool.approval"]
+        self.assertEqual(
+            [(a["call_id"], a["by"], a["approved"], a.get("scope")) for a in approvals],
+            [("a", "user", True, "once"), ("b", "user", True, "session"), ("c", "user", True, "remembered_session")],
+        )
+
+    def test_a_command_grant_does_not_carry_over_to_another_directory(self):
+        for name in ("one", "two"):
+            (self.root / "work" / name).mkdir()
+        _, _, _, shown = self.run_repl(
+            "Run it.\r",
+            sse("tool_use", tool=("a", "run_command", {"command": "true", "cwd": "one"})),
+            sse("tool_use", tool=("b", "run_command", {"command": "true", "cwd": "one"})),
+            sse("tool_use", tool=("c", "run_command", {"command": "true", "cwd": "two"})),
             sse("end_turn", text="Done."),
             approvals=("s", "y/exit\r"),
         )
-        self.assertEqual(shown.count("? Write a file?"), 2)
+        self.assertEqual(shown.count("? Run a shell command?"), 2)
         approvals = [e["data"] for e in events_of(self.logs()[0]) if e["event"] == "tool.approval"]
         self.assertEqual(
             [(a["call_id"], a["by"], a["approved"], a.get("scope")) for a in approvals],

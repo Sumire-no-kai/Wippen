@@ -33,6 +33,10 @@ class ReadError(Exception):
     """A workspace operation failed in a way the model can act on."""
 
 
+class MissingPathError(ReadError):
+    """The requested path does not exist. This is a tool error, not a permission decision."""
+
+
 @dataclass(frozen=True)
 class WorkspaceRoot:
     """One canonical directory and the access granted to it."""
@@ -128,7 +132,7 @@ class Workspace:
         try:
             target = path.resolve(strict=not allow_missing)
         except FileNotFoundError as exc:
-            raise ReadError("File does not exist. Check the relative path.") from exc
+            raise MissingPathError("File does not exist. Check the relative path.") from exc
         except (OSError, ValueError, RuntimeError) as exc:
             raise ReadError("Unable to read this path.") from exc
         owners = [root for root in self._roots if within(target, root.path, restrictive=root.read_only and write)]
@@ -250,7 +254,11 @@ def open_parent(target: Path):
     """Walk the canonical parent using handles so a substituted symlink is never followed."""
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
         raise ReadError("This platform cannot safely open a workspace directory for this operation.")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    # A path lookup needs only search permission on each directory. Linux O_PATH
+    # and macOS O_SEARCH handles match that, so an execute-only ancestor works;
+    # they serve only as anchors for the *at calls and fstat.
+    access = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+    flags = access | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as handles:
         parent = os.open(target.anchor, flags)
         handles.callback(os.close, parent)
