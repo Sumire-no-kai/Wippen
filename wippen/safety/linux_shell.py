@@ -57,8 +57,10 @@ def linux_launch(scope: ShellScope, temp: Path, directory: Path, command: str):
     def writable(path):
         return next((roots[p] == "--bind" for p in (path, *path.parents) if p in roots), False)
 
+    # Popen already starts a new session. Keep the namespace reaper in that
+    # owned process group so timeout/cancellation can kill it with the monitor.
     argv = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns",
-            "--as-pid-1", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+            "--die-with-parent", "--cap-drop", "ALL",
             "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"]
     inherited = []
     masks = {}

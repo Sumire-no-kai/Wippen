@@ -201,12 +201,12 @@ class OfflineShellTests(unittest.TestCase):
         self.assertFalse(state.exists())
 
     def test_timeout_and_background_cleanup(self):
-        marker = self.work / "late"
         with self.assertRaisesRegex(ToolError, "timed out"):
-            run_command(self.ws, {"command": "sleep 2; touch late", "timeout_seconds": 1}, offline=True)
-        self.command("/bin/sh", "-c", "(sleep 1; touch late) >/dev/null 2>&1 &")
+            run_command(self.ws, {"command": "sleep 2; touch late-timeout", "timeout_seconds": 1}, offline=True)
+        self.command("/bin/sh", "-c", "(sleep 1; touch late-background) >/dev/null 2>&1 &")
         time.sleep(1.2)
-        self.assertFalse(marker.exists())
+        self.assertFalse((self.work / "late-timeout").exists())
+        self.assertFalse((self.work / "late-background").exists())
 
     @unittest.skipUnless(os.getenv("WIPPEN_TEST_KEYRING") == "1", "requires a disposable native keyring")
     def test_native_keyring_cannot_read_a_saved_fixture(self):
