@@ -23,7 +23,7 @@ Each linked cell names the behavior its source establishes. **Gap** identifies a
 | User image input | [`--image`, `@` references, REPL path drop and clipboard within supported endpoint and model limits][w-intake] | [CLI image argument][codex-exec] | [Image file argument][open-std] | [Inline image part][gem-file] | [Image processing][qwen-file] | [RPC admission for browser image uploads][ds-input] | [Vision-capable model][aider-core] | [Image paste or path][claude-flow] |
 | PDF content | [Native inline PDF on supported routes][w-media] | ? | [PDF file argument][open-std] | [PDF as a model part][gem-file] | [Text or rendered page path][qwen-file] | ? | [Model-dependent PDF input][aider-core] | [Read a PDF or page range][claude-tools] |
 | Archiving attachments for replay | [Content-addressed archive of submitted bytes, with resize at intake when needed and digest validation on replay][w-fmt] | ? | ? | ? | ? | [RPC admission returns durable references for browser uploads][ds-input] | ? | [Original MCP images can be saved][claude-mcp] |
-| OS screenshot attached to the next prompt | [macOS `/screenshot` stages an area or window. Live selection pending][w-intake] | ? | ? | ? | [Browser screenshot only verified][qwen-web] | [Browser driver only verified][ds-browser] | [Clipboard paste only verified][aider-cmd] | [Computer-use screenshot only verified][claude-cua] |
+| OS screenshot attached to the next prompt | [macOS `/screenshot` stages an area or window][w-intake] · [Area selection verified live](stage-2-tasks.md#completed-live-checks) | ? | ? | ? | [Browser screenshot only verified][qwen-web] | [Browser driver only verified][ds-browser] | [Clipboard paste only verified][aider-cmd] | [Computer-use screenshot only verified][claude-cua] |
 | Coding operations | [File read/write/edit, shell, glob and grep][w-built] | [Patch and command handlers][codex-tools] | [Read][open-read] + [edit][open-edit] + [shell][open-shell] | [Registered file and shell tools][gem-core] | [Registered coding tools][qwen-core] | [File tools][ds-fs] + [bash][ds-loop] | [Edit-format loop][aider-core] + [/run][aider-cmd] | [File, search and shell tools][claude-tools] |
 | Truncating and paging tool results | [Paged file reads and UTF-8-safe shell output head and tail, with omitted byte count][w-guide] | [Caps shell output before the next request][codex-trunc] | [File reads accept an offset and limit][open-read] | [Bounded file reads with continuation instructions][gem-page] | [Bounded file reads with continuation instructions][qwen-page] | [File reads bounded by offset and limit][ds-read] | [User opts in to command output (paging unconfirmed)][aider-cmd] | [Paged file reads and bounded shell output][claude-tools] |
 | Model-visible plan or todo list | [Session todos][w-built] | [Plan update tool][codex-tools] | [todowrite][open-todo] | [WriteTodos when enabled][gem-core] | [TodoWrite][qwen-core] | [todo_write plugin][ds-todo] | ? | [Task tools][claude-tools] |
@@ -60,11 +60,35 @@ The same-model task suite, held-out fault injection and comparison of measured o
 ## How to use the gaps at M2
 
 - **Task 2 — attachment replay.** The merged reader restores mixed text, images and PDFs from recorded bytes. Tests exercise the version transition, failed or interrupted submissions, missing or corrupted blobs, and the request built after replay. [Attachment log][w-attachment-log] · [Submission and recovery][w-media-submission]
-- **Task 11 — user media.** The CLI and REPL attach media through the paths in the table. Intake tests cover file order, size handling, clipboard behavior and screenshot staging with a stubbed capture command. The old-image tests cover estimated sizing after the handoff summary, retained-image selection and replay with the original image blobs still archived. [Intake tests][w-intake] · [Old-image contract][w-old-images]
+- **Task 11 — user media.** The CLI and REPL attach media through the paths in the table. Intake tests cover file order, size handling, clipboard behavior and screenshot staging with a stubbed capture command. The author also verified area selection and local attachment staging on macOS on 2026-12-03. The old-image tests cover estimated sizing after the handoff summary, retained-image selection and replay with the original image blobs still archived. [Intake tests][w-intake] · [Live screenshot check](stage-2-tasks.md#completed-live-checks) · [Old-image contract][w-old-images]
 - **Task 19 — MCP images.** Tests follow the image through a supported request, log and replay, and cover the text error returned by an unsupported route. The stage 2 record also reports live image checks on Messages, Responses and Gemini. [MCP tests][w-mcp-images] · [Stage 2 live checks][w-stage2]
-- **Other changes from the baseline.** The Wippen column now includes the merged retry policy, catalog pricing, the USD limit and local handoff compaction. The author can record **adopt**, **defer** or **decline** and a reason for each gap before updating the plan. Daily use in the author's repositories remains the M2 acceptance check. [Trial guide][w-guide] · [Milestones][w-plan]
+- **Other changes from the baseline.** The Wippen column now includes the merged retry policy, catalog pricing, the USD limit and local handoff compaction. Daily use in the author's repositories remains the M2 acceptance check. [Trial guide][w-guide] · [Milestones][w-plan]
 
 Claude Code documents `duration_ms` on `api_request` and `tool_result` events. Its beta traces expose `ttft_ms` on `llm_request` and time tool execution separately from waiting for the user. [Monitoring, checked 2026-12-01][claude-monitor]
+
+## Decisions for the author
+
+Record **adopt**, **defer** or **decline** for each gap, with a short reason and a target stage or revisit condition where applicable. The stage labels below reflect work already in the plan. For those items, the open question is the scope of the first version. See the [plan](plan.md) and [stage 3–6 candidates](stage-3-6-candidates.md).
+
+| Feature | What needs a decision |
+|---|---|
+| OS-enforced shell isolation | Stage 3. Set the default readable and writable roots, temporary-directory access, and protection for repository and session metadata. |
+| Approval and permission rules | Stage 3. Define the initial allow, deny and ask rules, including what they match and which takes precedence. |
+| Permission modes and read-only planning | Stage 3. Decide whether to expose a named planning mode and whether it can write to a designated plan file. |
+| Network destination allowlist for tools | Stage 3. Define the default network policy, what a rule can match, and how exceptions are granted. |
+| Secret isolation for model context or subprocesses | Stage 3. Choose the default child environment and how an approved tool receives extra variables. Define which sensitive paths tools should be unable to read. |
+| User-configurable lifecycle hooks | Stage 3. Choose the first hook events, how the user authorizes project hooks, and whether hooks may change tool inputs. |
+| Audit log of permission decisions | Stage 3. Decide which new rule, network and hook decisions to record and which fields to redact. |
+| Peer agents with messaging and a shared task list | Stage 4. Choose how to store mailboxes and tasks, and what the lead agent does when a member fails. |
+| Fork from existing history | Stage 4. Decide which points can be forked and what a fork inherits from the working tree. |
+| Restore files after an edit | Stage 4. Decide what a checkpoint captures, which changes it may restore and how long to keep it. |
+| Memory written for later sessions | Stage 4. Decide what may be saved, who approves it and how the user inspects or removes it. |
+| Desktop control | Stage 6, after browser automation. Choose the first desktop workflow and its permission boundaries. |
+| Old tool output and old images | Decide whether to extend the existing cleanup to other providers or cover more media in native compaction where the provider supports it. |
+| Web content retrieval | Decide whether a read-only URL tool is useful on its own or should wait for browser automation. |
+| IDE or editor integration | Decide whether to schedule it and name the first workflow and editor to support. |
+| Repository symbol map for context | Decide whether daily use warrants adding a symbol map alongside file and text search. |
+| Automatic Git commits for edits | Decide whether to offer opt-in commits, defer the feature or leave commit control to the user. |
 
 ## Source revisions
 
