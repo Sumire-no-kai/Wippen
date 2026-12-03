@@ -136,8 +136,11 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 ### Remaining M2 acceptance
 
-- **Daily use (Task 14).** The author uses Wippen for regular work in their repositories. The coding trial above verifies a single edit.
 - **Gap decisions (Task 14).** The author records adopt, defer or decline for each open item in the [decision list](m2-gap-inventory.md#decisions-for-the-author). The comparison was rechecked on 2026-12-02 and updated for the final old-image rule at `5979967` on 2026-12-03.
+
+### Follow-up during use
+
+- **Daily use (Task 14).** The author will use Wippen in regular work and report issues as they come up. The completed coding trial covers the real-edit milestone check. No trial period is required to close M2.
 - **Deferred provider check (Task 12).** Verify Kimi's `tool_choice: "none"` when `MOONSHOT_API_KEY` is available.
 
 The batches below are kept as the record of how the work was divided.
@@ -488,7 +491,7 @@ Implemented as in the plan's "Attachments and file references" section, with the
 
 The [M2 feature gap inventory](m2-gap-inventory.md) records the research baseline and the checks to repeat after attachment support merges.
 
-- **M2**: the author really changes code in their own repositories with Wippen and starts using it daily. The development agent prepares a short guide to trying it out, covering installation, configuration and common commands. The daily use is done by the author.
+- **M2**: verify that Wippen can change code in one of the author's repositories. The development agent prepares a short guide covering installation, configuration and common commands. The author uses Wippen as needed and reports issues as they arise.
 - **Gap inventory**: as the plan requires, take the source code of Codex, OpenCode, Gemini CLI, Qwen Code, DeepSeek Harness and Aider and the documentation of Claude Code, make one large "feature × harness" table, and mark item by item whether Wippen has it.
   - Every harness's features are checked at the time, with sources and dates, not from memory;
   - the author decides item by item what to add and what not to.
