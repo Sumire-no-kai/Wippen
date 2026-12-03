@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import stat
-from tempfile import NamedTemporaryFile
 
 from ..tools.workspace import open_parent
 
@@ -36,23 +35,16 @@ def _gate(runtime):
         yield
 
 
-def _create(parent, name, content, directory):
+def _create(parent, name, directory):
     if directory:
         os.mkdir(name, mode=0o700, dir_fd=parent)
-    elif content:
-        # Git readers must see the complete pointer at first lookup. Linking a
-        # prepared inode installs it exclusively without an empty-file interval.
-        with NamedTemporaryFile(dir=f"/proc/self/fd/{parent}") as source:
-            source.write(content)
-            source.flush()
-            os.link(source.name, name, dst_dir_fd=parent)
     else:
         fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent)
         os.close(fd)
 
 
 @contextmanager
-def mount_target(runtime: Path, path: Path, *, content: bytes = b"", directory: bool = False):
+def mount_target(runtime: Path, path: Path, *, directory: bool = False):
     """Lease a single name; only its last user may remove our unchanged inode."""
     record = runtime / hashlib.sha256(os.fsencode(path)).hexdigest()
     with open_parent(path) as parent:
@@ -65,7 +57,7 @@ def mount_target(runtime: Path, path: Path, *, content: bytes = b"", directory: 
                     os.stat(path.name, dir_fd=parent, follow_symlinks=False)
                 except FileNotFoundError:
                     try:
-                        _create(parent, path.name, content, directory)
+                        _create(parent, path.name, directory)
                     except FileExistsError:
                         pass  # A host process created the file first.
                     else:
