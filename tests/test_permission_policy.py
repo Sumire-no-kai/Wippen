@@ -189,6 +189,37 @@ class PermissionTests(TestCase):
             self.assertTrue(registry.execute(ToolCall("id", "write_file", {"path": name, "text": "x"})).is_error)
         self.assertFalse(registry.execute(ToolCall("id", "write_file", {"path": "admin/index", "text": "fixture"})).is_error)
 
+    def test_file_tools_leave_git_metadata_to_approved_commands(self):
+        heads = self.work / ".git" / "refs" / "heads"
+        heads.mkdir(parents=True)
+        head = self.work / ".git" / "HEAD"
+        head.write_text("ref: refs/heads/main\n")
+        prompt = Mock(return_value=ToolApproval(True, "--yes"))
+        for mode in ("default", "auto-accept-edits"):
+            registry = self.registry(mode)
+            for name in (".git/HEAD", ".git/refs/heads/main", ".git/index"):
+                result = registry.execute(ToolCall("id", "write_file", {"path": name, "text": "x"}), approve=prompt)
+                self.assertTrue(result.is_error)
+        prompt.assert_not_called()
+        self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
+        self.assertEqual(list(heads.iterdir()), [])
+
+    def test_credentials_behind_a_symlinked_parent_stay_private(self):
+        home = self.root / "home"
+        home.mkdir()
+        dotfiles = self.work / "dotfiles"
+        (dotfiles / "gh").mkdir(parents=True)
+        (dotfiles / "gh" / "hosts.yml").write_text("fixture token")
+        (home / ".config").symlink_to(dotfiles, target_is_directory=True)
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            self.context = Workspace(self.work)
+        registry = self.registry()
+        result = registry.execute(ToolCall("id", "read_file", {"path": "dotfiles/gh/hosts.yml"}))
+        self.assertTrue(result.is_error)
+        self.assertNotIn("fixture token", result.text)
+        search = registry.execute(ToolCall("s", "search_files", {"mode": "regex", "pattern": "fixture token"}))
+        self.assertEqual(search.text, "No matches.")
+
     def test_linked_worktree_protects_the_physical_target_of_its_common_config(self):
         admin = self.root / "admin"
         common = self.root / "common"

@@ -88,7 +88,7 @@ An explicit ID restores its saved directory, provider, preset and model unless y
 
 The table describes default mode. File tools can write under `--workdir`. Adding a folder with `--add-dir PATH`, `/add-dir PATH` or configuration grants read-only access. Use `--add-write-dir PATH` when you intend to edit a second checkout. For overlapping roots the read-only restriction wins. A resumed session retains its recorded history and requires a current write grant for an additional directory.
 
-File tools protect credential paths from reading and writing. They also protect Wippen configuration and session state, Git hooks, configuration and the files that select a linked worktree's administrative directory from writes.
+File tools protect credential paths from reading and writing, including when a parent folder is a symlink. They do not write inside `.git`, and they also protect Wippen configuration and session state, Git hooks, configuration and the files that select a linked worktree's administrative directory from writes.
 
 In a session, a tool that asks first shows what it is about to do and waits for one key:
 

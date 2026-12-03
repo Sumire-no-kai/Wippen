@@ -168,6 +168,10 @@ class FileTools:
     def write_target(self, path: str, *, allow_missing: bool = False) -> Path:
         """Apply the same write boundary at admission and again inside the handler."""
         target = self._workspace.resolve(path, allow_missing=allow_missing, write=True)
+        # Approved commands may update the index, objects and refs so that
+        # staging and committing work. The file tools never need Git metadata.
+        if ".git" in (part.casefold() for part in target.parts):
+            raise ToolError("Git metadata is outside the file-writing tools.")
         if not target.parent.is_dir():
             raise ToolError("The target's parent directory must already exist.")
         return target

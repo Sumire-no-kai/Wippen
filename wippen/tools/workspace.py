@@ -154,9 +154,10 @@ class Workspace:
     def check_private(self, target: Path) -> None:
         """Apply global file-content restrictions even to separately granted skill bundles."""
         try:
-            blocked = any(within(target, path, restrictive=True) or (
-                path.is_symlink() and within(target, path.resolve(strict=True), restrictive=True)
-            ) for path in self.private_paths)
+            # Dotfile managers often link a parent such as ~/.config, not the
+            # credential itself, so compare against the fully resolved location.
+            blocked = any(within(target, path, restrictive=True) or within(target, path.resolve(), restrictive=True)
+                          for path in self.private_paths)
         except (OSError, ValueError, RuntimeError) as exc:
             raise ReadError("A protected path could not be verified.") from exc
         if blocked:
