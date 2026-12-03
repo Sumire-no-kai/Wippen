@@ -9,7 +9,7 @@ import struct
 from tempfile import TemporaryFile
 
 from ..core.tool_registry import ToolError
-from ..tools.workspace import ShellScope, Workspace, is_environment_path
+from ..tools.workspace import ShellScope
 from .mount_targets import mount_target, runtime_directory
 
 
@@ -36,38 +36,6 @@ def _socket_filter(stream):
     stream.seek(0)
 
 
-def _walk_error(error):
-    raise error
-
-
-def _workspace_masks(workspace, scope):
-    protected = set(scope.protected)
-    private = set(scope.private)
-    # Bind mounts describe names visible at launch. Discover existing nested
-    # repository controls and environment files without traversing Git objects.
-    for root in workspace.roots:
-        for base, directories, files in os.walk(root.path, onerror=_walk_error):
-            parent = Path(base)
-            for name in (*directories, *files):
-                path = parent / name
-                if is_environment_path(path):
-                    private.update((path, path.resolve()))
-                elif name.casefold() == ".wippen":
-                    protected.update((path, path.resolve()))
-                elif name == ".git" and parent != root.path:
-                    if path.is_dir():
-                        admin = path.resolve()
-                    else:
-                        admin = workspace._git_pointer(path, prefix="gitdir: ")
-                    pointer = admin / "commondir"
-                    common = workspace._git_pointer(pointer) if pointer.is_file() else admin
-                    for control in workspace._checkout_controls(path, admin, common):
-                        protected.update((control, control.resolve()))
-            directories[:] = [name for name in directories if name != ".git"
-                              and parent / name not in protected and parent / name not in private]
-    return protected, private
-
-
 def _first_target(path):
     # The first missing component blocks the whole remainder. A concurrent
     # launcher may already have installed a regular file at that component.
@@ -78,9 +46,9 @@ def _first_target(path):
 
 
 @contextmanager
-def linux_launch(workspace: Workspace, scope: ShellScope, temp: Path, directory: Path, command: str):
+def linux_launch(scope: ShellScope, temp: Path, directory: Path, command: str):
     runtime = runtime_directory()
-    protected, private = _workspace_masks(workspace, scope)
+    protected, private = set(scope.protected), set(scope.private)
     private.add(runtime)
     roots = {path: "--bind" for path in scope.writable}
     roots.update({path: "--ro-bind" for path in scope.read_only})
@@ -90,18 +58,21 @@ def linux_launch(workspace: Workspace, scope: ShellScope, temp: Path, directory:
         return next((roots[p] == "--bind" for p in (path, *path.parents) if p in roots), False)
 
     argv = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns",
-            "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+            "--as-pid-1", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
             "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"]
     inherited = []
     masks = {}
-    pins = {}
+    # A nested read-only grant is itself a mount point. Its writable parents
+    # need anchors even when that directory contains no other protected names.
+    pins = {parent: "--bind" for root in scope.read_only for parent in root.parents
+            if writable(parent) and parent not in roots}
     with ExitStack() as stack:
         # The same file can be reached from several rules. A privacy mask wins
         # over a read-only bind, and an already masked parent covers its children.
         for original in sorted(protected | private, key=lambda p: (len(p.parts), p)):
             path = _first_target(original.resolve())
             secret = original in private
-            if path == Path("/") or any(root.is_relative_to(path) for root in (temp, directory)) and secret:
+            if path == Path("/") or (secret and any(root.is_relative_to(path) for root in (temp, directory))):
                 raise ToolError("A private location overlaps the shell's working or temporary directory.")
             if writable(original) and original != original.resolve():
                 # The target alone cannot pin a writable symlink directory entry.
@@ -124,6 +95,12 @@ def linux_launch(workspace: Workspace, scope: ShellScope, temp: Path, directory:
         # child mask would cover that mask with the unprotected host contents.
         mounts = {**pins, **roots}
         for path in sorted(set(mounts) | set(masks), key=lambda p: (len(p.parts), p)):
+            # An explicit grant or ancestor pin below a protected directory
+            # must never reintroduce its unmasked host contents.
+            if any(masks.get(parent) for parent in path.parents):
+                continue
+            if path not in masks and any(parent in masks for parent in path.parents):
+                continue
             if path in masks and masks[path]:
                 if path.is_dir():
                     argv += ["--perms", "0000", "--tmpfs", str(path), "--remount-ro", str(path)]

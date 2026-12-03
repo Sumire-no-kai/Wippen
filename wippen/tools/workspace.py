@@ -174,7 +174,7 @@ class Workspace:
             for path in restrictions
         )
 
-    def shell_scope(self) -> ShellScope:
+    def shell_scope(self, *, expand_names: bool = False) -> ShellScope:
         """Freeze current grants after approval, including physical targets of protected aliases."""
         writable = {root.path for root in self.roots if not root.read_only and not self._read_only_at(root.path)}
         read_only = set(self._read_only_ceiling) | {root.path for root in self.roots if root.read_only}
@@ -187,6 +187,7 @@ class Workspace:
             if (root.path in writable and marker.is_file() and not marker.is_symlink()
                     and admin.parent == common / "worktrees"
                     and (common / "objects").is_dir() and (common / "refs").is_dir()
+                    and (common / "HEAD").is_file() and (admin / "HEAD").is_file()
                     and (admin / "gitdir").is_file()
                     and self._git_pointer(admin / "gitdir") == marker):
                 for location in (admin, common):
@@ -195,7 +196,34 @@ class Workspace:
                         writable.add(location)
                 # Other linked checkouts own their own index and configuration.
                 protected.update(path for path in admin.parent.iterdir() if path != admin)
-        return ShellScope(tuple(sorted(writable)), tuple(sorted(read_only)), _physical_paths(protected), _physical_paths(self.private_paths))
+        private = set(self.private_paths)
+        if expand_names:
+            self._expand_shell_names(protected, private)
+        return ShellScope(tuple(sorted(writable)), tuple(sorted(read_only)), _physical_paths(protected), _physical_paths(private))
+
+    def _expand_shell_names(self, protected, private):
+        # Bind mounts describe names visible at launch. Discover existing nested
+        # repository controls and environment files without traversing Git objects.
+        for root in self.roots:
+            for base, directories, files in os.walk(root.path, onerror=_raise_walk_error):
+                parent = Path(base)
+                for name in (*directories, *files):
+                    path = parent / name
+                    if is_environment_path(path):
+                        private.update((path, path.resolve()))
+                    elif name.casefold() == ".wippen":
+                        protected.update((path, path.resolve()))
+                    elif name == ".git" and parent != root.path:
+                        if path.is_dir():
+                            admin = path.resolve()
+                        else:
+                            admin = self._git_pointer(path, prefix="gitdir: ")
+                        pointer = admin / "commondir"
+                        common = self._git_pointer(pointer) if pointer.is_file() else admin
+                        for control in self._checkout_controls(path, admin, common):
+                            protected.update((control, control.resolve()))
+                directories[:] = [name for name in directories if name != ".git"
+                                  and parent / name not in protected and parent / name not in private]
 
     def check_private(self, target: Path) -> None:
         """Apply global file-content restrictions even to separately granted skill bundles."""

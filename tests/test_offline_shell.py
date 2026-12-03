@@ -44,6 +44,8 @@ class OfflineConfigTests(unittest.TestCase):
             admin.mkdir(parents=True)
             for name in ("objects", "refs"):
                 (common / name).mkdir()
+            (common / "HEAD").write_text("ref: refs/heads/main")
+            (admin / "HEAD").write_text("ref: refs/heads/trial")
             (admin / "commondir").write_text("../..")
             (admin / "gitdir").write_text(str(base / "another" / ".git"))
             (work / ".git").write_text(f"gitdir: {admin}")
@@ -113,10 +115,20 @@ class OfflineShellTests(unittest.TestCase):
             self.command(sys.executable, "-c", f"import socket;socket.create_connection(('127.0.0.1',{port}),1)", success=False)
 
     def test_regular_and_linked_git_commits_and_protected_controls(self):
+        self._git_operations()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux mount lifecycle")
+    def test_existing_common_pointer_is_preserved(self):
+        self._git_operations(existing_pointer=True)
+        self.assertEqual((self.work / ".git" / "commondir").read_text(), ".\n")
+
+    def _git_operations(self, existing_pointer=False):
         git = shutil.which("git")
         def host(*args):
             return subprocess.check_output([git, "-C", str(self.work), *args], text=True).strip()
         host("init", "-q")
+        if existing_pointer:
+            (self.work / ".git" / "commondir").write_text(".\n")
         host("config", "user.name", "Fixture")
         host("config", "user.email", "fixture@example.invalid")
         (self.work / "first").write_text("one")
@@ -189,8 +201,10 @@ class OfflineShellTests(unittest.TestCase):
             store.set_password(service, "fixture", "fixture-value")
             self.addCleanup(store.delete_password, service, "fixture")
         probe = """
+import os
 import sys
 from keyring.errors import KeyringError
+denied = (KeyringError, RuntimeError)
 if sys.platform == "darwin":
     import ctypes
     security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
@@ -198,14 +212,21 @@ if sys.platform == "darwin":
     from keyring.backends.macOS import Keyring
 else:
     from keyring.backends.SecretService import Keyring
+    from secretstorage.exceptions import SecretServiceNotAvailableException
+    # Supply the known fixture bus address on both sides. This verifies the
+    # socket boundary even if a process already knows the session address.
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = sys.argv[2]
+    denied += (SecretServiceNotAvailableException, PermissionError)
 try:
     value = Keyring().get_password(sys.argv[1], "fixture")
-except (KeyringError, RuntimeError) as exc:
+except denied as exc:
     print("read denied", type(exc).__name__)
 else:
     print("read succeeded" if value == "fixture-value" else "no value")
 """
         args = [sys.executable, "-c", probe, service]
+        if sys.platform == "linux":
+            args.append(os.environ["DBUS_SESSION_BUS_ADDRESS"])
         self.assertEqual(subprocess.check_output(args, text=True, timeout=15).strip(), "read succeeded")
         result = self.command(*args)
         print(f"native store: outside read succeeded; inside {result.splitlines()[-1]}")

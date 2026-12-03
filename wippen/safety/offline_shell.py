@@ -71,7 +71,7 @@ def _seatbelt(scope: ShellScope, temp: Path, command: str) -> list[str]:
 def offline_launch(workspace: Workspace, directory: Path, command: str):
     """Own the private scratch directory until the launcher and its subprocesses finish."""
     try:
-        scope = workspace.shell_scope()
+        scope = workspace.shell_scope(expand_names=sys.platform == "linux")
         with TemporaryDirectory(prefix="wippen-shell-") as tmp:
             temp = Path(tmp).resolve()
             environment = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", os.defpath),
@@ -81,7 +81,7 @@ def offline_launch(workspace: Workspace, directory: Path, command: str):
             elif sys.platform == "linux":
                 from .linux_shell import linux_launch
 
-                with linux_launch(workspace, scope, temp, directory, command) as (argv, descriptors):
+                with linux_launch(scope, temp, directory, command) as (argv, descriptors):
                     yield argv, environment, descriptors
             else:
                 raise ToolError("The offline shell backend is unavailable on this platform.")
