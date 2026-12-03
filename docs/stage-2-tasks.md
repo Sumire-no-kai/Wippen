@@ -125,10 +125,23 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 ## Remaining work, in order
 
-**Status on 2026-12-03.** Every coding task on this list is on `master`. The six batches below landed through `integration/stage-2` in #158, followed by #159 and #160, which make a failed or invalid approval prompt report its cause, and #164, the old-image rule. What remains for M2:
+**Status on 2026-12-03.** Every coding task on this list is on `master`. The six batches below landed through `integration/stage-2` in #158, followed by #159 and #160 for approval prompt errors and #164 for old-image selection. The real coding trial and gap decisions below close M2.
 
-- **The author's live checks**: #111's DeepSeek check passed on 2026-12-03 with `deepseek-v4-pro` on the normal tool-call path; its malformed-argument recovery stays covered by the mocked test. Still open: #115 needs one successful screenshot selection; Kimi's `tool_choice: "none"` needs `MOONSHOT_API_KEY` (task 12); and Gemini's request limit stays at 20 MB until a live check settles it (sixth batch).
-- **Task 14**: the author's daily use and decisions on the [gap inventory](m2-gap-inventory.md). The stage 2 comparison was rechecked on 2026-12-02 and updated for the final old-image rule at `5979967` on 2026-12-03. The author decides which gaps to adopt, defer or decline.
+### Completed live checks
+
+- **A real edit with Wippen.** On macOS 27.2.1, Wippen at `3889816` used Anthropic Messages with `claude-haiku-5-5` to fix singular and plural study counts in the Personal Study Portal Framework desktop reader. The interactive session recorded three edit approvals and one command approval. All nine Node tests passed both in the session and when rerun independently, and the new regression test failed against the original code. The session recorded six model calls, 61,992 tokens and an estimated cost of $0.007606. Execution took 17.6 seconds, including 17.3 seconds of model time, with 107.5 seconds of approval wait recorded separately. The edit stayed in a local worktree. [Trial repository at `02c6cd8`](https://github.com/Sumire-no-kai/Personal-Study-Portal-Framework/tree/02c6cd800149ca3124e3750d06034dc0327325e8)
+- **macOS screenshot selection (#115).** The author selected an area in the system screenshot picker started by `/screenshot`. Wippen reported `Screenshot attached to the next message.` and showed `1 attached` in the status line. This check ended at local attachment staging. [Screenshot PR](https://github.com/Sumire-no-kai/Wippen/pull/115) · [Earlier live clipboard and replay check](https://github.com/Sumire-no-kai/Wippen/pull/115#issuecomment-7336333950)
+- **Gemini request size (sixth batch).** A direct stateless Interactions API check used `gemini-3.8-flash`, `store: false` and inline synthetic PNGs. The largest completed request had a serialized body of 133,499,998 bytes (112 images). At 141,999,999 bytes (119 images), the API returned HTTP 200 and usage, with terminal status `incomplete`. The provider's hard limit remains unmeasured. Wippen still applies its 20 MB budget to encoded inline images.
+- **DeepSeek (#111).** The normal tool-call path passed with `deepseek-v4-pro` on 2026-12-03. A mocked regression test covers malformed-argument recovery. [Live result](https://github.com/Sumire-no-kai/Wippen/pull/111#issuecomment-7346979932)
+
+### Gap decisions
+
+The [M2 inventory](m2-gap-inventory.md#decisions-for-the-author) records which items are already planned, which were deferred or adopted, and the provisional adoption of wider context cleanup. The comparison was rechecked on 2026-12-02 and updated for the final old-image rule at `5979967` on 2026-12-03. The [first PyPI beta](plan.md#first-pypi-beta) opens stage 3. Its release tooling and settings form landed in [#168](https://github.com/Sumire-no-kai/Wippen/pull/168).
+
+### Follow-up during use
+
+- **Daily use (Task 14).** The author will use Wippen in regular work and report issues as they come up. The completed coding trial covers the real-edit milestone check. No trial period is required to close M2.
+- **Deferred provider check (Task 12).** Verify Kimi's `tool_choice: "none"` when `MOONSHOT_API_KEY` is available.
 
 The batches below are kept as the record of how the work was divided.
 
@@ -478,7 +491,7 @@ Implemented as in the plan's "Attachments and file references" section, with the
 
 The [M2 feature gap inventory](m2-gap-inventory.md) records the research baseline and the checks to repeat after attachment support merges.
 
-- **M2**: the author really changes code in their own repositories with Wippen and starts using it daily. The development agent prepares a short guide to trying it out, covering installation, configuration and common commands. The daily use is done by the author.
+- **M2**: verify that Wippen can change code in one of the author's repositories. The development agent prepares a short guide covering installation, configuration and common commands. The author uses Wippen as needed and reports issues as they arise.
 - **Gap inventory**: as the plan requires, take the source code of Codex, OpenCode, Gemini CLI, Qwen Code, DeepSeek Harness and Aider and the documentation of Claude Code, make one large "feature × harness" table, and mark item by item whether Wippen has it.
   - Every harness's features are checked at the time, with sources and dates, not from memory;
   - the author decides item by item what to add and what not to.
