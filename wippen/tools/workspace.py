@@ -146,9 +146,15 @@ class Workspace:
                 raise ReadError("Git control paths could not be verified.") from exc
             if git_protected:
                 raise ReadError("Git hooks and configuration are protected.")
-        if write and (any(root.read_only for root in owners)
-                      or any(within(target, path, restrictive=True) for path in self._read_only_ceiling)):
-            raise ReadError("Path is in a read-only workspace directory.")
+        if write:
+            restricting = [root.path for root in owners if root.read_only]
+            restricting += [path for path in self._read_only_ceiling if within(target, path, restrictive=True)]
+            # Adding a broader folder for reference must not lock the working
+            # directory. A read-only root at or below it still restricts its subtree.
+            if within(target, self.primary):
+                restricting = [path for path in restricting if not within(self.primary, path)]
+            if restricting:
+                raise ReadError("Path is in a read-only workspace directory.")
         return target
 
     def check_private(self, target: Path) -> None:

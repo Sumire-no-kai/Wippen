@@ -72,6 +72,19 @@ class PermissionTests(TestCase):
         self.assertFalse((reference / "file").exists())
         prompt.assert_not_called()
 
+    def test_a_read_only_parent_root_leaves_the_primary_root_writable(self):
+        reference = self.work / "reference"
+        reference.mkdir()
+        self.context = Workspace(self.work, (self.root, reference))
+        registry = self.registry("auto-accept-edits")
+        self.assertFalse(registry.execute(ToolCall("in", "write_file", {"path": "inside", "text": "fixture"})).is_error)
+        for path in (self.root / "outside", reference / "file"):
+            result = registry.execute(ToolCall("out", "write_file", {"path": str(path), "text": "fixture"}))
+            self.assertIn("read-only", result.text)
+        shell = registry.execute(ToolCall("sh", "run_command", {"command": "true"}),
+                                 approve=lambda _: ToolApproval(True, "--yes"))
+        self.assertFalse(shell.is_error)
+
     def test_changing_an_alias_or_scope_during_approval_denies_the_original_call(self):
         first = self.work / "first"
         second = self.work / "second"
