@@ -45,8 +45,77 @@ DEFAULT_ENDPOINTS = {
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Parse one task, load local configuration and choose its execution mode."""
-    parser = argparse.ArgumentParser(prog="wippen", description=__doc__, allow_abbrev=False)
+    """Run the CLI, reloading connection settings between interactive sessions."""
+    arguments = tuple(sys.argv[1:] if argv is None else argv)
+    session_keys: dict[str, str] = {}
+    while True:
+        result = _main(arguments, session_keys)
+        if isinstance(result, int):
+            return result
+        # A settings change starts a fresh model session. Its predecessor
+        # stays in the log under the original protocol and model.
+        arguments = result
+
+
+def _connection_choices() -> dict[str, tuple[str, str, str]]:
+    choices = {name: ("provider", f"{name.upper()}_API_KEY", DEFAULT_MODELS[name]) for name in DEFAULT_ENDPOINTS}
+    preset_models = {"deepseek": "deepseek-v4-pro", "kimi": "kimi-k3.1-pro"}
+    choices.update({name: ("preset", preset.key_env, preset_models[name]) for name, preset in CHAT_PRESETS.items()})
+    return choices
+
+
+def _settings_launch(args: argparse.Namespace, workdir: Path) -> tuple[str, ...]:
+    """Reload connection defaults without dropping log location or workload limits."""
+    values = ["--workdir", str(workdir)]
+    for name in ("log_dir", "max_turns", "token_budget", "max_cost", "child_max_turns", "child_token_budget", "child_timeout"):
+        value = getattr(args, name, None)
+        if value is not None:
+            values.extend(("--" + name.replace("_", "-"), str(value)))
+    return tuple(values)
+
+
+def _connection_prompt(args: argparse.Namespace, parser: argparse.ArgumentParser, message: str,
+                       session_keys: dict[str, str]) -> int | tuple[str, ...]:
+    """Let first-time users reach the settings panel before a model can run."""
+    if args.task is not None or args.continue_session or args.resume is not None or not sys.stdin.isatty():
+        parser.error(message)
+    from .credentials import edit_settings
+
+    if edit_settings(_connection_choices(), session_keys, preferred=args.preset or args.provider):
+        return _settings_launch(args, args.workdir)
+    print("Type /settings to connect a provider or /quit to exit.")
+    while True:
+        try:
+            command = input("Wippen › ").strip()
+        except EOFError:
+            return 0
+        except KeyboardInterrupt:
+            print()
+            return 0
+        if command == "/quit":
+            return 0
+        if command == "/settings":
+            if edit_settings(_connection_choices(), session_keys):
+                return _settings_launch(args, args.workdir)
+        else:
+            print("Type /settings to connect a provider or /quit to exit.")
+
+
+def _main(argv: Sequence[str], session_keys: dict[str, str]) -> int | tuple[str, ...]:
+    if argv and argv[0] == "update":
+        from .release import update
+
+        return update(argv[1:])
+    if argv and argv[0] == "setup":
+        from .credentials import setup
+
+        return setup(argv[1:], _connection_choices())
+
+    parser = argparse.ArgumentParser(prog="wippen", description=__doc__, allow_abbrev=False,
+                                     epilog="Commands: wippen setup, wippen update")
+    from .release import installed_version
+
+    parser.add_argument("--version", action="version", version=f"%(prog)s {installed_version()}")
     parser.add_argument("task", nargs="?", help="Task for the agent. Omit it to start an interactive session.")
     earlier = parser.add_mutually_exclusive_group()
     earlier.add_argument("--continue", dest="continue_session", action="store_true",
@@ -147,7 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.preset:
         args.provider = "chat-completions"
     if not args.fake and args.provider is None:
-        parser.error("Select --provider or --preset. Use --fake for an offline smoke test.")
+        return _connection_prompt(args, parser, "Select --provider or --preset. Use --fake for an offline smoke test.", session_keys)
     # Fake runs do not consume configuration, but retain validation of explicit flags.
     if args.fake:
         args.max_output_tokens = args.max_output_tokens if args.max_output_tokens is not None else DEFAULT_OUTPUT_TOKENS
@@ -189,13 +258,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     original = saved.get("configuration") if saved is not None else None
     saved_origin = original.get("endpoint_origin") if isinstance(original, dict) else None
-    return _run_provider(args, parser, config, workspace, saved_origin=saved_origin)
+    return _run_provider(args, parser, config, workspace, session_keys, saved_origin=saved_origin)
 
 
 def _run_provider(
     args: argparse.Namespace, parser: argparse.ArgumentParser, config: RuntimeConfig, workspace: Workspace,
-    *, saved_origin: str | None = None,
-) -> int:
+    session_keys: dict[str, str], *, saved_origin: str | None = None,
+) -> int | tuple[str, ...]:
     """Configure one provider, run the core, and serialize the final result."""
     preset = CHAT_PRESETS.get(args.preset)
     chat = args.provider == "chat-completions"
@@ -216,8 +285,19 @@ def _run_provider(
     for name in sorted(project_servers - set(args.allow_project_mcp)):
         print(f"wippen: project MCP server '{name}' is disabled until you pass --allow-project-mcp {name}.",
               file=sys.stderr)
-    if not os.getenv(key_name):
-        parser.error(f"--provider {args.provider} requires {key_name}.")
+    api_key = os.getenv(key_name)
+    from_store = False
+    official = preset.base_url if preset else DEFAULT_ENDPOINTS.get(args.provider, (None, None))[1]
+    if not api_key and official and endpoint_origin(endpoint) == endpoint_origin(official):
+        from .credentials import load_saved_key
+
+        api_key = session_keys.get(key_name) or load_saved_key(key_name)
+        from_store = bool(api_key)
+    if not api_key:
+        return _connection_prompt(
+            args, parser, f"--provider {args.provider} requires {key_name}. Set it in the environment or open /settings.",
+            session_keys,
+        )
     snapshot = configure_model_catalog(refresh=args.model_catalog_refresh)
     if snapshot:
         print(f"wippen: using the bundled models.dev prices from {snapshot}.", file=sys.stderr)
@@ -238,13 +318,13 @@ def _run_provider(
     if args.max_cost is not None and not price_is_known(args.provider, origin, model):
         parser.error("--max-cost requires catalog pricing for the selected official endpoint and model.")
     if args.provider == "anthropic":
-        from anthropic import Anthropic as Client
+        from anthropic import Anthropic as Client, DefaultHttpxClient
 
         from .providers.anthropic_messages import REQUEST_OPTIONS, AnthropicSession as Session
 
         session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": args.anthropic_prompt_cache}
     elif args.provider == "openai":
-        from openai import OpenAI as Client
+        from openai import OpenAI as Client, DefaultHttpxClient
 
         from .providers.openai_responses import REQUEST_OPTIONS, ResponsesSession as Session
 
@@ -256,7 +336,7 @@ def _run_provider(
 
         session_options = {}
     else:
-        from openai import OpenAI as Client
+        from openai import OpenAI as Client, DefaultHttpxClient
 
         from .providers.chat_completions import REQUEST_OPTIONS, ChatCompletionsSession as Session
 
@@ -310,11 +390,20 @@ def _run_provider(
             # An API key header must stay on the selected origin. An HTTP
             # redirect or transparent retry would also bypass per-call logging.
             return httpx2.Client(
-                base_url=endpoint, headers={"x-goog-api-key": os.environ[key_name]},
+                base_url=endpoint, headers={"x-goog-api-key": api_key},
                 follow_redirects=False, timeout=60, transport=httpx2.HTTPTransport(retries=0),
             )
-        client_options = {"api_key": os.environ[key_name]} if chat else {}
-        return Client(base_url=base_url, max_retries=0, timeout=60, **client_options)
+        # A saved credential belongs to the official origin. Redirects must
+        # not carry it beyond the origin checked above.
+        client_options = {}
+        if chat or from_store:
+            client_options["api_key"] = api_key
+        if from_store:
+            base_url_for_client = endpoint
+            client_options["http_client"] = DefaultHttpxClient(follow_redirects=False)
+        else:
+            base_url_for_client = base_url
+        return Client(base_url=base_url_for_client, max_retries=0, timeout=60, **client_options)
 
     approve_yes = (lambda _: ToolApproval(True, "--yes")) if args.yes else None
     try:
@@ -384,7 +473,30 @@ def _run_provider(
 
     if args.task is None:
         from .repl.session import Repl, ReplSettings
+        from .credentials import edit_settings
         from .repl.features import connect_features
+        from .repl.interaction import Command
+        from .repl.provider_dialog import confirm
+
+        reload_settings = False
+
+        def connection_settings(session: Repl, command_args: str) -> None:
+            nonlocal reload_settings
+            if command_args:
+                session.display.error("Use /settings without arguments.")
+                return
+            if not edit_settings(_connection_choices(), session_keys):
+                return
+            try:
+                start_new = confirm(
+                    "Apply provider settings", "Start a new conversation with your current defaults?",
+                    "New chat", "Keep chat",
+                )
+            except (EOFError, KeyboardInterrupt):
+                return
+            if start_new:
+                reload_settings = True
+                session.quit()
 
         try:
             with ExitStack() as resources, open_parent(resources) as (client, registry, todos, close_extensions):
@@ -429,8 +541,11 @@ def _run_provider(
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
                 ))
+                repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
+                                         connection_settings))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
-                return repl.run(resume="latest" if args.continue_session else args.resume)
+                result = repl.run(resume="latest" if args.continue_session else args.resume)
+                return _settings_launch(args, workdir) if reload_settings else result
         except OSError as exc:
             print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
             return 1

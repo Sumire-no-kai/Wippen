@@ -39,6 +39,13 @@ STYLE = Style.from_dict({
     "scrollbar.background": "bg:default",
     "scrollbar.button": "bg:default",
     "scrollbar.arrow": "bg:default",
+    "dialog": "bg:default fg:default",
+    "dialog.body": "bg:default fg:default",
+    "dialog.body text-area": "bg:default fg:default",
+    "dialog frame.label": "bg:default fg:default bold",
+    "dialog shadow": "bg:default",
+    "dialog.body shadow": "bg:default",
+    "button.focused": "bg:default fg:default reverse bold",
 })
 
 # The piano-keys W. Only the pressed middle key uses the accent colour.

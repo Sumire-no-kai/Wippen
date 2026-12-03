@@ -33,6 +33,35 @@ The core uses an append-only JSONL event log to record model and tool calls, too
 
 A wippen is the lever assembly in a piano action that passes the motion of a key to the hammer. A harness plays the same part between a person and a model: the model proposes a tool call, and the harness turns it into execution that stays within its rules. The logo is five piano keys forming a W, with the middle key pressed.
 
+## Install the PyPI beta
+
+In a Python virtual environment on macOS or Linux, install the beta and open Wippen:
+
+```bash
+python -m pip install wippen==0.1.0b1
+wippen --version
+wippen
+```
+
+On first launch, Wippen opens a separate API settings screen. Choose the company that
+issued your key, paste the key into the hidden field, and save with the suggested model
+or choose another. During a conversation, open the same screen with `/settings` in the
+status bar. `wippen setup` opens it directly from the shell. Use either entry point to
+add another provider or replace a key, and choose whether to set a new default.
+
+Wippen saves keys in macOS Keychain or Linux Secret Service. If the system store is
+unavailable, the in-app settings can use the key until Wippen exits. An environment key
+takes precedence. Applying new defaults opens a new conversation and preserves the
+earlier session under its original provider and model. [Provider key names](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/trying-wippen.md#what-you-need)
+
+Run `wippen update` to update an isolated pip installation from PyPI. Beta installations
+can pick up newer betas. Installs managed by pipx, uv, or a source checkout use their own
+update mechanisms. The command reports the applicable path. To pass a literal task named
+`setup` or `update`, use `wippen -- setup` or `wippen -- update`.
+
+On Windows, install inside a Linux distribution under WSL. Shell commands approved in
+this beta run with the user's permissions. OS sandboxing is planned for stage 3.
+
 ## Running the offline CLI
 
 To use Wippen every day in your own repositories, start with [Trying Wippen](docs/trying-wippen.md).

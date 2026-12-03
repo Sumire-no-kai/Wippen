@@ -763,6 +763,8 @@ class Repl:
         if self._attachments:
             parts.insert(1, f"{len(self._attachments)} attached")
         right = "/help "
+        if "settings" in self.commands:
+            right = "/settings /help " if columns >= 52 else "/settings "
         left = _fit(" " + " · ".join(parts), columns - len(right) - 1)
         gap = max(1, columns - len(left) - len(right))
         fragments = [("class:dim", "─" * columns + "\n")]
