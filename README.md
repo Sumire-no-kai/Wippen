@@ -62,7 +62,7 @@ update mechanisms. The command reports the applicable path. To pass a literal ta
 `setup` or `update`, use `wippen -- setup` or `wippen -- update`.
 
 On Windows, install inside a Linux distribution under WSL. Shell commands approved in
-this beta run with the user's permissions. OS sandboxing is planned for stage 3.
+this beta run with the user's permissions. See the [offline shell qualification](docs/stage-3-shell-qualification.md) for platform coverage.
 
 ## Running the offline CLI
 

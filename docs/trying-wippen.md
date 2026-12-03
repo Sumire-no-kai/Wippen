@@ -109,7 +109,7 @@ Wait until the choices appear before pressing an approval key. The prompt clears
 
 `--yes` approves ordinary requests in interactive and one-shot runs. It cannot override a path boundary or a deny rule. Without an eligible approval a one-shot call returns an error to the model.
 
-**There is no sandbox yet.** An approved command runs with your own user's permissions. The file tools check paths, but a shell command can reach anything your account can. Commands get no standard input. For output longer than 10,000 bytes, Wippen keeps up to the first and last 5,000 bytes at UTF-8 character boundaries and reports the number of omitted bytes. Commands do not inherit environment variables whose names end in `API_KEY` or `API_TOKEN`.
+The default shell runs with the permissions of your account. On a qualified macOS host, add `"offline_shell": true` to your **user** configuration to launch approved commands through Seatbelt. The setting applies to `run_command`. Tools still ask according to the current permission policy. An unavailable backend returns an error. Use `--add-write-dir` to grant a linked checkout's external Git administration directory when a task needs to commit there. Commands get no standard input. For output longer than 10,000 bytes, Wippen keeps up to the first and last 5,000 bytes at UTF-8 character boundaries and reports the number of omitted bytes. The host shell filters environment variables ending in `API_KEY` or `API_TOKEN`. The confined environment contains only `HOME`, `PATH`, `LANG`, `TMPDIR` and `XDG_CACHE_HOME`. Temporary and cache files use a fresh private directory per invocation.
 
 ## Everyday commands and keys
 
@@ -244,4 +244,4 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
 
 - A local handoff can replace retained images with text placeholders when the new window would still exceed the input budget after the summary. It starts with the oldest retained images and keeps the originals in the session archive.
 - Chat Completions and Gemini use a same-model handoff for compaction. Their input estimates are approximate, and very large attachments can trigger provider limits that the local estimate cannot predict.
-- Tool admission and file permissions are active. An approved shell still runs with host access until the platform sandbox rolls out.
+- Tool admission and file permissions are active. Host execution remains the default. The offline shell qualification is tracked in [#175](https://github.com/Sumire-no-kai/Wippen/issues/175).
