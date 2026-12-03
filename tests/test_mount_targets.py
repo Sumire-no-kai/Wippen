@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from wippen.safety.mount_targets import mount_target
 
@@ -40,6 +41,53 @@ class MountTargetTests(unittest.TestCase):
                 parent.send("finish")
                 process.join(10)
             self.assertEqual(process.exitcode, 0)
+            self.assertFalse(target.exists())
+
+    def test_git_pointer_publication_preserves_a_concurrent_real_pointer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp).resolve()
+            target = runtime / "commondir"
+            publish = os.link
+
+            def host_wins(src, dst, **kwargs):
+                # Just before publication the prepared inode already contains
+                # exactly one dot; the public name has never held an empty file.
+                self.assertEqual((runtime / src).read_bytes(), b".")
+                with target.open("xb") as stream:
+                    stream.write(b"../..")
+                return publish(src, dst, **kwargs)
+
+            with patch("wippen.safety.mount_targets.os.link", side_effect=host_wins):
+                with mount_target(runtime, target, git_self_pointer=True):
+                    self.assertEqual(target.read_bytes(), b"../..")
+            self.assertEqual(target.read_bytes(), b"../..")
+            self.assertEqual(list(runtime.glob(".wippen-commondir-*")), [])
+
+    def test_git_pointer_cleanup_checks_identity_and_exact_contents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp).resolve()
+            target = runtime / "commondir"
+            # Simulate a filesystem that reports the same timestamps for two
+            # writes. A same-inode, same-size edit must still survive cleanup.
+            with patch("wippen.safety.mount_targets._identity",
+                       side_effect=lambda info: [info.st_dev, info.st_ino, info.st_size, 0, 0]):
+                with mount_target(runtime, target, git_self_pointer=True):
+                    self.assertEqual(target.read_bytes(), b".")
+                    target.write_bytes(b"x")
+            self.assertEqual(target.read_bytes(), b"x")
+            target.unlink()
+            with mount_target(runtime, target, git_self_pointer=True):
+                replacement = runtime / "user-pointer"
+                replacement.write_bytes(b".")
+                original = target.stat().st_ino
+                os.replace(replacement, target)
+                self.assertNotEqual(target.stat().st_ino, original)
+            self.assertEqual(target.read_bytes(), b".")
+            target.unlink()
+            with mount_target(runtime, target, git_self_pointer=True):
+                with mount_target(runtime, target, git_self_pointer=True):
+                    self.assertEqual(target.read_bytes(), b".")
+                self.assertTrue(target.exists())
             self.assertFalse(target.exists())
 
     def test_preexisting_edited_and_replaced_targets_survive(self):

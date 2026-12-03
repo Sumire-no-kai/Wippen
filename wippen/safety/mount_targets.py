@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from secrets import token_hex
 import stat
 
 from ..tools.workspace import open_parent
@@ -35,16 +36,58 @@ def _gate(runtime):
         yield
 
 
-def _create(parent, name, directory):
+def _create(parent, name, directory, git_self_pointer):
     if directory:
         os.mkdir(name, mode=0o700, dir_fd=parent)
-    else:
-        fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+
+    # Write the host inode before publishing the Git name. Opening commondir
+    # directly and then writing the dot would briefly expose a zero-byte file
+    # to other Git readers. link() publishes atomically and refuses to replace
+    # a real pointer that appeared while the file was being prepared.
+    entry = f".wippen-commondir-{token_hex(16)}" if git_self_pointer else name
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+    fd = os.open(entry, flags, 0o600, dir_fd=parent)
+    try:
+        if git_self_pointer:
+            try:
+                if os.write(fd, b".") != 1:
+                    raise OSError("Could not initialize the Git common-directory pointer.")
+                os.link(entry, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            finally:
+                os.unlink(entry, dir_fd=parent)
+        return os.fstat(fd)
+    finally:
         os.close(fd)
 
 
+def _remove_owned(parent, name, saved):
+    # Process versions may overlap during upgrades. Earlier leases stored just
+    # the identity list and only created empty files or directories.
+    identity = saved["identity"] if isinstance(saved, dict) else saved
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if _identity(info) != identity:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        os.rmdir(name, dir_fd=parent)
+        return
+    if isinstance(saved, dict) and saved.get("git_self_pointer"):
+        if not stat.S_ISREG(info.st_mode):
+            return
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            if _identity(os.fstat(fd)) != identity or os.read(fd, 2) != b".":
+                return
+            if _identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) == identity:
+                os.unlink(name, dir_fd=parent)
+        finally:
+            os.close(fd)
+    else:
+        os.unlink(name, dir_fd=parent)
+
+
 @contextmanager
-def mount_target(runtime: Path, path: Path, *, directory: bool = False):
+def mount_target(runtime: Path, path: Path, *, directory: bool = False, git_self_pointer: bool = False):
     """Lease a single name; only its last user may remove our unchanged inode."""
     record = runtime / hashlib.sha256(os.fsencode(path)).hexdigest()
     with open_parent(path) as parent:
@@ -57,14 +100,16 @@ def mount_target(runtime: Path, path: Path, *, directory: bool = False):
                     os.stat(path.name, dir_fd=parent, follow_symlinks=False)
                 except FileNotFoundError:
                     try:
-                        _create(parent, path.name, directory)
+                        info = _create(parent, path.name, directory, git_self_pointer)
                     except FileExistsError:
                         pass  # A host process created the file first.
                     else:
-                        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
                         lease.seek(0)
                         lease.truncate()
-                        lease.write(json.dumps(_identity(info)).encode())
+                        saved = _identity(info)
+                        if git_self_pointer:
+                            saved = {"identity": saved, "git_self_pointer": True}
+                        lease.write(json.dumps(saved).encode())
                         lease.flush()
                 fcntl.flock(lease, fcntl.LOCK_SH)
             except BaseException:
@@ -84,13 +129,7 @@ def mount_target(runtime: Path, path: Path, *, directory: bool = False):
                     saved = lease.read()
                     if saved:
                         try:
-                            info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                            _remove_owned(parent, path.name, json.loads(saved))
                         except FileNotFoundError:
                             pass
-                        else:
-                            if _identity(info) == json.loads(saved):
-                                if stat.S_ISDIR(info.st_mode):
-                                    os.rmdir(path.name, dir_fd=parent)
-                                else:
-                                    os.unlink(path.name, dir_fd=parent)
                     record.unlink()

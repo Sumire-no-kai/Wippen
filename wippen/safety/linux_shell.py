@@ -85,12 +85,16 @@ def linux_launch(scope: ShellScope, temp: Path, directory: Path, command: str):
             if not path.exists() and not writable(path):
                 continue  # Its read-only parent already prevents creation.
             if writable(path):
-                if path.name == "commondir" and not path.exists():
-                    raise ToolError("A missing Git common-directory pointer needs a Git-compatible mount target.")
                 # Git ignores empty directories. A file standing in for
                 # .wippen would otherwise be staged by an ordinary git add -A.
                 directory_target = path.name in (".wippen", "hooks")
-                stack.enter_context(mount_target(runtime, path, directory=directory_target))
+                if path.name == "commondir" and path not in scope.git_self_pointers:
+                    # The read-only bind below must use the registered worktree
+                    # pointer. Guessing its destination could redirect host Git.
+                    path.stat()
+                else:
+                    stack.enter_context(mount_target(runtime, path, directory=directory_target,
+                                                     git_self_pointer=path in scope.git_self_pointers))
             masks[path] = masks.get(path, False) or secret
             for parent in path.parents:
                 if writable(parent) and parent not in roots:

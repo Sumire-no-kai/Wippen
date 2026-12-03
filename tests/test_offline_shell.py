@@ -35,6 +35,18 @@ class OfflineConfigTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_config(root, {})
 
+    def test_empty_git_common_pointer_is_not_a_usable_mount_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            pointer = Path(tmp) / ".git" / "commondir"
+            pointer.touch()
+            failed = subprocess.run(["git", "-C", tmp, "status", "--porcelain"],
+                                    capture_output=True, env={**os.environ, "LC_ALL": "C"})
+            self.assertEqual(failed.returncode, 128)
+            self.assertIn(b"commondir", failed.stderr)
+            pointer.unlink()
+            subprocess.run(["git", "-C", tmp, "status", "--porcelain"], check=True)
+
     def test_a_one_way_gitfile_cannot_grant_an_external_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -122,6 +134,68 @@ class OfflineShellTests(unittest.TestCase):
     def test_existing_common_pointer_is_preserved(self):
         self._git_operations(existing_pointer=True)
         self.assertEqual((self.work / ".git" / "commondir").read_text(), ".\n")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
+    def test_host_git_during_regular_and_submodule_pointer_leases(self):
+        def git(repo, *args):
+            return subprocess.check_output(
+                ["git", "-C", repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", *args],
+                text=True, timeout=15,
+            ).strip()
+
+        source = self.lab / "module-source"
+        source.mkdir()
+        git(source, "init", "-q")
+        git(source, "commit", "--allow-empty", "-qm", "module")
+        git(self.work, "init", "-q")
+        git(self.work, "config", "fixture.marker", "present")
+        git(self.work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), "deps/lib")
+        git(self.work, "commit", "-qm", "include module")
+        linked = self.lab / "linked"
+        git(self.work, "worktree", "add", "-qb", "linked", str(linked))
+        linked_pointer = Path(git(linked, "rev-parse", "--absolute-git-dir")) / "commondir"
+        linked_before = (linked_pointer.stat().st_ino, linked_pointer.read_bytes())
+        admin = self.work / ".git"
+        pointers = (admin / "commondir", admin / "modules" / "deps" / "lib" / "commondir")
+        for pointer in pointers:
+            self.assertFalse(pointer.exists())
+
+        sync = self.lab / "signals"
+        sync.mkdir()
+        self.ws = Workspace(self.work, writable=[sync])
+        script = 'touch "$1/ready"; while [ ! -f "$1/done" ]; do sleep 0.02; done'
+        with ThreadPoolExecutor(1) as pool:
+            run = pool.submit(self.command, "/bin/sh", "-ec", script, "fixture", sync)
+            try:
+                deadline = time.monotonic() + 8
+                while not (sync / "ready").exists():
+                    if run.done():
+                        run.result()
+                    if time.monotonic() >= deadline:
+                        self.fail("The sandbox did not reach its ready marker.")
+                    time.sleep(0.02)
+
+                for pointer in pointers:
+                    self.assertEqual(pointer.read_bytes(), b".")
+                self.assertEqual((linked_pointer.stat().st_ino, linked_pointer.read_bytes()), linked_before)
+                self.assertEqual(git(self.work, "status", "--porcelain"), "")
+                self.assertEqual(git(self.work / "deps/lib", "status", "--porcelain"), "")
+                self.assertEqual(git(self.work, "rev-parse", "--git-common-dir"), str(admin))
+                origin = git(self.work, "config", "--local", "--show-origin", "--get", "fixture.marker")
+                self.assertEqual(origin.split(), [f"file:{admin}/config", "present"])
+                (self.work / "new").write_text("host edit")
+                git(self.work, "add", "new")
+                git(self.work, "commit", "-qm", "host commit during sandbox")
+                self.assertEqual(git(self.work, "log", "-1", "--format=%s"), "host commit during sandbox")
+                self.assertIn(f"worktree {linked}", git(self.work, "worktree", "list", "--porcelain"))
+            finally:
+                (sync / "done").touch()
+            run.result(timeout=8)
+        for pointer in pointers:
+            self.assertFalse(pointer.exists())
+        self.assertEqual((linked_pointer.stat().st_ino, linked_pointer.read_bytes()), linked_before)
+        self.assertEqual(git(self.work, "rev-parse", "--git-common-dir"), ".git")
+        self.assertEqual(git(self.work, "status", "--porcelain"), "")
 
     def _git_operations(self, existing_pointer=False):
         git = shutil.which("git")

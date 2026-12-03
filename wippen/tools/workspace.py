@@ -72,6 +72,7 @@ class ShellScope:
     read_only: tuple[Path, ...]
     protected: tuple[Path, ...]
     private: tuple[Path, ...]
+    git_self_pointers: frozenset[Path]
 
 
 class Workspace:
@@ -180,8 +181,9 @@ class Workspace:
         read_only = set(self._read_only_ceiling) | {root.path for root in self.roots if root.read_only}
         protected = set(self.protected_write) | {root.path / ".wippen" for root in self.roots}
         protected.update(folder / "config.json" for folder in tuple(protected))
+        self_pointers = set()
         for root, marker, admin, common in self._checkout_layouts():
-            protected.update(self._checkout_controls(marker, admin, common))
+            protected.update(self._checkout_controls(marker, admin, common, self_pointers))
             # A gitfile is repository content. Only a reciprocal registration in
             # the common directory can authorize writes outside the working tree.
             if (root.path in writable and marker.is_file() and not marker.is_symlink()
@@ -198,10 +200,11 @@ class Workspace:
                 protected.update(path for path in admin.parent.iterdir() if path != admin)
         private = set(self.private_paths)
         if expand_names:
-            self._expand_shell_names(protected, private)
-        return ShellScope(tuple(sorted(writable)), tuple(sorted(read_only)), _physical_paths(protected), _physical_paths(private))
+            self._expand_shell_names(protected, private, self_pointers)
+        return ShellScope(tuple(sorted(writable)), tuple(sorted(read_only)), _physical_paths(protected),
+                          _physical_paths(private), frozenset(self_pointers))
 
-    def _expand_shell_names(self, protected, private):
+    def _expand_shell_names(self, protected, private, self_pointers):
         # Bind mounts describe names visible at launch. Discover existing nested
         # repository controls and environment files without traversing Git objects.
         for root in self.roots:
@@ -220,7 +223,7 @@ class Workspace:
                             admin = self._git_pointer(path, prefix="gitdir: ")
                         pointer = admin / "commondir"
                         common = self._git_pointer(pointer) if pointer.is_file() else admin
-                        for control in self._checkout_controls(path, admin, common):
+                        for control in self._checkout_controls(path, admin, common, self_pointers):
                             protected.update((control, control.resolve()))
                 directories[:] = [name for name in directories if name != ".git"
                                   and parent / name not in protected and parent / name not in private]
@@ -261,8 +264,14 @@ class Workspace:
                 yield root, marker, admin, common
                 break
 
-    def _checkout_controls(self, marker, admin, common):
+    def _checkout_controls(self, marker, admin, common, self_pointers=None):
         locations = {admin, common}
+        # The common object store can refer to itself. A linked worktree's
+        # private admin directory needs its real pointer to that object store.
+        in_modules = any(p.name == "modules" and p.parent.name == ".git" for p in common.parents)
+        standard_common = common.name == ".git" or in_modules
+        if self_pointers is not None and standard_common and (common / "objects").is_dir() and (common / "HEAD").is_file():
+            self_pointers.add(common / "commondir")
         worktrees = common / "worktrees"
         if worktrees.is_dir():
             locations.update(path for path in worktrees.iterdir() if path.is_dir() and not path.is_symlink())
@@ -273,6 +282,8 @@ class Workspace:
             for base, children, files in os.walk(modules, onerror=_raise_walk_error):
                 if "HEAD" in files and "objects" in children:
                     locations.add(Path(base))
+                    if self_pointers is not None and standard_common:
+                        self_pointers.add(Path(base) / "commondir")
                     children[:] = [name for name in children if name == "modules"]
         for location in locations:
             for name in ("config", "config.worktree", "hooks", "commondir", "gitdir"):
