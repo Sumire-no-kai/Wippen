@@ -187,7 +187,7 @@ Wippen already controls the built-in file handlers, the tool scheduler and the s
 
 **Upstream comparison, checked 2026-12-03.** Claude Code documents three child layers by default and at least 20 concurrent agents in ordinary sessions, with configurable limits. Its Agent tool can refuse a new spawn at capacity. The docs distinguish this from total delegations over the lifetime of a session and list exceptions for other execution paths. Codex exposes a configurable limit on concurrently open child threads excluding the primary thread. OpenCode documents a default nesting depth of one and background child reports. These metrics count different things, so copying a number alone gives little guidance for Wippen. [Claude Code limits](https://code.claude.com/docs/en/sub-agents#concurrent-subagent-limit) · [Claude Code nesting](https://code.claude.com/docs/en/sub-agents#let-subagents-spawn-their-own-subagents) · [Codex configuration](https://developers.openai.com/codex/config-reference/#agentsmax_concurrent_threads_per_session) · [OpenCode subagent tool](https://opencode.ai/docs/tools/#subagent)
 
-| Point to choose | Alternatives | Proposed for measurement |
+| Setting | Options considered | Stage 3 design |
 | --- | --- | --- |
 | Nesting depth | Direct children only, or allow children to create their own children. | Configurable, initially try depth `2`. The main session is depth zero, so a delegated reviewer can ask a verifier for help. |
 | Active child slots | One serial child, two concurrent children, or a larger tree-wide limit. | Try six active children across the root session tree, with a user-configurable positive limit. Count all running descendants and release each slot on completion. The primary session consumes no child slot. Successive delegations can reuse slots for the life of the session. |
@@ -196,7 +196,9 @@ Wippen already controls the built-in file handlers, the tool scheduler and the s
 
 **Trade-off.** Six slots let a parent dispatch six independent reviews at once. A nested call shares that same pool. When capacity is exhausted, return a capacity result immediately so a parent holding a slot can finish without waiting for a descendant. The shared token and cost budgets still govern admission. One writer avoids overlapping edits while cancellation and resource ownership are proven. A child receives the intersection of inherited grants and its own request, including workspace, tools, network and budget. Hold its writer lease until its process and affected writes finish. Parent limits and cancellation still apply.
 
-**Decision pending.** Compare two and six slots on the same read-heavy review task. Record elapsed time, peak active children, token cost, peak memory and provider throttling. Validate nested cancellation, budget settlement and a saturated tree with no stuck parents. Choose the shipped defaults from those results. The proposed single workspace writer includes the primary session and can coexist with parallel readers.
+**Author decision, 2026-12-03.** Make both limits user-configurable. Start the stage 3 trial with six concurrent descendants across the session tree and a maximum depth of two below the primary session.
+
+**Measurement and future expansion.** Compare two and six slots on the same read-heavy review task with depth held constant. Record elapsed time, peak active children, token cost, peak memory and provider throttling. Validate nested cancellation, budget settlement and a saturated tree with no stuck parents. Exercise at least one configuration above each trial value with an offline fixture so the scheduler and depth checks follow the settings. Reuse these checks when expanding either limit. Choose the shipped defaults from the measurements. The proposed single workspace writer includes the primary session and can coexist with parallel readers.
 
 ## Implementation handoff
 
@@ -219,3 +221,4 @@ Append a dated review entry when the author accepts or changes a proposal. Recor
 - **2026-12-03** · Initial proposal prepared for review. Decisions A–C were presented for review.
 
 - **2026-12-03** · Author accepted the two M3 checks and the default permission behavior in A. Network design, remaining rule details, and child limits remain under review. The revised child proposal supports configurable parallelism and nesting.
+- **2026-12-03** · Author approved configurable tree-wide concurrency and nesting depth and the initial six-slot, depth-two trial. Revisit the release defaults after the trial.
