@@ -134,9 +134,9 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 - **Gemini request size (sixth batch).** A direct stateless Interactions API check used `gemini-3.8-flash`, `store: false` and inline synthetic PNGs. The largest completed request had a serialized body of 133,499,998 bytes (112 images). At 141,999,999 bytes (119 images), the API returned HTTP 200 and usage, with terminal status `incomplete`. The provider's hard limit remains unmeasured. Wippen still applies its 20 MB budget to encoded inline images.
 - **DeepSeek (#111).** The normal tool-call path passed with `deepseek-v4-pro` on 2026-12-03. A mocked regression test covers malformed-argument recovery. [Live result](https://github.com/Sumire-no-kai/Wippen/pull/111#issuecomment-7346979932)
 
-### Remaining M2 acceptance
+### Gap decisions
 
-- **Gap decisions (Task 14).** The author records adopt, defer or decline for each open item in the [decision list](m2-gap-inventory.md#decisions-for-the-author). The comparison was rechecked on 2026-12-02 and updated for the final old-image rule at `5979967` on 2026-12-03.
+The [M2 inventory](m2-gap-inventory.md#decisions-for-the-author) records which items are already planned, which were deferred or adopted, and the provisional adoption of wider context cleanup. The comparison was rechecked on 2026-12-02 and updated for the final old-image rule at `5979967` on 2026-12-03. The [first PyPI beta](plan.md#first-pypi-beta) opens stage 3.
 
 ### Follow-up during use
 
