@@ -5,11 +5,11 @@ import re
 import stat
 from dataclasses import replace
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from secrets import token_hex
 
 from ..core.tool_registry import Tool, ToolDefinition, ToolError
 from .workspace import (
-    READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, TEXT_LIMIT, Workspace, read_text,
+    READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, TEXT_LIMIT, Workspace, open_parent, open_text, read_text,
 )
 
 
@@ -66,7 +66,7 @@ def _line_range(path: Path, start: int, end: int | None) -> str:
     output: list[str] = []
     offset = 0
     size = 0
-    with path.open(encoding="utf-8", newline="") as stream:
+    with open_text(path, newline="") as stream:
         for number, line in enumerate(stream, 1):
             if number < start:
                 offset += len(line)
@@ -87,8 +87,9 @@ def _line_range(path: Path, start: int, end: int | None) -> str:
 class FileTools:
     """Read and update files within the same workspace boundary."""
 
-    def __init__(self, workspace: Workspace):
+    def __init__(self, workspace: Workspace, *, bound_paths: bool = False):
         self._workspace = workspace
+        self._bound_paths = bound_paths
 
     def read(self, args: dict) -> str:
         """Read the selected page and check that the file stayed the same."""
@@ -98,13 +99,14 @@ class FileTools:
             raise ToolError("Choose a character offset or a line range.")
         try:
             target = self._workspace.resolve(args["path"])
+            self._check_bound_path(args["path"], target)
             initial = target.stat()
             if not stat.S_ISREG(initial.st_mode):
                 raise ToolError("Path must name a regular file.")
             if start is not None or end is not None:
                 text = _line_range(target, start or 1, end)
             else:
-                text = read_text(self._workspace, str(target), offset, preserve_newlines=True)
+                text = read_text(self._workspace, str(target), offset, preserve_newlines=True, expected=target)
             if _version(target.stat()) != _version(initial):
                 raise ToolError("The file changed while reading it. Read it again.")
         except ReadError as exc:
@@ -118,18 +120,13 @@ class FileTools:
     def edit(self, args: dict) -> str:
         """Replace one occurrence after normalizing newlines and a leading BOM."""
         try:
-            target = self._write_target(args["path"])
+            target = self.write_target(args["path"])
+            self._check_bound_path(args["path"], target)
             # Reject known devices before opening them. An entry can still change afterwards.
             if not stat.S_ISREG(target.lstat().st_mode):
                 raise ToolError("Path must name a regular file.")
-            # Workspace resolution returns the canonical path. Refuse a new leaf
-            # symlink and open nonblocking so even a substituted FIFO reaches fstat.
-            descriptor = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-            with os.fdopen(descriptor, encoding="utf-8", newline="") as stream:
+            with open_text(target, newline="") as stream:
                 version = os.fstat(stream.fileno())
-                # Only read after checking the object we actually opened.
-                if not stat.S_ISREG(version.st_mode):
-                    raise ToolError("Path must name a regular file.")
                 content = stream.read()
             updated = _edit_text(content, args["old_text"], args["new_text"])
             if updated == content:
@@ -149,7 +146,8 @@ class FileTools:
     def write(self, args: dict) -> str:
         """Create or replace a whole file without exposing a partial write."""
         try:
-            target = self._write_target(args["path"], allow_missing=True)
+            target = self.write_target(args["path"], allow_missing=True)
+            self._check_bound_path(args["path"], target)
             try:
                 previous = target.stat()
             except FileNotFoundError:
@@ -163,10 +161,13 @@ class FileTools:
             raise ToolError("Unable to write this file.") from exc
         return "Wrote the file."
 
-    def _write_target(self, path: str, *, allow_missing: bool = False) -> Path:
+    def _check_bound_path(self, name: str, target: Path) -> None:
+        if self._bound_paths and Path(name) != target:
+            raise ToolError("The file destination changed after admission.")
+
+    def write_target(self, path: str, *, allow_missing: bool = False) -> Path:
+        """Apply the same write boundary at admission and again inside the handler."""
         target = self._workspace.resolve(path, allow_missing=allow_missing, write=True)
-        if ".git" in (part.casefold() for part in target.parts):
-            raise ToolError("Git metadata is outside the file-writing tools.")
         if not target.parent.is_dir():
             raise ToolError("The target's parent directory must already exist.")
         return target
@@ -176,28 +177,38 @@ def _replace_file(workspace: Workspace, target: Path, text: str, previous: os.st
     """Write beside the destination and verify scope and version before replacement."""
     if previous is not None and not stat.S_ISREG(previous.st_mode):
         raise ToolError("Path must name a regular file.")
-    temporary = None
-    try:
-        with NamedTemporaryFile(dir=target.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(text.encode("utf-8"))
-            if previous is not None:
-                os.fchmod(stream.fileno(), stat.S_IMODE(previous.st_mode))
-            stream.flush()
-            os.fsync(stream.fileno())
-        if workspace.resolve(str(target), allow_missing=True, write=True) != target:
-            raise ToolError("The file destination changed. Check its path and retry.")
+    # Create, check, replace and clean up relative to one directory handle. A
+    # change to a parent path must never redirect a temporary or its contents.
+    with open_parent(target) as parent:
+        temporary = ".wippen-write-" + token_hex(16)
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
         try:
-            current = target.stat()
-        except FileNotFoundError:
-            current = None
-        if ((previous is None) != (current is None)
-                or (previous is not None and current is not None and _version(previous) != _version(current))):
-            raise ToolError("The file changed before writing. Read it again.")
-        os.replace(temporary, target)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(text.encode("utf-8"))
+                if previous is not None:
+                    os.fchmod(stream.fileno(), stat.S_IMODE(previous.st_mode))
+                stream.flush()
+                os.fsync(stream.fileno())
+            if (workspace.resolve(str(target), allow_missing=True, write=True) != target
+                    or not os.path.samestat(os.fstat(parent), target.parent.stat())):
+                raise ToolError("The file destination changed. Check its path and retry.")
+            try:
+                current = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                current = None
+            if ((previous is None) != (current is None)
+                    or (previous is not None and _version(previous) != _version(current))):
+                raise ToolError("The file changed before writing. Read it again.")
+            if current is None:
+                # Publishing a new name must never overwrite a concurrent creator.
+                os.link(temporary, target.name, src_dir_fd=parent, dst_dir_fd=parent)
+            else:
+                os.replace(temporary, target.name, src_dir_fd=parent, dst_dir_fd=parent)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=parent)
+            except FileNotFoundError:
+                pass
 
 
 READ_FILE_DEFINITION = ToolDefinition(READ_FILE_NAME, READ_FILE_DESCRIPTION, READ_FILE_PARAMETERS)

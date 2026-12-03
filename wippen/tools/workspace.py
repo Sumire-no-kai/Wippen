@@ -1,8 +1,13 @@
 """Resolve files within a session's selected working directories."""
 
+import os
+import stat
+from contextlib import ExitStack, contextmanager
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+
+from ..safety.policy import within
 
 TEXT_LIMIT = 10_000
 READ_FILE_NAME = "read_file"
@@ -34,11 +39,11 @@ class WorkspaceRoot:
 
     path: Path
     load_config: bool = False
-    read_only: bool = False
+    read_only: bool = True
 
     @classmethod
     def from_path(
-        cls, path: Path, *, load_config: bool = False, read_only: bool = False,
+        cls, path: Path, *, load_config: bool = False, read_only: bool = True,
     ) -> "WorkspaceRoot":
         """Validate a directory before adding it to the workspace."""
         try:
@@ -58,13 +63,28 @@ class Workspace:
     """An ordered allowlist shared by the tools in an active session."""
 
     def __init__(
-        self, primary: Path, added: Iterable[Path] = (), *, load_dir_config: bool = False,
+        self, primary: Path, added: Iterable[Path] = (), *, load_dir_config: bool = False, writable: Iterable[Path] = (),
     ):
-        self._roots = [WorkspaceRoot.from_path(primary, load_config=True)]
+        self._roots = [WorkspaceRoot.from_path(primary, load_config=True, read_only=False)]
+        self.protected_write: tuple[Path, ...] = ()
+        home = Path.home()
+        self.private_paths = tuple(home / name for name in (
+            ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config/gh/hosts.yml",
+        ))
+        # Read-only wins even if the same root is supplied under both flags.
         for path in added:
             root = WorkspaceRoot.from_path(path, load_config=load_dir_config)
             if root.path not in {entry.path for entry in self._roots}:
                 self._roots.append(root)
+
+        for path in writable:
+            root = WorkspaceRoot.from_path(path, load_config=load_dir_config, read_only=False)
+            if root.path not in {entry.path for entry in self._roots}:
+                self._roots.append(root)
+
+        # Historical roots replace the active list on resume. A read-only
+        # ceiling supplied at startup must still constrain a nested path.
+        self._read_only_ceiling = tuple(root.path for root in self._roots if root.read_only)
 
     @property
     def roots(self) -> tuple[WorkspaceRoot, ...]:
@@ -90,6 +110,9 @@ class Workspace:
     def snapshot(self) -> "Workspace":
         """Give a child read tools whose paths remain fixed if the parent switches."""
         workspace = Workspace(self.primary)
+        workspace.protected_write = self.protected_write
+        workspace.private_paths = self.private_paths
+        workspace._read_only_ceiling = self._read_only_ceiling
         workspace.reset_additional_roots(self.roots[1:])
         return workspace
 
@@ -101,20 +124,144 @@ class Workspace:
         path = self.primary / requested
         if is_environment_path(path):
             raise ReadError("Environment files are private.")
+        self.check_private(path)
         try:
             target = path.resolve(strict=not allow_missing)
         except FileNotFoundError as exc:
             raise ReadError("File does not exist. Check the relative path.") from exc
         except (OSError, ValueError, RuntimeError) as exc:
             raise ReadError("Unable to read this path.") from exc
-        owners = [root for root in self._roots if target.is_relative_to(root.path)]
+        owners = [root for root in self._roots if within(target, root.path, restrictive=root.read_only and write)]
         if not owners:
             raise ReadError("Path is outside the working directory and its explicitly added roots.")
+        self.check_private(target)
         if is_environment_path(target):
             raise ReadError("Environment files are private.")
-        if write and any(root.read_only for root in owners):
+        if write and self._protects_state(path, target):
+            raise ReadError("Wippen configuration and session state are protected.")
+        if write:
+            try:
+                git_protected = is_git_control_file(path) or is_git_control_file(target) or self._git_alias(target)
+            except (OSError, ValueError, RuntimeError, UnicodeError) as exc:
+                raise ReadError("Git control paths could not be verified.") from exc
+            if git_protected:
+                raise ReadError("Git hooks and configuration are protected.")
+        if write and (any(root.read_only for root in owners)
+                      or any(within(target, path, restrictive=True) for path in self._read_only_ceiling)):
             raise ReadError("Path is in a read-only workspace directory.")
         return target
+
+    def check_private(self, target: Path) -> None:
+        """Apply global file-content restrictions even to separately granted skill bundles."""
+        try:
+            blocked = any(within(target, path, restrictive=True) or (
+                path.is_symlink() and within(target, path.resolve(strict=True), restrictive=True)
+            ) for path in self.private_paths)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ReadError("A protected path could not be verified.") from exc
+        if blocked:
+            raise ReadError("Credential paths are private.")
+
+    def _git_alias(self, target: Path) -> bool:
+        """Protect the physical targets of linked configuration and hooks as well as their Git names."""
+        visited = set()
+        for root in self.roots:
+            for directory in (root.path, *root.path.parents):
+                marker = directory / ".git"
+                if marker.is_dir():
+                    admin = marker.resolve()
+                elif marker.is_file():
+                    admin = self._git_pointer(marker, prefix="gitdir: ")
+                else:
+                    continue
+                common = admin / "commondir"
+                admins = (admin, self._git_pointer(common)) if common.is_file() else (admin,)
+                for location in admins:
+                    if location in visited:
+                        continue
+                    visited.add(location)
+                    for name in ("config", "config.worktree", "hooks"):
+                        control = location / name
+                        if within(target, control.resolve(), restrictive=True):
+                            return True
+                    hooks = location / "hooks"
+                    if hooks.is_dir():
+                        self.check_private(hooks.resolve())
+                        for hook in hooks.iterdir():
+                            if hook.is_symlink() and within(target, hook.resolve(), restrictive=True):
+                                return True
+                break
+        return False
+
+    def _git_pointer(self, marker: Path, prefix: str = "") -> Path:
+        """Read bounded Git path metadata without running a repository command."""
+        source = marker.resolve(strict=True)
+        self.check_private(source)
+        if is_environment_path(source):
+            raise ReadError("A Git directory pointer names a private file.")
+        with open_text(source) as stream:
+            value = stream.read(4097).rstrip("\r\n")
+        if len(value) > 4096 or not value.startswith(prefix) or not value[len(prefix):]:
+            raise ReadError("The Git directory pointer is invalid.")
+        return (marker.parent / value[len(prefix):]).resolve()
+
+    def _protects_state(self, path: Path, target: Path) -> bool:
+        if any(part.casefold() == ".wippen" for part in (*path.parts, *target.parts)):
+            return True
+        # A project config can be a symlink to a regular file in the same
+        # project. Editing its physical name would still alter the next policy.
+        for folder in (*self.protected_write, *(root.path / ".wippen" for root in self.roots)):
+            if within(target, folder.resolve(), restrictive=True) or within(target, (folder / "config.json").resolve(), restrictive=True):
+                return True
+        return False
+
+
+def is_git_control_file(target: Path) -> bool:
+    """Recognize regular, linked, submodule and bare Git administrative directories.
+
+    Linked worktrees may store their private and common directories under names
+    other than .git. Check their on-disk markers without launching repository code.
+    """
+    if target.name.casefold() == ".git":
+        # A worktree's gitfile selects the administrative directory, including
+        # its hooks. Replacing this pointer would replace the protected configuration.
+        return True
+    for parent in target.parents:
+        parts = target.relative_to(parent).parts
+        first = parts[0].casefold()
+        if first not in ("hooks", "config", "config.worktree", "commondir", "gitdir"):
+            continue
+        if parent.name.casefold() == ".git" or (
+            (parent / "HEAD").is_file() and ((parent / "objects").is_dir() or (parent / "commondir").is_file())
+        ):
+            return True
+    return False
+
+
+@contextmanager
+def open_parent(target: Path):
+    """Walk the canonical parent using handles so a substituted symlink is never followed."""
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise ReadError("This platform cannot safely open a workspace directory for this operation.")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as handles:
+        parent = os.open(target.anchor, flags)
+        handles.callback(os.close, parent)
+        for component in target.parent.parts[1:]:
+            parent = os.open(component, flags, dir_fd=parent)
+            handles.callback(os.close, parent)
+        yield parent
+
+
+@contextmanager
+def open_text(target: Path, *, newline=None):
+    """Open a checked file by its directory handle and inspect the opened object before reading."""
+    with open_parent(target) as parent:
+        descriptor = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(descriptor, encoding="utf-8", newline=newline) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ReadError("Path must name a regular file.")
+            yield stream
 
 
 def is_environment_path(path: Path) -> bool:
@@ -130,10 +277,10 @@ def is_environment_path(path: Path) -> bool:
 
 
 def read_text(
-    workdir: Path | Workspace, path: str, offset: int = 0, *, preserve_newlines: bool = False,
+    workdir: Path | Workspace, path: str, offset: int = 0, *, preserve_newlines: bool = False, expected: Path | None = None,
 ) -> str:
     """Read one bounded page and return its continuation offset when needed."""
-    text = _read_page(workdir, path, offset, preserve_newlines=preserve_newlines)
+    text = _read_page(workdir, path, offset, preserve_newlines=preserve_newlines, expected=expected)
     if len(text) > TEXT_LIMIT:
         next_offset = offset + TEXT_LIMIT
         return text[:TEXT_LIMIT] + f"\n[More text available. Continue with offset={next_offset} (next_offset).]"
@@ -149,7 +296,7 @@ def read_instructions(workdir: Path) -> str:
 
 
 def _read_page(
-    workdir: Path | Workspace, path: str, offset: int, *, preserve_newlines: bool = False,
+    workdir: Path | Workspace, path: str, offset: int, *, preserve_newlines: bool = False, expected: Path | None = None,
 ) -> str:
     """Read at most one page plus a character to detect additional content."""
     if type(offset) is not int or offset < 0:
@@ -161,10 +308,12 @@ def _read_page(
         workdir = Workspace(workdir)
 
     target = workdir.resolve(path)
+    if expected is not None and target != expected:
+        raise ReadError("The file destination changed after admission.")
     try:
         if not target.is_file():
             raise ReadError("Path must name a regular file.")
-        with target.open(encoding="utf-8", newline="" if preserve_newlines else None) as file:
+        with open_text(target, newline="" if preserve_newlines else None) as file:
             # Skip decoded characters in bounded chunks. A byte seek can land
             # inside a UTF-8 character and is not a valid text cursor.
             remaining = offset

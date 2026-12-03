@@ -43,6 +43,7 @@ class ReferenceSource:
 def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, commands: CommandCatalog) -> None:
     """Register features and restore file access whenever the session changes."""
     fixed = workspace.roots[1:]
+    writable = {root.path for root in fixed if not root.read_only}
     repl.attachment_workspace = workspace
 
     repl.todos = lambda: [TodoItem(item["text"], item["status"]) for item in todos.items]
@@ -56,10 +57,11 @@ def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, c
         try:
             root = WorkspaceRoot.from_path(path if path.is_absolute() else workspace.primary / path)
             session.add_message(add_directory(workspace, session.log, root))
+            session.forget_tool_approvals()
         except ReadError as exc:
             session.display.error(str(exc))
             return
-        session.display.notice(f"added {root.path} for file access; writes still ask first")
+        session.display.notice(f"added {root.path} for read-only file access")
         session.display.line()
 
     repl.add_command(Command("add-dir", "give the model file access to another directory", add_dir))
@@ -106,13 +108,17 @@ def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, c
             if path == workspace.primary or path in roots:
                 continue
             try:
-                root = WorkspaceRoot.from_path(path, load_config=record["load_config"], read_only=record["read_only"])
+                root = WorkspaceRoot.from_path(
+                    path, load_config=record["load_config"], read_only=record["read_only"] or path not in writable,
+                )
                 if root.path != path:
                     raise ReadError("The saved directory now resolves elsewhere.")
             except ReadError:
                 session.display.error(f"{path} from the earlier session is no longer available; it was not added.")
                 continue
             roots[path] = root
+            access = "read-only" if root.read_only else "writable"
+            session.display.notice(f"restored workspace directory {path} ({access})")
         workspace.reset_additional_roots(roots.values())
 
     repl.session_hooks.append(on_session)

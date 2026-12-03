@@ -95,6 +95,7 @@ class _Invocation:
     child_session_id: str | None = None
     child_tokens: int | None = None
     child_cost: SessionCost | None = None
+    decision: ToolApproval | None = None
     # Time inside this invocation spent waiting for the user's approval.
     approval_ns: int = 0
 
@@ -161,12 +162,7 @@ def execute_tool_batch(
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
                     call, approve=timed_approve if approve is not None else None,
-                    on_approval=lambda decision: log.append(
-                        "tool.approval", turn=turn, call_id=call.id, approved=decision.approved, by=decision.by,
-                        **({"scope": decision.scope} if decision.scope is not None else {}),
-                        **({"reason": decision.reason} if decision.approved is not True and decision.reason else {}),
-                        **({"error": decision.error} if decision.error else {}),
-                    ),
+                    on_approval=lambda decision: _record_approval(log, turn, call, decision),
                     context=context,
                 )
             except KeyboardInterrupt:
@@ -183,6 +179,8 @@ def execute_tool_batch(
             for invocation in sorted(invocations, key=lambda item: item.started_ns or 0):
                 if invocation.started_ns is not None:
                     _started(log, turn, invocation.call)
+                    if invocation.decision is not None:
+                        _record_approval(log, turn, invocation.call, invocation.decision)
 
         for invocation in invocations:
             result, interval = _finished(log, turn, invocation, outcomes, normalize_result)
@@ -231,13 +229,17 @@ def _run_read_group(
             context = ToolContext(session_id, turn, stop.is_set, report_child, budget,
                                   report_child_cost=report_child_cost, cost_allowance=cost_allowance)
             intercepted = resolve(invocation.call) if resolve is not None else None
-            result = intercepted if intercepted is not None else registry.execute(invocation.call, context=context)
+            decisions = []
+            result = intercepted if intercepted is not None else registry.execute(
+                invocation.call, context=context, on_approval=decisions.append,
+            )
         except KeyboardInterrupt:
             stop.set()
             raise
         with lock:
             if not stop.is_set():
                 invocation.result = result
+                invocation.decision = decisions[0] if decisions else None
                 invocation.finished_ns = monotonic_ns()
 
     executor = ThreadPoolExecutor(max_workers=min(MAX_READ_WORKERS, len(calls)))
@@ -260,6 +262,16 @@ def _run_read_group(
     finally:
         executor.shutdown(wait=not stop.is_set(), cancel_futures=True)
     return invocations, False
+
+
+def _record_approval(log: EventLog, turn: int, call: ToolCall, decision: ToolApproval) -> None:
+    """Only the session writer publishes decisions, including boundary denials from read workers."""
+    log.append(
+        "tool.approval", turn=turn, call_id=call.id, approved=decision.approved, by=decision.by,
+        **({"scope": decision.scope} if decision.scope is not None else {}),
+        **({"reason": decision.reason} if not decision.approved and decision.reason else {}),
+        **({"error": decision.error} if decision.error else {}),
+    )
 
 
 def _started(log: EventLog, turn: int, call: ToolCall) -> None:

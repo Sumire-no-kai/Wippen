@@ -12,6 +12,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from .providers.presets import CHAT_PRESETS
+from .safety.policy import MODES, PATH_ACTIONS, PermissionPolicy, Rule
 from .tools.workspace import is_environment_path
 
 PROVIDERS = ("anthropic", "openai", "chat-completions", "gemini")
@@ -67,6 +68,8 @@ class RuntimeConfig:
     skill_dirs: tuple[Path, ...]
     command_dirs: tuple[Path, ...]
     workspace_dirs: tuple[tuple[Path, Source], ...] = ()
+    policy: PermissionPolicy = PermissionPolicy()
+    private_paths: tuple[Path, ...] = ()
 
     def allowed_mcp_servers(self, allowed_project: Sequence[str]) -> tuple[MCPServerConfig, ...]:
         """Return servers eligible to start. Project definitions require per-run consent."""
@@ -256,6 +259,9 @@ def load_config(
     attached_dirs: dict[str, list[Path]] = {key: [] for key in _EXTENSION_FOLDERS}
     user_base_url = None
     workspace_dirs: list[tuple[Path, Source]] = []
+    mode = "default"
+    rules: list[Rule] = []
+    private_paths: list[Path] = []
     user_layer = _read_layer(user / "config.json")
     layers: list[tuple[Source, Path, Mapping[str, object]]] = [("user", user, user_layer)]
     attached = dict.fromkeys(_directory(str(root), Path.cwd()) for root in additional_roots)
@@ -271,7 +277,9 @@ def load_config(
                     attached_dirs[key].extend(_project_path(path, root, key, relative_to=directory) for path in paths)
     layers.append(("cli", workdir, overrides))
     for source, directory, layer in layers:
-        extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {"mcp_servers", "workspace_dirs"}
+        extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {
+            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths",
+        }
         if extra:
             raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
         _validate_run_options(layer)
@@ -283,6 +291,29 @@ def load_config(
             if key in _RUN_DEFAULTS:
                 options[key] = parse_cost_limit(value) if key == "max_cost" else value
                 sources[key] = source
+            elif key == "private_paths":
+                private_paths.extend(_directory(name, directory) for name in _string_list(value, key))
+            elif key == "permission_mode":
+                if source == "project" or value not in MODES:
+                    raise ConfigError("Set permission_mode in user configuration to default, auto-accept-edits or plan.")
+                mode = value
+            elif key == "permission_rules":
+                if not isinstance(value, list):
+                    raise ConfigError("permission_rules must be a list of rules.")
+                for rule in value:
+                    if (not isinstance(rule, dict) or set(rule) - {"action", "effect", "resource"}
+                            or not isinstance(rule.get("action"), str) or not _NAME.fullmatch(rule["action"])
+                            or rule.get("effect") not in ("deny", "ask", "allow")):
+                        raise ConfigError("Each permission rule needs an action and an allow, ask or deny effect.")
+                    if source == "project" and rule["effect"] == "allow":
+                        raise ConfigError("Project permission rules may only ask or deny.")
+                    resource = None
+                    if "resource" in rule:
+                        if (rule["action"] not in PATH_ACTIONS or not isinstance(rule["resource"], str)
+                                or not rule["resource"].strip()):
+                            raise ConfigError("A resource must name a path for a file tool or a shell working directory.")
+                        resource = _directory(rule["resource"], directory)
+                    rules.append(Rule(rule["action"], rule["effect"], resource))
             elif key == "mcp_servers":
                 if not isinstance(value, dict):
                     raise ConfigError(f"mcp_servers in the {source} layer must be a mapping.")
@@ -325,7 +356,7 @@ def load_config(
 
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
-        extension_dirs["command_dirs"], tuple(workspace_dirs),
+        extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths),
     )
 
 

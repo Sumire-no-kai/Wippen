@@ -86,7 +86,9 @@ An explicit ID restores its saved directory, provider, preset and model unless y
 | `use_skill` | Loads a skill's instructions; present only when skills exist | No |
 | `mcp__<server>__<tool>` | Calls a tool of an MCP server | Yes |
 
-File tools work only inside `--workdir` and added directories. They refuse `.env` files and do not write inside `.git`.
+The table describes default mode. File tools can write under `--workdir`. Adding a folder with `--add-dir PATH`, `/add-dir PATH` or configuration grants read-only access. Use `--add-write-dir PATH` when you intend to edit a second checkout. For overlapping roots the read-only restriction wins. A resumed session retains its recorded history and requires a current write grant for an additional directory.
+
+File tools protect credential paths from reading and writing. They also protect Wippen configuration and session state, Git hooks, configuration and the files that select a linked worktree's administrative directory from writes.
 
 In a session, a tool that asks first shows what it is about to do and waits for one key:
 
@@ -101,11 +103,11 @@ In a session, a tool that asks first shows what it is about to do and waits for 
 Wait until the choices appear before pressing an approval key. The prompt clears both decoded type-ahead and unread terminal input at the boundary. The referenced terminal input implementation also drains both sources before accepting protected input and checks for partial control sequences. [Pinned implementation](https://github.com/openai/codex/blob/258e04a50ad3a60f37d3c300fc12dc1a87256842/codex-rs/tui/src/tui/input_boundary.rs#L28-L67)
 
 - `y` runs this call.
-- `s` allows the same tool with the same command, path or arguments for the current session. After `/new` or a successful `/resume`, Wippen asks again, even when returning to a session you used earlier.
+- `s` allows the same tool with the same canonical arguments in the current workspace scope. Changing the contents of a proposed write or the working directory of a command requires a fresh grant. After `/new` or a successful `/resume`, Wippen asks again, even when returning to a session you used earlier.
 - `n` denies it. You can type a reason for the model or press Enter to leave it blank. Wippen includes the reason in the tool error and the session log.
 - `esc` or Ctrl+C stops the turn before the call runs.
 
-`--yes` approves every such call without asking, in a session and in a one-shot run. No configuration key does this.
+`--yes` approves ordinary requests in interactive and one-shot runs. It cannot override a path boundary or a deny rule. Without an eligible approval a one-shot call returns an error to the model.
 
 **There is no sandbox yet.** An approved command runs with your own user's permissions. The file tools check paths, but a shell command can reach anything your account can. Commands get no standard input. For output longer than 10,000 bytes, Wippen keeps up to the first and last 5,000 bytes at UTF-8 character boundaries and reports the number of omitted bytes. Commands do not inherit environment variables whose names end in `API_KEY` or `API_TOKEN`.
 
@@ -123,7 +125,7 @@ Wait until the choices appear before pressing an approval key. The prompt clears
 | `/new` | Start a new session with an empty conversation and a new log |
 | `/resume [ID]` | Switch to an earlier session for this directory and model |
 | `/compact` | Summarize the conversation so far to free context |
-| `/add-dir PATH` | Give the model file access to another directory; writes still ask |
+| `/add-dir PATH` | Add a read-only directory to the session |
 | `/todo` | Show the model's task list |
 | `/usage` | Session tokens, context use, the last reply's timings and the log path |
 | `/<name> text` | Run a custom command |
@@ -155,7 +157,20 @@ Wippen reads two JSON files:
 
 From lowest to highest precedence: built-in defaults, the user file, added directories (only with `--load-dir-config`, in `--add-dir` order), the project file, command-line flags.
 
-The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, and `mcp_servers`. An unknown or repeated key stops Wippen with an error.
+The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, and `mcp_servers`. An unknown or repeated key stops Wippen with an error.
+
+Choose `default`, `auto-accept-edits`, or `plan` with `permission_mode` in the user file. Auto-accept applies to in-scope `edit_file` and `write_file`. Plan mode refuses side-effecting tools, including the host shell and MCP tools. It still permits the agent's session todo list.
+
+A permission rule matches an exact tool name. For `read_file`, `edit_file`, `write_file` and `run_command`, an optional `resource` matches a canonical path and its descendants. For the shell this is its working directory. A shell allow rule there can run any command in that directory with the user's host permissions. Project rules may request approval or deny an action. User and project restrictions accumulate. A deny overrides an ask, which overrides an allow. A rule on one tool controls that tool only. To keep a sensitive file out of file reads **and** searches across the workspace, add it to `private_paths`. Configuration entries that name a path resolve relative paths from the declaring configuration directory.
+
+For example, this project asks for approval for reading files in its fixtures directory and restricts access to its local credentials directory.
+
+```json
+{
+  "permission_rules": [{"action": "read_file", "resource": "../fixtures", "effect": "ask"}],
+  "private_paths": ["../local-credentials"]
+}
+```
 
 A user file. With it, `wippen` alone opens an Anthropic session in the current directory:
 
@@ -229,4 +244,4 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
 
 - A local handoff can replace retained images with text placeholders when the new window would still exceed the input budget after the summary. It starts with the oldest retained images and keeps the originals in the session archive.
 - Chat Completions and Gemini use a same-model handoff for compaction. Their input estimates are approximate, and very large attachments can trigger provider limits that the local estimate cannot predict.
-- There is no sandbox or permission system yet. Both are planned for stage 3.
+- Tool admission and file permissions are active. An approved shell still runs with host access until the platform sandbox rolls out.

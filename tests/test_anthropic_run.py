@@ -244,7 +244,7 @@ class AnthropicRunTests(unittest.TestCase):
                     self.assertEqual("Instructions unique to this fixture." in first["system"], opt_in)
                     self.assertEqual(final["messages"][2]["content"][0]["content"], data.read_text())
                     self.assertEqual(events[0]["data"]["workspace_roots"][1], {
-                        "path": str(root), "load_config": opt_in, "read_only": False,
+                        "path": str(root), "load_config": opt_in, "read_only": True,
                     })
 
     def test_incomplete_stream_never_executes_tool(self):

@@ -13,7 +13,7 @@ from ..core.cost import PriceCall, SessionCost
 from ..core.loop import ModelSession, run
 from ..core.messages import Conversation, ToolCall, UserMessage
 from ..core.session_open import open_session
-from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError
+from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolRegistry
 
 CHILD_TOOL = ToolDefinition(
     "run_readonly_subagent",
@@ -37,7 +37,7 @@ class SubagentTool:
     def __init__(
         self,
         session_factory: Callable[[tuple[ToolDefinition, ...]], AbstractContextManager[ModelSession]],
-        read_tools: Callable[[], Iterable[Capability]],
+        read_tools: Callable[[], Iterable[Capability] | ToolRegistry],
         *,
         workdir: Path,
         log_dir: Path,
@@ -118,12 +118,15 @@ class SubagentTool:
     def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int | None, max_cost: Decimal | None) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
-        tools = tuple(
-            tool for tool in self._read_tools()
-            if tool.definition.name in CHILD_TOOL_NAMES
-            and tool.definition.source == "builtin" and tool.definition.read_only
-        )
-        if not tools:
+        supplied = self._read_tools()
+        registry = supplied if isinstance(supplied, ToolRegistry) else ToolRegistry(supplied)
+        # Restriction retains the inherited policy, canonical resource resolver,
+        # and snapshot. Rebuilding from declarations would drop the parent's rules.
+        tools = registry.restrict({
+            item.name for item in registry.definitions
+            if item.name in CHILD_TOOL_NAMES and item.source == "builtin" and item.read_only
+        })
+        if not tools.definitions:
             raise ToolError("No read-only file tools are available to the child.")
         deadline = monotonic() + self._timeout if self._timeout is not None else None
 

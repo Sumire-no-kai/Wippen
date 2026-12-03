@@ -223,17 +223,17 @@ class FeatureRepl(unittest.TestCase):
     def test_log_distinguishes_fresh_and_remembered_grants(self):
         _, _, _, shown = self.run_repl(
             "Write the files.\r",
-            sse("tool_use", tool=("a", "write_file", {"path": "a.txt", "text": "once"})),
+            sse("tool_use", tool=("a", "write_file", {"path": "b.txt", "text": "first"})),
             sse("tool_use", tool=("b", "write_file", {"path": "b.txt", "text": "first"})),
-            sse("tool_use", tool=("c", "write_file", {"path": "b.txt", "text": "again"})),
+            sse("tool_use", tool=("c", "write_file", {"path": "b.txt", "text": "changed"})),
             sse("end_turn", text="Done."),
-            approvals=("y", "s/exit\r"),
+            approvals=("s", "y/exit\r"),
         )
         self.assertEqual(shown.count("? Write a file?"), 2)
         approvals = [e["data"] for e in events_of(self.logs()[0]) if e["event"] == "tool.approval"]
         self.assertEqual(
             [(a["call_id"], a["by"], a["approved"], a.get("scope")) for a in approvals],
-            [("a", "user", True, "once"), ("b", "user", True, "session"), ("c", "user", True, "remembered_session")],
+            [("a", "user", True, "session"), ("b", "user", True, "remembered_session"), ("c", "user", True, "once")],
         )
 
     def test_a_denied_write_returns_the_reason_to_the_model_and_log(self):
