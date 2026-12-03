@@ -120,6 +120,18 @@ Consider the same task in each design. A developer asks the agent to read the re
 
 The [upstream research notes](stage-3-research.md) trace the individual permission evaluators, shell environments, hooks and provenance evidence. Product support for a setting and enforcement on a user's particular OS are separate claims. The [local macOS experiment](stage-3-experiments.md#results) is the starting point for testing Wippen's own backend.
 
+### Additional practices to revisit during implementation
+
+These candidates point to decisions in the implementation handoff. Each has an observable check. Sources were checked on 2026-12-03.
+
+| Practice | Where Wippen could use it and what to verify |
+| --- | --- |
+| Display the active backend, scope and missing prerequisites. | In the offline shell slice, explain which directories are writable and why execution is unavailable on a particular machine. Run one harmless allow/deny fixture through the real launcher without a model call. [Sandbox diagnostics](https://code.claude.com/docs/en/sandboxing) |
+| Separate reading a project from trusting its configuration. | In the hook slice, verify that opening an additional reference checkout for reading leaves its executable hooks inactive. If a trusted hook definition changes, review the new definition before running it. [Trusted workspace settings](https://geminicli.com/docs/cli/trusted-folders/) · [Hook trust](https://learn.chatgpt.com/docs/hooks) |
+| Review the final tool arguments and limit remembered approvals. | If a hook changes the working directory, repeat admission against that directory. For a shell command whose effects cannot be classified, show the complete request and avoid issuing a reusable pattern. [Shell permission checks](https://github.com/anomalyco/opencode/blob/d4cdd4562fe0db6a92011ee8f29037a2eb68437c/packages/core/src/tool/plugin/shell.ts#L330-L374) · [Approval choices](https://opencode.ai/docs/permissions/) |
+| Construct child environments explicitly. | In the launcher slice, exercise the supported toolchain with a minimal environment. Use a synthetic secret under an arbitrary name to verify credentials stay out of the child even when a name filter would miss them. [Environment construction](https://github.com/openai/codex/blob/badc482b81637799e6e333d295c6fbfcb49e6407/codex-rs/protocol/src/shell_environment.rs#L116-L180) |
+| Give the model a bounded preview of long tool output. | If full-output retention becomes necessary, scope stored output to the owning session, apply size and retention limits, and enforce the same read policy on later access. [Capture and cleanup](https://github.com/anomalyco/opencode/blob/d4cdd4562fe0db6a92011ee8f29037a2eb68437c/packages/core/src/shell/capture.ts#L25-L68) |
+
 ## Improvements Wippen can test
 
 Wippen already controls the built-in file handlers, the tool scheduler and the session log. These make the following improvements feasible without changing provider adapters. They are engineering targets. A comparison of product performance or containment would require running the same fixtures on each implementation.
@@ -131,7 +143,7 @@ Wippen already controls the built-in file handlers, the tool scheduler and the s
 | 3 | **Reduce repeat prompts within an unchanged scope.** Show the resource, reason and duration once. Offer bounded reuse only for eligible operations. Use the existing approval path and serialize UI prompts from concurrent calls. | Compare prompt counts on identical read/edit/test tasks. A narrower or changed root, different destination, changed policy, resume or mandatory human decision cannot silently reuse a grant. Count false denials as well as prompts saved. |
 | 4 | **Measure startup before adding a cache.** Time policy evaluation, process launch and execution separately from time spent waiting for a person. | The earlier single-host experiment measured 20 launches per variant: median direct `true` 2.899 ms, Seatbelt 16.977 ms. Repeat on production profiles on each OS, reporting method, median and tail. Consider caching only immutable policy translation if it accounts for material overhead. Bind any cache to the policy revision, resolved roots, backend and mode. [Measurement](stage-3-experiments.md#results) |
 
-The first two improvements are suitable for the initial implementation. The second needs the replay and provenance slice for end-to-end validation. The broker and Linux launcher introduce new platform work. Neither cross-platform parity nor lower prompt counts are established by the design alone.
+**M3 acceptance.** The author accepted rows 1 and 2 on 2026-12-03. For row 1, compare operations for which each actor has the same grant. A read-only child retains its narrower grant even when the parent can write. Exercise built-in edits, a sandboxed shell and a write-capable child against the same read-only directory. For row 2, reopen the session and identify a read-only path refusal, a denied network destination, a user refusal and a launcher startup failure from their respective records. Replaying these records must never grant permission for a new call. Rows 3 and 4 remain experiments. The broker and Linux launcher introduce new platform work. Neither cross-platform parity nor lower prompt counts are established by the design alone.
 
 ## Decisions for the author
 
@@ -149,7 +161,11 @@ The first two improvements are suitable for the initial implementation. The seco
 
 **Trade-off.** Default prompts make ownership explicit, but can make frequent edits noisy. The separate edit mode keeps that choice reversible. Strict metadata protection makes Git writes inconvenient in the first release while reducing the risk of silently changing the repository's own behavior. The first PR needs the default modes, rule precedence, and path ceilings. Fine-grained shell rule matching can wait.
 
-**Decision requested.** Confirm the recommended precedence, primary root and extra-root defaults, whether planning gets a writable file, and which ordinary approvals `--yes` can settle. Confirm whether protecting all Git metadata is acceptable for the first implementation.
+**Accepted on 2026-12-03.** Hard boundaries and explicit denials take priority. Default mode permits ordinary reads in scope and asks before edits and shell commands. Auto-accept edits is a separate mode. Newly added roots start read-only. Plan mode leaves project files read-only. Unattended `--yes` settles only eligible ordinary approvals.
+
+**Still open.** Review the concrete rule syntax, matching details and the extent of Git metadata protection. The author has approved the user-facing defaults above.
+
+**How to read approval settings.** For a command, specify the filesystem and network scope, when a prompt is required, and who decides an eligible request. The same workspace sandbox can send a request to a human or an automatic reviewer. In the local reference CLI, `--approve-for-me` selects workspace-write with automatic review. Full access permits commands to use the OS account's filesystem and network access. A non-interactive sandbox can instead return a refusal for actions requiring approval. Wippen's `--yes` expresses the user's advance consent within its documented scope. Automatic risk review and a full-access preset are comparison points. [Approval combinations](https://learn.chatgpt.com/docs/agent-approvals-security#common-sandbox-and-approval-combinations) · [Automatic review](https://learn.chatgpt.com/docs/sandboxing/auto-review)
 
 ### B. Where network policy is enforced
 
@@ -169,16 +185,18 @@ The first two improvements are suitable for the initial implementation. The seco
 
 **Background.** The existing read-only child capability defaults to two slots per parent and shares budget with the parent. A writing child adds a coordination problem. Sharing writable roots can produce conflicting edits even when both agents are properly sandboxed. Nested agents also need one tree-wide concurrency budget so that adding depth does not multiply the number of active tasks. [Current subagent code](../wippen/tools/subagents.py)
 
-| Point to choose | Alternatives | Recommended initial default |
+**Upstream comparison, checked 2026-12-03.** Claude Code documents three child layers by default and at least 20 concurrent agents in ordinary sessions, with configurable limits. Its Agent tool can refuse a new spawn at capacity. The docs distinguish this from total delegations over the lifetime of a session and list exceptions for other execution paths. Codex exposes a configurable limit on concurrently open child threads excluding the primary thread. OpenCode documents a default nesting depth of one and background child reports. These metrics count different things, so copying a number alone gives little guidance for Wippen. [Claude Code limits](https://code.claude.com/docs/en/sub-agents#concurrent-subagent-limit) · [Claude Code nesting](https://code.claude.com/docs/en/sub-agents#let-subagents-spawn-their-own-subagents) · [Codex configuration](https://developers.openai.com/codex/config-reference/#agentsmax_concurrent_threads_per_session) · [OpenCode subagent tool](https://opencode.ai/docs/tools/#subagent)
+
+| Point to choose | Alternatives | Proposed for measurement |
 | --- | --- | --- |
-| Nesting depth | Direct children only, or allow children to create their own children. | Depth `1`, with the main session at depth `0`. |
-| Active child slots | One serial child, two concurrent children, or a larger tree-wide limit. | Two active children per root session tree, consistent with the current read-only cap. Count all active descendants against it if nesting grows later. |
+| Nesting depth | Direct children only, or allow children to create their own children. | Configurable, initially try depth `2`. The main session is depth zero, so a delegated reviewer can ask a verifier for help. |
+| Active child slots | One serial child, two concurrent children, or a larger tree-wide limit. | Try six active children across the root session tree, with a user-configurable positive limit. Count all running descendants and release each slot on completion. The primary session consumes no child slot. Successive delegations can reuse slots for the life of the session. |
 | Writers | One writer for the whole tree, or several writers with disjoint workspace grants. | Start with one writer for the whole tree, including overlapping parent writes. Add disjoint-root parallel writes after containment and cancellation tests. |
 | Approval routing | Let a child prompt or automatically approve its own requests, or send decisions to the main session. | Route eligible requests to the main session, as already decided. Return a refusal if nobody can answer. |
 
-**Trade-off.** Two slots let independent investigations proceed without giving away an unpredictable number of model calls. One writer avoids overlapping edits while cancellation and resource ownership are proven. A child receives the intersection of inherited grants and its own request, including workspace, tools, network and budget. Hold its writer lease until its process and affected writes finish. Parent limits and cancellation still apply.
+**Trade-off.** Six slots let a parent dispatch six independent reviews at once. A nested call shares that same pool. When capacity is exhausted, return a capacity result immediately so a parent holding a slot can finish without waiting for a descendant. The shared token and cost budgets still govern admission. One writer avoids overlapping edits while cancellation and resource ownership are proven. A child receives the intersection of inherited grants and its own request, including workspace, tools, network and budget. Hold its writer lease until its process and affected writes finish. Parent limits and cancellation still apply.
 
-**Decision requested.** Confirm one level of nesting, two active children, and one writer for the initial release. Save the exact slot settings for the child-agent PR if the earlier safety PRs proceed first.
+**Decision pending.** Compare two and six slots on the same read-heavy review task. Record elapsed time, peak active children, token cost, peak memory and provider throttling. Validate nested cancellation, budget settlement and a saturated tree with no stuck parents. Choose the shipped defaults from those results. The proposed single workspace writer includes the primary session and can coexist with parallel readers.
 
 ## Implementation handoff
 
@@ -198,4 +216,6 @@ Start with fixture-only tests. On each supported platform, use a disposable work
 
 Append a dated review entry when the author accepts or changes a proposal. Record the affected section, the accepted value, the reason, and the implementing PR. Keep findings and measurements with the related research or experiment, and update the [project decision record](plan.md#decision-record) after approval.
 
-- **2026-12-03** · Initial proposal prepared for review. Decisions A–C remain pending.
+- **2026-12-03** · Initial proposal prepared for review. Decisions A–C were presented for review.
+
+- **2026-12-03** · Author accepted the two M3 checks and the default permission behavior in A. Network design, remaining rule details, and child limits remain under review. The revised child proposal supports configurable parallelism and nesting.
