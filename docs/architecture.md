@@ -189,7 +189,7 @@ The status line displays the session cost estimated from the current models.dev 
 
 ## Where tools, safety and multiple agents plug in
 
-The [stage 3 sandbox and permission design](stage-3-sandbox-design.md) defines the approved execution boundary. In that design, tool processes start offline. The connected profile confines tool traffic to a session broker, which checks the destination and grant lifetime. The design links each implementation step to its acceptance tests.
+The [stage 3 sandbox and permission design](stage-3-sandbox-design.md) defines the approved execution boundary. In that design, confined tool processes start offline, and confinement becomes the default once the broker is ready. The connected profile confines tool traffic to a session broker, which checks the destination and grant lifetime. The design links each implementation step to its acceptance tests.
 
 When a session starts, `ToolRegistry` sorts capabilities by name and saves their parameter schemas. Each adapter encodes this declaration for the model. The tool layer first validates the arguments, then checks approval for side effects, and finally runs the handler. Explicit authorization in non-interactive mode is passed with `--yes`, and the interactive entry point connects the same approval callback. The approval is logged before the handler runs, and expected failures return a result with the call ID. JSON Schema is validated with a pinned version of `jsonschema`. An empty reference registry allows local fragment references and keeps tool schemas from triggering external reads. Checked on 2026-12-01. [JSON Schema referencing configuration](https://python-jsonschema.readthedocs.io/en/stable/referencing/)
 
