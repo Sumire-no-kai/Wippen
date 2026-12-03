@@ -20,6 +20,10 @@ class ToolError(Exception):
         self.content_blocks = content_blocks
 
 
+class ResourceUnavailable(ToolError):
+    """The call names a file or directory that does not exist, so there is nothing to authorize."""
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     """Provider-neutral declaration and execution policy for a capability."""
@@ -204,6 +208,10 @@ class ToolRegistry:
         boundary = None
         try:
             binding = self._bind_resource(call) if self._bind_resource else None
+        except ResourceUnavailable as exc:
+            # A missing path is an ordinary tool error. Approval records stay
+            # limited to authorization decisions.
+            return ToolResult(call.id, str(exc), True)
         except ToolError as exc:
             binding = None
             boundary = str(exc)

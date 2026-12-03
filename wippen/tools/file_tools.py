@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from secrets import token_hex
 
-from ..core.tool_registry import Tool, ToolDefinition, ToolError
+from ..core.tool_registry import ResourceUnavailable, Tool, ToolDefinition, ToolError
 from .workspace import (
     READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, TEXT_LIMIT, Workspace, open_parent, open_text, read_text,
 )
@@ -173,7 +173,7 @@ class FileTools:
         if ".git" in (part.casefold() for part in target.parts):
             raise ToolError("Git metadata is outside the file-writing tools.")
         if not target.parent.is_dir():
-            raise ToolError("The target's parent directory must already exist.")
+            raise ResourceUnavailable("The target's parent directory must already exist.")
         return target
 
 

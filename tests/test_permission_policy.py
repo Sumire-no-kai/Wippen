@@ -14,7 +14,7 @@ from wippen.core.tool_registry import ToolApproval
 from wippen.safety.policy import PermissionPolicy, Rule
 from wippen.tools.builtins import builtin_registry, workspace_read_tools, workspace_registry
 from wippen.tools.extensions import SkillCatalog
-from wippen.tools.workspace import Workspace, WorkspaceRoot
+from wippen.tools.workspace import Workspace, WorkspaceRoot, open_parent
 
 
 class PermissionTests(TestCase):
@@ -300,3 +300,39 @@ class PermissionTests(TestCase):
             ToolCall("resume", "write_file", {"path": "reference/file", "text": "changed"}))
         self.assertTrue(result.is_error)
         self.assertIn("read-only", result.text)
+
+    def test_file_tools_need_only_search_permission_on_ancestors(self):
+        gate = self.root / "gate"
+        inner = gate / "inner"
+        inner.mkdir(parents=True)
+        (inner / "notes").write_text("fixture content")
+        gate.chmod(0o111)
+        self.addCleanup(gate.chmod, 0o755)
+        self.context = Workspace(inner)
+        registry = self.registry("auto-accept-edits")
+        read = registry.execute(ToolCall("r", "read_file", {"path": "notes"}))
+        self.assertFalse(read.is_error, read.text)
+        self.assertIn("fixture content", read.text)
+        self.assertFalse(registry.execute(ToolCall("w", "write_file", {"path": "new", "text": "written"})).is_error)
+        self.assertEqual((inner / "new").read_text(), "written")
+
+    def test_directory_handles_refuse_a_symlinked_component(self):
+        real = self.work / "real"
+        real.mkdir()
+        (self.work / "link").symlink_to(real, target_is_directory=True)
+        with self.assertRaises(OSError), open_parent(self.work / "link" / "file"):
+            pass
+
+    def test_a_missing_path_is_a_tool_error_without_an_approval_record(self):
+        prompt = Mock(return_value=ToolApproval(True, "--yes"))
+        calls = [
+            ToolCall("r", "read_file", {"path": "missing"}),
+            ToolCall("e", "edit_file", {"path": "missing", "old_text": "a", "new_text": "b"}),
+            ToolCall("w", "write_file", {"path": "absent/new", "text": "x"}),
+            ToolCall("c", "run_command", {"command": "true", "cwd": "absent"}),
+        ]
+        batch = execute_tool_batch(calls, self.registry(), self.log, 1, approve=prompt)
+        self.assertEqual([(r.call_id, r.is_error) for r in batch.results], [(c.id, True) for c in calls])
+        prompt.assert_not_called()
+        events = [json.loads(line) for line in self.log.path.read_text().splitlines()]
+        self.assertEqual([e for e in events if e["event"] == "tool.approval"], [])
