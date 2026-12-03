@@ -7,9 +7,10 @@ import sys
 from tempfile import TemporaryDirectory
 
 from ..core.tool_registry import ToolError
+from ..tools.workspace import ENV_TEMPLATES, ShellScope, Workspace
 
 
-def _seatbelt(scope, temp: Path, command: str) -> list[str]:
+def _seatbelt(scope: ShellScope, temp: Path, command: str) -> list[str]:
     # Pass paths as sandbox parameters. Quotes or parentheses in a workspace
     # name must never become part of the profile language.
     params = []
@@ -43,16 +44,25 @@ def _seatbelt(scope, temp: Path, command: str) -> list[str]:
         for parent in path.parents:
             if any(parent.is_relative_to(root) for root in scope.writable):
                 restriction("deny file-write-unlink", parent, "literal")
+    # Seatbelt regexes are case-sensitive even on common case-insensitive
+    # volumes. Match the same mixed-case template spellings as the file reader.
+    def spelling(name):
+        return "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else "[.]" for c in name)
+
+    templates = "|".join(spelling(name) for name in ENV_TEMPLATES)
     rules.extend([
         '(deny file-write* (regex #"/[.][wW][iI][pP][pP][eE][nN](/|$)"))',
         '(deny file-write* (regex #"/[.][gG][iI][tT]$") (regex #"/[.][gG][iI][tT]/(.*/)?(hooks|config|config[.]worktree|commondir|gitdir)(/|$)"))',
-        '(deny file-read-data file-map-executable file-write* (regex #"/[.][eE][nN][vV]([./]|$)"))',
+        '(deny file-read-data file-map-executable file-write* (regex #"/[.][eE][nN][vV]([.][^/]*)?/"))',
+        '(deny file-read-data file-map-executable file-write* (require-all '
+        '(regex #"/[.][eE][nN][vV]([.][^/]*)?$") '
+        f'(require-not (regex #"/({templates})$"))))',
     ])
     return ["/usr/bin/sandbox-exec", *params, "-p", "\n".join(rules), "/bin/sh", "-c", command]
 
 
 @contextmanager
-def offline_launch(workspace, directory: Path, command: str):
+def offline_launch(workspace: Workspace, directory: Path, command: str):
     """Own the private scratch directory until the launcher and its subprocesses finish."""
     try:
         scope = workspace.shell_scope()

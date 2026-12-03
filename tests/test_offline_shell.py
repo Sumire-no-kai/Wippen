@@ -52,6 +52,7 @@ class OfflineShellTests(unittest.TestCase):
         self.home = self.lab / "home"
         self.work.mkdir()
         self.home.mkdir()
+        self.runner_home = Path.home()
         env = patch.dict(os.environ, {"HOME": str(self.home), "WIPPEN_MARKER": "synthetic"})
         env.start()
         self.addCleanup(env.stop)
@@ -86,6 +87,8 @@ class OfflineShellTests(unittest.TestCase):
         self.command("cat", secret, success=False)
         (self.work / ".env").write_text("synthetic marker")
         self.command("cat", self.work / ".env", success=False)
+        (self.work / ".env.example").write_text("template")
+        self.assertIn("template", self.command("cat", self.work / ".env.example"))
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
@@ -132,6 +135,12 @@ class OfflineShellTests(unittest.TestCase):
 
         # Use a unique item in the runner's disposable native store. The macOS
         # Python backend ignores a per-call keychain path in its current release.
+        # Security.framework locates this disposable account's keychain search
+        # list under its real home. Other tests use a synthetic home.
+        saved_home = patch.dict(os.environ, {"HOME": str(self.runner_home)})
+        saved_home.start()
+        self.addCleanup(saved_home.stop)
+        self.ws = Workspace(self.work)
         service = f"wippen-fixture-{uuid4()}"
         if sys.platform == "darwin":
             chain = os.environ["WIPPEN_FIXTURE_KEYCHAIN"]
