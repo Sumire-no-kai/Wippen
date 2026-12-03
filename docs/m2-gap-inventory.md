@@ -68,17 +68,17 @@ Claude Code documents `duration_ms` on `api_request` and `tool_result` events. I
 
 ## Decisions for the author
 
-Record **adopt**, **defer** or **decline** for each gap, with a short reason and a target stage or revisit condition where applicable. The stage labels below reflect work already in the plan. For those items, the open question is the scope of the first version. See the [plan](plan.md) and [stage 3–6 candidates](stage-3-6-candidates.md).
+The stage 3 entries below were adopted in the [approved sandbox design](stage-3-sandbox-design.md). Later-stage entries retain their planned scope and revisit points.
 
-| Feature | Decision or open question |
+| Feature | Decision or revisit point |
 |---|---|
-| OS-enforced shell isolation | Stage 3. Set the default readable and writable roots, temporary-directory access, and protection for repository and session metadata. |
-| Approval and permission rules | Stage 3. Define the initial allow, deny and ask rules, including what they match and which takes precedence. |
-| Permission modes and read-only planning | Stage 3. Decide whether to expose a named planning mode and whether it can write to a designated plan file. |
-| Network destination allowlist for tools | Stage 3. Define the default network policy, what a rule can match, and how exceptions are granted. |
-| Secret isolation for model context or subprocesses | Stage 3. Choose the default child environment and how an approved tool receives extra variables. Define which sensitive paths tools should be unable to read. |
-| User-configurable lifecycle hooks | Stage 3. Choose the first hook events, how the user authorizes project hooks, and whether hooks may change tool inputs. |
-| Audit log of permission decisions | Stage 3. Decide which new rule, network and hook decisions to record and which fields to redact. |
+| OS-enforced shell isolation | Adopt for stage 3. Confine writes to granted roots and private temporary storage. Protect Git hooks and configuration, including in linked worktrees. Enable confinement by default after the macOS and Linux broker gates pass. |
+| Approval and permission rules | Adopt JSON action/resource/effect rules with canonical path matching. Hard boundaries and explicit denials take priority. |
+| Permission modes and read-only planning | Adopt default, auto-accept edits and plan modes. Plan mode keeps project files read-only. |
+| Network destination allowlist for tools | Adopt an offline confined shell followed by brokered HTTP(S) grants per exact host and port. Session-scoped reuse is explicit. |
+| Secret isolation for model context or subprocesses | Adopt a minimal child environment and an extensible credential read deny list for confined processes. Test native credential-store access as part of platform qualification. |
+| User-configurable lifecycle hooks | Adopt trusted pre-tool hooks that can allow or reject. Confirm the three lists in the design before slice 4. |
+| Audit log of permission decisions | Adopt replayable explanations of policy, approval and backend outcomes. Preserve call IDs and keep credentials out of diagnostics. |
 | Peer agents with messaging and a shared task list | Stage 4. Choose how to store mailboxes and tasks, and what the lead agent does when a member fails. |
 | Fork from existing history | Stage 4. Decide which points can be forked and what a fork inherits from the working tree. |
 | Restore files after an edit | Stage 4. Decide what a checkpoint captures, which changes it may restore and how long to keep it. |

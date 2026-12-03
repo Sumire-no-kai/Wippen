@@ -125,7 +125,7 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 ## Remaining work, in order
 
-**Status on 2026-12-03.** Every coding task on this list is on `master`. The six batches below landed through `integration/stage-2` in #158, followed by #159 and #160 for approval prompt errors and #164 for old-image selection. Task 14 tracks M2 acceptance.
+**Status on 2026-12-03.** Every coding task on this list is on `master`. The six batches below landed through `integration/stage-2` in #158, followed by #159 and #160 for approval prompt errors and #164 for old-image selection. The real coding trial and gap decisions below close M2.
 
 ### Completed live checks
 
@@ -136,7 +136,7 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 ### Gap decisions
 
-The [M2 inventory](m2-gap-inventory.md#decisions-for-the-author) records which items are already planned, which were deferred or adopted, and the provisional adoption of wider context cleanup. The comparison was rechecked on 2026-12-02 and updated for the final old-image rule at `5979967` on 2026-12-03. The [first PyPI beta](plan.md#first-pypi-beta) opens stage 3.
+The [M2 inventory](m2-gap-inventory.md#decisions-for-the-author) records which items are already planned, which were deferred or adopted, and the provisional adoption of wider context cleanup. The comparison was rechecked on 2026-12-02 and updated for the final old-image rule at `5979967` on 2026-12-03. The [first PyPI beta](plan.md#first-pypi-beta) opens stage 3. Its release tooling and settings form landed in [#168](https://github.com/Sumire-no-kai/Wippen/pull/168).
 
 ### Follow-up during use
 

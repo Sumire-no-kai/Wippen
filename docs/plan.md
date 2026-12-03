@@ -186,9 +186,9 @@ Work proceeds stage by stage. At the end of each stage I write a note, tag this 
 
 ### First PyPI beta
 
-At the start of stage 3, prepare `0.1.0b1` with `wippen --version` and a user-initiated `wippen update`. Configure PyPI Trusted Publishing, tag the release, and document installation and API key setup for the installed wheel. See the [release issue](https://github.com/Sumire-no-kai/Wippen/issues/167).
+The merged beta includes `wippen --version`, a user-initiated `wippen update`, and provider settings. Before tagging `v0.1.0b1`, verify the built wheel and complete the maintainer's Trusted Publisher and GitHub environment configuration. See the [release issue](https://github.com/Sumire-no-kai/Wippen/issues/167).
 
-After `0.1.0b2` is published, install the first beta on a second machine, run `wippen update`, and verify the reported version and replay of an earlier session. Document how to select the beta explicitly with pip and check that the CLI can pick up a newer beta from an existing beta installation. Check the wheel on macOS and Linux. The user guide explains installed-package credentials through environment variables.
+After `0.1.0b2` is published, install the first beta on a second machine, run `wippen update`, and verify the reported version and replay of an earlier session. Document how to select the beta explicitly with pip and check that the CLI can pick up a newer beta from an existing beta installation. Check the wheel on macOS and Linux. Installed users can enter a key in `wippen setup` or `/settings`, or use an environment variable with precedence. Saved keys are restricted to the official provider origin.
 
 Later: the RAG topic.
 
