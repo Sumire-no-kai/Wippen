@@ -1,5 +1,6 @@
 """Offline shell qualification uses disposable repositories and synthetic credentials."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import shlex
@@ -132,7 +133,8 @@ class OfflineShellTests(unittest.TestCase):
         host("config", "user.name", "Fixture")
         host("config", "user.email", "fixture@example.invalid")
         (self.work / "first").write_text("one")
-        self.command(git, "add", "first")
+        self.command(git, "add", "-A")
+        self.assertEqual(host("diff", "--cached", "--name-only"), "first")
         self.command(git, "commit", "-qm", "first")
         for branch in ("config", "feature/config", "hooks", "gitdir"):
             self.command(git, "branch", branch)
@@ -151,6 +153,37 @@ class OfflineShellTests(unittest.TestCase):
         for ws in (self.ws, linked_ws):
             for name in ("config", "config.worktree", "hooks/test-hook"):
                 self.command("touch", self.work / ".git" / name, workspace=ws, success=False)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux host mount targets")
+    def test_concurrent_shells_hold_the_same_missing_target(self):
+        target = self.work / "protected"
+        self.ws.protected_write = (target,)
+
+        def start(pool, name):
+            argv = ["/bin/sh", "-ec", f"touch {name}.ready; while [ ! -f {name}.done ]; do sleep 0.02; done"]
+            future = pool.submit(self.command, *argv)
+            deadline = time.monotonic() + 8
+            while not (self.work / f"{name}.ready").exists():
+                if future.done():
+                    future.result()
+                if time.monotonic() >= deadline:
+                    self.fail("The sandbox did not reach its ready marker.")
+                time.sleep(0.02)
+            return future
+
+        with ThreadPoolExecutor(2) as pool:
+            try:
+                first = start(pool, "first")
+                second = start(pool, "second")
+                self.assertEqual(target.read_bytes(), b"")
+                (self.work / "first.done").touch()
+                first.result(timeout=8)
+                self.assertEqual(target.read_bytes(), b"")
+            finally:
+                (self.work / "first.done").touch()
+                (self.work / "second.done").touch()
+            second.result(timeout=8)
+        self.assertFalse(target.exists())
 
     def test_repository_in_private_temporary_directory(self):
         self.command("/bin/sh", "-ec", 'git init -q "$TMPDIR/fixture"; git -C "$TMPDIR/fixture" status --porcelain')

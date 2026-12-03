@@ -61,8 +61,7 @@ can pick up newer betas. Installs managed by pipx, uv, or a source checkout use 
 update mechanisms. The command reports the applicable path. To pass a literal task named
 `setup` or `update`, use `wippen -- setup` or `wippen -- update`.
 
-On Windows, install inside a Linux distribution under WSL. Shell commands approved in
-this beta run with the user's permissions. See the [offline shell qualification](docs/stage-3-shell-qualification.md) for platform coverage.
+On Windows, install inside a Linux distribution under WSL. By default, approved shell commands run with your account's permissions. See the [offline shell qualification](docs/stage-3-shell-qualification.md) for platform coverage.
 
 ## Running the offline CLI
 

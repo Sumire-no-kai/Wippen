@@ -36,8 +36,10 @@ def _gate(runtime):
         yield
 
 
-def _create(parent, name, content):
-    if content:
+def _create(parent, name, content, directory):
+    if directory:
+        os.mkdir(name, mode=0o700, dir_fd=parent)
+    elif content:
         # Git readers must see the complete pointer at first lookup. Linking a
         # prepared inode installs it exclusively without an empty-file interval.
         with NamedTemporaryFile(dir=f"/proc/self/fd/{parent}") as source:
@@ -50,7 +52,7 @@ def _create(parent, name, content):
 
 
 @contextmanager
-def mount_target(runtime: Path, path: Path, *, content: bytes = b""):
+def mount_target(runtime: Path, path: Path, *, content: bytes = b"", directory: bool = False):
     """Lease a single name; only its last user may remove our unchanged inode."""
     record = runtime / hashlib.sha256(os.fsencode(path)).hexdigest()
     with open_parent(path) as parent:
@@ -60,15 +62,18 @@ def mount_target(runtime: Path, path: Path, *, content: bytes = b""):
             lease = record.open("a+b")
             try:
                 try:
-                    _create(parent, path.name, content)
-                except FileExistsError:
-                    pass
-                else:
-                    info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-                    lease.seek(0)
-                    lease.truncate()
-                    lease.write(json.dumps(_identity(info)).encode())
-                    lease.flush()
+                    os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    try:
+                        _create(parent, path.name, content, directory)
+                    except FileExistsError:
+                        pass  # A host process created the file first.
+                    else:
+                        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                        lease.seek(0)
+                        lease.truncate()
+                        lease.write(json.dumps(_identity(info)).encode())
+                        lease.flush()
                 fcntl.flock(lease, fcntl.LOCK_SH)
             except BaseException:
                 lease.close()
@@ -92,5 +97,8 @@ def mount_target(runtime: Path, path: Path, *, content: bytes = b""):
                             pass
                         else:
                             if _identity(info) == json.loads(saved):
-                                os.unlink(path.name, dir_fd=parent)
+                                if stat.S_ISDIR(info.st_mode):
+                                    os.rmdir(path.name, dir_fd=parent)
+                                else:
+                                    os.unlink(path.name, dir_fd=parent)
                     record.unlink()

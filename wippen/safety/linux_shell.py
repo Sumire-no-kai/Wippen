@@ -85,7 +85,10 @@ def linux_launch(scope: ShellScope, temp: Path, directory: Path, command: str):
             if writable(path):
                 if path.name == "commondir" and not path.exists():
                     raise ToolError("A missing Git common-directory pointer needs a Git-compatible mount target.")
-                stack.enter_context(mount_target(runtime, path))
+                # Git ignores empty directories. A file standing in for
+                # .wippen would otherwise be staged by an ordinary git add -A.
+                directory_target = path.name in (".wippen", "hooks")
+                stack.enter_context(mount_target(runtime, path, directory=directory_target))
             masks[path] = masks.get(path, False) or secret
             for parent in path.parents:
                 if writable(parent) and parent not in roots:
