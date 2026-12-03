@@ -84,6 +84,7 @@ class Workspace:
         home = Path.home()
         self.private_paths = tuple(home / name for name in (
             ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config/gh/hosts.yml",
+            "Library/Keychains", ".local/share/keyrings",
         ))
         # Read-only wins even if the same root is supplied under both flags.
         for path in added:

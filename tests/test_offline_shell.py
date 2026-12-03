@@ -1,6 +1,5 @@
 """Offline shell qualification uses disposable repositories and synthetic credentials."""
 
-import json
 import os
 from pathlib import Path
 import shlex
@@ -134,13 +133,24 @@ class OfflineShellTests(unittest.TestCase):
         # Use a unique item in the runner's disposable native store. The macOS
         # Python backend ignores a per-call keychain path in its current release.
         service = f"wippen-fixture-{uuid4()}"
-        store = _credential_store()
-        store.set_password(service, "fixture", "fixture-value")
-        self.addCleanup(store.delete_password, service, "fixture")
+        if sys.platform == "darwin":
+            chain = os.environ["WIPPEN_FIXTURE_KEYCHAIN"]
+            query = ["-s", service, "-a", "fixture"]
+            subprocess.run(["/usr/bin/security", "add-generic-password", *query,
+                            "-w", "fixture-value", "-A", chain], check=True, timeout=10)
+            self.addCleanup(subprocess.run, ["/usr/bin/security", "delete-generic-password", *query, chain],
+                            check=True, timeout=10)
+        else:
+            store = _credential_store()
+            store.set_password(service, "fixture", "fixture-value")
+            self.addCleanup(store.delete_password, service, "fixture")
         probe = """
 import sys
 from keyring.errors import KeyringError
 if sys.platform == "darwin":
+    import ctypes
+    security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    security.SecKeychainSetUserInteractionAllowed(False)
     from keyring.backends.macOS import Keyring
 else:
     from keyring.backends.SecretService import Keyring
@@ -152,7 +162,7 @@ else:
     print("read succeeded" if value == "fixture-value" else "no value")
 """
         args = [sys.executable, "-c", probe, service]
-        self.assertEqual(subprocess.check_output(args, text=True).strip(), "read succeeded")
+        self.assertEqual(subprocess.check_output(args, text=True, timeout=15).strip(), "read succeeded")
         result = self.command(*args)
         print(f"native store: outside read succeeded; inside {result.splitlines()[-1]}")
         self.assertRegex(result, r"(read denied.*|no value)\s*$")

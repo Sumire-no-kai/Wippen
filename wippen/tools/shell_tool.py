@@ -4,10 +4,11 @@ import os
 import selectors
 import signal
 import subprocess
+import sys
 from contextlib import nullcontext
 from ..safety.offline_shell import offline_launch
 from codecs import getincrementaldecoder
-from time import monotonic
+from time import monotonic, sleep
 
 from ..core.tool_registry import ToolError
 from .workspace import ReadError, TEXT_LIMIT, Workspace
@@ -69,13 +70,24 @@ def _execute(argv, directory, environment, timeout, *, offline: bool):
                         # retain diagnostics printed at the end of the command.
                         tail.extend(chunk[head_bytes:])
                         del tail[:max(0, len(tail) - tail_limit)]
-                process.wait(timeout=max(0, deadline - monotonic()))
                 if offline:
+                    # Keep the leader unreaped until group cleanup. Its PID
+                    # then cannot be recycled for an unrelated process group.
+                    while not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+                        if monotonic() >= deadline:
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        sleep(0.01)
                     # Close background children that redirected their output.
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                    except PermissionError:
+                        # Darwin reports EPERM when the only member is our
+                        # unreaped zombie. Confirm exactly that before ignoring it.
+                        if sys.platform != "darwin" or not _only_group_member(process.pid):
+                            raise
+                process.wait(timeout=max(0, deadline - monotonic()))
             except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError, ValueError):
                 # The group was created by this call; descendants can retain
                 # the pipe after the shell itself exits.
@@ -113,3 +125,13 @@ def _execute(argv, directory, environment, timeout, *, offline: bool):
         # Decode together so a UTF-8 sequence at the split stays intact.
         text = (head + tail).decode("utf-8", errors="replace")
     return f"Exit code: {process.returncode}\n{text}"
+
+
+def _only_group_member(leader: int) -> bool:
+    """The child's unreaped PID pins its group while libproc enumerates it."""
+    import ctypes
+
+    members = (ctypes.c_int * 2)()
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    count = libproc.proc_listpgrppids(leader, members, ctypes.sizeof(members))
+    return count == 1 and members[0] == leader

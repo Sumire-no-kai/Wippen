@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from ..core.tool_registry import ToolError
 
 
-def _seatbelt(scope, temp: Path, directory: Path, command: str) -> list[str]:
+def _seatbelt(scope, temp: Path, command: str) -> list[str]:
     # Pass paths as sandbox parameters. Quotes or parentheses in a workspace
     # name must never become part of the profile language.
     params = []
@@ -18,6 +18,7 @@ def _seatbelt(scope, temp: Path, directory: Path, command: str) -> list[str]:
         "(allow process-fork process-exec sysctl-read file-read* file-map-executable)",
         '(allow file-write-data (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))',
         "(allow signal (target same-sandbox))",
+        "(deny syscall-unix (syscall-number SYS_setsid SYS_setpgid))",
     ]
 
     def restriction(operation, path, match="subpath"):
@@ -60,7 +61,7 @@ def offline_launch(workspace, directory: Path, command: str):
             environment = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", os.defpath),
                            "TMPDIR": str(temp), "XDG_CACHE_HOME": str(temp), "LANG": "C"}
             if sys.platform == "darwin":
-                argv = _seatbelt(scope, temp, directory, command)
+                argv = _seatbelt(scope, temp, command)
             else:
                 raise ToolError("The offline shell backend is unavailable on this platform.")
             yield argv, environment
