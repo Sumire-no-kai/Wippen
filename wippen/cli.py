@@ -6,7 +6,7 @@ import os
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -48,13 +48,46 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI, reloading connection settings between interactive sessions."""
     arguments = tuple(sys.argv[1:] if argv is None else argv)
     session_keys: dict[str, str] = {}
+    relaunch = None
     while True:
-        result = _main(arguments, session_keys)
+        result = _main(arguments, session_keys, relaunch)
         if isinstance(result, int):
             return result
-        # A settings change starts a fresh model session. Its predecessor
-        # stays in the log under the original protocol and model.
-        arguments = result
+        # A settings change starts a fresh model session from the same
+        # arguments. Its predecessor stays in the log under the original
+        # protocol and model.
+        relaunch = result
+
+
+@dataclass(frozen=True)
+class _Relaunch:
+    """The connection chosen in settings, applied over the original arguments."""
+
+    option: str
+    name: str
+    model: str
+    # The provider or preset and model the previous run used, if it got that far.
+    previous: str | None = None
+    previous_model: str | None = None
+    workdir: Path | None = None
+    new_chat: bool = False
+
+
+def _apply_relaunch(args: argparse.Namespace, relaunch: _Relaunch) -> None:
+    """Use the connection chosen in settings and drop flags tied to a different one."""
+    if relaunch.previous is not None and relaunch.previous != relaunch.name:
+        args.base_url = None
+    if relaunch.name != "anthropic":
+        args.clear_old_at = args.anthropic_prompt_cache = None
+    if relaunch.previous_model is not None and (relaunch.previous, relaunch.previous_model) != (relaunch.name, relaunch.model):
+        args.context_window = args.max_output_tokens = None
+    args.provider = args.preset = None
+    setattr(args, relaunch.option, relaunch.name)
+    args.model = relaunch.model
+    if relaunch.workdir is not None:
+        args.workdir = relaunch.workdir
+    if relaunch.new_chat:
+        args.continue_session, args.resume = False, None
 
 
 def _connection_choices() -> dict[str, tuple[str, str, str]]:
@@ -64,27 +97,22 @@ def _connection_choices() -> dict[str, tuple[str, str, str]]:
     return choices
 
 
-def _settings_launch(args: argparse.Namespace, workdir: Path) -> tuple[str, ...]:
-    """Reload connection defaults without dropping log location or workload limits."""
-    values = ["--workdir", str(workdir)]
-    for name in ("log_dir", "max_turns", "token_budget", "max_cost", "child_max_turns", "child_token_budget", "child_timeout"):
-        value = getattr(args, name, None)
-        if value is not None:
-            values.extend(("--" + name.replace("_", "-"), str(value)))
-    return tuple(values)
-
-
-def _connection_prompt(args: argparse.Namespace, parser: argparse.ArgumentParser, message: str,
-                       session_keys: dict[str, str]) -> int | tuple[str, ...]:
+def _connection_prompt(
+    args: argparse.Namespace, parser: argparse.ArgumentParser, message: str, session_keys: dict[str, str],
+    *, previous: str | None = None, previous_model: str | None = None,
+) -> int | _Relaunch:
     """Let first-time users reach the settings panel before a model can run."""
     if args.task is not None or args.continue_session or args.resume is not None or not sys.stdin.isatty():
         parser.error(message)
     from .credentials import edit_settings
 
-    if edit_settings(_connection_choices(), session_keys, preferred=args.preset or args.provider):
-        return _settings_launch(args, args.workdir)
-    print("Type /settings to connect a provider or /quit to exit.")
-    while True:
+    if previous is not None:
+        # The settings screen hides the terminal, so say first why it opened.
+        print(f"wippen: {message}", file=sys.stderr)
+    change = edit_settings(_connection_choices(), session_keys, preferred=args.preset or args.provider,
+                           preferred_model=args.model)
+    while change is None:
+        print("Type /settings to connect a provider or /quit to exit.")
         try:
             command = input("Wippen › ").strip()
         except EOFError:
@@ -95,13 +123,11 @@ def _connection_prompt(args: argparse.Namespace, parser: argparse.ArgumentParser
         if command == "/quit":
             return 0
         if command == "/settings":
-            if edit_settings(_connection_choices(), session_keys):
-                return _settings_launch(args, args.workdir)
-        else:
-            print("Type /settings to connect a provider or /quit to exit.")
+            change = edit_settings(_connection_choices(), session_keys)
+    return _Relaunch(change.option, change.provider, change.model, previous, previous_model)
 
 
-def _main(argv: Sequence[str], session_keys: dict[str, str]) -> int | tuple[str, ...]:
+def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch | None = None) -> int | _Relaunch:
     if argv and argv[0] == "update":
         from .release import update
 
@@ -163,6 +189,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str]) -> int | tuple[str,
     parser.add_argument("--command-dir", dest="command_dirs", action="append", metavar="PATH",
                         help="Override slash command directories; repeat to set several")
     args = parser.parse_args(argv)
+    if relaunch is not None:
+        _apply_relaunch(args, relaunch)
     if args.image and (args.task is None or args.fake):
         parser.error("--image requires a one-shot task with a model provider.")
     saved = None
@@ -264,7 +292,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str]) -> int | tuple[str,
 def _run_provider(
     args: argparse.Namespace, parser: argparse.ArgumentParser, config: RuntimeConfig, workspace: Workspace,
     session_keys: dict[str, str], *, saved_origin: str | None = None,
-) -> int | tuple[str, ...]:
+) -> int | _Relaunch:
     """Configure one provider, run the core, and serialize the final result."""
     preset = CHAT_PRESETS.get(args.preset)
     chat = args.provider == "chat-completions"
@@ -288,15 +316,21 @@ def _run_provider(
     api_key = os.getenv(key_name)
     from_store = False
     official = preset.base_url if preset else DEFAULT_ENDPOINTS.get(args.provider, (None, None))[1]
-    if not api_key and official and endpoint_origin(endpoint) == endpoint_origin(official):
+    official_origin = bool(official) and endpoint_origin(endpoint) == endpoint_origin(official)
+    if not api_key and official_origin:
         from .credentials import load_saved_key
 
         api_key = session_keys.get(key_name) or load_saved_key(key_name)
         from_store = bool(api_key)
+    selected = f"--preset {args.preset}" if preset else f"--provider {args.provider}"
+    if not api_key and not official_origin:
+        # Settings cannot help here: saved keys apply only to the official endpoint.
+        parser.error(f"{selected} requires {key_name} in the environment for {endpoint_origin(endpoint)}. "
+                     "Saved API keys are used only with the provider's official endpoint.")
     if not api_key:
         return _connection_prompt(
-            args, parser, f"--provider {args.provider} requires {key_name}. Set it in the environment or open /settings.",
-            session_keys,
+            args, parser, f"{selected} requires {key_name}. Set it in the environment or open /settings.",
+            session_keys, previous=args.preset or args.provider, previous_model=model,
         )
     snapshot = configure_model_catalog(refresh=args.model_catalog_refresh)
     if snapshot:
@@ -478,24 +512,27 @@ def _run_provider(
         from .repl.interaction import Command
         from .repl.provider_dialog import confirm
 
-        reload_settings = False
+        relaunch = None
 
         def connection_settings(session: Repl, command_args: str) -> None:
-            nonlocal reload_settings
+            nonlocal relaunch
             if command_args:
                 session.display.error("Use /settings without arguments.")
                 return
-            if not edit_settings(_connection_choices(), session_keys):
+            change = edit_settings(_connection_choices(), session_keys, preferred=args.preset or args.provider,
+                                   preferred_model=model)
+            if change is None:
                 return
             try:
                 start_new = confirm(
-                    "Apply provider settings", "Start a new conversation with your current defaults?",
+                    "Apply provider settings", f"Start a new conversation with {change.model}?",
                     "New chat", "Keep chat",
                 )
             except (EOFError, KeyboardInterrupt):
                 return
             if start_new:
-                reload_settings = True
+                relaunch = _Relaunch(change.option, change.provider, change.model, args.preset or args.provider, model,
+                                     workdir=workdir, new_chat=True)
                 session.quit()
 
         try:
@@ -545,7 +582,7 @@ def _run_provider(
                                          connection_settings))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
                 result = repl.run(resume="latest" if args.continue_session else args.resume)
-                return _settings_launch(args, workdir) if reload_settings else result
+                return relaunch if relaunch is not None else result
         except OSError as exc:
             print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
             return 1

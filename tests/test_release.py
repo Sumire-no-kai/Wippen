@@ -1,3 +1,4 @@
+import argparse
 import io
 import json
 import os
@@ -184,6 +185,115 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(session_keys, {"GEMINI_API_KEY": FIXTURE_KEY})
 
 
+    def test_missing_key_keeps_the_requested_connection_and_other_flags(self):
+        real_run = cli._run_provider
+        runs = []
+
+        def run_provider(args, *rest, **options):
+            runs.append(argparse.Namespace(**vars(args)))
+            return real_run(args, *rest, **options) if len(runs) == 1 else 0
+
+        with (
+            TemporaryDirectory() as directory, TemporaryDirectory() as added,
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(credentials, "load_saved_key", return_value=None),
+            patch.object(credentials, "_credential_store", return_value=Mock()),
+            patch.object(provider_dialog, "choose_provider", return_value="deepseek"),
+            patch.object(provider_dialog, "enter_connection", return_value=provider_dialog.ConnectionInput(
+                FIXTURE_KEY, "deepseek-v4-flash", False,
+            )) as connection,
+            patch.object(cli, "_run_provider", side_effect=run_provider),
+            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors,
+        ):
+            self.assertEqual(cli.main(["--workdir", directory, "--preset", "deepseek", "--model", "deepseek-v4-flash",
+                                       "--add-dir", added, "--yes", "--max-output-tokens", "4000"]), 0)
+        self.assertIn("requires DEEPSEEK_API_KEY", errors.getvalue())
+        self.assertEqual(connection.call_args.args[1], "deepseek-v4-flash")
+        restarted = runs[1]
+        self.assertEqual((restarted.preset, restarted.model), ("deepseek", "deepseek-v4-flash"))
+        self.assertEqual(restarted.add_dir, [Path(added)])
+        self.assertTrue(restarted.yes)
+        self.assertEqual(restarted.max_output_tokens, 4000)
+
+    def test_custom_origin_without_an_environment_key_explains_instead_of_opening_settings(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(credentials, "load_saved_key", return_value=FIXTURE_KEY) as key,
+            patch.object(provider_dialog, "choose_provider") as choose,
+            redirect_stderr(io.StringIO()) as errors,
+            self.assertRaises(SystemExit) as error,
+        ):
+            cli.main(["--workdir", directory, "--provider", "openai", "--base-url", "https://example.invalid/v1"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("Saved API keys are used only with the provider's official endpoint", errors.getvalue())
+        key.assert_not_called()
+        choose.assert_not_called()
+
+    def test_relaunch_drops_only_flags_tied_to_a_different_connection(self):
+        def parsed(**values):
+            fields = dict(provider="anthropic", preset=None, model="claude-haiku-5-5", base_url="https://proxy.invalid",
+                          clear_old_at=9000, anthropic_prompt_cache=True, context_window=50000, max_output_tokens=4000,
+                          workdir=Path("start"), continue_session=True, resume=None, max_turns=5)
+            return argparse.Namespace(**(fields | values))
+
+        same = parsed()
+        cli._apply_relaunch(same, cli._Relaunch("provider", "anthropic", "claude-haiku-5-5", "anthropic",
+                                                "claude-haiku-5-5"))
+        self.assertEqual(vars(same), vars(parsed(provider="anthropic")))
+
+        other = parsed()
+        cli._apply_relaunch(other, cli._Relaunch("preset", "kimi", "kimi-k3.1-pro", "anthropic", "claude-haiku-5-5",
+                                                 workdir=Path("session"), new_chat=True))
+        self.assertEqual(vars(other), vars(parsed(
+            provider=None, preset="kimi", model="kimi-k3.1-pro", base_url=None, clear_old_at=None,
+            anthropic_prompt_cache=None, context_window=None, max_output_tokens=None, workdir=Path("session"),
+            continue_session=False,
+        )))
+
+    def test_new_default_removes_settings_for_the_previous_provider(self):
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "dotfiles.json"
+            target.write_text(json.dumps({
+                "provider": "anthropic", "model": "claude-haiku-5-5", "anthropic_prompt_cache": True,
+                "max_output_tokens": 4000, "max_turns": 5,
+            }), encoding="utf-8")
+            config = Path(directory) / "config.json"
+            config.symlink_to(target)
+            output = io.StringIO()
+            with (
+                patch.dict(os.environ, {"OPENAI_API_KEY": "environment-key"}),
+                patch.object(credentials, "_user_directory", return_value=Path(directory)),
+                patch.object(credentials, "_credential_store", return_value=Mock()),
+                patch.object(sys.stdin, "isatty", return_value=True),
+                patch.object(provider_dialog, "choose_provider", return_value="openai"),
+                patch.object(provider_dialog, "enter_connection", return_value=provider_dialog.ConnectionInput(
+                    FIXTURE_KEY, "gpt-6.2-sol", True,
+                )),
+                redirect_stdout(output),
+            ):
+                change = credentials.edit_settings(cli._connection_choices())
+            self.assertEqual(change, credentials.SettingsChange("provider", "openai", "gpt-6.2-sol", True))
+            self.assertTrue(config.is_symlink())
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")),
+                             {"provider": "openai", "model": "gpt-6.2-sol", "max_turns": 5})
+            self.assertIn("anthropic_prompt_cache, max_output_tokens", output.getvalue())
+            self.assertIn("OPENAI_API_KEY is set in the environment", output.getvalue())
+
+    def test_a_locked_store_is_reported_without_the_key(self):
+        from keyring.errors import KeyringLocked
+
+        store = Mock()
+        store.get_password.side_effect = KeyringLocked("locked")
+        with patch.object(credentials, "_credential_store", return_value=store), redirect_stderr(io.StringIO()) as errors:
+            self.assertIsNone(credentials.load_saved_key("OPENAI_API_KEY"))
+        self.assertIn("could not read the saved OPENAI_API_KEY (KeyringLocked)", errors.getvalue())
+
+
 class ProviderDialogTests(unittest.TestCase):
     def test_provider_picker_advances_on_enter(self):
         with create_pipe_input() as input_pipe, create_app_session(input=input_pipe, output=DummyOutput()):
@@ -196,3 +306,12 @@ class ProviderDialogTests(unittest.TestCase):
             result = provider_dialog.enter_connection("openai", "gpt-6.2-sol", True,
                                                       require_key=True, replaces_endpoint=False)
         self.assertEqual(result, provider_dialog.ConnectionInput(FIXTURE_KEY, "gpt-6.2-sol", True))
+        self.assertNotIn(FIXTURE_KEY, repr(result))
+
+    def test_confirm_accepts_only_the_first_button(self):
+        for keys, expected in (("\r", True), ("\t\r", False), ("\x03", False), ("\x1b", False)):
+            with (self.subTest(keys=keys), create_pipe_input() as input_pipe,
+                  create_app_session(input=input_pipe, output=DummyOutput())):
+                input_pipe.send_text(keys)
+                self.assertIs(provider_dialog.confirm("Apply", "Start a new conversation?", "New chat", "Keep chat"),
+                              expected)

@@ -148,6 +148,8 @@ class CliTests(unittest.TestCase):
                 with (
                     patch.dict(os.environ, {**env, "XDG_CONFIG_HOME": directory}, clear=True),
                     patch.object(cli, "load_dotenv"), patch("httpx2.Client") as client,
+                    # Keep the user's real credential store out of the test.
+                    patch("wippen.credentials.load_saved_key", return_value=None),
                     redirect_stderr(stderr), self.assertRaises(SystemExit) as error,
                 ):
                     cli_main(["--provider", "gemini", "--workdir", directory, *flags, "test"])

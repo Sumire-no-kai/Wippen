@@ -6,7 +6,6 @@ from prompt_toolkit.application import Application, get_app
 from prompt_toolkit.filters import has_focus
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import HSplit, Layout
-from prompt_toolkit.shortcuts import yes_no_dialog
 from prompt_toolkit.widgets import Button, Checkbox, Dialog, Label, RadioList, TextArea
 
 from .display import STYLE
@@ -24,6 +23,10 @@ class ConnectionInput(NamedTuple):
     key: str
     model: str
     make_default: bool
+
+    def __repr__(self) -> str:
+        # Keep the key out of tracebacks and debugging output.
+        return f"ConnectionInput(key={'<hidden>' if self.key else ''!r}, model={self.model!r}, make_default={self.make_default})"
 
 
 def _keys() -> KeyBindings:
@@ -120,4 +123,12 @@ def enter_connection(
 
 
 def confirm(title: str, question: str, yes: str, no: str) -> bool:
-    return yes_no_dialog(title=title, text=question, yes_text=yes, no_text=no, style=STYLE).run()
+    """Return True only for the first button. Esc and Ctrl-C answer no."""
+    dialog = Dialog(
+        title=title, body=Label(question),
+        buttons=[Button(yes, handler=lambda: get_app().exit(result=True)),
+                 Button(no, handler=lambda: get_app().exit(result=False))],
+        with_background=True,
+    )
+    return bool(Application(layout=Layout(dialog), key_bindings=_keys(), style=STYLE,
+                            full_screen=True, mouse_support=True).run())
