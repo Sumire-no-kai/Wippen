@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/wippen-mark-dark.svg">
-    <img src="docs/brand/wippen-mark-light.svg" width="128" height="128" alt="Wippen logo: five piano keys forming a W, the middle one pressed">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Sumire-no-kai/Wippen/master/docs/brand/wippen-mark-dark.svg">
+    <img src="https://raw.githubusercontent.com/Sumire-no-kai/Wippen/master/docs/brand/wippen-mark-light.svg" width="128" height="128" alt="Wippen logo: five piano keys forming a W, the middle one pressed">
   </picture>
 </p>
 
@@ -27,15 +27,46 @@ Wippen is an open-source Python harness for running a coding agent locally from 
 
 The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, compatible Chat Completions endpoints and Gemini Interactions. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
 
-**In development · Stage 2.** The `wippen` package runs tasks through four protocols, with optional approval for edits and shell commands. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](docs/plan.md#stages-and-milestones)
+**In development · Stage 2.** The `wippen` package runs tasks through four protocols, with optional approval for edits and shell commands. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
 
 ## The name
 
 A wippen is the lever assembly in a piano action that passes the motion of a key to the hammer. A harness plays the same part between a person and a model: the model proposes a tool call, and the harness turns it into execution that stays within its rules. The logo is five piano keys forming a W, with the middle key pressed.
 
+## Install the PyPI beta
+
+In a Python virtual environment on macOS or Linux, install the beta and open Wippen:
+
+```bash
+python -m pip install wippen==0.1.0b1
+wippen --version
+wippen
+```
+
+On first launch, Wippen opens a separate API settings screen. Choose the company that
+issued your key, paste the key into the hidden field, and save with the suggested model
+or choose another. During a conversation, open the same screen with `/settings` in the
+status bar. `wippen setup` opens it directly from the shell. Use either entry point to
+add another provider or replace a key, and choose whether to set a new default.
+
+Wippen saves keys in macOS Keychain or Linux Secret Service. If the system store is
+unavailable, the in-app settings can use the key until Wippen exits. An environment key
+takes precedence. Saved keys are sent only to each provider's official API endpoint, so a
+custom base URL needs its key in the environment. After you save, Wippen can open a new
+conversation with the provider and model you chose. The earlier session keeps its original
+provider and model. [Provider key names](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/trying-wippen.md#what-you-need)
+
+Run `wippen update` to update an isolated pip installation from PyPI. Beta installations
+can pick up newer betas. Installs managed by pipx, uv, or a source checkout use their own
+update mechanisms. The command reports the applicable path. To pass a literal task named
+`setup` or `update`, use `wippen -- setup` or `wippen -- update`.
+
+On Windows, install inside a Linux distribution under WSL. Shell commands approved in
+this beta run with the user's permissions. OS sandboxing is planned for stage 3.
+
 ## Running the offline CLI
 
-To use Wippen every day in your own repositories, start with [Trying Wippen](docs/trying-wippen.md).
+To use Wippen every day in your own repositories, start with [Trying Wippen](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/trying-wippen.md).
 
 ```bash
 python3 -m venv .venv
@@ -155,8 +186,8 @@ The model IDs and streaming behavior were checked against the official docs on 2
 [OpenAI model](https://developers.openai.com/api/docs/models/gpt-6.2-sol) ·
 [OpenAI Responses reasoning](https://developers.openai.com/api/docs/guides/reasoning)
 
-[Core code walkthrough and context measurements](docs/core-walkthrough.md) ·
-[Unified messages and JSONL v1](docs/session-format.md)
+[Core code walkthrough and context measurements](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/core-walkthrough.md) ·
+[Unified messages and JSONL v1](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/session-format.md)
 
 ## Running an interactive session
 
@@ -211,7 +242,7 @@ With `--load-dir-config`, settings and named MCP definitions from added director
 
 Use `workspace_dirs` to add file-access directories relative to the configuration file. A project-declared folder requires per-invocation consent through `--allow-project-folder PATH` or the interactive prompt. Missing directories are skipped with a warning.
 
-Give each project MCP server startup consent for the current run with `--allow-project-mcp NAME`. Project-provided API endpoints are announced on stderr. If the project endpoint changes the API origin, pass `--allow-project-base-url` after reviewing it or supply an explicit `--base-url`. A user-level base URL applies to its configured provider or preset. If the user settings omit that choice, select it explicitly on the command line to use the user-level URL. Put API keys in the environment or the development checkout's `.env`. The v1 transcript records the effective run options and redacts endpoint paths, queries, and MCP command arguments.
+Give each project MCP server startup consent for the current run with `--allow-project-mcp NAME`. Project-provided API endpoints are announced on stderr. If the project endpoint changes the API origin, pass `--allow-project-base-url` after reviewing it or supply an explicit `--base-url`. A user-level base URL applies to its configured provider or preset. If the user settings omit that choice, select it explicitly on the command line to use the user-level URL. Put API keys in the environment, the development checkout's `.env`, or the saved settings from `wippen setup` and `/settings`. Saved keys apply only to the provider's official endpoint. The v1 transcript records the effective run options and redacts endpoint paths, queries, and MCP command arguments.
 
 Wippen discovers the tools of eligible MCP servers before the first model request. Tool names use the server namespace, such as `mcp__local-docs__lookup`. Every MCP tool call requires `--yes` in non-interactive mode, independently of startup consent. A failed server does not prevent built-in tools and other servers from running. Use stdio servers you trust because they run as local processes. Server results can carry text and images. Images follow the selected endpoint’s tool-result capabilities and input limits.
 
@@ -240,4 +271,4 @@ cd prototype
 
 ## License
 
-[Apache License 2.0](LICENSE).
+[Apache License 2.0](https://github.com/Sumire-no-kai/Wippen/blob/master/LICENSE).
