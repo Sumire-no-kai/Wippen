@@ -125,9 +125,9 @@ All later tasks follow these two: always call `loop.run()` with `conversation=Co
 
 ## Remaining work, in order
 
-**Status at the end of 2026-12-02.** Every coding task on this list is on `master`. The six batches below landed through `integration/stage-2` in #158, followed by #159 and #160, which make a failed or invalid approval prompt report its cause. What remains for M2:
+**Status on 2026-12-03.** Every coding task on this list is on `master`. The six batches below landed through `integration/stage-2` in #158, followed by #159 and #160, which make a failed or invalid approval prompt report its cause, and #164, the old-image rule. What remains for M2:
 
-- **The author's live checks**: #111 needs `DEEPSEEK_API_KEY`; #115 needs one successful screenshot selection; Kimi's `tool_choice: "none"` needs `MOONSHOT_API_KEY` (task 12); and Gemini's request limit stays at 20 MB until a live check settles it (sixth batch).
+- **The author's live checks**: #111's DeepSeek check passed on 2026-12-03 with `deepseek-v4-pro` on the normal tool-call path; its malformed-argument recovery stays covered by the mocked test. Still open: #115 needs one successful screenshot selection; Kimi's `tool_choice: "none"` needs `MOONSHOT_API_KEY` (task 12); and Gemini's request limit stays at 20 MB until a live check settles it (sixth batch).
 - **Task 14**: the author's daily use and decisions on the [gap inventory](m2-gap-inventory.md). The stage 2 comparison was rechecked on 2026-12-02 and updated for the final old-image rule at `5979967` on 2026-12-03. The author decides which gaps to adopt, defer or decline.
 
 The batches below are kept as the record of how the work was divided.
@@ -244,7 +244,7 @@ The main session runs the live checks for these PRs and merges `integration/stag
 
 Tasks 22 to 30 come from the author's architecture review on 2026-12-01; the target design and the comparison with Codex and OpenCode are in [Decisions from the 2026-12-01 architecture review](architecture.md#decisions-from-the-2026-12-01-architecture-review), and the principles are in `AGENTS.md`. Tasks 27, 22, 24 and 25 change the same core files, so do them one at a time in that order.
 
-Real model calls wait for the author, as the general rules say: list the commands in the PR. `DEEPSEEK_API_KEY` and `MOONSHOT_API_KEY` are not set on the author's machine yet. M2's daily use is done by the author.
+Real model calls wait for the author, as the general rules say: list the commands in the PR. `MOONSHOT_API_KEY` is not set on the author's machine yet; `DEEPSEEK_API_KEY` was set for #111's check on 2026-12-03. M2's daily use is done by the author.
 
 ## Tasks
 
