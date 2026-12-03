@@ -63,6 +63,16 @@ class WorkspaceRoot:
         return {"path": str(self.path), "load_config": self.load_config, "read_only": self.read_only}
 
 
+@dataclass(frozen=True)
+class ShellScope:
+    """Canonical paths shared by both OS launchers for the duration of one call."""
+
+    writable: tuple[Path, ...]
+    read_only: tuple[Path, ...]
+    protected: tuple[Path, ...]
+    private: tuple[Path, ...]
+
+
 class Workspace:
     """An ordered allowlist shared by the tools in an active session."""
 
@@ -151,15 +161,25 @@ class Workspace:
             if git_protected:
                 raise ReadError("Git hooks and configuration are protected.")
         if write:
-            restricting = [root.path for root in owners if root.read_only]
-            restricting += [path for path in self._read_only_ceiling if within(target, path, restrictive=True)]
-            # Adding a broader folder for reference must not lock the working
-            # directory. A read-only root at or below it still restricts its subtree.
-            if within(target, self.primary):
-                restricting = [path for path in restricting if not within(self.primary, path)]
-            if restricting:
+            if self._read_only_at(target):
                 raise ReadError("Path is in a read-only workspace directory.")
         return target
+
+    def _read_only_at(self, target: Path) -> bool:
+        restrictions = (*self._read_only_ceiling, *(root.path for root in self.roots if root.read_only))
+        return any(
+            within(target, path, restrictive=True) and not (within(target, self.primary) and within(self.primary, path))
+            for path in restrictions
+        )
+
+    def shell_scope(self) -> ShellScope:
+        """Freeze current grants after approval, including physical targets of protected aliases."""
+        writable = tuple(root.path for root in self.roots if not root.read_only and not self._read_only_at(root.path))
+        read_only = set(self._read_only_ceiling) | {root.path for root in self.roots if root.read_only}
+        protected = set(self.protected_write) | {root.path / ".wippen" for root in self.roots}
+        protected.update(folder / "config.json" for folder in tuple(protected))
+        protected.update(self._git_controls())
+        return ShellScope(writable, tuple(sorted(read_only)), _physical_paths(protected), _physical_paths(self.private_paths))
 
     def check_private(self, target: Path) -> None:
         """Apply global file-content restrictions even to separately granted skill bundles."""
@@ -175,6 +195,10 @@ class Workspace:
 
     def _git_alias(self, target: Path) -> bool:
         """Protect the physical targets of linked configuration and hooks as well as their Git names."""
+        return any(within(target, path.resolve(), restrictive=True) for path in self._git_controls())
+
+    def _git_controls(self):
+        """Include common Git directories and physical hook targets of each workspace checkout."""
         visited = set()
         for root in self.roots:
             for directory in (root.path, *root.path.parents):
@@ -191,18 +215,15 @@ class Workspace:
                     if location in visited:
                         continue
                     visited.add(location)
-                    for name in ("config", "config.worktree", "hooks"):
-                        control = location / name
-                        if within(target, control.resolve(), restrictive=True):
-                            return True
+                    for name in ("config", "config.worktree", "hooks", "commondir", "gitdir"):
+                        yield location / name
                     hooks = location / "hooks"
                     if hooks.is_dir():
                         self.check_private(hooks.resolve())
-                        for hook in hooks.iterdir():
-                            if hook.is_symlink() and within(target, hook.resolve(), restrictive=True):
-                                return True
+                        yield from (hook for hook in hooks.iterdir() if hook.is_symlink())
+                if marker.is_file():
+                    yield marker
                 break
-        return False
 
     def _git_pointer(self, marker: Path, prefix: str = "") -> Path:
         """Read bounded Git path metadata without running a repository command."""
@@ -225,6 +246,11 @@ class Workspace:
             if within(target, folder.resolve(), restrictive=True) or within(target, (folder / "config.json").resolve(), restrictive=True):
                 return True
         return False
+
+
+def _physical_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
+    # Keep both spellings when a parent, or the leaf itself, is a symlink.
+    return tuple(sorted({entry for path in paths for entry in (path, path.resolve())}))
 
 
 def is_git_control_file(target: Path) -> bool:

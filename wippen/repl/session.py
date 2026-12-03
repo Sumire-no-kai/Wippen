@@ -83,6 +83,7 @@ class ReplSettings:
     # CLI adapters reconstruct the request prefix from the original record.
     price: PriceCall | None = None
     max_cost: Decimal | None = None
+    offline_shell: bool = False
     resume_session: Callable[[RestoredSession], tuple[ModelSession, ToolRegistry, dict]] | None = None
 
 
@@ -550,7 +551,7 @@ class Repl:
 
     def _approve_tool(self, call: ToolCall) -> ToolApproval:
         """Ask about a side effect and carry the user's denial reason into the tool result."""
-        title, subject, effect = _approval_text(call)
+        title, subject, effect = _approval_text(call, offline=self.settings.offline_shell)
         # A file edit grant covers the canonical path the prompt shows, whatever
         # the later contents. For other tools the displayed subject may omit the
         # shell directory or shorten the payload, so reuse needs the same arguments.
@@ -786,12 +787,13 @@ class Repl:
         return FormattedText([*fragments, ("", " " * gap), ("class:dim", right)])
 
 
-def _approval_text(call: ToolCall) -> tuple[str, str, str]:
+def _approval_text(call: ToolCall, *, offline: bool = False) -> tuple[str, str, str]:
     """Title, subject and effect of an approval, in the terms of the tool being called."""
     arguments = call.arguments if isinstance(call.arguments, dict) else {}
     if call.name == "run_command" and isinstance(arguments.get("command"), str):
         where = f" in {arguments['cwd']}" if isinstance(arguments.get("cwd"), str) else ""
-        return "Run a shell command?", arguments["command"], f"runs{where} with your permissions; there is no sandbox yet"
+        scope = "in the offline sandbox" if offline else "with your permissions; there is no sandbox yet"
+        return "Run a shell command?", arguments["command"], f"runs{where} {scope}"
     if call.name == "edit_file" and isinstance(arguments.get("path"), str):
         old, new = (len(str(arguments.get(key, "")).splitlines()) for key in ("old_text", "new_text"))
         return "Edit a file?", arguments["path"], f"replaces {_lines(old)} with {_lines(new)}"

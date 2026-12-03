@@ -12,3 +12,26 @@ jobs:
         run: |
           bwrap --version
           bwrap --unshare-all --die-with-parent --ro-bind / / --proc /proc --dev /dev -- /bin/true
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - run: python -m pip install .
+      - name: Qualify Seatbelt and native keyring access in a disposable account
+        env:
+          WIPPEN_TEST_SANDBOX: '1'
+          WIPPEN_TEST_KEYRING: '1'
+        run: |
+          chain="$RUNNER_TEMP/qualification.keychain-db"
+          security create-keychain -p fixture-password "$chain"
+          trap 'security delete-keychain "$chain"' EXIT
+          security unlock-keychain -p fixture-password "$chain"
+          security list-keychains -d user -s "$chain"
+          security default-keychain -d user -s "$chain"
+          python -m unittest discover -s tests -p test_offline_shell.py -v

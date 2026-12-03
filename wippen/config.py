@@ -70,6 +70,7 @@ class RuntimeConfig:
     workspace_dirs: tuple[tuple[Path, Source], ...] = ()
     policy: PermissionPolicy = PermissionPolicy()
     private_paths: tuple[Path, ...] = ()
+    offline_shell: bool = False
 
     def allowed_mcp_servers(self, allowed_project: Sequence[str]) -> tuple[MCPServerConfig, ...]:
         """Return servers eligible to start. Project definitions require per-run consent."""
@@ -83,6 +84,7 @@ class RuntimeConfig:
         allowed = {server.name for server in self.allowed_mcp_servers(allowed_project)}
         return {
             "sources": self.sources,
+            "offline_shell": self.offline_shell,
             "endpoint_origin": endpoint_origin(endpoint),
             "skill_dirs": [str(directory) for directory in self.skill_dirs],
             "command_dirs": [str(directory) for directory in self.command_dirs],
@@ -259,6 +261,7 @@ def load_config(
     attached_dirs: dict[str, list[Path]] = {key: [] for key in _EXTENSION_FOLDERS}
     user_base_url = None
     workspace_dirs: list[tuple[Path, Source]] = []
+    offline_shell = False
     mode = "default"
     rules: list[Rule] = []
     private_paths: list[Path] = []
@@ -278,7 +281,7 @@ def load_config(
     layers.append(("cli", workdir, overrides))
     for source, directory, layer in layers:
         extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {
-            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths",
+            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "offline_shell",
         }
         if extra:
             raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
@@ -291,6 +294,10 @@ def load_config(
             if key in _RUN_DEFAULTS:
                 options[key] = parse_cost_limit(value) if key == "max_cost" else value
                 sources[key] = source
+            elif key == "offline_shell":
+                if source != "user" or type(value) is not bool:
+                    raise ConfigError("Set offline_shell to true or false in the user configuration.")
+                offline_shell = value
             elif key == "private_paths":
                 private_paths.extend(_directory(name, directory) for name in _string_list(value, key))
             elif key == "permission_mode":
@@ -356,7 +363,7 @@ def load_config(
 
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
-        extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths),
+        extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths), offline_shell,
     )
 
 

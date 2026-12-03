@@ -513,7 +513,7 @@ def _run_provider(
             tools = extensions.enter_context(open_extensions(record_mcp))
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
-                resolve_skill=skills.bind_resource, policy=config.policy,
+                resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.offline_shell,
             )
             yield client, registry, todos, extensions.close
 
@@ -586,7 +586,7 @@ def _run_provider(
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
                     registry=registry, approve_all=approve_yes, current_log=current_log,
-                    close_extensions=close_extensions,
+                    close_extensions=close_extensions, offline_shell=config.offline_shell,
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
                 ))

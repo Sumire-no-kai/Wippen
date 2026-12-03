@@ -4,6 +4,8 @@ import os
 import selectors
 import signal
 import subprocess
+from contextlib import nullcontext
+from ..safety.offline_shell import offline_launch
 from codecs import getincrementaldecoder
 from time import monotonic
 
@@ -14,7 +16,7 @@ DEFAULT_TIMEOUT_SECONDS = 30
 MAX_TIMEOUT_SECONDS = 120
 
 
-def run_command(workspace: Workspace, args: dict) -> str:
+def run_command(workspace: Workspace, args: dict, *, offline: bool = False) -> str:
     """Launch a command only after the registry has approved this tool call."""
     try:
         directory = workspace.resolve(args.get("cwd") or ".", write=True)
@@ -31,6 +33,12 @@ def run_command(workspace: Workspace, args: dict) -> str:
         key: value for key, value in os.environ.items()
         if not key.upper().endswith(("API_KEY", "API_TOKEN"))
     }
+    launch = offline_launch(workspace, directory, command) if offline else nullcontext((["/bin/sh", "-c", command], environment))
+    with launch as (argv, env):
+        return _execute(argv, directory, env, timeout, offline=offline)
+
+
+def _execute(argv, directory, environment, timeout, *, offline: bool):
     head = bytearray()
     tail = bytearray()
     head_limit = TEXT_LIMIT // 2
@@ -39,7 +47,7 @@ def run_command(workspace: Workspace, args: dict) -> str:
     deadline = monotonic() + timeout
     try:
         with subprocess.Popen(
-            command, shell=True, cwd=directory, env=environment,
+            argv, cwd=directory, env=environment,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True,
         ) as process:
@@ -49,7 +57,7 @@ def run_command(workspace: Workspace, args: dict) -> str:
                     while selector.get_map():
                         remaining = deadline - monotonic()
                         if remaining <= 0 or not selector.select(remaining):
-                            raise subprocess.TimeoutExpired(command, timeout)
+                            raise subprocess.TimeoutExpired(argv, timeout)
                         chunk = os.read(process.stdout.fileno(), 8192)
                         if not chunk:
                             selector.unregister(process.stdout)
@@ -62,6 +70,12 @@ def run_command(workspace: Workspace, args: dict) -> str:
                         tail.extend(chunk[head_bytes:])
                         del tail[:max(0, len(tail) - tail_limit)]
                 process.wait(timeout=max(0, deadline - monotonic()))
+                if offline:
+                    # Close background children that redirected their output.
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
             except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError, ValueError):
                 # The group was created by this call; descendants can retain
                 # the pipe after the shell itself exits.
@@ -74,6 +88,8 @@ def run_command(workspace: Workspace, args: dict) -> str:
     except subprocess.TimeoutExpired as exc:
         raise ToolError(f"Command timed out after {timeout} seconds. Exit code: {process.returncode}.") from exc
     except (OSError, ValueError) as exc:
+        if offline:
+            raise ToolError("Could not launch or read the offline sandbox. Check the platform backend.") from exc
         raise ToolError("Could not start or read the shell command.") from exc
     omitted = output_size - len(head) - len(tail)
     if omitted:
