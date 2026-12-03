@@ -70,7 +70,7 @@ Claude Code documents `duration_ms` on `api_request` and `tool_result` events. I
 
 Record **adopt**, **defer** or **decline** for each gap, with a short reason and a target stage or revisit condition where applicable. The stage labels below reflect work already in the plan. For those items, the open question is the scope of the first version. See the [plan](plan.md) and [stage 3–6 candidates](stage-3-6-candidates.md).
 
-| Feature | What needs a decision |
+| Feature | Decision or open question |
 |---|---|
 | OS-enforced shell isolation | Stage 3. Set the default readable and writable roots, temporary-directory access, and protection for repository and session metadata. |
 | Approval and permission rules | Stage 3. Define the initial allow, deny and ask rules, including what they match and which takes precedence. |
@@ -84,11 +84,11 @@ Record **adopt**, **defer** or **decline** for each gap, with a short reason and
 | Restore files after an edit | Stage 4. Decide what a checkpoint captures, which changes it may restore and how long to keep it. |
 | Memory written for later sessions | Stage 4. Decide what may be saved, who approves it and how the user inspects or removes it. |
 | Desktop control | Stage 6, after browser automation. Choose the first desktop workflow and its permission boundaries. |
-| Old tool output and old images | Decide whether to extend the existing cleanup to other providers or cover more media in native compaction where the provider supports it. |
-| Web content retrieval | Decide whether a read-only URL tool is useful on its own or should wait for browser automation. |
-| IDE or editor integration | Decide whether to schedule it and name the first workflow and editor to support. |
-| Repository symbol map for context | Decide whether daily use warrants adding a symbol map alongside file and text search. |
-| Automatic Git commits for edits | Decide whether to offer opt-in commits, defer the feature or leave commit control to the user. |
+| Old tool output and old images | **Open.** Decide whether to extend tool-result clearing beyond Anthropic Messages to OpenAI Responses, OpenAI Chat Completions (including DeepSeek and Kimi presets), and Gemini Interactions. Old-image replacement already works in the local handoff path. Extending that policy to native compaction is a separate decision. |
+| Web content retrieval | **Defer to stage 6.** Revisit it with browser automation. |
+| IDE or editor integration | **Defer until after the first public release.** No stage or editor selected. |
+| Repository symbol map for context | **Adopt for later.** Use definitions and references to help the model find relevant code. No stage assigned. |
+| Automatic Git commits for edits | **Adopt as opt-in.** The user chooses whether to enable it. Default off. No stage assigned. |
 
 ## Source revisions
 

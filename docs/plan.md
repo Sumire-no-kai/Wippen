@@ -55,6 +55,7 @@ The table above is organised by roadmap module. In concrete features, the plan i
 | | Prompt cache: keep the prefix stable | Roadmap M2 |
 | | Automatically load the project instruction file (`AGENTS.md`) | Common |
 | | Truncating and paging tool results | Roadmap M2 |
+| | Repository symbol map: surface relevant definitions and references in model context | M2 gap inventory, planned for later |
 | Tools | Built-in tools: read file, edit file (exact replacement), run a shell command, search by file name and by content | Common |
 | | A todo-list tool so the model can track multi-step tasks itself | Common |
 | | Read-only tools run in parallel, side-effecting ones serially | Roadmap M1 |
@@ -74,6 +75,7 @@ The table above is organised by roadmap module. In concrete features, the plan i
 | State | Append-only event log (see the design principles) | Design principle |
 | | Saving and resuming sessions; forking and rerunning from step N | Roadmap M9 |
 | | Checkpoints and rollback for file changes | Common |
+| | Automatic Git commits for Wippen edits: opt-in and off by default | M2 gap inventory, stage to be decided |
 | | Memory across sessions | Roadmap M8 |
 | Interface and running | Interactive command line | Common |
 | | Non-interactive mode: one command runs one task and prints the result as JSON; evaluations and Tapedeck both depend on it | Common |
@@ -84,6 +86,7 @@ The table above is organised by roadmap module. In concrete features, the plan i
 | Evaluation and observability | Tracing: each turn's time split into four parts, generation, tools, context API and local harness | Roadmap M10 |
 | | Evaluation: 20 tasks, 5 runs each, plus robustness tests with Tapedeck | Roadmap M10 |
 | Extension goals | Browser use: prefer reading a page's structured text, take a screenshot only when that fails | After the core is done |
+| | Web content retrieval | Review with browser automation in stage 6 |
 | | Desktop use (computer use) | After the browser |
 
 **The extension goals are planned work, only ordered after the core.** Adding computer use does not change the nature of the project: it is one more tool capability, the harness is still a coding agent, and the loop is still the same loop. The browser comes first because a few local test pages are enough to score it with a script. It also tests the architecture: if adding this capability requires changing the core, the extension mechanism was designed wrong.
@@ -96,7 +99,7 @@ Teams of agents and subagents are not the same thing: a subagent is a helper the
 - Multiple users: many people sharing one deployed harness, with accounts, roles and data isolated from each other. This project is only for me, on my own machine. The per-role tool restrictions in roadmap [7.4](https://github.com/Sumire-no-kai/LLM-Applications-and-Agents/blob/master/ROADMAP.md#74-多用户多角色限制-tools-和-skills) will be a small experiment in the notes, not part of the project.
 - A resident background service: the harness as a program that keeps running in the background, with the command line, a web page and other interfaces connecting to it. This project starts when the command runs and exits when the task ends.
 
-**Decide later**: an IDE plugin.
+**Decide after the first public release**: whether and when to build an IDE plugin.
 
 ## Attachments and file references
 
@@ -180,7 +183,7 @@ Work proceeds stage by stage. At the end of each stage I write a note, tag this 
 
 **Gap inventory**: the "comparing with real harnesses" part of each note only looks at that note's topic. At M2 and M5 there is also an overall inventory: take the source code of Codex, OpenCode, Gemini CLI, Qwen Code, DeepSeek Harness and Aider and the documentation of Claude Code, make one large "feature × harness" table, and mark item by item whether my harness has it. For each missing feature decide whether to add it and write down why; features to add go into the feature list. Each harness's features are checked again at inventory time, not from memory.
 
-Later: the RAG topic, an IDE plugin.
+Later: the RAG topic.
 
 **Done criteria** (must be measurable, not a feeling):
 
@@ -276,3 +279,7 @@ Quotations marked "in my words" are English translations of what I said in Chine
 | 2026-12-02 | Approve task 25's handoff prompt (`HANDOFF_PROMPT` in `wippen/core/compaction.py`) as written; the last-turn note that was sent after it is removed | Reviewed in its PR stack |
 | 2026-12-02 | An attempt that a provider rejects with an HTTP error before any output counts as not billed (zero). Timeouts and broken connections stay unknown | These rejections return no usage, and Wippen prices usage. This is an inference, not a provider's billing statement. Without it, one retry left a session's total marked unknown for good |
 | 2026-12-03 | Task 11's old-image clearing rule is approved by me and implemented by the development agent, instead of written by my own hand. A local handoff replaces the oldest retained images with text placeholders, at an estimated 2,048 tokens each, only while the estimated new window (summary, retained messages and any unsent input) exceeds the usable input; an unknown count keeps them. Native compaction is unchanged | Approved in [issue #163](https://github.com/Sumire-no-kai/Wippen/issues/163) and implemented in [#164](https://github.com/Sumire-no-kai/Wippen/pull/164). The review of #164 changed what the overage is measured on: the count before compaction also charged for the history the summary replaces, and cleared the latest image in a window that had room for it |
+| 2026-12-03 | Defer web content retrieval to stage 6, when browser automation is designed | Address web access with the stage 6 browser work. |
+| 2026-12-03 | Leave IDE integration unscheduled until after the first public release | Publishing comes first. |
+| 2026-12-03 | Add a repository symbol map later, with no stage assigned yet | A compact map of definitions and references can help the model find the right source files. |
+| 2026-12-03 | Adopt automatic Git commits for Wippen edits as an opt-in feature, off by default. No stage assigned yet | The user chooses whether to enable it. |
