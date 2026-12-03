@@ -7,6 +7,7 @@ from threading import Lock
 from typing import Literal, Protocol
 
 from .attachments import ContentBlock
+from ..safety.policy import PermissionPolicy, Resource
 from .cost import SessionCost, SharedCostAllowance
 from .messages import ToolCall, ToolResult
 
@@ -113,12 +114,19 @@ class ToolApproval:
 class ToolRegistry:
     """A per-session snapshot of declarations, handlers and JSON Schema validators."""
 
-    def __init__(self, tools: Iterable[Capability]):
+    def __init__(
+        self, tools: Iterable[Capability], *, policy: PermissionPolicy = PermissionPolicy(),
+        bind_resource: Callable[[ToolCall], Resource | None] | None = None,
+        scope_snapshot: Callable[[], tuple] = tuple,
+    ):
         """Freeze the declaration order and check schemas before any request."""
         from jsonschema import Draft202012Validator
         from jsonschema.validators import validator_for
         from referencing import Registry
 
+        self._policy = policy
+        self._bind_resource = bind_resource
+        self._scope_snapshot = scope_snapshot
         self._tools = {}
         self._definitions = {}
         self._validators = {}
@@ -141,7 +149,10 @@ class ToolRegistry:
 
     def restrict(self, names: set[str]) -> "ToolRegistry":
         """Keep only the live handlers advertised by a resumed session."""
-        return ToolRegistry(tool for name, tool in self._tools.items() if name in names)
+        return ToolRegistry(
+            (tool for name, tool in self._tools.items() if name in names), policy=self._policy,
+            bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot,
+        )
 
     def is_read_only(self, name: str) -> bool:
         """Treat an unregistered capability as ineligible for parallel execution."""
@@ -151,7 +162,8 @@ class ToolRegistry:
     def can_run_concurrently(self, name: str) -> bool:
         """Require both read-only behavior and safety across worker threads."""
         tool = self._tools.get(name)
-        return tool is not None and self._definitions[name].read_only and tool.parallel_safe
+        return (tool is not None and self._definitions[name].read_only and tool.parallel_safe
+                and not self._policy.may_need_approval(name))
 
     def execute(
         self,
@@ -160,6 +172,7 @@ class ToolRegistry:
         approve: Callable[[ToolCall], ToolApproval] | None = None,
         on_approval: Callable[[ToolApproval], None] | None = None,
         context: ToolContext | None = None,
+        needs_human: bool = False,
     ) -> ToolResult:
         """Validate, authorize and execute one call, preserving its result ID."""
         from referencing.exceptions import Unresolvable
@@ -184,7 +197,27 @@ class ToolRegistry:
                     return ToolResult(call.id, f"{call.name} requires {article} {expected} {missing}.", True)
             return ToolResult(call.id, f"Invalid arguments for {call.name}: {error.message[:500]}", True)
 
-        if not self._definitions[call.name].read_only:
+        # Keep the user's spelling for a second resolution after prompting. Only
+        # the admitted, canonical resource is shown to the user and dispatched.
+        original = call
+        scope = self._scope_snapshot()
+        boundary = None
+        try:
+            binding = self._bind_resource(call) if self._bind_resource else None
+        except ToolError as exc:
+            binding = None
+            boundary = str(exc)
+        if binding is not None:
+            call = replace(call, arguments={**call.arguments, binding.key: binding.argument})
+        admission = self._policy.decide(
+            call.name, read_only=self._definitions[call.name].read_only, resource=binding.path if binding else None,
+            boundary=boundary, needs_human=needs_human,
+        )
+        if admission.effect == "deny":
+            if on_approval is not None:
+                on_approval(ToolApproval(False, "policy", admission.reason))
+            return ToolResult(call.id, admission.reason, True)
+        if admission.effect in ("ask", "human"):
             decision = ToolApproval(False, "policy")
             if approve is not None:
                 try:
@@ -204,6 +237,17 @@ class ToolRegistry:
                             False, "policy",
                             error=f"The approval prompt returned an invalid decision ({type(proposed).__name__}).",
                         )
+            if decision.approved:
+                if admission.effect == "human" and (decision.by != "user" or decision.scope != "once"):
+                    decision = ToolApproval(False, "policy", admission.reason)
+                else:
+                    try:
+                        current = self._bind_resource(original) if self._bind_resource else None
+                    except ToolError as exc:
+                        decision = ToolApproval(False, "policy", str(exc))
+                    else:
+                        if binding != current or scope != self._scope_snapshot():
+                            decision = ToolApproval(False, "policy", "The permission scope or destination changed during approval.")
             if on_approval is not None:
                 on_approval(decision)
             if decision.approved is not True:
@@ -213,6 +257,9 @@ class ToolRegistry:
                 if decision.error:
                     message += f" {decision.error}"
                 return ToolResult(call.id, message, True)
+
+        elif not self._definitions[call.name].read_only and on_approval is not None:
+            on_approval(ToolApproval(True, "policy"))
 
         try:
             text = tool.invoke(deepcopy(call), context)

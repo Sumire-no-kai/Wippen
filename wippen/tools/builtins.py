@@ -5,12 +5,14 @@ from dataclasses import dataclass, replace
 from functools import partial
 
 from ..core.events import EventLog
+from ..core.messages import ToolCall
 from ..core.session_open import CurrentLog
 from .file_tools import FileTools, read_file_tool
 from .search import search
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, run_command
-from ..core.tool_registry import Capability, Tool, ToolDefinition, ToolRegistry
-from .workspace import Workspace
+from ..core.tool_registry import Capability, Tool, ToolDefinition, ToolError, ToolRegistry
+from ..safety.policy import EDIT_ACTIONS, PermissionPolicy, Resource
+from .workspace import ReadError, Workspace
 
 
 @dataclass(frozen=True)
@@ -45,7 +47,7 @@ class SessionTodos:
         return f"Updated the session todo list with {len(items)} entries."
 
 
-def workspace_read_tools(workspace: Workspace) -> tuple[Tool, Tool]:
+def workspace_read_tools(workspace: Workspace, *, bound_paths: bool = False) -> tuple[Tool, Tool]:
     """Return only read and search for this workspace."""
     base_read = read_file_tool(workspace).definition
     line = {"type": ["integer", "null"], "minimum": 1}
@@ -66,15 +68,17 @@ def workspace_read_tools(workspace: Workspace) -> tuple[Tool, Tool]:
         {"pattern": {"type": "string", "minLength": 1}, "mode": {"type": "string", "enum": ["glob", "regex"]}},
         ["pattern", "mode"],
     )
-    return Tool(read, FileTools(workspace).read), Tool(find, partial(search, workspace))
+    return Tool(read, FileTools(workspace, bound_paths=bound_paths).read), Tool(find, partial(search, workspace))
 
 
 def builtin_registry(
     workspace: Workspace, log: EventLog | CurrentLog, *, extra_tools: Iterable[Capability] = (),
+    policy: PermissionPolicy = PermissionPolicy(),
+    resolve_skill: Callable[[str], Resource] | None = None,
     wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
     """Give the CLI these handlers and the session-owned todo state."""
-    files = FileTools(workspace)
+    files = FileTools(workspace, bound_paths=True)
     todos = SessionTodos(log)
     path = {"type": "string", "minLength": 1, "description": "Workspace-relative or approved absolute path"}
     text = {"type": "string"}
@@ -113,9 +117,9 @@ def builtin_registry(
             },
         }, ["items"],
     )
-    reader, search_tool = workspace_read_tools(workspace)
+    reader, search_tool = workspace_read_tools(workspace, bound_paths=True)
     readers = (reader,) if wrap_read_tool is None else wrap_read_tool(reader)
-    return ToolRegistry((
+    return workspace_registry(workspace, (
         *readers,
         search_tool,
         Tool(edit, files.edit),
@@ -123,7 +127,41 @@ def builtin_registry(
         Tool(shell, partial(run_command, workspace)),
         Tool(todo, todos.update, parallel_safe=False),
         *extra_tools,
-    )), todos
+    ), policy, resolve_skill=resolve_skill if any(tool.definition.name == "use_skill" for tool in readers) else None), todos
+
+
+def workspace_registry(
+    workspace: Workspace, tools: Iterable[Capability], policy: PermissionPolicy, *,
+    resolve_skill: Callable[[str], Resource] | None = None,
+) -> ToolRegistry:
+    """Bind parent or child admission to the same workspace used by its handlers."""
+    files = FileTools(workspace)
+
+    def bind_resource(call: ToolCall) -> Resource | None:
+        # A skill URI names a catalog resource and has its own bundle resolver.
+        # Other tools have no single file (search) or have no file argument.
+        args = call.arguments
+        key = "cwd" if call.name == "run_command" else "path"
+        try:
+            if call.name in EDIT_ACTIONS:
+                target = files.write_target(args[key], allow_missing=call.name == "write_file")
+            elif call.name == "read_file":
+                if resolve_skill is not None and args[key].startswith("skill:"):
+                    skill = resolve_skill(args[key])
+                    workspace.check_private(skill.path)
+                    return skill
+                target = workspace.resolve(args[key])
+            elif call.name == "run_command":
+                target = workspace.resolve(args.get(key) or ".", write=True)
+            else:
+                return None
+            return Resource.capture(key, target, str(target))
+        except ReadError as exc:
+            raise ToolError(str(exc)) from exc
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ToolError("The tool resource could not be verified.") from exc
+
+    return ToolRegistry(tools, policy=policy, bind_resource=bind_resource, scope_snapshot=lambda: workspace.roots)
 
 
 def _definition(

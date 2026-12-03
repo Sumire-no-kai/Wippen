@@ -28,7 +28,5 @@ def add_directory(workspace: Workspace, log: EventLog, root: WorkspaceRoot) -> U
 def directory_message(root: WorkspaceRoot) -> UserMessage:
     """The model input that grants file access to a root."""
     quoted_path = json.dumps(str(root.path), ensure_ascii=False)
-    return UserMessage(
-        f"Additional workspace directory approved for file access: {quoted_path}. "
-        "Write operations still require approval."
-    )
+    access = "File tools have read-only access." if root.read_only else "Writes follow the current permission policy."
+    return UserMessage(f"Additional workspace directory approved for file access: {quoted_path}. {access}")

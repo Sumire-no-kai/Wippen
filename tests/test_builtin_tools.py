@@ -27,7 +27,7 @@ class BuiltinToolsTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.log = stack.enter_context(EventLog(self.root / "logs"))
-        self.registry, self.todos = builtin_registry(Workspace(self.project, (self.extra,)), self.log)
+        self.registry, self.todos = builtin_registry(Workspace(self.project, writable=(self.extra,)), self.log)
 
     def call(self, name, arguments, *, approve=True):
         authorize = (lambda _: ToolApproval(True, "--yes")) if approve else None
@@ -65,7 +65,9 @@ class BuiltinToolsTests(unittest.TestCase):
         path.write_text("before")
         real_open = os.open
 
-        def open_device(target, flags):
+        def open_device(target, flags, *args, **kwargs):
+            if flags & os.O_DIRECTORY:
+                return real_open(target, flags, *args, **kwargs)
             self.assertTrue(flags & os.O_NONBLOCK)
             self.assertTrue(flags & os.O_NOFOLLOW)
             return real_open(os.devnull, flags)

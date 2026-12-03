@@ -50,6 +50,7 @@ class ApprovalRequest:
     title: str
     subject: str
     effect: str
+    grant_key: str | None = None
 
 
 class ApprovalChoice(Enum):

@@ -1,12 +1,13 @@
 """Discover local extension metadata and load content only on demand."""
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..core.tool_registry import Tool, ToolDefinition, ToolError
-from .workspace import TEXT_LIMIT, ReadError, is_environment_path, read_text
+from ..safety.policy import Resource
+from .workspace import TEXT_LIMIT, ReadError, is_environment_path, open_text, read_text
 
 _SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _COMMAND_NAME = re.compile(r"[A-Za-z0-9_-]+")
@@ -42,7 +43,7 @@ def _frontmatter(path: Path) -> tuple[str, int]:
     """Read YAML lines and count their decoded characters without loading the body."""
     lines = []
     try:
-        with path.open(encoding="utf-8") as stream:
+        with open_text(path) as stream:
             start = stream.readline(TEXT_LIMIT + 1)
             if start.rstrip("\n") != "---":
                 raise ExtensionError("A skill must start with YAML frontmatter.")
@@ -68,12 +69,14 @@ class Skill:
     bundle: Path
 
 
-def _read_skill(path: Path, root: Path) -> Skill:
+def _read_skill(path: Path, root: Path, check_private: Callable[[Path], None] | None) -> Skill:
     """Validate one bundle and parse its metadata with the safe YAML loader."""
     import yaml
 
     bundle = _within(path, root)
     file = _within(bundle / "SKILL.md", bundle)
+    if check_private is not None:
+        check_private(file)
     if not file.is_file():
         raise ExtensionError("A skill needs a regular SKILL.md file.")
     header, _ = _frontmatter(file)
@@ -95,7 +98,8 @@ def _read_skill(path: Path, root: Path) -> Skill:
 class SkillCatalog:
     """Keep discovery metadata for the lifetime of one tool registry."""
 
-    def __init__(self, directories: Sequence[Path]):
+    def __init__(self, directories: Sequence[Path], *, check_private: Callable[[Path], None] | None = None):
+        self._check_private = check_private
         self._entries: dict[str, Skill] = {}
         self.diagnostics: list[str] = []
         for directory in directories:
@@ -109,8 +113,8 @@ class SkillCatalog:
                 try:
                     if not path.is_dir() or not (path / "SKILL.md").exists():
                         continue
-                    skill = _read_skill(path, root)
-                except ExtensionError as exc:
+                    skill = _read_skill(path, root, self._check_private)
+                except (ExtensionError, ReadError) as exc:
                     self.diagnostics.append(str(exc))
                     continue
                 except OSError:
@@ -151,8 +155,10 @@ class SkillCatalog:
         skill = self._entries[arguments["name"]]
         try:
             file = _within(skill.bundle / "SKILL.md", skill.bundle)
+            if self._check_private is not None:
+                self._check_private(file)
             _, offset = _frontmatter(file)
-            body = read_text(skill.bundle, "SKILL.md", offset)
+            body = read_text(skill.bundle, "SKILL.md", offset, expected=file)
         except (ExtensionError, ReadError) as exc:
             raise ToolError(str(exc)) from exc
         return (
@@ -160,18 +166,29 @@ class SkillCatalog:
             f"To continue these instructions, read skill:{skill.name}/SKILL.md using next_offset when present.\n\n{body}"
         )
 
-    def _resource(self, path: str, offset: int) -> str:
-        """Resolve an explicitly requested asset inside the discovered bundle."""
-        name, slash, resource = path.partition("/")
+    def bind_resource(self, uri: str) -> Resource:
+        """Give policy the filesystem destination while preserving the skill namespace."""
+        name, slash, resource = uri.removeprefix(_RESOURCE_PREFIX).partition("/")
         if not slash or not resource or name not in self._entries:
             raise ToolError("Use skill:<name>/<path> with a discovered skill name and relative path.")
-        skill = self._entries[name]
+        bundle = self._entries[name].bundle
         try:
-            # Validate the resolved file against the canonical discovery bundle
-            # before handing character paging to the ordinary workspace reader.
-            _within(skill.bundle / resource, skill.bundle)
-            return read_text(skill.bundle, resource, offset)
-        except (ExtensionError, ReadError) as exc:
+            target = _within(bundle / resource, bundle)
+        except ExtensionError as exc:
+            raise ToolError(str(exc)) from exc
+        relative = target.relative_to(bundle).as_posix()
+        return Resource.capture("path", target, f"{_RESOURCE_PREFIX}{name}/{relative}")
+
+    def _resource(self, path: str, offset: int) -> str:
+        """Use the same bundle reader for direct and policy-admitted resource reads."""
+        uri = _RESOURCE_PREFIX + path
+        binding = self.bind_resource(uri)
+        if uri != binding.argument:
+            raise ToolError("The skill resource changed after admission. Check the path and retry.")
+        name, _, relative = path.partition("/")
+        try:
+            return read_text(self._entries[name].bundle, relative, offset, expected=binding.path)
+        except ReadError as exc:
             raise ToolError(str(exc)) from exc
 
 

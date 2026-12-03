@@ -9,7 +9,7 @@ from pathlib import Path
 from pathspec import GitIgnoreSpec
 
 from ..core.tool_registry import ToolError
-from .workspace import ReadError, TEXT_LIMIT, Workspace
+from .workspace import ReadError, TEXT_LIMIT, Workspace, open_text
 
 SEARCH_LIMIT = 100
 MATCH_TEXT_LIMIT = 300
@@ -42,9 +42,10 @@ def _walk(
             # check_file().include is tri-state, which preserves nested
             # negation rules when applying parent specifications in order.
             # PathSpec 0.12.1 and gitignore(5), checked 2026-12-01.
-            spec += ((directory, GitIgnoreSpec.from_lines(ignore.read_text(encoding="utf-8").splitlines())),)
+            with open_text(workspace.resolve(str(ignore))) as stream:
+                spec += ((directory, GitIgnoreSpec.from_lines(stream)),)
         children = sorted(directory.iterdir(), key=lambda candidate: candidate.name)
-    except (OSError, UnicodeError, ValueError):
+    except (ReadError, OSError, UnicodeError, ValueError):
         return
     for child in children:
         if child.name.casefold() == ".git" or child.is_symlink():
@@ -97,7 +98,7 @@ def search(workspace: Workspace, args: dict) -> str:
             add_match(quoted_label)
             continue
         try:
-            with path.open(encoding="utf-8") as stream:
+            with open_text(path) as stream:
                 for number, line in enumerate(stream, 1):
                     if expression.search(line):
                         text = line.rstrip("\n")
@@ -105,7 +106,7 @@ def search(workspace: Workspace, args: dict) -> str:
                         if len(text) > MATCH_TEXT_LIMIT:
                             excerpt += " [line shortened; use read_file]"
                         add_match(f"{quoted_label}:{number}: {excerpt}")
-        except (OSError, UnicodeError):
+        except (ReadError, OSError, UnicodeError):
             continue
     if count == 0:
         return "No matches."

@@ -521,7 +521,7 @@ class Repl:
 
     def approve(self, request: ApprovalRequest) -> Approval:
         """Ask before a tool with side effects runs. Raises KeyboardInterrupt to stop the turn."""
-        key = (request.tool, request.subject)
+        key = (request.tool, request.grant_key or request.subject)
         if key in self._allowed:
             return Approval(ApprovalChoice.ALLOW_SESSION, remembered=True)
         self.display.approval(request)
@@ -543,10 +543,17 @@ class Repl:
         self.display.line([("", "    "), ("class:bad", "✗ "), ("", "denied")])
         return Approval(ApprovalChoice.DENY, reason or None)
 
+    def forget_tool_approvals(self) -> None:
+        """A change to the workspace invalidates grants made under its old scope."""
+        self._allowed.clear()
+
     def _approve_tool(self, call: ToolCall) -> ToolApproval:
         """Ask about a side effect and carry the user's denial reason into the tool result."""
         title, subject, effect = _approval_text(call)
-        approval = self.approve(ApprovalRequest(call.id, call.name, title, subject, effect))
+        # The displayed subject may omit the shell directory or shorten the
+        # payload. Reuse a grant only for the same canonical arguments.
+        grant_key = json.dumps(call.arguments, sort_keys=True, separators=(",", ":"))
+        approval = self.approve(ApprovalRequest(call.id, call.name, title, subject, effect, grant_key))
         if approval.choice is ApprovalChoice.DENY:
             return ToolApproval(False, "user", approval.reason)
         if approval.choice is ApprovalChoice.ALLOW_ONCE:

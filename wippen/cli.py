@@ -12,8 +12,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from .providers import _fake_adapter
-from .tools.builtins import SessionTodos, builtin_registry, workspace_read_tools
-from .config import PROVIDERS, ConfigError, RuntimeConfig, cli_overrides, endpoint_origin, load_config, parse_cost_limit
+from .tools.builtins import SessionTodos, builtin_registry, workspace_read_tools, workspace_registry
+from .config import (
+    PROVIDERS, ConfigError, RuntimeConfig, _user_directory, cli_overrides, endpoint_origin, load_config, parse_cost_limit,
+)
 from .core.attachments import TextBlock
 from .core.context import MAX_DEFAULT_OUTPUT, UNKNOWN_MODEL_OUTPUT, DEFAULT_OUTPUT_TOKENS, ContextLimits, ContextPolicy
 from .core.events import EventLog
@@ -155,7 +157,9 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--model", help="Model ID. Defaults to the selected provider's learning model.")
     parser.add_argument("--base-url", help="Model API base URL, including a local proxy if selected")
     parser.add_argument("--workdir", type=Path, default=Path.cwd())
-    parser.add_argument("--add-dir", type=Path, action="append", default=[], help="Add a workspace directory")
+    parser.add_argument("--add-dir", type=Path, action="append", default=[], help="Add a read-only workspace directory")
+    parser.add_argument("--add-write-dir", type=Path, action="append", default=[], metavar="PATH",
+                        help="Explicitly grant write access to an additional directory")
     parser.add_argument("--allow-project-folder", type=Path, action="append", default=[], metavar="PATH",
                         help="Approve a workspace directory declared by project configuration")
     parser.add_argument("--image", type=Path, action="append", default=[], metavar="PATH",
@@ -213,7 +217,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
                     parser.error(f"The saved working directory {str(args.workdir)!r} no longer exists or is not a directory.")
                 args.resume = candidate.session_id
         try:
-            workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config)
+            workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config,
+                                  writable=args.add_write_dir)
             if saved is not None and workspace.primary != Path(saved["workdir"]):
                 raise ReadError("The saved directory now resolves elsewhere.")
             if saved is not None and original_start.resolve() != workspace.primary:
@@ -236,6 +241,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
         for key, value in config.options.items():
             setattr(args, key, value)
         try:
+            workspace.private_paths += config.private_paths
+            workspace.protected_write = (_user_directory().resolve(), _session_directory(args.log_dir))
             _add_configured_folders(args, config, workspace)
         except ConfigError as exc:
             parser.error(str(exc))
@@ -384,7 +391,7 @@ def _run_provider(
     workspace_instructions = ""
     additional = workspace.roots[1:]
     if additional:
-        paths = json.dumps([str(root.path) for root in additional], ensure_ascii=False)
+        paths = json.dumps([{"path": str(root.path), "read_only": root.read_only} for root in additional], ensure_ascii=False)
         system += f"\n\nAdditional workspace directories for file access: {paths}"
     try:
         for root in workspace.roots:
@@ -444,7 +451,7 @@ def _run_provider(
         commands = CommandCatalog(config.command_dirs)
     except ExtensionError as exc:
         parser.error(str(exc))
-    skills = SkillCatalog(config.skill_dirs)
+    skills = SkillCatalog(config.skill_dirs, check_private=workspace.check_private)
     for diagnostic in skills.diagnostics:
         print(f"wippen: {diagnostic}", file=sys.stderr)
 
@@ -458,9 +465,13 @@ def _run_provider(
         with open_client() as child_client:
             yield model_for(child_client, definitions)
 
+    def child_read_registry():
+        child_workspace = workspace.snapshot()
+        return workspace_registry(child_workspace, workspace_read_tools(child_workspace, bound_paths=True), config.policy)
+
     def child_tool() -> SubagentTool:
         return SubagentTool(
-            child_session, lambda: workspace_read_tools(workspace.snapshot()), workdir=workdir, log_dir=directory,
+            child_session, child_read_registry, workdir=workdir, log_dir=directory,
             model=model, provider=args.provider, system=started["system"], context_limits=limits, price=price_call,
             max_turns=args.child_max_turns, token_budget=args.child_token_budget, timeout=args.child_timeout,
             log_configuration=lambda: {
@@ -502,6 +513,7 @@ def _run_provider(
             tools = extensions.enter_context(open_extensions(record_mcp))
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
+                resolve_skill=skills.bind_resource, policy=config.policy,
             )
             yield client, registry, todos, extensions.close
 
