@@ -84,11 +84,17 @@ Record **adopt**, **defer** or **decline** for each gap, with a short reason and
 | Restore files after an edit | Stage 4. Decide what a checkpoint captures, which changes it may restore and how long to keep it. |
 | Memory written for later sessions | Stage 4. Decide what may be saved, who approves it and how the user inspects or removes it. |
 | Desktop control | Stage 6, after browser automation. Choose the first desktop workflow and its permission boundaries. |
-| Old tool output and old images | **Open.** Decide whether to extend tool-result clearing beyond Anthropic Messages to OpenAI Responses, OpenAI Chat Completions (including DeepSeek and Kimi presets), and Gemini Interactions. Old-image replacement already works in the local handoff path. Extending that policy to native compaction is a separate decision. |
+| Old tool output and old images | **Provisionally adopt.** Investigate clearing for Responses, Chat Completions and Gemini Interactions, and native-compaction image handling. Confirm scope per protocol after measuring the effect on context size, cache cost and task continuity. |
 | Web content retrieval | **Defer to stage 6.** Revisit it with browser automation. |
 | IDE or editor integration | **Defer until after the first public release.** No stage or editor selected. |
 | Repository symbol map for context | **Adopt for later.** Use definitions and references to help the model find relevant code. No stage assigned. |
 | Automatic Git commits for edits | **Adopt as opt-in.** The user chooses whether to enable it. Default off. No stage assigned. |
+
+### Context cleanup follow-up
+
+Preserve the append-only event log and its original attachments. The goal is to send less old material on later requests while keeping recent tool results and the evidence needed to finish the task. Compare context size, cache reads and writes, total cost and completion on the same long sessions. Check that resumes still reconstruct the exact request window and keep tool calls paired with their results.
+
+Anthropic Messages already supports clearing tool results on the server. Its documented context editing can invalidate cached prefixes when it clears a result. OpenAI Responses requires the output from its standalone compaction endpoint to be replayed as returned, including opaque encrypted state. Evaluate cleanup at documented transformation points per adapter. The existing oldest-image policy applies to Wippen's local handoff window. [Anthropic context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing#context-editing-and-prompt-caching) · [OpenAI standalone compaction](https://developers.openai.com/api/docs/guides/compaction#standalone-compact-endpoint)
 
 ## Source revisions
 
