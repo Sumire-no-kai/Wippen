@@ -224,6 +224,7 @@ Each child reserves from its parent's token and cost budgets using the number of
 
 Tool approval events preserve the policy decision source and the final actor. A matched rule contributes its action, effect and optional canonical resource. Shell audit failures distinguish startup, timeout and command failure. A startup handshake identifies when the shell started under confinement. The audit fields stay local and grant no permissions on replay.
 
+The tool registry can run a [pre-tool hook](../wippen/tools/hooks.py) after validation and policy admission and before an approval prompt or dispatch. A hook receives the call identity and admitted path, if any. The offline shell launcher gives it an ordinary read scope and private temporary space with no workspace write grants and no broker endpoint. A zero exit lets the original call proceed to its own approval and resource recheck. A nonzero exit or launcher failure leaves one paired tool result and records the veto. The CLI supplies the same trusted definitions to parent and child registries. Log restoration never trusts project hooks.
 
 Confined [stdio MCP](../wippen/tools/confined_stdio.py) shares the shell launcher. Its broker scope lasts for the server connection, and the session thread services prompts during discovery and tool calls. Reopening a session or narrowing the workspace closes the transport, confirms process shutdown and discards that broker scope. Direct stdio remains available on native Windows and in explicitly selected host mode.
 

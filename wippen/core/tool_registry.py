@@ -28,6 +28,14 @@ class ToolError(Exception):
         self.content_blocks = content_blocks
 
 
+@dataclass(frozen=True)
+class HookDecision:
+    name: str
+    outcome: Literal["allowed", "denied"]
+    elapsed_ns: int
+    failure: str | None = None
+
+
 ExecutionFailure = Literal["sandbox_startup_failed", "command_timeout", "command_failed"]
 
 
@@ -80,6 +88,7 @@ class ToolContext:
     report_execution_failure: Callable[[ExecutionFailure], None] | None = None
     untrusted: bool = False
     report_untrusted: Callable[[str], None] | None = None
+    report_hook: Callable[[HookDecision], None] | None = None
 
 
 class ToolBudget:
@@ -142,7 +151,7 @@ class ToolApproval:
     """The decision and who made it, including the default refusal."""
 
     approved: bool
-    by: Literal["--yes", "user", "policy"]
+    by: Literal["--yes", "user", "policy", "hook"]
     reason: str | None = None
     scope: Literal["once", "session", "remembered_session"] | None = None
     # Why the approval interface itself failed, so a crash is not mistaken
@@ -160,6 +169,7 @@ class ToolRegistry:
         self, tools: Iterable[Capability], *, policy: PermissionPolicy = PermissionPolicy(),
         bind_resource: Callable[[ToolCall], Resource | None] | None = None,
         scope_snapshot: Callable[[], tuple] = tuple,
+        pre_tool: Callable[[ToolCall, Resource | None, ToolContext | None], str | None] | None = None,
     ):
         """Freeze the declaration order and check schemas before any request."""
         from jsonschema import Draft202012Validator
@@ -169,6 +179,7 @@ class ToolRegistry:
         self._policy = policy
         self._bind_resource = bind_resource
         self._scope_snapshot = scope_snapshot
+        self._pre_tool = pre_tool
         self._tools = {}
         self._definitions = {}
         self._validators = {}
@@ -193,14 +204,14 @@ class ToolRegistry:
         """Keep only the live handlers advertised by a resumed session."""
         return ToolRegistry(
             (tool for name, tool in self._tools.items() if name in names), policy=self._policy,
-            bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot,
+            bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot, pre_tool=self._pre_tool,
         )
 
     def with_tools(self, extra: Iterable[Capability]) -> "ToolRegistry":
         """Add session-discovered capabilities without losing resource admission."""
         return ToolRegistry(
             (*self._tools.values(), *extra), policy=self._policy,
-            bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot,
+            bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot, pre_tool=self._pre_tool,
         )
 
     def is_read_only(self, name: str) -> bool:
@@ -285,12 +296,30 @@ class ToolRegistry:
         def record(decision: ToolApproval) -> None:
             if on_approval is not None:
                 path = str(binding.path) if binding is not None else denied_path
-                source = "untrusted_context" if marked_outbound and admission.effect == "human" else None
+                source = decision.source or ("untrusted_context" if marked_outbound and admission.effect == "human" else None)
                 on_approval(replace(decision, admission=admission, resource=path, source=source))
 
         if admission.effect == "deny":
             record(ToolApproval(False, "policy", admission.reason))
             return ToolResult(call.id, admission.reason, True)
+        if self._pre_tool is not None:
+            rejection = self._pre_tool(deepcopy(call), binding, context)
+            if rejection is not None:
+                record(ToolApproval(False, "hook", rejection, source="hook"))
+                return ToolResult(call.id, rejection, True)
+            # An external process ran between binding and dispatch. Preserve
+            # the same resource and scope invariant as the approval prompt.
+            try:
+                current = self._bind_resource(original) if self._bind_resource else None
+            except ToolError:
+                unchanged = False
+            else:
+                unchanged = binding == current and scope == self._scope_snapshot()
+            if not unchanged:
+                reason = "The permission scope or destination changed during the pre-tool hook."
+                if on_approval is not None:
+                    on_approval(ToolApproval(False, "policy", reason))
+                return ToolResult(call.id, reason, True)
         if admission.effect in ("ask", "human"):
             decision = ToolApproval(False, "policy", explanation)
             if approve is not None:
