@@ -180,10 +180,15 @@ class EventLog:
         return self._costs.cost
 
     def mark_untrusted(self, call_id: str, source: str) -> None:
-        """Record the first transition before admitting another tool."""
+        """Record the first transition before admitting another tool.
+
+        The live flag is set first. Listeners run inside `append` and can be
+        interrupted, and the session must never stay unmarked once its
+        log could say it is marked.
+        """
         if not self.untrusted:
-            self.append("security.context_marked", call_id=call_id, source=source)
             self.untrusted = True
+            self.append("security.context_marked", call_id=call_id, source=source)
 
     def append(self, event: str, **data: object) -> None:
         """Flush one complete record and then advance the in-memory sequence."""

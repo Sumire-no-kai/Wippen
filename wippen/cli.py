@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 
 from .providers import _fake_adapter
 from .tools.builtins import SessionTodos, builtin_registry
+from .tools.ask_user import AskUser
 from .config import (
     PROVIDERS, ConfigError, RuntimeConfig, _user_directory, cli_overrides, endpoint_origin, load_config, parse_cost_limit,
 )
@@ -387,6 +388,9 @@ def _run_provider(
 
         session_options = {}
 
+    ask_user = AskUser(
+        (lambda questions: repl.ask_questions(questions)) if args.task is None and sys.stdin.isatty() else None,
+    )
     workdir = workspace.primary
     directory = _session_directory(args.log_dir)
 
@@ -568,8 +572,9 @@ def _run_provider(
         return current_log.log.untrusted if current_log.log is not None else opening_marked
 
     def revoke_prior_connections(event, data):
-        if event == "security.context_marked" and scoped_remote is not None:
-            scoped_remote.close()
+        # MCP servers keep running. Only relays opened before the marker close.
+        if event == "security.context_marked" and network is not None:
+            network.close_connections()
 
     def confirm_project_network(project, destinations):
         from .repl.provider_dialog import confirm
@@ -671,7 +676,7 @@ def _run_provider(
                 if args.task is not None:
                     tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
-                workspace, current_log, extra_tools=(*child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
+                workspace, current_log, extra_tools=(ask_user, *child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=primary_shell_offline,
                 network=network, tree=tree, backend_problem=backend_problem, hooks=hooks,
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
