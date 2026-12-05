@@ -104,7 +104,7 @@ def open_session(
         else:
             log = EventLog.reopen(
                 restored.path, restored.session_id, restored.sequence, restored.read_size,
-                listeners, version=restored.version, cost=restored.cost, price=price,
+                listeners, version=restored.version, cost=restored.cost, price=price, file_versions=restored.file_versions,
             )
             writer.enter_context(log)
         model = resources.enter_context(open_model(registry.definitions))

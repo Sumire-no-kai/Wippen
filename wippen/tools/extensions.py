@@ -141,14 +141,14 @@ class SkillCatalog:
             description=reader.definition.description + " Skill resources use skill:<name>/<path>.",
         )
 
-        def read(arguments: dict) -> str:
+        def read(arguments: dict, *, tracking=None) -> str:
             path = arguments["path"]
             if path.startswith(_RESOURCE_PREFIX):
                 offset = arguments.get("offset")
                 return self._resource(path.removeprefix(_RESOURCE_PREFIX), 0 if offset is None else offset)
-            return reader.handler(arguments)
+            return reader.handler(arguments, tracking=tracking) if tracking is not None else reader.handler(arguments)
 
-        return Tool(reader_definition, read), Tool(load_definition, self._activate)
+        return replace(reader, definition=reader_definition, handler=read), Tool(load_definition, self._activate)
 
     def _activate(self, arguments: dict) -> str:
         """Turn one bundle's instruction page into an ordinary tool result."""

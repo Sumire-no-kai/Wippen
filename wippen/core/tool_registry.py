@@ -9,6 +9,7 @@ from typing import Literal, Protocol
 from .attachments import ContentBlock
 from ..safety.policy import PermissionPolicy, Resource
 from .cost import SessionCost, SharedCostAllowance
+from .file_versions import FileTracking
 from .messages import ToolCall, ToolResult
 
 
@@ -53,6 +54,7 @@ class ToolContext:
     approve_child: Callable[[ToolCall], "ToolApproval"] | None = None
     report_approval_wait: Callable[[int], None] | None = None
     child_calls: int = 1
+    file_tracking: FileTracking | None = None
 
 
 class ToolBudget:
