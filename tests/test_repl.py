@@ -491,7 +491,7 @@ class ReplyTimingTests(unittest.TestCase):
         timing.add(self.turn(approval_ns=30_000_000_000))
         self.assertEqual(
             timing.describe(),
-            "8.2 s · model 6.0 · tools 2.0 · context 0.0 · harness 0.2 · approval wait 30.0 s",
+            "8.2 s · model 6.0 · tools 2.0 · context 0.0 · harness 0.2 · waiting for you 30.0 s",
         )
 
     def test_no_wait_and_older_logs_show_only_the_four_parts(self):

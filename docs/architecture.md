@@ -149,7 +149,7 @@ Tools that may change the workspace run only after their start record has been w
 - the total duration of the turn, leaving out the approval wait described below;
 - when the model request starts, when the client receives the first observable output, and when the stream ends. The output can come from text, reasoning or tool events. Also record when the first displayable text arrives. If the request received no output, the corresponding fields are left empty.
 - tools: the interval during which tools run. When several files are read in parallel, take the union of the intervals;
-- approval wait: the time spent waiting for the user to answer an approval prompt. It is not one of the four parts: it is taken out of the tool interval and out of the total, recorded on its own, and shown after the four parts when there was any. The statistics then do not depend on how fast someone answers;
+- approval wait: the time spent waiting for the user to answer an approval prompt or an `ask_user` question. It is not one of the four parts: it is taken out of the tool interval and out of the total, recorded on its own, and shown after the four parts, as `waiting for you`, when there was any. The statistics then do not depend on how fast someone answers;
 - context API: the cumulative client-side time of counting and recounting, with native compaction time counted separately;
 - display: the time spent writing to the terminal while reading the stream is accumulated separately. Otherwise it would count as model time, and the harness's own overhead would be underestimated.
 
@@ -257,6 +257,10 @@ At session start, `SkillCatalog` reads the YAML `name` and `description` of ever
 
 `CommandCatalog` discovers Markdown commands from `commands` directories in the same layers. The non-interactive entry point first expands a recognized `/name`, replaces `$ARGUMENTS` verbatim with the text after it, and then records and sends the expanded result as the first user task. The interactive entry point can use the same command table. Checked on 2026-12-01. [Agent Skills specification](https://agentskills.io/specification) · [Claude Code argument substitution](https://code.claude.com/docs/en/skills)
 
+### Asking the user questions
+
+The main registry includes [`ask_user`](../wippen/tools/ask_user.py) even in unattended runs, where it returns at once and the model continues on its own judgement. In an interactive session it delegates to the [question dialog](../wippen/repl/questions.py) on the active terminal and returns the answers as tool-result data. The dialog first discards text typed before it appeared, as the approval prompt does. Esc and Ctrl+C stop the turn as they do at an approval prompt: the call's interrupted result keeps the answers already submitted and lists the unanswered questions. The wait for answers is reported through the approval timing callback. Child registries do not offer the tool. An answer is data: it writes no approval event and cannot change live grants.
+
 ## Decisions from the 2026-12-01 architecture review
 
 The author reviewed the architecture on 2026-12-01 in four areas: the event log and resume, the adapter boundary, state ownership, and limits and stop conditions. Facts came from a read-only pass over `master` at 69a12c7, and each question was compared with Codex (`openai/codex` 51957a2) and OpenCode (`anomalyco/opencode` 43a85e8). The decisions below define the target design. Items marked implemented are present in the code. Each is a task in the [stage 2 task list](stage-2-tasks.md), and when a task lands, the sections above are updated and its item here is marked done. The decision record in the [plan](plan.md#decision-record) quotes the author.
@@ -325,7 +329,3 @@ First, put a task with a clear answer in a small code repository, for example "r
 | Before the first two-protocol acceptance | Should M1 use the read-only coding task above, with an external script that applies and verifies the patch? | Suggestion: the first round opens only reads inside the working directory, to test the core, the adapters and the log first. Use the models the plan names for the real acceptance, and when connecting, check through the model list that `gpt-6.2-sol` is available to this account |
 
 The compaction threshold and Python's overhead depend on measured data from stage 1. Platform presets, the approval rule format, team storage and write isolation keep the decision points of their own stages. [Decisions by stage](plan.md#stages-and-milestones)
-
-### Asking the user questions
-
-The main registry includes ask_user even in unattended runs. The interactive handler delegates to the active terminal, returns answers as tool-result data, and reports user wait time through the existing approval timing callback. Child registries do not offer the capability. Finishing a question group early retains the submitted answers and reports which questions are unanswered. Question results cannot modify live grants.

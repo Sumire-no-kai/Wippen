@@ -2,10 +2,13 @@
 
 from collections.abc import Callable
 
-from prompt_toolkit import PromptSession
+from prompt_toolkit import Application, PromptSession
+from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings
 
+from ..tools.ask_user import QuestionsStopped
 from .display import STYLE
+from .session import _discard_approval_input
 
 
 def _line(value: str) -> str:
@@ -14,7 +17,11 @@ def _line(value: str) -> str:
 
 
 def ask_questions(display, prompt: Callable[[str], str], questions: list[dict]) -> list[dict]:
-    """Collect submitted answers in order, including when the user finishes early."""
+    """Collect submitted answers in order.
+
+    Esc, Ctrl+C or the end of input stops the turn. `QuestionsStopped`
+    carries the answers submitted before that.
+    """
     answers = []
     for question in questions:
         options = question["options"]
@@ -33,7 +40,7 @@ def ask_questions(display, prompt: Callable[[str], str], questions: list[dict]) 
                 summary = ", ".join(part for part in (choices, "own answer" if own else "") if part)
                 hint += f" · selected {summary}"
             try:
-                value = prompt(f"      {hint} (Esc to finish early): ").strip()
+                value = prompt(f"      {hint} (Esc to stop the turn): ").strip()
                 if multiple and not value and (selected or own):
                     break
                 if not value.isascii() or not value.isdecimal() or len(value) > len(str(free)):
@@ -41,7 +48,7 @@ def ask_questions(display, prompt: Callable[[str], str], questions: list[dict]) 
                     continue
                 index = int(value)
                 if index == free:
-                    own = prompt("      Your answer (Esc to finish early): ").strip()
+                    own = prompt("      Your answer (Esc to stop the turn): ").strip()
                     if own and not multiple:
                         break
                 elif 1 <= index < free:
@@ -51,10 +58,10 @@ def ask_questions(display, prompt: Callable[[str], str], questions: list[dict]) 
                     selected.symmetric_difference_update({index})
                 else:
                     display.error("Choose a number from the list.")
-            except (EOFError, KeyboardInterrupt):
+            except (EOFError, KeyboardInterrupt) as exc:
                 # Only completed questions have reached the answer list.
-                display.notice(f"Kept {len(answers)} of {len(questions)} answers.")
-                return answers
+                display.notice(f"stopped the turn · kept {len(answers)} of {len(questions)} answers")
+                raise QuestionsStopped(answers) from exc
         answer = {"header": question["header"], "choices": [options[index - 1]["label"] for index in sorted(selected)]}
         if own:
             answer["text"] = own
@@ -63,14 +70,41 @@ def ask_questions(display, prompt: Callable[[str], str], questions: list[dict]) 
 
 
 def question_dialog(display, input, output, questions: list[dict]) -> list[dict]:
-    """Use the current terminal and finish early on Escape or Ctrl+C."""
+    """Use the current terminal. Esc and Ctrl+C stop the turn, as at an approval prompt."""
     bindings = KeyBindings()
 
     @bindings.add("escape", eager=True)
     @bindings.add("c-c")
-    def dismiss(event):
+    def stop(event):
         event.app.exit(exception=KeyboardInterrupt())
 
-    prompt = PromptSession(input=input, output=output, key_bindings=bindings, style=STYLE,
-                           include_default_pygments_style=False)
-    return ask_questions(display, prompt.prompt, questions)
+    session = PromptSession(input=input, output=output, key_bindings=bindings, style=STYLE,
+                            include_default_pygments_style=False)
+    first_render = True
+
+    def discard_pending(app: Application) -> None:
+        # Text typed while the model was working must not answer a question.
+        # Discard it as the approval prompt does (`Repl._choose`), once: later
+        # input in this dialog was typed after the questions appeared.
+        nonlocal first_render
+        if not first_render:
+            return
+        first_render = False
+        try:
+            app.input.flush_keys()
+            _discard_approval_input(app.input)
+        except (OSError, ValueError, NotImplementedError):
+            display.error("Could not discard pending input. Questions stopped.")
+            app.exit(exception=KeyboardInterrupt())
+
+    session.app.after_render += discard_pending
+
+    def prompt(message: str) -> str:
+        if not first_render:
+            return session.prompt(message)
+        display.hint("Text typed before this prompt was discarded.")
+        # prompt_toolkit replays its decoded type-ahead queue after pre_run
+        # but before the first render, independently of the OS queue.
+        return session.prompt(message, pre_run=lambda: clear_typeahead(session.app.input))
+
+    return ask_questions(display, prompt, questions)
