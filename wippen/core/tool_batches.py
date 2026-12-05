@@ -106,6 +106,9 @@ class _Invocation:
         self.child_tokens = tokens
         return True
 
+    def report_approval_wait(self, elapsed_ns: int) -> None:
+        self.approval_ns += elapsed_ns
+
     def report_child_cost(self, cost: SessionCost) -> None:
         self.child_cost = cost
 
@@ -147,7 +150,8 @@ def execute_tool_batch(
             _started(log, turn, call)
             invocation = _Invocation(call, monotonic_ns())
             context = ToolContext(log.session_id, turn, lambda: False, invocation.report_child, budget,
-                                  report_child_cost=invocation.report_child_cost, cost_allowance=cost_allowance)
+                                  report_child_cost=invocation.report_child_cost, cost_allowance=cost_allowance,
+                                  report_approval_wait=invocation.report_approval_wait)
 
             def timed_approve(proposed: ToolCall, invocation: _Invocation = invocation) -> ToolApproval:
                 # Approval only happens for a call that runs alone, on this

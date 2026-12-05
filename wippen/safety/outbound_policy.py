@@ -81,6 +81,14 @@ def decide_destination(
     never reaches the resolver. A local name or literal needs a pre-admitted
     grant, and the resolved check always requires an explicit private address.
     """
+    # System resolvers also accept legacy numeric spellings. Require a
+    # canonical IP literal when a name ends in a numeric label.
+    last_label = destination.host.rsplit(".", 1)[-1]
+    if last_label.isdecimal() or re.fullmatch(r"0x[0-9a-f]+", last_label):
+        try:
+            numeric_address(destination.host)
+        except ValueError:
+            return DestinationDecision("deny")
     live = grant is not None and grant.destination == destination and now < grant.expires_at
     if resolved is None:
         if live:

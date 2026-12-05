@@ -654,7 +654,9 @@ class Repl:
             opening.start(fields, interactive=True)
             self._session_resources = resources.pop_all()
         self._log = opening.log
-        self.forget_tool_approvals()
+        self._allowed.clear()
+        if self.settings.network is not None:
+            self.settings.network.new_session()
         self._attachments.clear()
         self.conversation: Conversation | None = restored.conversation if restored else None
         self.turn = restored.last_turn if restored else 0
