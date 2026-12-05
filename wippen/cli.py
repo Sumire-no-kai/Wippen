@@ -465,11 +465,34 @@ def _run_provider(
         """Apply the resolved CLI configuration to an already owned client."""
         return Session(client, model, started["system"], args.max_output_tokens, tools=definitions, **session_options)
 
+    def replay_model(client, definitions, restored):
+        """Reuse the saved wire prefix with only the handlers admitted for this run."""
+        saved = restored.started
+        request_options = started["request_options"] | saved.get("request_options", {})
+        output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
+        options = {key: saved.get(key, default) for key, default in session_options.items()}
+        if args.provider in ("openai", "chat-completions"):
+            options["request_options"] = request_options
+        resumed = Session(client, model, saved["system"], request_options[output_key],
+                          final_turn_prompt=saved["final_turn_prompt"], tools=definitions, **options)
+        resumed.tools = tuple(saved["tools"])
+        _, deferred = _recorded_tools(saved["tools"], definitions, restored.deferred_tools)
+        resumed.tool_loading.restore_catalog(deferred, inline=saved.get("tool_loading") == "inline")
+        return resumed, request_options, options
+
+    def recorded_registry(registry, restored):
+        names, deferred = _recorded_tools(restored.started["tools"], registry.definitions, restored.deferred_tools)
+        return registry.restrict(names | {tool.name for tool in deferred})
+
     @contextmanager
-    def child_session(definitions):
+    def child_session(definitions, restored=None):
         """Give each child an independent client with the parent's provider settings."""
         with open_client() as child_client:
-            yield model_for(child_client, definitions)
+            if restored is None:
+                yield model_for(child_client, definitions)
+            else:
+                resumed, _, _ = replay_model(child_client, definitions, restored)
+                yield resumed
 
     # Keep the tree until cancelled workers finish, even if the REPL has
     # already begun another session in the same workspace.
@@ -500,7 +523,8 @@ def _run_provider(
         )
         current = SubagentTool(child_session, lambda: child_registry(False), select_access=True,
                                write_tools=(lambda: child_registry(True)) if can_write else None,
-                               allow_commands=can_write, **common)
+                               allow_commands=can_write, resume_registry=recorded_registry,
+                               resume_factory=child_session, **common)
         if depth == 1:
             # Historical parent logs can still dispatch their recorded tool.
             return current, SubagentTool(child_session, lambda: child_registry(False), **common)
@@ -650,22 +674,8 @@ def _run_provider(
 
                 def resume_session(restored, current_registry=registry):
                     saved = restored.started
-                    current_options = started["request_options"]
-                    request_options = current_options | saved.get("request_options", {})
-                    output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
-                    options = {key: saved.get(key, default) for key, default in session_options.items()}
-                    if args.provider in ("openai", "chat-completions"):
-                        options["request_options"] = request_options
-
-                    inline = saved.get("tool_loading") == "inline"
-                    declared, deferred = _recorded_tools(saved["tools"], current_registry.definitions, restored.deferred_tools)
-                    available = current_registry.restrict(declared | {tool.name for tool in deferred})
-                    resumed = Session(
-                        client, model, saved["system"], request_options[output_key],
-                        final_turn_prompt=saved["final_turn_prompt"], tools=available.definitions, **options,
-                    )
-                    resumed.tools = tuple(saved["tools"])
-                    resumed.tool_loading.restore_catalog(deferred, inline=inline)
+                    available = recorded_registry(current_registry, restored)
+                    resumed, request_options, options = replay_model(client, available.definitions, restored)
                     fields = {
                         **started, **{key: saved[key] for key in (
                             "system", "workspace_instructions", "final_turn_prompt", "tools", "tool_loading", "deferred_tools",

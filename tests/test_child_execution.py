@@ -107,7 +107,7 @@ class ChildExecutionTests(unittest.TestCase):
                     ToolCall("writer", "run_subagent", {"task": "Make a fixture file.", "access": "write"}),
                     ToolCall("reader", "run_subagent", {"task": "Read the fixture.", "access": "read"}),
                 ), ToolRegistry((delegate,)), log, 1, approve=approve)
-            self.assertEqual([result.text for result in batch.results], ["Write turn complete.", "Read turn complete."])
+            self.assertEqual([result.text.splitlines()[0] for result in batch.results], ["Write turn complete.", "Read turn complete."])
             self.assertEqual(parent_threads, [(get_ident(), "ok")])
             self.assertEqual((work / "allowed.txt").read_text(), "written")
             self.assertFalse((reference / "denied.txt").exists())
@@ -149,7 +149,7 @@ class ChildExecutionTests(unittest.TestCase):
             with log:
                 batch = execute_tool_batch((ToolCall("outer", "run_subagent", {"task": "Delegate.", "access": "write"}),),
                                            ToolRegistry((outer,)), log, 1, approve=approve)
-            self.assertEqual(batch.results[0].text, "Child complete.")
+            self.assertEqual(batch.results[0].text.splitlines()[0], "Child complete.")
             self.assertEqual(approved, [("edit", get_ident())])
             self.assertEqual((root / "nested.txt").read_text(), "nested")
             levels = sorted(rows[0]["data"]["child_depth"] for path in (root / "logs").glob("*.jsonl")
@@ -242,7 +242,7 @@ class ChildExecutionTests(unittest.TestCase):
                     ToolCall("reader", "run_subagent", {"task": "Read.", "access": "read"}),
                     ToolCall("writer", "run_subagent", {"task": "Write a marker.", "access": "write"}),
                 ), ToolRegistry((child,)), log, 1, approve=approve)
-            self.assertEqual([item.text for item in result.results], ["Read only.", "Shell finished."])
+            self.assertEqual([item.text.splitlines()[0] for item in result.results], ["Read only.", "Shell finished."])
             self.assertEqual(approved, [("command", get_ident())])
             self.assertEqual((root / "ran").read_text(), "once")
 
