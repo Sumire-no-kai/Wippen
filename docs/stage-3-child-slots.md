@@ -1,6 +1,6 @@
 # Child slot measurement
 
-The run took place on 2026-12-05, from 17:13 to 17:16 Australia/Sydney (AEDT). The host was arm64 macOS 27.2.1, build 26B131, with Python 3.13.5. Wippen was at master `9c95d21`. This is the comparison of two and six slots called for by the [child-agent defaults](stage-3-sandbox-design.md#c-child-agent-defaults) and by the 2026-12-03 row of the [plan's decision record](plan.md). It is evidence for choosing release defaults. It does not choose them.
+The run took place on 2026-12-05, from 17:13 to 17:16 Australia/Sydney (AEDT). The host was arm64 macOS 27.2.1, build 26B131, with Python 3.13.5. Wippen was at master `9c95d21`. This is the comparison of two and six slots called for by the [child-agent defaults](stage-3-sandbox-design.md#c-child-agent-defaults) and by the 2026-12-03 row of the [plan's decision record](plan.md). After this measurement, the author kept six as the release default for concurrency ([decision record](plan.md#decision-record)).
 
 ## Setup
 
