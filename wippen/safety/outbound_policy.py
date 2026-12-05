@@ -65,6 +65,8 @@ class EndpointGrant:
     expires_at: float
     private_addresses: frozenset[Address] = frozenset()
     loopback_only: bool = False
+    by: Literal["policy", "user", "preapproved"] = "policy"
+    scope: Literal["once", "session", "remembered_session"] | None = None
 
     def __post_init__(self):
         if not math.isfinite(self.expires_at):

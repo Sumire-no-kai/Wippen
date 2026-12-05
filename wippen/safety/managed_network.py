@@ -107,10 +107,10 @@ class _CommandNetwork:
                 except ValueError:
                     private_addresses = frozenset()
                 grants.append(EndpointGrant(
-                    destination, self.deadline, private_addresses, loopback_only=destination.local_name,
+                    destination, self.deadline, private_addresses, loopback_only=destination.local_name, by="preapproved",
                 ))
             grants.extend(
-                EndpointGrant(destination, self.deadline)
+                EndpointGrant(destination, self.deadline, by="user", scope="remembered_session")
                 for scope, destination in self.session._remembered if scope == self.scope
                 if destination not in self.session.preapproved
             )
@@ -172,7 +172,8 @@ class _CommandNetwork:
                 continue
             if choice == "remember":
                 self.remember.add(destination)
-            response.set_result(EndpointGrant(destination, self.deadline) if choice in {"once", "remember"} else None)
+            scope = {"once": "once", "remember": "session"}.get(choice)
+            response.set_result(EndpointGrant(destination, self.deadline, by="user", scope=scope) if scope else None)
 
     def close(self):
         if self.context is not None:

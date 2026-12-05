@@ -73,6 +73,8 @@ class Rule:
 class Decision:
     effect: Effect
     reason: str
+    source: str
+    rule: Rule | None = None
 
 
 @dataclass(frozen=True)
@@ -86,19 +88,24 @@ class PermissionPolicy:
     ) -> Decision:
         """Priority is independent of rule order, including across config layers."""
         if boundary:
-            return Decision("deny", boundary)
+            return Decision("deny", boundary, "hard_boundary")
         if self.mode == "plan" and not read_only:
-            return Decision("deny", "Plan mode only admits read-only tools.")
-        effects = {rule.effect for rule in self.rules if rule.matches(action, resource)}
-        if "deny" in effects:
-            return Decision("deny", "A permission rule denies this action.")
+            return Decision("deny", "Plan mode only admits read-only tools.", "plan_mode")
+        matched = {}
+        for rule in self.rules:
+            if rule.matches(action, resource):
+                matched.setdefault(rule.effect, rule)
+        if "deny" in matched:
+            return Decision("deny", "A permission rule denies this action.", "deny_rule", matched["deny"])
         if needs_human:
-            return Decision("human", "This action requires human approval for this invocation.")
-        if "ask" in effects:
-            return Decision("ask", "A permission rule requires approval.")
-        if "allow" in effects or read_only or (self.mode == "auto-accept-edits" and action in EDIT_ACTIONS):
-            return Decision("allow", "Allowed by session policy.")
-        return Decision("ask", "This action requires approval.")
+            return Decision("human", "This action requires human approval for this invocation.", "mandatory_human")
+        if "ask" in matched:
+            return Decision("ask", "A permission rule requires approval.", "ask_rule", matched["ask"])
+        if "allow" in matched:
+            return Decision("allow", "Allowed by session policy.", "allow_rule", matched["allow"])
+        if read_only or (self.mode == "auto-accept-edits" and action in EDIT_ACTIONS):
+            return Decision("allow", "Allowed by session policy.", "mode_default")
+        return Decision("ask", "This action requires approval.", "mode_default")
 
     def may_need_approval(self, action: str) -> bool:
         """Keep restricted reads on the session writer, where decisions are logged."""

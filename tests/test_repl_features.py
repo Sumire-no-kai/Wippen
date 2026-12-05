@@ -109,6 +109,20 @@ class FeatureRepl(unittest.TestCase):
     def logs(self):
         return sorted((self.root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
 
+    def test_audit_checks_history_after_resume_without_a_model_request(self):
+        self.run_repl("Read the fixture.\r/exit\r", sse("end_turn", text="Saved."))
+        path, = self.logs()
+        rows = events_of(path)
+        with EventLog.reopen(path, path.stem, len(rows), path.stat().st_size) as log:
+            log.append("tool.approval", call_id="legacy", approved=False, by="user", reason="synthetic private text")
+            log.append("network.connection", call_id="legacy", host="example.test", port=443, outcome="address_denied")
+        _, _, requests, shown = self.run_repl("/audit\r/exit\r", resume=path.stem)
+        self.assertEqual(requests, [])
+        self.assertIn("Previous approvals do not grant access", shown)
+        self.assertIn("denied by user (legacy)", shown)
+        self.assertIn("example.test:443", shown)
+        self.assertNotIn("synthetic private text", shown)
+
     def test_bracketed_paste_and_dropped_paths_attach_to_the_next_message(self):
         root = self.root / "work"
         with Image.new("RGB", (3, 4)) as image:

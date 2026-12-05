@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Optional
 import os
 import selectors
+import shlex
 import signal
 import socket
 import subprocess
@@ -12,6 +13,7 @@ import sys
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from codecs import getincrementaldecoder
+from secrets import token_hex
 from time import monotonic, sleep
 
 from ..core.tool_registry import ToolDefinition, ToolError, ToolInterrupted
@@ -26,6 +28,18 @@ DEFAULT_TIMEOUT_SECONDS = 30
 MAX_TIMEOUT_SECONDS = 120
 
 
+class SandboxLaunchError(ToolError):
+    """Confinement could not start the requested command."""
+
+
+class CommandFailed(ToolError):
+    """An admitted process could not complete."""
+
+
+class CommandTimedOut(CommandFailed):
+    """The command exceeded its configured lifetime."""
+
+
 @dataclass(frozen=True)
 class ShellTool:
     definition: ToolDefinition
@@ -37,12 +51,33 @@ class ShellTool:
     backend_problem: str | None = None
 
     def invoke(self, call, context):
-        if self.offline and self.backend_problem is not None:
-            raise ToolError("Shell sandbox unavailable. See the startup notice.")
-        return run_command(self.workspace, call.arguments, offline=self.offline,
-                           network=self.network, notice=self.notice, call_id=call.id,
-                           report_approval_wait=context.report_approval_wait if context is not None else None,
-                           cancelled=context.cancelled if context is not None else None)
+        report = context.report_execution_failure if context is not None else None
+        try:
+            if self.offline and self.backend_problem is not None:
+                raise SandboxLaunchError("Shell sandbox unavailable. See the startup notice.")
+            result = run_command(
+                self.workspace, call.arguments, offline=self.offline,
+                network=self.network, notice=self.notice, call_id=call.id,
+                report_approval_wait=context.report_approval_wait if context is not None else None,
+                cancelled=context.cancelled if context is not None else None,
+            )
+        except SandboxLaunchError:
+            if report is not None:
+                report("sandbox_startup_failed")
+            raise
+        except CommandTimedOut:
+            if report is not None:
+                report("command_timeout")
+            raise
+        except CommandFailed:
+            if report is not None:
+                report("command_failed")
+            raise
+        # The header is generated from the process status before any output.
+        # Preserve the existing tool-result format and error semantics.
+        if report is not None and not result.startswith("Exit code: 0\n"):
+            report("command_failed")
+        return result
 
 
 def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
@@ -71,9 +106,9 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
         try:
             code = execute(command, directory, environment, timeout, cancelled, output.add)
         except subprocess.TimeoutExpired as exc:
-            raise ToolError(f"Command timed out after {timeout} seconds. The process tree was stopped.") from exc
+            raise CommandTimedOut(f"Command timed out after {timeout} seconds. The process tree was stopped.") from exc
         except (OSError, ValueError) as exc:
-            raise ToolError("Could not start or read the PowerShell command.") from exc
+            raise CommandFailed("Could not start or read the PowerShell command.") from exc
         return output.result(code)
     notices = []
 
@@ -86,34 +121,46 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
 
     with ExitStack() as resources:
         deadline = monotonic() + timeout
+        startup = None
+        if offline:
+            # A line emitted by the shell inside the boundary distinguishes a
+            # launcher failure from the same exit status returned by a command.
+            marker = token_hex(16)
+            startup = (marker + "\n").encode("ascii")
+            command = f"printf '%s\\n' {marker}; exec /bin/sh -c {shlex.quote(command)}"
         managed, port, transfer = None, None, None
-        if offline and network is not None and sys.platform in ("darwin", "linux"):
-            managed = resources.enter_context(network.command(
-                call_id, directory, workspace.roots, deadline, report, grants=network_grants,
-                report_approval_wait=report_approval_wait,
-            ))
-            if sys.platform == "darwin":
-                _, port = managed.open(authenticate=True)
-                # Seatbelt's localhost rule includes both IP families. Keep
-                # ::1 at that port reserved so it cannot name another service.
-                ipv6 = resources.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_STREAM))
-                ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                ipv6.bind(("::1", port))
-            else:
-                from ..safety.linux_proxy_listener import linux_proxy_listener
+        try:
+            if offline and network is not None and sys.platform in ("darwin", "linux"):
+                managed = resources.enter_context(network.command(
+                    call_id, directory, workspace.roots, deadline, report, grants=network_grants,
+                    report_approval_wait=report_approval_wait,
+                ))
+                if sys.platform == "darwin":
+                    _, port = managed.open(authenticate=True)
+                    # Seatbelt's localhost rule includes both IP families. Keep
+                    # ::1 at that port reserved so it cannot name another service.
+                    ipv6 = resources.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_STREAM))
+                    ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    ipv6.bind(("::1", port))
+                else:
+                    from ..safety.linux_proxy_listener import linux_proxy_listener
 
-                transfer = resources.enter_context(linux_proxy_listener())
-        launch = offline_launch(workspace, directory, command, port=port,
-                                proxy_password=managed.password if managed is not None else None,
-                                transfer=transfer) if offline else nullcontext(
-            (["/bin/sh", "-c", command], environment, (), None)
-        )
-        argv, env, descriptors, lifetime = resources.enter_context(launch)
+                    transfer = resources.enter_context(linux_proxy_listener())
+            launch = offline_launch(workspace, directory, command, port=port,
+                                    proxy_password=managed.password if managed is not None else None,
+                                    transfer=transfer) if offline else nullcontext(
+                (["/bin/sh", "-c", command], environment, (), None)
+            )
+            argv, env, descriptors, lifetime = resources.enter_context(launch)
+        except (OSError, ToolError) as exc:
+            if offline:
+                raise SandboxLaunchError("Could not prepare the sandbox. Check the backend and work directory.") from exc
+            raise
         error = None
         try:
             result = _execute(argv, directory, env, timeout, offline=offline, descriptors=descriptors,
                               lifetime=lifetime, managed=managed, transfer=transfer, deadline=deadline,
-                              cancelled=cancelled)
+                              cancelled=cancelled, startup=startup)
         except (ToolError, KeyboardInterrupt) as exc:
             error = exc
 
@@ -131,7 +178,7 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
         if isinstance(error, KeyboardInterrupt) and notices:
             raise ToolInterrupted("\n".join(["Run cancelled during tool execution.", *notices])) from error
         if isinstance(error, ToolError) and notices:
-            raise ToolError("\n".join([str(error), *notices])) from error
+            raise type(error)("\n".join([str(error), *notices])) from error
         if error is not None:
             raise error
         if managed is not None and managed.password:
@@ -147,7 +194,7 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
 
 
 def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple,
-             lifetime=None, managed=None, transfer=None, deadline, cancelled=None):
+             lifetime=None, managed=None, transfer=None, deadline, cancelled=None, startup=None):
     def remaining():
         return managed.remaining() if managed is not None else deadline - monotonic()
 
@@ -158,6 +205,8 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
     poll = managed is not None or cancelled is not None
     check_cancelled()
     output = _CommandOutput()
+    startup_bytes = bytearray()
+    started = startup is None
     try:
         with subprocess.Popen(
             argv, cwd=directory, env=environment,
@@ -168,7 +217,10 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                 if lifetime is not None and not lifetime.arm(deadline):
                     raise subprocess.TimeoutExpired(argv, timeout)
                 if transfer is not None:
-                    transfer.attach(managed, deadline)
+                    try:
+                        transfer.attach(managed, deadline)
+                    except (OSError, ToolError) as exc:
+                        raise SandboxLaunchError("Could not connect the confined shell to its broker.") from exc
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
                     while selector.get_map():
@@ -186,6 +238,17 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                         if not chunk:
                             selector.unregister(process.stdout)
                             break
+                        if startup is not None and not started:
+                            # Buffer only the possible marker, never an
+                            # arbitrary diagnostic line from the launcher.
+                            startup_bytes.extend(chunk)
+                            if len(startup_bytes) < len(startup) and startup.startswith(startup_bytes):
+                                continue
+                            if not startup_bytes.startswith(startup):
+                                raise SandboxLaunchError("The offline sandbox did not start the command.")
+                            chunk = startup_bytes[len(startup):]
+                            startup_bytes.clear()
+                            started = True
                         output.add(chunk)
                 if offline:
                     # Keep the leader unreaped until group cleanup. Its PID
@@ -208,11 +271,15 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                 if lifetime is not None:
                     lifetime.confirm_stopped()
     except subprocess.TimeoutExpired as exc:
-        raise ToolError(f"Command timed out after {timeout} seconds. Exit code: {process.returncode}.") from exc
+        if not started:
+            raise SandboxLaunchError("The offline sandbox did not start the command before the timeout.") from exc
+        raise CommandTimedOut(f"Command timed out after {timeout} seconds. Exit code: {process.returncode}.") from exc
     except (OSError, ValueError) as exc:
-        if offline:
-            raise ToolError("Could not launch or read the offline sandbox. Check the platform backend.") from exc
-        raise ToolError("Could not start or read the shell command.") from exc
+        if offline and not started:
+            raise SandboxLaunchError("Could not start the offline sandbox. Check the platform backend.") from exc
+        raise CommandFailed("Could not start or read the shell command.") from exc
+    if not started:
+        raise SandboxLaunchError("The offline sandbox did not start the command.")
     return output.result(process.returncode)
 
 
