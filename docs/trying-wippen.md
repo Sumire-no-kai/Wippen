@@ -89,6 +89,9 @@ An explicit ID restores its saved directory, provider, preset and model unless y
 | `run_subagent` | Delegates with requested read or write access. Write-capable children may request file edits and confined offline commands through the primary session | Approval applies to each child edit |
 | `use_skill` | Loads a skill's instructions; present only when skills exist | No |
 | `mcp__<server>__<tool>` | Calls a tool of an MCP server | Yes |
+| `ask_user` | Asks up to three questions, each with two to six choices and a free-form answer | No |
+
+Questions appear one at a time. Submit each answer before moving to the next. As at an approval prompt, text typed before the questions appear is discarded, and Escape or Ctrl+C stops the turn. The answers you already submitted reach the model with your next message, and the remaining questions are listed as unanswered. Multiple-choice selections become an answer only when you submit that question.
 
 The table describes default mode. File tools can write under `--workdir`. Adding a folder with `--add-dir PATH`, `/add-dir PATH` or configuration grants read-only access. Use `--add-write-dir PATH` when you intend to edit a second checkout. Where additional folders overlap, the read-only restriction wins. A read-only folder that contains `--workdir` leaves `--workdir` writable. A resumed session retains its recorded history and requires a current write grant for an additional directory.
 
@@ -162,7 +165,7 @@ On a one-shot task, repeat `--image PATH` to send images in the given order. Pat
 
 Use `workspace_dirs` in user or project configuration for fixed file-access folders, with relative paths resolved against the configuration file's directory. Project folders require terminal consent or `--allow-project-folder PATH` on the command line. The approval applies to the current invocation. Relative command-line paths resolve from the invocation directory, as with `--add-dir`. Missing configured folders are skipped with a warning.
 
-The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. The duration and the timings that close each reply leave out time spent waiting for you to approve a tool call; that wait is shown on its own after them, as `approval wait`. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
+The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. The duration and the timings that close each reply leave out time spent waiting for you to approve a tool call or answer the model's questions; that wait is shown on its own after them, as `waiting for you`. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
 
 By default a message has no turn or token limit: the model works until it answers, you press Ctrl+C, or the context window runs out (automatic compaction helps with the last). To bound a message, use `--max-turns` and `--token-budget`, or the matching configuration keys. With a turn limit, the last turn has tools switched off and the model answers with what it has.
 
@@ -247,7 +250,7 @@ A custom command is a Markdown file such as `commands/review.md`. `/review src/a
 Servers from the user file and from `--mcp-server NAME=JSON` start without a flag. Project servers need `--allow-project-mcp NAME`. Wippen connects before the first request. In the REPL, servers stay connected across session switches. Their shutdown events appear in the last active session’s log when you leave Wippen. A server that fails is reported on stderr, and the other tools still work. Every MCP call asks first, and a one-shot run needs `--yes` for it. MCP text and images can travel together. Wippen resizes eligible new images before recording the tool result. An unsupported or oversized image becomes paired tool error text when it cannot fit. An attributed first-send rejection replaces only the offending result part without rerunning the tool. On some models and endpoints, the model first sees a catalog of MCP tools and calls `load_tool` to get a tool's schema.
 
 
-Use /audit to show the last 25 security decisions in the current session, including after resume or compaction. Use /audit 50 for a longer view (maximum 100). An entry identifies the call, tool or endpoint, decision source and outcome when those fields are recorded. The view omits command text, input and output bodies, and free-form denial reasons. Earlier logs show the fields that were available when they were written.
+Use /audit to show the last 25 security decisions in the current session, including after resume or compaction. Use /audit 50 for a longer view (maximum 100). Decisions made in child sessions appear where the parent linked each child, labelled with the first eight characters of the child's session ID. Command exit failures and timeouts stay in the log but are left out of this view. An entry identifies the call, tool or endpoint, decision source and outcome when those fields are recorded. The view omits command text, input and output bodies, and free-form denial reasons. Earlier logs show the fields that were available when they were written.
 
 
 ### Pre-tool hooks

@@ -149,7 +149,7 @@ Tools that may change the workspace run only after their start record has been w
 - the total duration of the turn, leaving out the approval wait described below;
 - when the model request starts, when the client receives the first observable output, and when the stream ends. The output can come from text, reasoning or tool events. Also record when the first displayable text arrives. If the request received no output, the corresponding fields are left empty.
 - tools: the interval during which tools run. When several files are read in parallel, take the union of the intervals;
-- approval wait: the time spent waiting for the user to answer an approval prompt. It is not one of the four parts: it is taken out of the tool interval and out of the total, recorded on its own, and shown after the four parts when there was any. The statistics then do not depend on how fast someone answers;
+- approval wait: the time spent waiting for the user to answer an approval prompt or an `ask_user` question. It is not one of the four parts: it is taken out of the tool interval and out of the total, recorded on its own, and shown after the four parts, as `waiting for you`, when there was any. The statistics then do not depend on how fast someone answers;
 - context API: the cumulative client-side time of counting and recounting, with native compaction time counted separately;
 - display: the time spent writing to the terminal while reading the stream is accumulated separately. Otherwise it would count as model time, and the harness's own overhead would be underestimated.
 
@@ -261,6 +261,10 @@ The CLI keeps a single writer for events. The SDK handles transports in a dedica
 At session start, `SkillCatalog` reads the YAML `name` and `description` of every `SKILL.md` and generates a fixed `use_skill` tool declaration. When the model calls `use_skill`, the body enters the history as an ordinary tool result, and the system prompt and tool declarations stay stable. The body and the referenced files use the same character paging as `read_file`. After the body is delivered, the model can read resources in that skill's directory with `skill:<name>/<path>`. Extension discovery searches the user, the explicitly enabled additional directories and the main project, in that order. For items with the same name, the one discovered later wins. A directory given explicitly on the command line replaces the whole discovery list for that kind of extension. Project configuration and the directories it owns must still be inside their own working directories once resolved.
 
 `CommandCatalog` discovers Markdown commands from `commands` directories in the same layers. The non-interactive entry point first expands a recognized `/name`, replaces `$ARGUMENTS` verbatim with the text after it, and then records and sends the expanded result as the first user task. The interactive entry point can use the same command table. Checked on 2026-12-01. [Agent Skills specification](https://agentskills.io/specification) · [Claude Code argument substitution](https://code.claude.com/docs/en/skills)
+
+### Asking the user questions
+
+The main registry includes [`ask_user`](../wippen/tools/ask_user.py) even in unattended runs, where it returns at once and the model continues on its own judgement. In an interactive session it delegates to the [question dialog](../wippen/repl/questions.py) on the active terminal and returns the answers as tool-result data. The dialog first discards text typed before it appeared, as the approval prompt does. Esc and Ctrl+C stop the turn as they do at an approval prompt: the call's interrupted result keeps the answers already submitted and lists the unanswered questions. The wait for answers is reported through the approval timing callback. Child registries do not offer the tool. An answer is data: it writes no approval event and cannot change live grants.
 
 ## Decisions from the 2026-12-01 architecture review
 
