@@ -29,6 +29,12 @@ class WindowsShellTests(unittest.TestCase):
             )}, offline=True)
         self.assertEqual(output, "Exit code: 0\nkept")
 
+    def test_supervisor_does_not_start_through_the_virtual_environment_launcher(self):
+        redirector = self.root / "Scripts" / "python.exe"
+        with patch.object(sys, "executable", str(redirector)):
+            output = run_command(self.workspace, {"command": "[Console]::Write('in the job')"})
+        self.assertEqual(output, "Exit code: 0\nin the job")
+
     def test_reports_exit_and_truncates_merged_output(self):
         output = run_command(self.workspace, {"command": (
             f"[Console]::Write('head'); [Console]::Write('x' * {TEXT_LIMIT}); "

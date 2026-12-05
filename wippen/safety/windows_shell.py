@@ -98,7 +98,11 @@ def execute(command, directory, environment, timeout, cancelled, add_output) -> 
     # PowerShell 5.1 joins -Command arguments. Use its Unicode command format
     # to carry the approved text verbatim with all original quotes and spaces.
     encoded = b64encode(command.encode("utf-16-le")).decode("ascii")
-    argv = [sys.executable, "-I", "-c", _SUPERVISOR, str(powershell),
+    # The virtual environment's python.exe can spawn another interpreter
+    # before assignment. Start the base interpreter directly so the process
+    # waiting on stdin is itself the process admitted to the job.
+    supervisor = Path(sys.base_prefix) / "python.exe"
+    argv = [str(supervisor), "-I", "-c", _SUPERVISOR, str(powershell),
             "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
     process = None
     reader = None
