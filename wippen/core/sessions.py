@@ -6,6 +6,7 @@ loop changes the conversation.
 """
 
 import json
+import re
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -168,12 +169,34 @@ def _interrupted_results(
     ) for call in calls if call.id not in results)
 
 
-def restore(path: Path, started: dict, *, price: PriceCall | None = None) -> RestoredSession:
+def restore_child(directory: Path, parent_id: str, child_id: str, started: dict,
+                  *, price: PriceCall | None = None) -> RestoredSession:
+    """Verify a durable parent link before reading a finished child's history."""
+    if not re.fullmatch(r"[0-9a-f]{32}", parent_id) or not re.fullmatch(r"[0-9a-f]{32}", child_id):
+        raise ResumeError("The child session ID is invalid.")
+    parent = directory / f"{parent_id}.jsonl"
+    records = _records(parent.read_bytes())
+    if not any(record["session_id"] == parent_id and record["event"] == "subagent.linked"
+               and record["data"].get("child_session_id") == child_id for record in records):
+        raise ResumeError("This session did not start that child.")
+    child = directory / f"{child_id}.jsonl"
+    if log_in_use(child):
+        raise ResumeError("The child session is still running.")
+    restored = restore(child, started, price=price, require_finished=True)
+    if restored.session_id != child_id or restored.started.get("parent_session_id") != parent_id:
+        raise ResumeError("This session did not start that child.")
+    return restored
+
+
+def restore(path: Path, started: dict, *, price: PriceCall | None = None,
+            require_finished: bool = False) -> RestoredSession:
     """Rebuild a session's conversation and check that it can continue with `started`."""
     raw = path.read_bytes()
     records = _records(raw, AttachmentStore(path))
     if not records or records[0]["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
+    if require_finished and records[-1]["event"] != "session.finished":
+        raise ResumeError("The child session has not finished.")
     first = records[0]["data"]
     if "workspace_roots" in first:
         try:

@@ -1,7 +1,7 @@
 """Run isolated child conversations under the shared execution ceiling."""
 
 from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -9,10 +9,12 @@ from time import monotonic
 
 from ..core.context import ContextLimits
 from ..core.cost import PriceCall, SessionCost
+from ..core.events import LogUnavailable
 from ..core.loop import ModelSession, run
-from ..core.messages import Conversation, ToolCall, UserMessage
+from ..core.messages import FINAL_TURN, Conversation, ToolCall, UserMessage
 from ..core.session_open import open_session
-from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolRegistry
+from ..core.sessions import ResumeError, restore_child
+from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry
 from .child_limits import ChildTree
 
 CHILD_TOOL = ToolDefinition(
@@ -35,6 +37,8 @@ CHILD_EXECUTION = ToolDefinition(
         "properties": {
             "task": CHILD_TOOL.parameters["properties"]["task"],
             "access": {"type": "string", "enum": ["read", "write"]},
+            "session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$",
+                           "description": "Continue a finished child started in this parent session."},
         },
         "required": ["task", "access"], "additionalProperties": False,
     },
@@ -71,6 +75,8 @@ class SubagentTool:
         select_access: bool = False,
         write_tools: Callable[[], ToolRegistry] | None = None,
         allow_commands: bool = False,
+        resume_registry=None,
+        resume_factory=None,
     ):
         """Keep local budgets and share execution capacity with the entire tree."""
         self.definition = CHILD_EXECUTION if select_access else CHILD_TOOL
@@ -79,6 +85,8 @@ class SubagentTool:
         self._tree = tree if tree is not None else ChildTree(max_depth=1, max_concurrent=max_concurrent)
         self._depth = depth
         self._session_factory = session_factory
+        self._resume_registry = resume_registry
+        self._resume_factory = resume_factory
         self._read_tools = read_tools
         self._workdir = workdir
         self._log_dir = log_dir
@@ -160,6 +168,33 @@ class SubagentTool:
         if not (names & CHILD_TOOL_NAMES):
             raise ToolError("No read-only file tools are available to the child.")
         deadline = monotonic() + self._timeout if self._timeout is not None else None
+        configuration = self._log_configuration().copy()
+        if not writable and "workspace_roots" in configuration:
+            configuration["workspace_roots"] = [
+                {**root, "read_only": True} for root in configuration["workspace_roots"]
+            ]
+        fields = dict(
+            workdir=str(self._workdir), provider=self._provider, model=self._model, system=self._system,
+            parent_session_id=parent.session_id, parent_turn=parent.turn, parent_call_id=call.id,
+            max_turns=self._max_turns, token_budget=token_budget, max_cost=str(max_cost) if max_cost is not None else None,
+            session_timeout_seconds=self._timeout, child_depth=self._depth, child_workspace_write=writable,
+            **configuration,
+        )
+        restored = None
+        open_model = self._session_factory
+        if reference := call.arguments.get("session_id"):
+            try:
+                restored = restore_child(self._log_dir, parent.session_id, reference, fields, price=self._price)
+            except ResumeError as exc:
+                raise ToolError(str(exc)) from exc
+            except OSError as exc:
+                raise ToolError("Unable to read the linked child session.") from exc
+            if self._resume_registry is not None:
+                tools = self._resume_registry(tools, restored)
+            if self._resume_factory is not None:
+                open_model = lambda definitions: self._resume_factory(definitions, restored)
+
+        prior = restored.cost if restored is not None else SessionCost()
 
         def cancelled() -> bool:
             return parent.cancelled() or (deadline is not None and monotonic() >= deadline)
@@ -167,15 +202,22 @@ class SubagentTool:
         def report_cost(event: str, _data: dict) -> None:
             if parent.report_child_cost is None:
                 return
+            current = log.cost
+            charge = SessionCost(current.known_usd - prior.known_usd, current.priced_calls - prior.priced_calls,
+                                 current.unpriced_calls - prior.unpriced_calls)
             if event in ("model.started", "context.compaction_started", "session.finished"):
-                # A started call already counts as unpriced until its usage arrives.
-                parent.report_child_cost(log.cost)
+                parent.report_child_cost(charge)
             elif event in ("model.finished", "context.compacted"):
-                # The parent can stop waiting before the child publishes a final
-                # total. Preserve the subtotal and flag the rest as unknown.
-                parent.report_child_cost(log.cost.plus(SessionCost.from_record(None)))
+                # The parent may stop waiting before the child publishes a final total.
+                parent.report_child_cost(charge.plus(SessionCost.from_record(None)))
 
-        with open_session(self._log_dir, tools, self._session_factory, listeners=(report_cost,), price=self._price) as opening:
+        with ExitStack() as resources:
+            try:
+                opening = resources.enter_context(open_session(
+                    self._log_dir, tools, open_model, listeners=(report_cost,), price=self._price, restored=restored,
+                ))
+            except LogUnavailable as exc:
+                raise ToolError("The child session changed or is still running.") from exc
             log = opening.log
             if parent.cancelled():
                 raise ToolError("Child session was cancelled by its parent.")
@@ -185,40 +227,42 @@ class SubagentTool:
             if not parent.report_child(log.session_id, None):
                 raise ToolError("Child session was cancelled by its parent.")
             message = UserMessage(task)
-            configuration = self._log_configuration().copy()
-            if not writable and "workspace_roots" in configuration:
-                configuration["workspace_roots"] = [
-                    {**root, "read_only": True} for root in configuration["workspace_roots"]
-                ]
-            opening.start(dict(
-                workdir=str(self._workdir), provider=self._provider,
-                model=self._model, system=self._system, parent_session_id=parent.session_id,
-                parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
-                token_budget=token_budget, max_cost=str(max_cost) if max_cost is not None else None,
-                session_timeout_seconds=self._timeout, child_depth=self._depth,
-                child_workspace_write=writable, **configuration,
-            ), message=message)
+            turn = restored.last_turn + 1 if restored is not None else 1
+            if restored is None:
+                opening.start(fields, message=message)
+            else:
+                opening.start(fields)
+                log.append("user.message", turn=turn, text=task)
+            conversation = (restored.conversation.append(message) if restored is not None and restored.conversation is not None
+                            else Conversation.start(message))
             result = run(
-                opening.model, log, self._workdir, conversation=Conversation.start(message), first_turn=1,
+                opening.model, log, self._workdir, conversation=conversation, first_turn=turn, input_sequence=log.sequence,
                 context_limits=self._context_limits,
                 max_turns=self._max_turns, token_budget=token_budget, max_cost=max_cost, on_text=lambda _: None,
                 registry=opening.registry, should_cancel=cancelled, approve_tool=parent.approve_child,
                 on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
+                final_turn_prompt=(restored.started if restored is not None else fields).get("final_turn_prompt", FINAL_TURN),
+                context_meter=restored.context_meter if restored is not None else None,
+                context_prefix=restored.started.get("system", self._system) if restored is not None else self._system,
             )
-            log.append(
-                "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
-            )
+            reply = {"answer": result.answer, "stop_reason": result.stop_reason, "tokens": result.tokens}
+            if restored is not None:
+                log.append("reply.finished", **reply)
+                reply["tokens"] += restored.tokens
+            log.append("session.finished", **reply)
+
+        suffix = f"\n\nChild session ID: {log.session_id}"
 
         if parent.cancelled():
-            raise ToolError("Child session was cancelled by its parent.")
+            raise ToolError("Child session was cancelled by its parent." + suffix)
         if deadline is not None and monotonic() >= deadline:
-            raise ToolError("Child session timed out.")
+            raise ToolError("Child session timed out." + suffix)
         if result.stop_reason == "cancelled":
             # A real Ctrl+C on a serial child was caught by its loop. Relay
             # it to the parent's batch boundary after recording the child.
-            raise KeyboardInterrupt
+            raise ToolInterrupted("Run cancelled during child execution." + suffix)
         if result.stop_reason not in ("end_turn", "max_turns") or not result.answer:
-            raise ToolError(f"Child session stopped with {result.stop_reason}.")
+            raise ToolError(f"Child session stopped with {result.stop_reason}." + suffix)
         if len(result.answer) > 10_000:
-            return result.answer[:10_000] + "\n[Child answer shortened. Ask a narrower follow-up for more detail.]"
-        return result.answer
+            return result.answer[:10_000] + "\n[Child answer shortened. Ask a narrower follow-up for more detail.]" + suffix
+        return result.answer + suffix
