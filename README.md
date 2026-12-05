@@ -35,7 +35,7 @@ A wippen is the lever assembly in a piano action that passes the motion of a key
 
 ## Install the PyPI beta
 
-In a Python virtual environment on macOS or Linux, install the beta and open Wippen:
+In a Python 3.13 or newer virtual environment on macOS or Linux, install the beta and open Wippen:
 
 ```bash
 python -m pip install wippen==0.1.0b1

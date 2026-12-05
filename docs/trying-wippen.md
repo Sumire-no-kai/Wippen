@@ -4,7 +4,7 @@ This guide takes you from a fresh checkout to using Wippen every day in your own
 
 ## What you need
 
-- Python 3.10 or newer.
+- Python 3.13 or newer. The macOS sandbox uses `os.waitid`, which CPython exposes on macOS from 3.13.
 - macOS or Linux. Session logs use `fcntl` file locks, which Windows does not have.
 - An API key for one of the supported services: Anthropic, OpenAI, Google Gemini, DeepSeek, Kimi (Moonshot), or another Chat Completions endpoint.
 
