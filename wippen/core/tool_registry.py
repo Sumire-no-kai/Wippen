@@ -9,6 +9,7 @@ from typing import Literal, Protocol
 from .attachments import ContentBlock
 from ..safety.policy import PermissionPolicy, Resource
 from .cost import SessionCost, SharedCostAllowance
+from .file_versions import FileTracking, FileVersion
 from .messages import ToolCall, ToolResult
 
 
@@ -25,7 +26,11 @@ class ToolInterrupted(KeyboardInterrupt):
 
 
 class ResourceUnavailable(ToolError):
-    """The call names a file or directory that does not exist, so there is nothing to authorize."""
+    """The call names a file or directory that does not exist."""
+
+    def __init__(self, message: str, *, absence: FileVersion | None = None):
+        super().__init__(message)
+        self.absence = absence
 
 
 @dataclass(frozen=True)
@@ -53,6 +58,7 @@ class ToolContext:
     approve_child: Callable[[ToolCall], "ToolApproval"] | None = None
     report_approval_wait: Callable[[int], None] | None = None
     child_calls: int = 1
+    file_tracking: FileTracking | None = None
 
 
 class ToolBudget:
@@ -234,7 +240,7 @@ class ToolRegistry:
         except ResourceUnavailable as exc:
             # A missing path is an ordinary tool error. Approval records stay
             # limited to authorization decisions.
-            return ToolResult(call.id, str(exc), True)
+            return self._unavailable(call, context, exc)
         except ToolError as exc:
             binding = None
             boundary = str(exc)
@@ -298,6 +304,8 @@ class ToolRegistry:
                 return ToolResult.from_blocks(call.id, text)
             if not isinstance(text, str):
                 raise TypeError("tool result is not text")
+        except ResourceUnavailable as exc:
+            return self._unavailable(call, context, exc)
         except ToolError as exc:
             if exc.content_blocks:
                 return ToolResult.from_blocks(call.id, exc.content_blocks, is_error=True)
@@ -307,3 +315,9 @@ class ToolRegistry:
             # a library included in a failed request. Keep only its type.
             return ToolResult(call.id, f"Tool {call.name} failed ({type(exc).__name__}).", True)
         return ToolResult(call.id, text)
+
+    @staticmethod
+    def _unavailable(call: ToolCall, context: ToolContext | None, error: ResourceUnavailable) -> ToolResult:
+        if error.absence is not None and context is not None and context.file_tracking is not None:
+            context.file_tracking.report(error.absence)
+        return ToolResult(call.id, str(error), True)

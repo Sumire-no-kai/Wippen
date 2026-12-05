@@ -4,9 +4,11 @@ import os
 import re
 import stat
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from secrets import token_hex
 
+from ..core.file_versions import FileTracking, FileVersion
 from ..core.tool_registry import ResourceUnavailable, Tool, ToolDefinition, ToolError
 from .workspace import (
     READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, TEXT_LIMIT, Workspace, open_parent, open_text, read_text,
@@ -59,6 +61,44 @@ def _version(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _file_digest(path: Path, expected: os.stat_result) -> str:
+    """Hash the complete regular file through an anchored filesystem handle."""
+    digest = sha256()
+    with open_text(path) as stream:
+        if _version(os.fstat(stream.fileno())) != _version(expected):
+            raise ToolError("The file changed while checking its version. Read it again.")
+        for chunk in iter(lambda: stream.buffer.read(64 * 1024), b""):
+            digest.update(chunk)
+        if _version(os.fstat(stream.fileno())) != _version(expected):
+            raise ToolError("The file changed while checking its version. Read it again.")
+    return digest.hexdigest()
+
+
+def record_read_version(path: Path, initial: os.stat_result, tracking: FileTracking | None) -> None:
+    """Record the complete file identity even when only one page was returned."""
+    digest = _file_digest(path, initial) if tracking is not None else None
+    if _version(path.stat()) != _version(initial):
+        raise ToolError("The file changed while reading it. Read it again.")
+    if digest is not None:
+        tracking.report(FileVersion(str(path), digest))
+
+
+def _require_version(tracking: FileTracking | None, target: Path, current: str | None) -> None:
+    if tracking is None or str(target) not in tracking.last_seen:
+        return
+    if tracking.last_seen[str(target)] != current:
+        if current is None:
+            raise ToolError("The file was deleted since you last read or wrote it. Read it again before writing.")
+        raise ToolError("The file changed since you last read or wrote it. Read it again before editing.")
+
+
+class VersionedFileTool(Tool):
+    """Pass file state explicitly without changing the model-facing result."""
+
+    def invoke(self, call, context):
+        return self.handler(call.arguments, tracking=context.file_tracking if context is not None else None)
+
+
 def _line_range(path: Path, start: int, end: int | None) -> str:
     """Read a 1-based inclusive line range with a bounded output page."""
     if end is not None and end < start:
@@ -91,24 +131,21 @@ class FileTools:
         self._workspace = workspace
         self._bound_paths = bound_paths
 
-    def read(self, args: dict) -> str:
+    def read(self, args: dict, *, tracking: FileTracking | None = None) -> str:
         """Read the selected page and check that the file stayed the same."""
         start, end = args.get("start_line"), args.get("end_line")
         offset = args.get("offset") or 0
         if offset and (start is not None or end is not None):
             raise ToolError("Choose a character offset or a line range.")
         try:
-            target = self._workspace.resolve(args["path"])
-            self._check_bound_path(args["path"], target)
-            initial = target.stat()
+            target, initial = self.read_target(args["path"])
             if not stat.S_ISREG(initial.st_mode):
                 raise ToolError("Path must name a regular file.")
             if start is not None or end is not None:
                 text = _line_range(target, start or 1, end)
             else:
                 text = read_text(self._workspace, str(target), offset, preserve_newlines=True, expected=target)
-            if _version(target.stat()) != _version(initial):
-                raise ToolError("The file changed while reading it. Read it again.")
+            record_read_version(target, initial, tracking)
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
         except UnicodeError as exc:
@@ -117,7 +154,7 @@ class FileTools:
             raise ToolError("Unable to read this file.") from exc
         return text
 
-    def edit(self, args: dict) -> str:
+    def edit(self, args: dict, *, tracking: FileTracking | None = None) -> str:
         """Replace one occurrence after normalizing newlines and a leading BOM."""
         try:
             target = self.write_target(args["path"])
@@ -128,13 +165,21 @@ class FileTools:
             with open_text(target, newline="") as stream:
                 version = os.fstat(stream.fileno())
                 content = stream.read()
+            current = sha256(content.encode("utf-8")).hexdigest() if tracking is not None else None
+            _require_version(tracking, target, current)
             updated = _edit_text(content, args["old_text"], args["new_text"])
             if updated == content:
+                if _version(target.stat()) != _version(version):
+                    raise ToolError("The file changed before writing. Read it again.")
+                if tracking is not None:
+                    tracking.report(FileVersion(str(target), current))
                 if args["old_text"] != args["new_text"]:
                     return ("No changes were made: edit_file keeps the file's line endings and byte order mark. "
                             "Use write_file to change them.")
                 return "No changes were needed."
             _replace_file(self._workspace, target, updated, version)
+            if tracking is not None:
+                tracking.report(FileVersion(str(target), sha256(updated.encode("utf-8")).hexdigest()))
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
         except UnicodeError as exc:
@@ -143,7 +188,7 @@ class FileTools:
             raise ToolError("Unable to edit this file.") from exc
         return "Replaced one occurrence."
 
-    def write(self, args: dict) -> str:
+    def write(self, args: dict, *, tracking: FileTracking | None = None) -> str:
         """Create or replace a whole file without exposing a partial write."""
         try:
             target = self.write_target(args["path"], allow_missing=True)
@@ -152,7 +197,13 @@ class FileTools:
                 previous = target.stat()
             except FileNotFoundError:
                 previous = None
-            _replace_file(self._workspace, target, args["text"], previous)
+            if tracking is not None and str(target) in tracking.last_seen:
+                current = _file_digest(target, previous) if previous is not None else None
+                _require_version(tracking, target, current)
+            text = args["text"]
+            _replace_file(self._workspace, target, text, previous)
+            if tracking is not None:
+                tracking.report(FileVersion(str(target), sha256(text.encode("utf-8")).hexdigest()))
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
         except UnicodeError as exc:
@@ -164,6 +215,17 @@ class FileTools:
     def _check_bound_path(self, name: str, target: Path) -> None:
         if self._bound_paths and Path(name) != target:
             raise ToolError("The file destination changed after admission.")
+
+    def read_target(self, path: str) -> tuple[Path, os.stat_result]:
+        """Check the read boundary even when no file exists to resolve strictly."""
+        target = self._workspace.resolve(path, allow_missing=True)
+        self._check_bound_path(path, target)
+        try:
+            return target, target.stat()
+        except FileNotFoundError as exc:
+            raise ResourceUnavailable(
+                "File does not exist. Check the relative path.", absence=FileVersion(str(target), None),
+            ) from exc
 
     def write_target(self, path: str, *, allow_missing: bool = False) -> Path:
         """Apply the same write boundary at admission and again inside the handler."""

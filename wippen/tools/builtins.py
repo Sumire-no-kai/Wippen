@@ -7,7 +7,7 @@ from functools import partial
 from ..core.events import EventLog
 from ..core.messages import ToolCall
 from ..core.session_open import CurrentLog
-from .file_tools import FileTools, read_file_tool
+from .file_tools import FileTools, VersionedFileTool, read_file_tool
 from .search import search
 from .child_limits import ChildTree, WorkspaceWrite
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, ShellTool
@@ -69,7 +69,7 @@ def workspace_read_tools(workspace: Workspace, *, bound_paths: bool = False) -> 
         {"pattern": {"type": "string", "minLength": 1}, "mode": {"type": "string", "enum": ["glob", "regex"]}},
         ["pattern", "mode"],
     )
-    return Tool(read, FileTools(workspace, bound_paths=bound_paths).read), Tool(find, partial(search, workspace))
+    return VersionedFileTool(read, FileTools(workspace, bound_paths=bound_paths).read), Tool(find, partial(search, workspace))
 
 
 def builtin_registry(
@@ -124,8 +124,8 @@ def builtin_registry(
     reader, search_tool = workspace_read_tools(workspace, bound_paths=True)
     readers = (reader,) if wrap_read_tool is None else wrap_read_tool(reader)
     writes = (
-        Tool(edit, files.edit),
-        Tool(write, files.write),
+        VersionedFileTool(edit, files.edit),
+        VersionedFileTool(write, files.write),
         ShellTool(shell, workspace, offline_shell, network, shell_notice, backend_problem=backend_problem),
     )
     if tree is not None:
@@ -159,7 +159,7 @@ def workspace_registry(
                     skill = resolve_skill(args[key])
                     workspace.check_private(skill.path)
                     return skill
-                target = workspace.resolve(args[key])
+                target, _ = files.read_target(args[key])
             elif call.name == "run_command":
                 target = workspace.resolve(args.get(key) or ".", write=True)
             else:

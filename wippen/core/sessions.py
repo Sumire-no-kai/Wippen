@@ -16,6 +16,7 @@ from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
 from .context import ContextMeter
 from .cost import CostLedger, PriceCall, SessionCost
 from .events import EventLog, LOG_VERSION, block_locations, event_log_version, log_in_use
+from .file_versions import FileVersion
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
 )
@@ -72,6 +73,7 @@ class RestoredSession:
     deferred_tools: tuple[ToolDefinition, ...] | None = None
     context_meter: ContextMeter = field(default_factory=ContextMeter)
     retained_tool_turn: int | None = None
+    file_versions: dict[str, str | None] = field(default_factory=dict)
 
     def record_recovery(self, log: EventLog) -> bool:
         """Commit the same interruption decision for startup and an in-process cancel."""
@@ -245,6 +247,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None,
     withdrawable = 1 if task is not None else None
     withdrawable_media = bool(first.get("task_blocks"))
     media_sequences: dict[str, int] = {}
+    file_versions: dict[str, str | None] = {}
     recovery = None
     completed_tool_turn = None
     # Historical logs keep the media correction and later finished tools,
@@ -377,6 +380,13 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None,
                     _field(data, "call_id", str), _field(data, "text", str), _field(data, "is_error", bool),
                     data.get("content_blocks", ()),
                 )
+                if "file_version" in data:
+                    try:
+                        observed = FileVersion.from_record(data["file_version"])
+                    except ValueError as exc:
+                        raise ResumeError(str(exc)) from exc
+                    if not result.is_error or observed.sha256 is None:
+                        file_versions[observed.path] = observed.sha256
                 if data.get("content_blocks"):
                     media_sequences[result.call_id] = record["sequence"]
                 results[result.call_id] = result
@@ -494,7 +504,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None,
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=records[-1]["version"], retry_text=retry_text,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter,
-        retained_tool_turn=retained_tool_turn,
+        retained_tool_turn=retained_tool_turn, file_versions=file_versions,
     )
 
 
