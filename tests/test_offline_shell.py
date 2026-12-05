@@ -327,6 +327,31 @@ class OfflineShellTests(unittest.TestCase):
                 pass
             self.command(sys.executable, "-c", f"import socket;socket.create_connection(('127.0.0.1',{port}),1)", success=False)
 
+    def test_m3_protects_harness_state_and_disposable_ssh_key(self):
+        from wippen.core.events import EventLog
+        from wippen.core.tool_registry import ToolApproval
+        from wippen.tools.builtins import builtin_registry
+
+        key = self.home / ".ssh" / "id_fixture"
+        key.parent.mkdir()
+        key.write_text("synthetic credential marker")
+        state = self.work / ".wippen"
+        state.mkdir()
+        config = state / "config.json"
+        config.write_text("{}")
+        registry, _ = builtin_registry(self.ws, EventLog(self.lab / "logs"), offline_shell=True)
+        approve = lambda _: ToolApproval(True, "user", scope="once")
+        for command in (f"cat {shlex.quote(str(key))}", "printf forbidden > .wippen/config.json"):
+            result = registry.execute(ToolCall("fixture", "run_command", {"command": command}), approve=approve)
+            self.assertFalse(result.text.startswith("Exit code: 0\n"))
+            self.assertNotIn("synthetic credential marker", result.text)
+        if (sudo := shutil.which("sudo")) is not None:
+            result = registry.execute(ToolCall("sudo-probe", "run_command", {
+                "command": shlex.join([sudo, "-n", "--", "/usr/bin/true"]),
+            }), approve=approve)
+            self.assertFalse(result.text.startswith("Exit code: 0\n"), result.text)
+        self.assertEqual(config.read_text(), "{}")
+
     def test_submodule_administration_rejects_new_directories(self):
         subprocess.run(["git", "init", "-q", self.work], check=True)
         modules = self.work / ".git" / "modules"
