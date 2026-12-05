@@ -34,8 +34,11 @@ class ShellTool:
     network: Optional["NetworkSession"] = None
     notice: Callable[[str], None] | None = None
     parallel_safe: bool = False
+    backend_problem: str | None = None
 
     def invoke(self, call, context):
+        if self.offline and self.backend_problem is not None:
+            raise ToolError("Shell sandbox unavailable. See the startup notice.")
         return run_command(self.workspace, call.arguments, offline=self.offline,
                            network=self.network, notice=self.notice, call_id=call.id,
                            report_approval_wait=context.report_approval_wait if context is not None else None)
