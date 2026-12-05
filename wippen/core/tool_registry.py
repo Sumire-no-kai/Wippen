@@ -322,8 +322,7 @@ class ToolRegistry:
                 unchanged = binding == current and scope == self._scope_snapshot()
             if not unchanged:
                 reason = "The permission scope or destination changed during the pre-tool hook."
-                if on_approval is not None:
-                    on_approval(ToolApproval(False, "policy", reason))
+                record(ToolApproval(False, "policy", reason))
                 return ToolResult(call.id, reason, True)
         if admission.effect in ("ask", "human"):
             decision = ToolApproval(False, "policy", explanation)
