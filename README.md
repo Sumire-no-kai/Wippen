@@ -35,7 +35,23 @@ A wippen is the lever assembly in a piano action that passes the motion of a key
 
 ## Install the PyPI beta
 
-In a Python 3.13 or newer virtual environment on macOS or Linux, install the beta and open Wippen:
+Starting with `0.1.0b2`, the installer uses uv and a managed Python 3.13. Run the command for your platform after that release tag is available.
+
+**macOS, Linux and WSL**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b2/install.sh | sh
+```
+
+**Native Windows PowerShell**
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b2/install.ps1')))
+```
+
+Run `wippen` afterward. Open a new terminal first if the executable directory was just added to `PATH`. Run the same installer again to upgrade, or set `WIPPEN_VERSION` to install an exact version. Linux and WSL need the distribution's `bubblewrap` package for the confined shell. The scripts print its install command when it is missing.
+
+To install manually in a Python 3.13 or newer virtual environment, use pip. With an existing uv installation, use `uv tool install --managed-python --python 3.13 --prerelease allow wippen` instead. The published `0.1.0b1` needs WSL on Windows.
 
 ```bash
 python -m pip install wippen
@@ -63,7 +79,7 @@ can pick up newer betas. Installs managed by pipx, uv, or a source checkout use 
 update mechanisms. The command reports the applicable path. To pass a literal task named
 `setup` or `update`, use `wippen -- setup` or `wippen -- update`.
 
-On Windows, install inside a Linux distribution under WSL. Approved shell commands use confinement by default. Wippen checks the sandbox backend at startup and says what is missing if it cannot start. See the [shell qualification](docs/stage-3-shell-qualification.md) for the tested platforms and known limits.
+On macOS, Linux and WSL, approved shell commands use confinement by default. Native Windows uses PowerShell with your account's permissions and gives child agents no shell tool. Wippen describes the available backend at startup. See the [shell qualification](docs/stage-3-shell-qualification.md) for the tested platforms and known limits.
 
 ## Running the offline CLI
 
