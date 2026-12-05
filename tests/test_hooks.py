@@ -1,7 +1,9 @@
 """Hooks may veto an admitted proposal and never authorize it."""
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -10,7 +12,8 @@ from wippen.config import ConfigError, load_config
 from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
 from wippen.core.tool_batches import execute_tool_batch
-from wippen.core.tool_registry import ToolApproval, ToolRegistry, Tool, ToolDefinition
+from wippen.core.tool_registry import ToolApproval, ToolError, ToolRegistry, Tool, ToolDefinition
+from wippen.repl.audit import audit_rows
 from wippen.safety.hook_settings import PreToolHook, choose_hooks
 from wippen.safety.policy import PermissionPolicy, Rule
 from wippen.tools.builtins import builtin_registry
@@ -91,6 +94,16 @@ class HookTests(unittest.TestCase):
         hook_process.assert_not_called()
         self.handler.assert_not_called()
 
+    def batch(self, registry, call=None):
+        """Run one call as the loop does and return its records by event name."""
+        with EventLog(self.path / "logs") as log:
+            execute_tool_batch((call or self.call,), registry, log, 1)
+        rows = {}
+        for line in log.path.read_text().splitlines():
+            row = json.loads(line)
+            rows[row["event"]] = row["data"]
+        return rows, audit_rows(log.path, 10)
+
     @patch("wippen.tools.hooks.run_pre_tool_hook", return_value=2)
     def test_hook_audit_has_safe_fields_and_original_call_identity(self, hook_process):
         from wippen.core.events import EventLog
@@ -124,3 +137,33 @@ class HookTests(unittest.TestCase):
         self.assertEqual(payload["resource"], target)
         self.assertEqual(payload["session_id"], log.session_id)
         self.assertEqual((self.path / "value.txt").read_text(), "fixture body")
+
+    @unittest.skipIf(sys.platform == "win32", "uses POSIX process fixtures")
+    def test_a_launcher_failure_is_not_recorded_as_a_veto(self):
+        @contextmanager
+        def exits_before_the_hook(*args, **kwargs):
+            yield ["/bin/sh", "-c", "exit 2"], {}, (), None
+
+        @contextmanager
+        def refuses_to_launch(*args, **kwargs):
+            raise ToolError("A protected path crosses a writable symbolic link at /fixture/link.")
+            yield
+
+        check = pre_tool_check(self.workspace, (self.hook,), None)
+        for launcher in (exits_before_the_hook, refuses_to_launch):
+            with self.subTest(launcher=launcher.__name__), patch("wippen.tools.shell_tool.offline_launch", launcher):
+                rows, _ = self.batch(ToolRegistry((self.tool,), pre_tool=check))
+                self.assertEqual(rows["hook.finished"]["failure"], "sandbox_startup_failed")
+                self.assertEqual(rows["tool.finished"]["text"], "Pre-tool hook could not start in the shell sandbox.")
+                self.assertEqual(rows["tool.finished"]["failure"], "hook_denied")
+        self.handler.assert_not_called()
+
+    @patch("wippen.tools.shell_tool.TemporaryFile", side_effect=OSError("synthetic stdin failure"))
+    def test_an_os_error_before_the_hook_still_pairs_a_refusal(self, _):
+        rows, _ = self.batch(ToolRegistry((self.tool,), pre_tool=pre_tool_check(self.workspace, (self.hook,), None)))
+        self.assertEqual(rows["tool.finished"]["call_id"], "fixture-call")
+        self.assertTrue(rows["tool.finished"]["is_error"])
+        self.assertEqual(rows["hook.finished"]["failure"], "process_failed")
+        self.assertEqual(rows["tool.finished"]["failure"], "hook_denied")
+        self.assertNotIn("synthetic stdin failure", json.dumps(rows))
+        self.handler.assert_not_called()

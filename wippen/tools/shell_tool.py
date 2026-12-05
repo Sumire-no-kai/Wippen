@@ -202,16 +202,24 @@ def run_pre_tool_hook(workspace: Workspace, argv: tuple[str, ...], payload: byte
     deadline = monotonic() + timeout
     # The configured argument vector stays literal even though the platform
     # backend enters through /bin/sh. Tool metadata is never shell source.
-    command = "exec " + shlex.join(argv)
-    with TemporaryFile() as stdin:
+    # As for a command, the marker shows the shell started inside the
+    # boundary, so a launcher failure is not mistaken for the hook's veto.
+    marker = token_hex(16)
+    command = f"printf '%s\\n' {marker}; exec {shlex.join(argv)}"
+    with TemporaryFile() as stdin, ExitStack() as resources:
         stdin.write(payload)
         stdin.seek(0)
-        with offline_launch(workspace, workspace.primary, command, read_only=True) as launch:
-            launch_argv, environment, descriptors, lifetime = launch
-            result = _execute(
-                launch_argv, workspace.primary, environment, timeout, offline=True,
-                descriptors=descriptors, lifetime=lifetime, deadline=deadline, cancelled=cancelled, stdin=stdin,
+        try:
+            launch_argv, environment, descriptors, lifetime = resources.enter_context(
+                offline_launch(workspace, workspace.primary, command, read_only=True),
             )
+        except (OSError, ToolError) as exc:
+            raise SandboxLaunchError(_launch_message(exc, "Could not prepare the sandbox ({}).")) from exc
+        result = _execute(
+            launch_argv, workspace.primary, environment, timeout, offline=True,
+            descriptors=descriptors, lifetime=lifetime, deadline=deadline, cancelled=cancelled, stdin=stdin,
+            startup=(marker + "\n").encode("ascii"),
+        )
     # _execute owns the exit header, regardless of the hook's output.
     return int(result.split("\n", 1)[0].removeprefix("Exit code: "))
 

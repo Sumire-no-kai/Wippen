@@ -8,7 +8,7 @@ from ..core.messages import ToolCall
 from ..core.tool_registry import HookDecision, ToolContext, ToolError
 from ..safety.hook_settings import PreToolHook
 from ..safety.policy import Resource
-from .shell_tool import CommandTimedOut, run_pre_tool_hook
+from .shell_tool import CommandTimedOut, SandboxLaunchError, run_pre_tool_hook
 from .workspace import Workspace
 
 
@@ -45,7 +45,11 @@ def pre_tool_check(workspace: Workspace, hooks: Iterable[PreToolHook], backend_p
                     )
                 except CommandTimedOut:
                     failure = "timeout"
-                except ToolError:
+                except SandboxLaunchError:
+                    failure = "sandbox_startup_failed"
+                except (OSError, ToolError):
+                    # An OSError can come from preparing the hook's stdin. The
+                    # call is still refused with its paired result.
                     failure = "process_failed"
                 else:
                     if code != 0:
@@ -55,6 +59,7 @@ def pre_tool_check(workspace: Workspace, hooks: Iterable[PreToolHook], backend_p
             if failure:
                 return {
                     "sandbox_unavailable": "Pre-tool hook could not run because the shell sandbox is unavailable.",
+                    "sandbox_startup_failed": "Pre-tool hook could not start in the shell sandbox.",
                     "process_failed": "Pre-tool hook could not complete in the shell sandbox.",
                     "timeout": "Pre-tool hook timed out.",
                     "veto": "Pre-tool hook denied the tool call.",
