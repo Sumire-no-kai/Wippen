@@ -165,6 +165,7 @@ class ToolApproval:
     admission: Decision | None = field(default=None, compare=False)
     resource: str | None = field(default=None, compare=False)
     source: str | None = field(default=None, compare=False)
+    operation: str | None = field(default=None, compare=False)
 
 
 class ToolRegistry:
@@ -291,7 +292,17 @@ class ToolRegistry:
         if binding is not None:
             call = replace(call, arguments={**call.arguments, binding.key: binding.argument})
         marked_outbound = context is not None and context.untrusted and getattr(tool, "external", False)
-        explanation = "Untrusted context requires approval for each outbound invocation." if marked_outbound else None
+        mandatory = getattr(tool, "mandatory_operation", None)
+        match = mandatory(call) if mandatory is not None and not boundary else None
+        operation = match.operation if match is not None else None
+        explanation = None
+        if operation is not None:
+            explanation = f"{operation} requires human approval for this invocation."
+        elif marked_outbound:
+            explanation = "Untrusted context requires approval for each outbound invocation."
+        # The prompt also quotes the matched segment of a long command. Denial
+        # reasons and the audit record keep only the family, without operands.
+        prompt = f"{explanation} Matched: {match.segment}" if match is not None else explanation
         if explanation is not None:
             needs_human = True
         admission = self._policy.decide(
@@ -301,8 +312,13 @@ class ToolRegistry:
         def record(decision: ToolApproval) -> None:
             if on_approval is not None:
                 path = str(binding.path) if binding is not None else denied_path
-                source = decision.source or ("untrusted_context" if marked_outbound and admission.effect == "human" else None)
-                on_approval(replace(decision, admission=admission, resource=path, source=source))
+                source = decision.source
+                if source is None and admission.effect == "human":
+                    if operation is not None:
+                        source = "destructive_command"
+                    elif marked_outbound:
+                        source = "untrusted_context"
+                on_approval(replace(decision, admission=admission, resource=path, source=source, operation=operation))
 
         if admission.effect == "deny":
             record(ToolApproval(False, "policy", admission.reason))
@@ -329,8 +345,8 @@ class ToolRegistry:
             if approve is not None:
                 try:
                     request = (
-                        MandatoryApproval(call.id, call.name, call.arguments, explanation)
-                        if explanation is not None else call
+                        MandatoryApproval(call.id, call.name, call.arguments, prompt)
+                        if prompt is not None else call
                     )
                     proposed = approve(deepcopy(request))
                 except Exception as exc:

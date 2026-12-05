@@ -7,6 +7,7 @@ from threading import BoundedSemaphore, Lock
 
 from ..core.messages import ToolCall
 from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError
+from ..safety.destructive_commands import DestructiveCommand
 
 
 class ChildTree:
@@ -62,6 +63,10 @@ class WorkspaceWrite:
     @property
     def external(self) -> bool:
         return getattr(self.tool, "external", False)
+
+    def mandatory_operation(self, call: ToolCall) -> DestructiveCommand | None:
+        check = getattr(self.tool, "mandatory_operation", None)
+        return check(call) if check is not None else None
 
     def invoke(self, call: ToolCall, context: ToolContext | None):
         cancelled = context.cancelled if context is not None else lambda: False

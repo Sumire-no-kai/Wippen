@@ -62,7 +62,8 @@ def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | No
                 source = _text(data.get("source"), "legacy")
                 resource = f" · {_text(data['resource'])}" if isinstance(data.get("resource"), str) else ""
                 detail = " · read-only workspace" if data.get("reason") == "Path is in a read-only workspace directory." else ""
-                entries.append(f"{prefix} · {name}{resource} · {decision} by {by} ({source}){detail}")
+                operation = f" · {_text(data['operation'])}" if isinstance(data.get("operation"), str) else ""
+                entries.append(f"{prefix} · {name}{resource}{operation} · {decision} by {by} ({source}){detail}")
             elif event == "tool.finished":
                 name = _text(data.get("name"), active.pop(call, "tool"))
                 failure = data.get("failure")

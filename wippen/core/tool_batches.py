@@ -379,6 +379,8 @@ def _record_approval(log: EventLog, turn: int, call: ToolCall, decision: ToolApp
             fields["rule"] = {"action": rule.action, "effect": rule.effect}
             if rule.resource is not None:
                 fields["rule"]["resource"] = str(rule.resource)
+    if decision.operation is not None:
+        fields["operation"] = decision.operation
     if decision.resource is not None:
         fields["resource"] = decision.resource
     log.append(
