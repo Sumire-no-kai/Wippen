@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import math
 import socket
 
-from .outbound_http import ProxyRequest, parse_request
+from .outbound_http import ProxyAuthorizationRequired, ProxyRequest, parse_request
 from .outbound_policy import Address, Destination, EndpointGrant, decide_destination, numeric_address
 
 _BUFFER_SIZE = 65536
@@ -123,24 +123,28 @@ async def _tunnel(reader, writer, remote_reader, remote_writer):
 
 
 class _Invocation:
-    def __init__(self, scope, deadline, grants, approve, resolve, audit):
+    def __init__(self, scope, deadline, grants, approve, resolve, audit, authorization):
         self.scope = scope
         self.deadline = deadline
         self.grants = {grant.destination: grant for grant in grants}
         self.approve = approve
         self.resolve = resolve
         self.audit = audit
+        self.authorization = authorization
         self.clients = {}
         self.server = None
         self.closed = False
         self.loop = asyncio.get_running_loop()
 
-    async def start(self):
+    async def start(self, listener):
         def factory():
             reader = asyncio.StreamReader(limit=_BUFFER_SIZE)
             return _Client(reader, self.connected)
 
-        self.server = await self.loop.create_server(factory, "127.0.0.1", 0)
+        if listener is None:
+            self.server = await self.loop.create_server(factory, "127.0.0.1", 0)
+        else:
+            self.server = await self.loop.create_server(factory, sock=listener)
         return self.server.sockets[0].getsockname()[:2]
 
     def connected(self, reader, writer):
@@ -250,7 +254,12 @@ class _Invocation:
         try:
             try:
                 head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), max(0, self.deadline - self.loop.time()))
-                request = parse_request(head)
+                request = parse_request(head, self.authorization)
+            except ProxyAuthorizationRequired:
+                writer.write(b'HTTP/1.1 407 Proxy Authentication Required\r\n'
+                             b'Proxy-Authenticate: Basic realm="Wippen"\r\n'
+                             b'Connection: close\r\nContent-Length: 0\r\n\r\n')
+                return
             except (ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
                 raise _Rejected("invalid_request", b"400 Bad Request") from None
             remote_reader, remote_writer, deadline = await self.endpoint(request, client)
@@ -325,14 +334,15 @@ class OutboundBroker:
     @asynccontextmanager
     async def invocation(
         self, scope: str, *, deadline: float, grants: Iterable[EndpointGrant] = (), approve: Approval | None = None,
+        listener: socket.socket | None = None, authorization: bytes | None = None,
     ):
         """Expose a loopback address. The launcher must restrict who can reach it."""
         if self._closed:
             raise RuntimeError("The outbound broker is closed.")
         if not math.isfinite(deadline) or asyncio.get_running_loop().time() >= deadline:
             raise ValueError("An invocation deadline must be finite and in the future.")
-        invocation = _Invocation(scope, deadline, grants, approve, self._resolve, self._audit)
-        endpoint = await invocation.start()
+        invocation = _Invocation(scope, deadline, grants, approve, self._resolve, self._audit, authorization)
+        endpoint = await invocation.start(listener)
         self._invocations.add(invocation)
         try:
             if self._closed:

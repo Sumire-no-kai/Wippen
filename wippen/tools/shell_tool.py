@@ -1,23 +1,47 @@
 """Run an approved command with bounded output and a session-owned process group."""
 
+from base64 import b64encode
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Optional
 import os
 import selectors
 import signal
+import socket
 import subprocess
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass
 from codecs import getincrementaldecoder
 from time import monotonic, sleep
 
-from ..core.tool_registry import ToolError, ToolInterrupted
+from ..core.tool_registry import ToolDefinition, ToolError, ToolInterrupted
 from ..safety.offline_shell import offline_launch
 from .workspace import ReadError, TEXT_LIMIT, Workspace
+
+if TYPE_CHECKING:
+    from ..safety.managed_network import NetworkSession
+
 
 DEFAULT_TIMEOUT_SECONDS = 30
 MAX_TIMEOUT_SECONDS = 120
 
 
-def run_command(workspace: Workspace, args: dict, *, offline: bool = False) -> str:
+@dataclass(frozen=True)
+class ShellTool:
+    definition: ToolDefinition
+    workspace: Workspace
+    offline: bool
+    network: Optional["NetworkSession"] = None
+    notice: Callable[[str], None] | None = None
+    parallel_safe: bool = False
+
+    def invoke(self, call, context):
+        return run_command(self.workspace, call.arguments, offline=self.offline,
+                           network=self.network, notice=self.notice, call_id=call.id)
+
+
+def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
+                network=None, notice=None, call_id="shell", network_grants=()) -> str:
     """Launch a command only after the registry has approved this tool call."""
     try:
         directory = workspace.resolve(args.get("cwd") or ".", write=True)
@@ -34,35 +58,56 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False) -> s
         key: value for key, value in os.environ.items()
         if not key.upper().endswith(("API_KEY", "API_TOKEN"))
     }
-    launch = offline_launch(workspace, directory, command) if offline else nullcontext(
-        (["/bin/sh", "-c", command], environment, (), None)
-    )
-    with launch as (argv, env, descriptors, lifetime):
-        if lifetime is None:
-            return _execute(argv, directory, env, timeout, offline=offline, descriptors=descriptors)
+    notices = []
 
-        notices = []
-
-        def report(message):
-            notices.append(message)
+    def report(message):
+        notices.append(message)
+        if notice is not None:
+            notice(message)
+        else:
             print(f"wippen: {message}", file=sys.stderr, flush=True)
 
+    with ExitStack() as resources:
+        deadline = monotonic() + timeout
+        managed, port, transfer = None, None, None
+        if offline and network is not None and sys.platform in ("darwin", "linux"):
+            managed = resources.enter_context(network.command(
+                call_id, directory, workspace.roots, deadline, report, grants=network_grants,
+            ))
+            if sys.platform == "darwin":
+                _, port = managed.open(authenticate=True)
+                # Seatbelt's localhost rule includes both IP families. Keep
+                # ::1 at that port reserved so it cannot name another service.
+                ipv6 = resources.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_STREAM))
+                ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                ipv6.bind(("::1", port))
+            else:
+                from ..safety.linux_proxy_listener import linux_proxy_listener
+
+                transfer = resources.enter_context(linux_proxy_listener())
+        launch = offline_launch(workspace, directory, command, port=port,
+                                proxy_password=managed.password if managed is not None else None,
+                                transfer=transfer) if offline else nullcontext(
+            (["/bin/sh", "-c", command], environment, (), None)
+        )
+        argv, env, descriptors, lifetime = resources.enter_context(launch)
         error = None
         try:
-            result = _execute(argv, directory, env, timeout, offline=True, descriptors=descriptors,
-                              lifetime=lifetime)
+            result = _execute(argv, directory, env, timeout, offline=offline, descriptors=descriptors,
+                              lifetime=lifetime, managed=managed, transfer=transfer, deadline=deadline)
         except (ToolError, KeyboardInterrupt) as exc:
             error = exc
 
-        try:
-            lifetime.reconcile(report)
-        except ToolError as exc:
-            report(str(exc))
-            if error is None:
-                raise ToolError("\n".join([result, *notices])) from exc
-        except KeyboardInterrupt as exc:
-            report("The Git entry check was interrupted. Do not run host Git in the workspace until you have inspected it.")
-            error = exc
+        if lifetime is not None:
+            try:
+                lifetime.reconcile(report)
+            except ToolError as exc:
+                report(str(exc))
+                if error is None:
+                    raise ToolError("\n".join([result, *notices])) from exc
+            except KeyboardInterrupt as exc:
+                report("The Git entry check was interrupted. Do not run host Git in the workspace until you have inspected it.")
+                error = exc
 
         if isinstance(error, KeyboardInterrupt) and notices:
             raise ToolInterrupted("\n".join(["Run cancelled during tool execution.", *notices])) from error
@@ -70,16 +115,23 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False) -> s
             raise ToolError("\n".join([str(error), *notices])) from error
         if error is not None:
             raise error
+        if managed is not None and managed.password:
+            # Clients can echo their proxy URL in an error or debug output.
+            # The temporary capability token should not reach the model log.
+            encoded = b64encode(f"wippen:{managed.password}".encode("ascii")).decode("ascii")
+            result = result.replace(managed.password, "[proxy password]").replace(encoded, "[proxy authorization]")
+        if managed is not None and not result.startswith("Exit code: 0\n"):
+            notices.append("Confined network access uses HTTP(S). For Git, use an HTTPS URL instead of SSH or git://.")
         return "\n".join([result, *notices])
 
 
-def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple, lifetime=None):
+def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple,
+             lifetime=None, managed=None, transfer=None, deadline):
     head = bytearray()
     tail = bytearray()
     head_limit = TEXT_LIMIT // 2
     tail_limit = TEXT_LIMIT - head_limit
     output_size = 0
-    deadline = monotonic() + timeout
     try:
         with subprocess.Popen(
             argv, cwd=directory, env=environment,
@@ -89,12 +141,20 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
             try:
                 if lifetime is not None and not lifetime.arm(deadline):
                     raise subprocess.TimeoutExpired(argv, timeout)
+                if transfer is not None:
+                    transfer.attach(managed, deadline)
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
                     while selector.get_map():
+                        if managed is not None:
+                            managed.pump()
                         remaining = deadline - monotonic()
-                        if remaining <= 0 or not selector.select(remaining):
+                        if remaining <= 0:
                             raise subprocess.TimeoutExpired(argv, timeout)
+                        # Poll while managed so approval requests reach the
+                        # terminal even when the client has no output yet.
+                        if not selector.select(min(remaining, .05) if managed is not None else remaining):
+                            continue
                         chunk = os.read(process.stdout.fileno(), 8192)
                         if not chunk:
                             selector.unregister(process.stdout)
@@ -124,7 +184,7 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                         if sys.platform != "darwin" or not _only_group_member(process.pid):
                             raise
                 process.wait(timeout=max(0, deadline - monotonic()))
-            except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError, ValueError):
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError, ValueError, ToolError):
                 # The group was created by this call; descendants can retain
                 # the pipe after the shell itself exits.
                 try:

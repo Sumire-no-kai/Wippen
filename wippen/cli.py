@@ -500,6 +500,12 @@ def _run_provider(
             print(f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).", file=sys.stderr)
 
     current_log = CurrentLog()
+    network = None
+    shell_notice = None
+
+    def record_network(event):
+        current_log.append("network.connection", call_id=event.scope, host=event.destination.host,
+                           port=event.destination.port, outcome=event.outcome)
 
     def record_mcp(event: dict) -> None:
         current_log.append("mcp.server", **event)
@@ -514,17 +520,23 @@ def _run_provider(
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.offline_shell,
+                network=network, shell_notice=lambda message: shell_notice(message) if shell_notice is not None
+                else print(f"wippen: {message}", file=sys.stderr, flush=True),
             )
             yield client, registry, todos, extensions.close
 
     if args.task is None:
         from .repl.session import Repl, ReplSettings
+        from .safety.managed_network import NetworkSession
         from .credentials import edit_settings
         from .repl.features import connect_features
         from .repl.interaction import Command
         from .repl.provider_dialog import confirm
 
         relaunch = None
+        repl = None
+        if config.offline_shell:
+            network = NetworkSession(choose=lambda request: repl.approve_network(request), record=record_network)
 
         def connection_settings(session: Repl, command_args: str) -> None:
             nonlocal relaunch
@@ -586,10 +598,11 @@ def _run_provider(
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
                     registry=registry, approve_all=approve_yes, current_log=current_log,
-                    close_extensions=close_extensions, offline_shell=config.offline_shell,
+                    close_extensions=close_extensions, offline_shell=config.offline_shell, network=network,
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
                 ))
+                shell_notice = repl.display.notice
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
                                          connection_settings))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
@@ -598,6 +611,9 @@ def _run_provider(
         except OSError as exc:
             print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
             return 1
+        finally:
+            if network is not None:
+                network.close()
 
     try:
         expanded = commands.expand(args.task)

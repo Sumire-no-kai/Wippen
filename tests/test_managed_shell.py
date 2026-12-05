@@ -1,0 +1,214 @@
+"""Qualify managed HTTP through the production shell backends."""
+
+from contextlib import contextmanager
+from functools import partial
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
+import os
+from pathlib import Path
+import shlex
+import socket
+import shutil
+import ssl
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+from time import monotonic, sleep
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from wippen.safety.managed_network import NetworkSession
+from wippen.safety.outbound_policy import Destination, EndpointGrant
+from wippen.tools.shell_tool import run_command
+from wippen.tools.workspace import Workspace
+
+
+@contextmanager
+def origin():
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"managed response")
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server.server_port, requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@contextmanager
+def tls_fixture(root):
+    key, cert = root / "key.pem", root / "cert.pem"
+    config = root / "tls.cnf"
+    config.write_text("[req]\ndistinguished_name=dn\n[dn]\n[v3]\nsubjectAltName=IP:127.0.0.1\n")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj",
+                    "/CN=127.0.0.1", "-config", str(config), "-extensions", "v3", "-keyout", str(key),
+                    "-out", str(cert)], check=True, capture_output=True)
+    content = root / "origin"
+    content.mkdir()
+    repo = content / "repo.git"
+    git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True, env=git_env)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=fixture@example.test", "-c", "user.name=Fixture",
+                    "commit", "--allow-empty", "-m", "fixture"], check=True, capture_output=True, env=git_env)
+    # Export refs and objects via Git's ordinary read-only HTTP fixture.
+    subprocess.run(["git", "-C", str(repo), "update-server-info"], check=True, capture_output=True, env=git_env)
+    shutil.move(repo / ".git", content / "fixtures.git")
+    wheel = "wippen_fixture-0.0.1-py3-none-any.whl"
+    info = "wippen_fixture-0.0.1.dist-info"
+    with ZipFile(content / wheel, "w") as archive:
+        archive.writestr("wippen_fixture.py", "VALUE = 'installed through proxy'\n")
+        archive.writestr(f"{info}/METADATA", "Metadata-Version: 2.1\nName: wippen-fixture\nVersion: 0.0.1\n")
+        archive.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        archive.writestr(f"{info}/RECORD", "")
+    requests = []
+
+    class Handler(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            super().do_GET()
+
+        def log_message(self, *_):
+            pass
+
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=content)) as server:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server.server_port, cert, wheel, requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1" and sys.platform in {"darwin", "linux"},
+                     "requires a native sandbox")
+class ManagedShellTests(unittest.TestCase):
+    def test_allows_only_its_proxy_and_runs_the_command_once(self):
+        with TemporaryDirectory() as tmp, origin() as (port, requests):
+            root = Path(tmp).resolve()
+            events = []
+            network = NetworkSession(record=events.append)
+            self.addCleanup(network.close)
+            endpoint = Destination("127.0.0.1", port)
+            grant = EndpointGrant(endpoint, monotonic() + 10, frozenset({ip_address(endpoint.host)}))
+            url = f"http://127.0.0.1:{port}"
+            code = """import os
+from urllib.error import URLError
+from urllib.request import ProxyHandler, build_opener
+import sys
+assert "WIPPEN_FIXTURE_API_KEY" not in os.environ
+url = sys.argv[1]
+print(build_opener().open(url + "/allowed", timeout=2).read().decode())
+try:
+    build_opener(ProxyHandler({})).open(url + "/direct", timeout=.5)
+except (URLError, TimeoutError):
+    print("direct blocked")
+else:
+    raise AssertionError("direct connection succeeded")
+"""
+            with patch.dict(os.environ, {"WIPPEN_FIXTURE_API_KEY": "synthetic-private-value"}):
+                result = run_command(Workspace(root), {
+                    "command": "echo ran >> execution-count; " + shlex.join([sys.executable, "-c", code, url]),
+                }, offline=True, network=network, network_grants=(grant,), call_id="shell-test")
+            self.assertIn("managed response", result)
+            self.assertIn("direct blocked", result)
+            self.assertNotIn("synthetic-private-value", result + repr(events))
+            self.assertEqual((root / "execution-count").read_text(), "ran\n")
+            self.assertEqual(requests, ["/allowed"])
+            self.assertEqual([(event.scope, event.destination, event.outcome) for event in events],
+                             [("shell-test", endpoint, "allowed")])
+
+    def test_https_git_refs_and_package_install(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "work"
+            work.mkdir()
+            with tls_fixture(root) as (port, cert, wheel, requests):
+                network = NetworkSession()
+                self.addCleanup(network.close)
+                endpoint = Destination("127.0.0.1", port)
+                grant = EndpointGrant(endpoint, monotonic() + 20, frozenset({ip_address(endpoint.host)}))
+                base = f"https://127.0.0.1:{port}"
+                query = shlex.join(["git", "-c", f"http.sslCAInfo={cert}", "ls-remote", f"{base}/fixtures.git"])
+                install = shlex.join([
+                    sys.executable, "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
+                    "--no-deps", "--no-index", "--cert", str(cert), "--target", str(work / "packages"), f"{base}/{wheel}",
+                ])
+                result = run_command(Workspace(work), {"command": f"{query} && {install}"},
+                                     offline=True, network=network, network_grants=(grant,))
+                self.assertTrue(result.startswith("Exit code: 0\n"), result)
+                self.assertIn("refs/heads/main", result)
+                self.assertIn("installed through proxy", (work / "packages/wippen_fixture.py").read_text())
+                self.assertTrue(any(path.startswith("/fixtures.git/info/refs") for path in requests))
+                self.assertIn(f"/{wheel}", requests)
+
+    def test_loopback_listener_needs_its_own_credential(self):
+        network = NetworkSession()
+        self.addCleanup(network.close)
+        deadline = monotonic() + 5
+        root = Path.cwd()
+        with network.command("first", root, (), deadline, self.fail) as first:
+            first.open(authenticate=True)
+            with network.command("second", root, (), deadline, self.fail) as second:
+                host, port = second.open(authenticate=True)
+                from base64 import b64encode
+
+                auth = b64encode(f"wippen:{first.password}".encode("ascii"))
+                with socket.create_connection((host, port), timeout=2) as connection:
+                    connection.sendall(b"CONNECT example.test:443 HTTP/1.1\r\n"
+                                       b"Host: example.test:443\r\nProxy-Authorization: Basic " + auth + b"\r\n\r\n")
+                    self.assertTrue(connection.recv(256).startswith(b"HTTP/1.1 407 "))
+
+    def test_processing_a_late_answer_does_not_remember_or_rerun(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            notices, prompts, events = [], [], []
+
+            def choose(request):
+                prompts.append(request)
+                sleep(.7)  # The client times out while its connection is held.
+                return "remember"
+
+            network = NetworkSession(choose=choose, record=events.append)
+            self.addCleanup(network.close)
+            code = """import os, socket
+from base64 import b64encode
+from urllib.parse import urlsplit
+proxy = urlsplit(os.environ["HTTP_PROXY"])
+with socket.create_connection((proxy.hostname, proxy.port), timeout=.3) as conn:
+    head = b"CONNECT example.test:443 HTTP/1.1\\r\\nHost: example.test:443\\r\\n"
+    if proxy.password:
+        auth = b64encode(f"wippen:{proxy.password}".encode("ascii"))
+        head += b"Proxy-Authorization: Basic " + auth + b"\\r\\n"
+    conn.sendall(head + b"\\r\\n")
+    try:
+        conn.recv(256)
+    except TimeoutError:
+        print("client timed out")
+"""
+            command = "echo ran >> execution-count; " + shlex.join([sys.executable, "-c", code])
+            result = run_command(Workspace(root), {"command": command}, offline=True,
+                                 network=network, notice=notices.append, call_id="late-test")
+            self.assertIn("client timed out", result)
+            self.assertIn("approved too late", result)
+            self.assertEqual(list((root / "execution-count").read_text().splitlines()), ["ran"])
+            self.assertEqual([prompt.destination for prompt in prompts], [Destination("example.test", 443)])
+            self.assertTrue(any(event.outcome == "abandoned" for event in events))
+            self.assertFalse(network._remembered)
