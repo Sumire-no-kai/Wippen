@@ -72,7 +72,7 @@ class ExtensionTests(unittest.TestCase):
         self.write(skill.parent, ".env", "test-secret")
         registry = self.registry(SkillCatalog(load_config(self.workdir, {}).skill_dirs))
         first = registry.execute(ToolCall("first", "use_skill", {"name": "inspect"}))
-        header = skill.read_text().index("界")
+        header = skill.read_text(encoding="utf-8").index("界")
         self.assertIn(f"offset={header + TEXT_LIMIT}", first.text)
         second = registry.execute(ToolCall("next", "read_file", {
             "path": "skill:inspect/SKILL.md", "offset": header + TEXT_LIMIT,

@@ -84,7 +84,7 @@ class ChatCompletionsTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            root.joinpath("scores.csv").write_text("name,score\na,78.75\n", encoding="utf-8")
+            root.joinpath("scores.csv").write_text("name,score\na,78.75\n", encoding="utf-8", newline="\n")
             client = OpenAI(
                 api_key="test-key", base_url=base_url, max_retries=0,
                 http_client=httpx2.Client(transport=httpx2.MockTransport(handle)),
