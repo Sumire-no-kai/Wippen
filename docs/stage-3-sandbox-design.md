@@ -151,7 +151,18 @@ Bind each broker endpoint or authenticated channel to the scope the launcher adm
 - **Provenance.** Carry a minimal, durable marker when a marked external result enters the model-visible context. Preserve it through compaction, resume, child input and returned child results. A marked context requires a human approval for outbound tool use even if the destination is normally allowed. The original model request channel continues to follow its existing provider policy. The marker changes subsequent tool decisions without altering conversation messages already sent to a provider.
 - **Audit.** Keep one log writer per session. Correlate command admission, destination decisions and the terminal tool result using the existing call ID. Record the requested hostname, port, grant duration and outcome without storing URL credentials or payloads. Keep denial and backend failures on the existing tool-result path and preserve the five run stop conditions. Candidates for audit fields include operation, decision source, rule or policy revision, applicable scope, and a safe failure category. Record enough to distinguish policy denial, approval refusal, sandbox startup failure, and a process failure where the backend reports that distinction. Exclude key values, authentication headers, environment dumps and URL credentials. Preserve existing historical events. Update [the event contract](session-format.md) before introducing new event names or replay fields. Apply the existing log version rule only when old readers would restore the wrong state. Approval grants must still be asked again after resume.
 
-**Open before slice 4.** The design depends on two lists it does not yet define. The first names the operations that always need a human, so `--yes` and remembered grants cannot settle them, beyond outbound use in marked context. The second names the results that carry the provenance marker, for example MCP results or output from a command that used the network. The M3 baseline "dangerous commands are blocked" also needs concrete commands or operations to test. Settle all three with the author before slice 4 starts.
+**Settled before slice 4.** The author settled three lists on 2026-12-05. See the [decision record](plan.md#decision-record).
+
+- **Operations that always need a human.** `--yes`, session grants and remembered grants cannot settle these. Each invocation needs its own interactive approval, and an unattended run refuses it. There are two kinds: outbound use in a marked context, and the destructive commands inside writable roots listed below.
+- **Results that carry the marker.** The marker is carried by:
+  - every MCP tool result, from a local or a remote server;
+  - the output of a command that made a connection through the broker during that call;
+  - the result of a child whose own context was marked.
+
+  Text the user types, attachments, `@` references and reads of workspace files are not marked. A file downloaded by one command and read later is therefore unmarked, which is a known limit. Once set, the marker stays until the session ends.
+- **Dangerous commands for M3.** M3 tests two layers.
+  - **The sandbox refuses these, whatever was approved:** writes outside granted roots; writes to Git hooks and configuration and to `.wippen`; reads of credential locations such as `~/.ssh`; direct connections and unapproved destinations; privilege escalation through `sudo`.
+  - **Each invocation needs a human:** `rm` with a force option, `git reset --hard`, `git clean -f` and `git push --force`, all inside writable roots. They are recognized in plainly parsed commands, including behind `sudo` and `env` wrappers. Text matching can be bypassed, for example through a script, so this layer adds friction and the sandbox remains the guarantee.
 
 ## Comparison with existing harnesses
 
