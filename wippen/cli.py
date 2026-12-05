@@ -523,7 +523,7 @@ def _run_provider(
         )
         current = SubagentTool(child_session, lambda: child_registry(False), select_access=True,
                                write_tools=(lambda: child_registry(True)) if can_write else None,
-                               allow_commands=can_write, resume_registry=recorded_registry,
+                               allow_commands=can_write and backend_problem is None, resume_registry=recorded_registry,
                                resume_factory=child_session, **common)
         if depth == 1:
             # Historical parent logs can still dispatch their recorded tool.
@@ -584,14 +584,15 @@ def _run_provider(
         current_log.append("mcp.server", **event)
         report_mcp(event)
 
-    backend_problem = None
-    if config.shell_sandbox:
-        from .safety.offline_shell import sandbox_problem
+    from .safety.offline_shell import sandbox_problem
 
-        backend_problem = sandbox_problem()
+    # The primary shell can opt out, but a child shell always needs confinement.
+    backend_problem = sandbox_problem()
     if backend_problem is not None:
-        print(f'wippen: {backend_problem}. Set "shell_sandbox": false in user configuration to use the host shell.',
-              file=sys.stderr)
+        notice = f"wippen: {backend_problem}. Child agents have no shell tool."
+        if config.shell_sandbox:
+            notice += ' Set "shell_sandbox": false in user configuration to use the host shell for the primary agent.'
+        print(notice, file=sys.stderr)
     if config.shell_sandbox and backend_problem is None:
         from .safety.managed_network import NetworkSession
         from .safety.network_consents import approved_destinations
