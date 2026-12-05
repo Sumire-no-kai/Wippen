@@ -222,7 +222,6 @@ Each child reserves from its parent's token and cost budgets using the number of
 | 5–6 · Evaluation and extension | The evaluator starts `wippen` as a separate process, reads the JSON and scores it independently. Tapedeck records, replays and injects faults through the base URL, and the plan covers all supported protocols. Browser tools, and then desktop tools, plug in through the same registration and execution boundaries | 20 tasks, 5 runs each. One comparison report uses either Haiku 5.5 or Sonnet 5.5 throughout. Record pass@1, pass^5, tokens, cost and behavior under faults, and keep separate fault configurations and random seeds |
 
 
-The main registry includes ask_user even in unattended runs. The interactive handler delegates to the active terminal, returns answers as tool-result data, and reports user wait time through the existing approval timing callback. Child registries do not offer the capability. Question results cannot modify live grants.
 
 ### Multiple working directories
 
@@ -328,3 +327,7 @@ First, put a task with a clear answer in a small code repository, for example "r
 | Before the first two-protocol acceptance | Should M1 use the read-only coding task above, with an external script that applies and verifies the patch? | Suggestion: the first round opens only reads inside the working directory, to test the core, the adapters and the log first. Use the models the plan names for the real acceptance, and when connecting, check through the model list that `gpt-6.2-sol` is available to this account |
 
 The compaction threshold and Python's overhead depend on measured data from stage 1. Platform presets, the approval rule format, team storage and write isolation keep the decision points of their own stages. [Decisions by stage](plan.md#stages-and-milestones)
+
+### Asking the user questions
+
+The main registry includes ask_user even in unattended runs. The interactive handler delegates to the active terminal, returns answers as tool-result data, and reports user wait time through the existing approval timing callback. Child registries do not offer the capability. Question results cannot modify live grants.

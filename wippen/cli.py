@@ -387,6 +387,9 @@ def _run_provider(
 
         session_options = {}
 
+    ask_user = AskUser(
+        (lambda questions: repl.ask_questions(questions)) if args.task is None and sys.stdin.isatty() else None,
+    )
     workdir = workspace.primary
     directory = _session_directory(args.log_dir)
 
@@ -562,9 +565,6 @@ def _run_provider(
     network = None
     repl = None
     shell_notice = None
-    ask_user = AskUser(
-        (lambda questions: repl.ask_questions(questions)) if args.task is None and sys.stdin.isatty() else None,
-    )
 
     def confirm_project_network(project, destinations):
         from .repl.provider_dialog import confirm

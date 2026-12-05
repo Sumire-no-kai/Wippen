@@ -220,6 +220,11 @@ class Repl:
             raise RuntimeError("No session is open.")
         return self._log
 
+    def ask_questions(self, questions: list[dict]) -> list[dict] | None:
+        from .questions import question_dialog
+
+        return question_dialog(self.display, self._input, self._output, questions)
+
     def add_message(self, message: Message) -> None:
         """Add a message from a command to the conversation, or before the first input."""
         if self.conversation is None:
@@ -543,11 +548,6 @@ class Repl:
         self._open_session()
         self.display.notice(f"new session · log {_home(self._log.path)}")
         self.display.line()
-
-    def ask_questions(self, questions: list[dict]) -> list[dict] | None:
-        from .questions import question_dialog
-
-        return question_dialog(self.display, self._input, self._output, questions)
 
     def approve(self, request: ApprovalRequest) -> Approval:
         """Ask before a tool with side effects runs. Raises KeyboardInterrupt to stop the turn."""
