@@ -2,12 +2,13 @@
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from threading import Event, Lock
 from time import monotonic_ns
 
 from .cost import SessionCost, SharedCostAllowance
 from .events import EventLog
+from .file_versions import FileTracking, FileVersion
 from .messages import ToolCall, ToolResult, result_record
 from .tool_registry import ToolApproval, ToolBudget, ToolContext, ToolRegistry, ToolInterrupted
 
@@ -97,6 +98,7 @@ class _Invocation:
     child_tokens: int | None = None
     child_cost: SessionCost | None = None
     decision: ToolApproval | None = None
+    file_version: FileVersion | None = None
     # Time inside this invocation spent waiting for the user's approval.
     approval_ns: int = 0
 
@@ -108,6 +110,9 @@ class _Invocation:
 
     def report_child_cost(self, cost: SessionCost) -> None:
         self.child_cost = cost
+
+    def report_file_version(self, version: FileVersion) -> None:
+        self.file_version = version
 
 
 def execute_tool_batch(
@@ -147,7 +152,8 @@ def execute_tool_batch(
             _started(log, turn, call)
             invocation = _Invocation(call, monotonic_ns())
             context = ToolContext(log.session_id, turn, lambda: False, invocation.report_child, budget,
-                                  report_child_cost=invocation.report_child_cost, cost_allowance=cost_allowance)
+                                  report_child_cost=invocation.report_child_cost, cost_allowance=cost_allowance,
+                                  file_tracking=FileTracking(log.file_versions, invocation.report_file_version))
 
             def timed_approve(proposed: ToolCall, invocation: _Invocation = invocation) -> ToolApproval:
                 # Approval only happens for a call that runs alone, on this
@@ -177,6 +183,7 @@ def execute_tool_batch(
         else:
             invocations, cancelled = _run_read_group(
                 [calls[index] for index in group], registry, log.session_id, turn, budget, resolve, cost_allowance,
+                file_versions=log.file_versions.copy(),
             )
             # Workers can only perform eligible reads and never write the log.
             for invocation in sorted(invocations, key=lambda item: item.started_ns or 0):
@@ -205,7 +212,7 @@ def execute_tool_batch(
 def _run_read_group(
     calls: Sequence[ToolCall], registry: ToolRegistry, session_id: str, turn: int,
     budget: ToolBudget | None, resolve: Callable[[ToolCall], ToolResult | None] | None,
-    cost_allowance: SharedCostAllowance | None = None,
+    cost_allowance: SharedCostAllowance | None = None, *, file_versions: dict[str, str],
 ) -> tuple[list[_Invocation], bool]:
     """Collect read outcomes and freeze the exact started set when interrupted."""
     stop = Event()
@@ -230,7 +237,8 @@ def _run_read_group(
             invocation.started_ns = monotonic_ns()
         try:
             context = ToolContext(session_id, turn, stop.is_set, report_child, budget,
-                                  report_child_cost=report_child_cost, cost_allowance=cost_allowance)
+                                  report_child_cost=report_child_cost, cost_allowance=cost_allowance,
+                                  file_tracking=FileTracking(file_versions, invocation.report_file_version))
             intercepted = resolve(invocation.call) if resolve is not None else None
             decisions = []
             result = intercepted if intercepted is not None else registry.execute(
@@ -313,10 +321,14 @@ def _finished(
         result = ToolResult(invocation.call.id, "Could not archive the tool result's attachment.", True)
         record = result_record(result)
     waited = {"approval_ns": invocation.approval_ns} if invocation.approval_ns else {}
+    observed = invocation.file_version if status == "completed" and not result.is_error else None
     log.append(
         "tool.finished", turn=turn, status=status,
         elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **record,
+        **({"file_version": asdict(observed)} if observed is not None else {}),
     )
+    if observed is not None:
+        log.file_versions[observed.path] = observed.sha256
     return result, interval
 
 

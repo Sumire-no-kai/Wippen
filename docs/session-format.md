@@ -109,6 +109,8 @@ The next request must start with exactly the previous request plus its response,
 - **The final-turn prompt stays in the conversation.** When the turn limit is reached, the adapter appends the final-turn prompt to the end of the request. After the response arrives, the core places this prompt before the response as `UserMessage(kind="final_turn")`, and each adapter encodes it as it was sent (`system` for Anthropic, `developer` for Responses, `user` for Chat Completions and a `user_input` step for Gemini).
 - **Every tool call has a result.** In a tool batch, an interrupted call is recorded as `Run cancelled during tool execution.` and a call that never got its turn as `Run cancelled before execution.`; a call not run because of the budget or the turn limit is recorded as `Tool skipped: <stop reason>.`. All of these go into the conversation as error results, so that the protocol accepts the next message.
 
+A successful built-in file read, edit or write may include `file_version` on its `tool.finished` event. The object contains the canonical absolute `path` and lowercase SHA-256 of the whole file at that operation. A partial read still records the full-file digest. These fields stay out of provider tool results. Replay applies the latest successful observation for each path in that session, including operations that changed files before an interruption. Historical records without an observation keep the unread-file behavior.
+
 ## Resuming a session
 
 `wippen --continue`, `wippen --resume` and `/resume` rebuild the conversation from the log and then keep writing to the same log. The rebuild restores the conversation step by step, at the points where the loop changes it (`wippen/core/sessions.py`):

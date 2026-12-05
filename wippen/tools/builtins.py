@@ -7,7 +7,7 @@ from functools import partial
 from ..core.events import EventLog
 from ..core.messages import ToolCall
 from ..core.session_open import CurrentLog
-from .file_tools import FileTools, read_file_tool
+from .file_tools import FileTools, VersionedFileTool, read_file_tool
 from .search import search
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, run_command
 from ..core.tool_registry import Capability, ResourceUnavailable, Tool, ToolDefinition, ToolError, ToolRegistry
@@ -68,7 +68,7 @@ def workspace_read_tools(workspace: Workspace, *, bound_paths: bool = False) -> 
         {"pattern": {"type": "string", "minLength": 1}, "mode": {"type": "string", "enum": ["glob", "regex"]}},
         ["pattern", "mode"],
     )
-    return Tool(read, FileTools(workspace, bound_paths=bound_paths).read), Tool(find, partial(search, workspace))
+    return VersionedFileTool(read, FileTools(workspace, bound_paths=bound_paths).read), Tool(find, partial(search, workspace))
 
 
 def builtin_registry(
@@ -122,8 +122,8 @@ def builtin_registry(
     return workspace_registry(workspace, (
         *readers,
         search_tool,
-        Tool(edit, files.edit),
-        Tool(write, files.write),
+        VersionedFileTool(edit, files.edit),
+        VersionedFileTool(write, files.write),
         Tool(shell, partial(run_command, workspace, offline=offline_shell)),
         Tool(todo, todos.update, parallel_safe=False),
         *extra_tools,

@@ -9,6 +9,7 @@ from typing import Literal, Protocol
 from .attachments import ContentBlock
 from ..safety.policy import PermissionPolicy, Resource
 from .cost import SessionCost, SharedCostAllowance
+from .file_versions import FileTracking
 from .messages import ToolCall, ToolResult
 
 
@@ -50,6 +51,7 @@ class ToolContext:
     budget: "ToolBudget | None" = None
     report_child_cost: Callable[[SessionCost], None] | None = None
     cost_allowance: SharedCostAllowance | None = None
+    file_tracking: FileTracking | None = None
 
 
 class ToolBudget:

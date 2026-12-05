@@ -254,4 +254,4 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
 
 - A local handoff can replace retained images with text placeholders when the new window would still exceed the input budget after the summary. It starts with the oldest retained images and keeps the originals in the session archive.
 - Chat Completions and Gemini use a same-model handoff for compaction. Their input estimates are approximate, and very large attachments can trigger provider limits that the local estimate cannot predict.
-- Tool admission and file permissions are active. Host execution remains the default. The offline shell qualification is tracked in [#175](https://github.com/Sumire-no-kai/Wippen/issues/175).
+- File edits and overwrites check whether a previously read or written file has changed. Read the file again to continue after a stale-version error. Tool admission and file permissions are active. Host execution remains the default. The offline shell qualification is tracked in [#175](https://github.com/Sumire-no-kai/Wippen/issues/175).
