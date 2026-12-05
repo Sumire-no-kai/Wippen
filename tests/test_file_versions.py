@@ -2,9 +2,11 @@
 
 from contextlib import nullcontext
 from hashlib import sha256
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from test_subagents import Session, entries, reply
 from wippen.core.context import ContextLimits
@@ -17,6 +19,7 @@ from wippen.core.tool_batches import execute_tool_batch
 from wippen.core.tool_registry import ToolApproval
 from wippen.tools.builtins import builtin_registry
 from wippen.tools.extensions import SkillCatalog
+from wippen.tools.file_observations import observation_path
 from wippen.tools.workspace import Workspace
 
 
@@ -27,6 +30,118 @@ def execute(registry, log, call, turn=1):
 
 
 class StaleWriteTests(unittest.TestCase):
+    def test_case_alias_protects_the_same_file_before_and_after_resume(self):
+        for resume, legacy in ((False, False), (True, False), (True, True)):
+            with self.subTest(resume=resume, legacy=legacy), TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                folder = root / "Reports"
+                folder.mkdir()
+                target = folder / "Notes.txt"
+                target.write_text("original", encoding="utf-8")
+                alias = root / "REPORTS" / "NOTES.TXT"
+                if not alias.exists():
+                    self.skipTest("requires a case-insensitive filesystem")
+                log = EventLog(root / "logs")
+                registry, _ = builtin_registry(Workspace(root), log)
+                fields = {"workdir": str(root), "provider": "fixture", "model": "fixture"}
+                read = ToolCall("read", "read_file", {"path": str(target)})
+                write = ToolCall("write", "write_file", {"path": str(alias), "text": "replacement"})
+                with log:
+                    log.append("session.started", task="Read the notes.", **fields)
+                    # A pre-fix log stored the requested absolute spelling.
+                    reader = patch("wippen.tools.file_tools.observation_path", side_effect=lambda path: path)
+                    with reader if legacy else nullcontext():
+                        result = run(Session(reply(calls=(read,)), reply("Read.")), log, root,
+                                     conversation=Conversation.start("Read the notes."), first_turn=1,
+                                     context_limits=ContextLimits(100), max_turns=None, token_budget=None,
+                                     on_text=lambda _: None, registry=registry)
+                    target.write_text("outside change", encoding="utf-8")
+                    if not resume:
+                        self.assertIn("Read it again", execute(registry, log, write, 3).text)
+                    log.append("session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+
+                if resume:
+                    restored = restore(log.path, fields)
+                    with open_session(root / "logs", registry, lambda _: nullcontext(Session()), restored=restored) as opened:
+                        opened.start(fields)
+                        self.assertIn("Read it again", execute(opened.registry, opened.log, write, restored.last_turn + 1).text)
+                self.assertEqual(target.read_text(encoding="utf-8"), "outside change")
+                self.assertEqual(len(log.file_versions), 1)
+
+    def test_missing_case_aliases_share_an_observation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            evidence = root / "CaseCheck"
+            evidence.touch()
+            if not (root / "CASECHECK").exists():
+                self.skipTest("requires a case-insensitive filesystem")
+            root = root / "empty"
+            root.mkdir()
+            target = root / "Notes.txt"
+            alias = root / "NOTES.TXT"
+            log = EventLog(root.parent / "logs")
+            registry, _ = builtin_registry(Workspace(root), log)
+            read = ToolCall("read", "read_file", {"path": str(target)})
+            read_alias = ToolCall("read-alias", "read_file", {"path": str(alias)})
+            write = ToolCall("write", "write_file", {"path": str(alias), "text": "replacement"})
+            with log:
+                self.assertTrue(execute(registry, log, read).is_error)
+                self.assertTrue(execute(registry, log, read_alias).is_error)
+                self.assertEqual(list(log.file_versions.values()), [None])
+                target.write_text("outside creation", encoding="utf-8")
+                self.assertIn("Read it again", execute(registry, log, write).text)
+                self.assertEqual(target.read_text(encoding="utf-8"), "outside creation")
+
+    def test_portable_lookup_uses_directory_entries_for_case_and_other_aliases(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            directory = root / "Reports"
+            directory.mkdir()
+            target = directory / "Quarterly.txt"
+            target.touch()
+
+            original_lstat = Path.lstat
+
+            def lstat(path):
+                aliases = {
+                    directory / "QUARTERLY.TXT": target,
+                    directory / "qUARTERLY.TXT": target,
+                    directory / "QUARTE~1.TXT": target,
+                    directory / "Quarterly.txt.": target,
+                }
+                return original_lstat(aliases.get(path, path))
+
+            with patch("wippen.tools.file_observations._GET_PATH", None), patch.object(Path, "lstat", lstat):
+                with patch("wippen.tools.file_observations.os.scandir", wraps=os.scandir) as scans:
+                    expected = directory / "quarterly.txt"
+                    self.assertEqual(observation_path(target), expected)
+                    self.assertEqual(observation_path(directory / "QUARTERLY.TXT"), expected)
+                    self.assertEqual(observation_path(directory / "QUARTE~1.TXT"), expected)
+                    self.assertEqual(observation_path(directory / "Quarterly.txt."), expected)
+                    self.assertEqual(observation_path(directory / "Other.TXT"), directory / "other.txt")
+                    self.assertEqual(sum(call.args == (directory,) for call in scans.call_args_list), 1)
+
+    def test_case_sensitive_names_keep_separate_observations(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            first, second = root / "notes.txt", root / "NOTES.txt"
+            first.write_text("one", encoding="utf-8")
+            if second.exists():
+                self.skipTest("requires a case-sensitive filesystem")
+            second.write_text("two", encoding="utf-8")
+            log = EventLog(root / "logs")
+            registry, _ = builtin_registry(Workspace(root), log)
+            with log:
+                for number, target in enumerate((first, second)):
+                    self.assertFalse(execute(registry, log, ToolCall(str(number), "read_file", {"path": str(target)})).is_error)
+                self.assertEqual(log.file_versions, {
+                    str(first): sha256(b"one").hexdigest(), str(second): sha256(b"two").hexdigest(),
+                })
+                first.write_text("outside change", encoding="utf-8")
+                write = ToolCall("write", "write_file", {"path": str(second), "text": "updated"})
+                self.assertFalse(execute(registry, log, write).is_error)
+            self.assertEqual(first.read_text(encoding="utf-8"), "outside change")
+
     def test_skill_resource_read_protects_the_same_workspace_path(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
