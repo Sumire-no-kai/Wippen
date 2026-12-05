@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
+import sys
 
 from ..core.events import EventLog
 from ..core.messages import ToolCall
@@ -96,7 +97,9 @@ def builtin_registry(
     )
     shell = _definition(
         "run_command",
-        f"Run a shell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout."
+        (f"Run a Windows PowerShell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout."
+         if sys.platform == "win32" else
+         f"Run a shell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout.")
         + (" The child shell is confined and offline." if child_shell else ""),
         {
             "command": {**text, "minLength": 1},

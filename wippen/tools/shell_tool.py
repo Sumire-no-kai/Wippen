@@ -49,8 +49,6 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
                 network=None, notice=None, call_id="shell", network_grants=(), report_approval_wait=None,
                 cancelled=None) -> str:
     """Launch a command only after the registry has approved this tool call."""
-    if sys.platform == "win32":
-        raise ToolError("Native Windows shell execution is not available yet. Use WSL for shell commands.")
     try:
         directory = workspace.resolve(args.get("cwd") or ".", write=True)
         if not directory.is_dir():
@@ -66,6 +64,17 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
         key: value for key, value in os.environ.items()
         if not key.upper().endswith(("API_KEY", "API_TOKEN"))
     }
+    if sys.platform == "win32":
+        from ..safety.windows_shell import execute
+
+        output = _CommandOutput()
+        try:
+            code = execute(command, directory, environment, timeout, cancelled, output.add)
+        except subprocess.TimeoutExpired as exc:
+            raise ToolError(f"Command timed out after {timeout} seconds. The process tree was stopped.") from exc
+        except (OSError, ValueError) as exc:
+            raise ToolError("Could not start or read the PowerShell command.") from exc
+        return output.result(code)
     notices = []
 
     def report(message):
@@ -148,11 +157,7 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
 
     poll = managed is not None or cancelled is not None
     check_cancelled()
-    head = bytearray()
-    tail = bytearray()
-    head_limit = TEXT_LIMIT // 2
-    tail_limit = TEXT_LIMIT - head_limit
-    output_size = 0
+    output = _CommandOutput()
     try:
         with subprocess.Popen(
             argv, cwd=directory, env=environment,
@@ -181,13 +186,7 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                         if not chunk:
                             selector.unregister(process.stdout)
                             break
-                        output_size += len(chunk)
-                        head_bytes = min(len(chunk), head_limit - len(head))
-                        head.extend(chunk[:head_bytes])
-                        # After filling the fixed head, keep a rolling suffix to
-                        # retain diagnostics printed at the end of the command.
-                        tail.extend(chunk[head_bytes:])
-                        del tail[:max(0, len(tail) - tail_limit)]
+                        output.add(chunk)
                 if offline:
                     # Keep the leader unreaped until group cleanup. Its PID
                     # then cannot be recycled for an unrelated process group.
@@ -214,28 +213,48 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
         if offline:
             raise ToolError("Could not launch or read the offline sandbox. Check the platform backend.") from exc
         raise ToolError("Could not start or read the shell command.") from exc
-    omitted = output_size - len(head) - len(tail)
-    if omitted:
-        # Treat a partial code point at the head cut as omitted output.
-        decoder = getincrementaldecoder("utf-8")(errors="replace")
-        prefix = decoder.decode(head, final=False)
-        omitted += len(decoder.getstate()[0])
-        # A retained tail may start partway through the preceding code point,
-        # which leaves at most three continuation bytes. Binary output can hold
-        # longer runs, so stop there and let the decoder replace the rest.
-        start = 0
-        while start < min(3, len(tail)) and tail[start] & 0b11000000 == 0b10000000:
-            start += 1
-        omitted += start
-        text = (
-            prefix
-            + f"\n[Omitted {omitted} output bytes from the middle. Run a more specific command to see them.]\n"
-            + tail[start:].decode("utf-8", errors="replace")
-        )
-    else:
-        # Decode together so a UTF-8 sequence at the split stays intact.
-        text = (head + tail).decode("utf-8", errors="replace")
-    return f"Exit code: {process.returncode}\n{text}"
+    return output.result(process.returncode)
+
+
+class _CommandOutput:
+    """Keep a fixed head and rolling tail so late diagnostics remain visible."""
+
+    def __init__(self):
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.size = 0
+
+    def add(self, chunk: bytes) -> None:
+        self.size += len(chunk)
+        head_bytes = min(len(chunk), TEXT_LIMIT // 2 - len(self.head))
+        self.head.extend(chunk[:head_bytes])
+        self.tail.extend(chunk[head_bytes:])
+        del self.tail[:max(0, len(self.tail) - (TEXT_LIMIT - TEXT_LIMIT // 2))]
+
+    def result(self, code: int) -> str:
+        head, tail = self.head, self.tail
+        omitted = self.size - len(head) - len(tail)
+        if omitted:
+            # Treat a partial code point at the head cut as omitted output.
+            decoder = getincrementaldecoder("utf-8")(errors="replace")
+            prefix = decoder.decode(head, final=False)
+            omitted += len(decoder.getstate()[0])
+            # A retained tail may start partway through the preceding code point,
+            # which leaves at most three continuation bytes. Binary output can hold
+            # longer runs, so stop there and let the decoder replace the rest.
+            start = 0
+            while start < min(3, len(tail)) and tail[start] & 0b11000000 == 0b10000000:
+                start += 1
+            omitted += start
+            text = (
+                prefix
+                + f"\n[Omitted {omitted} output bytes from the middle. Run a more specific command to see them.]\n"
+                + tail[start:].decode("utf-8", errors="replace")
+            )
+        else:
+            # Decode together so a UTF-8 sequence at the split stays intact.
+            text = (head + tail).decode("utf-8", errors="replace")
+        return f"Exit code: {code}\n{text}"
 
 
 def _kill_group(leader: int) -> None:
