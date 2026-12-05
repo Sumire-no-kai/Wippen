@@ -66,7 +66,7 @@ class InstallScriptTests(unittest.TestCase):
                 calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
                 self.assertEqual(calls[-3:], [
                     ["tool", "install", "--no-config", "--default-index", "https://pypi.org/simple", "--upgrade",
-                     "--managed-python", "--python", "3.13", "--prerelease", "allow", requirement],
+                     "--managed-python", "--python", "3.13", "--prerelease", "if-necessary", requirement],
                     ["tool", "dir"], ["tool", "update-shell"],
                 ])
 

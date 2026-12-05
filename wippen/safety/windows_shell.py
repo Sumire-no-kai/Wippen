@@ -40,6 +40,12 @@ _set_job = _bind("SetInformationJobObject", W.BOOL, W.HANDLE, C.c_int, W.LPVOID,
 _close = _bind("CloseHandle", W.BOOL, W.HANDLE)
 _system_dir = _bind("GetSystemDirectoryW", W.UINT, W.LPWSTR, W.UINT)
 
+# Windows PowerShell writes text to a pipe in the console's code page, which is not UTF-8 on most systems (code page
+# 936 on Chinese Windows, 437 on US English). Wippen decodes command output as UTF-8, so switch PowerShell's output,
+# and what it pipes to native programs, to UTF-8 before the approved command runs.
+_UTF8_OUTPUT = ("try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                "$OutputEncoding = [Console]::OutputEncoding } catch { }\n")
+
 # Start a trusted supervisor which cannot spawn the shell until the parent has
 # assigned it to the job. Closing the gate without a byte means launch failed.
 _SUPERVISOR = """
@@ -97,7 +103,7 @@ def execute(command, directory, environment, timeout, cancelled, add_output) -> 
         environment["SystemRoot"] = str(powershell.parents[3])
     # PowerShell 5.1 joins -Command arguments. Use its Unicode command format
     # to carry the approved text verbatim with all original quotes and spaces.
-    encoded = b64encode(command.encode("utf-16-le")).decode("ascii")
+    encoded = b64encode((_UTF8_OUTPUT + command).encode("utf-16-le")).decode("ascii")
     # The virtual environment's python.exe can spawn another interpreter
     # before assignment. Start the base interpreter directly so the process
     # waiting on stdin is itself the process admitted to the job.

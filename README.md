@@ -51,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b2/insta
 
 Run `wippen` afterward. Open a new terminal first if the executable directory was just added to `PATH`. Run the same installer again to upgrade, or set `WIPPEN_VERSION` to install an exact version. Linux and WSL need the distribution's `bubblewrap` package for the confined shell. The scripts print its install command when it is missing.
 
-To install manually in a Python 3.13 or newer virtual environment, use pip. With an existing uv installation, use `uv tool install --managed-python --python 3.13 --prerelease allow wippen` instead. The published `0.1.0b1` needs WSL on Windows.
+To install manually in a Python 3.13 or newer virtual environment, use pip. With an existing uv installation, use `uv tool install --managed-python --python 3.13 wippen` instead. uv takes a pre-release only while no stable release exists. The published `0.1.0b1` needs WSL on Windows.
 
 ```bash
 python -m pip install wippen

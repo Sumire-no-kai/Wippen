@@ -35,8 +35,10 @@ else
     export PATH
 fi
 
+# Take a pre-release only while no stable release satisfies the requirement: uv keeps
+# this choice for later upgrades, so "allow" would track betas after a stable release.
 "$uv" tool install --no-config --default-index https://pypi.org/simple \
-    --upgrade --managed-python --python 3.13 --prerelease allow "$requirement"
+    --upgrade --managed-python --python 3.13 --prerelease if-necessary "$requirement"
 tool_root=$("$uv" tool dir)
 marker_temp=$(mktemp "$tool_root/.wippen-install.XXXXXX")
 printf '%s\n' 'wippen-installer-v1' "$requirement" > "$marker_temp"
