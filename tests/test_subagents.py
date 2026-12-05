@@ -153,6 +153,60 @@ class SubagentTests(unittest.TestCase):
             self.assertEqual(tuple(child_started[key] for key in ("max_turns", "token_budget", "session_timeout_seconds")),
                              (1, 400, 30))
 
+    def test_cli_offers_confined_child_shell_only_when_the_backend_is_available(self):
+        step, response = chat_fixtures.chunk, chat_fixtures.stream
+        child_call = {
+            "index": 0, "id": "delegate", "type": "function",
+            "function": {"name": "run_subagent", "arguments": '{"task":"Inspect the fixture.","access":"write"}'},
+        }
+
+        for problem in ("Fixture sandbox unavailable", None):
+            with self.subTest(problem=problem), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                settings = root / "config" / "wippen"
+                settings.mkdir(parents=True)
+                (settings / "config.json").write_text('{"shell_sandbox": false}')
+                usage = step(usage=chat_fixtures.USAGE)
+                replies = iter((
+                    response(step({"tool_calls": [child_call]}), step(finish="tool_calls"), usage),
+                    response(step({"content": "Child result"}), step(finish="stop"), usage),
+                    response(step({"content": "Parent result"}), step(finish="stop"), usage),
+                ))
+                requests = []
+
+                def handler(request):
+                    requests.append(json.loads(request.content))
+                    return next(replies)
+
+                def client(**options):
+                    return OpenAI(**options, http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))
+
+                stderr = io.StringIO()
+                environment = {"WIPPEN_CHAT_API_KEY": "fixture", "XDG_CONFIG_HOME": str(settings.parent)}
+                with (
+                    patch.dict(os.environ, environment, clear=True), patch.object(cli, "load_dotenv"),
+                    patch("openai.OpenAI", side_effect=client),
+                    patch("wippen.safety.offline_shell.sandbox_problem", return_value=problem) as probe,
+                    redirect_stdout(io.StringIO()), redirect_stderr(stderr),
+                ):
+                    self.assertEqual(cli_main([
+                        "--provider", "chat-completions", "--base-url", "http://test.invalid/v1",
+                        "--model", "fixture", "--context-window", "16000", "--workdir", tmp,
+                        "--log-dir", str(root / "logs"), "--child-depth", "1", "Parent task.",
+                    ]), 0, stderr.getvalue())
+
+                parent, child, _ = requests
+                definitions = {item["function"]["name"]: item["function"] for item in child["tools"]}
+                self.assertIn("run_command", {item["function"]["name"] for item in parent["tools"]})
+                self.assertIn("write_file", definitions)
+                if problem is None:
+                    self.assertIn("confined and offline", definitions["run_command"]["description"])
+                    self.assertNotIn("Child agents have no shell tool", stderr.getvalue())
+                else:
+                    self.assertNotIn("run_command", definitions)
+                    self.assertEqual(stderr.getvalue().count("Child agents have no shell tool"), 1)
+                probe.assert_called_once_with()
+
     @patch("wippen.core.events.datetime")
     def test_child_has_isolated_history_allowlisted_tools_links_and_parent_usage(self, clock):
         clock.now.return_value = datetime(2026, 12, 1, tzinfo=timezone.utc)
