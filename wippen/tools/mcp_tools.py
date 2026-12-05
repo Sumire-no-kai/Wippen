@@ -305,7 +305,7 @@ def open_mcp_tools(
     servers: Sequence[MCPServerConfig], workdir: Path, emit: Callable[[MCPEvent], None],
     *, timeout: float = _SERVER_TIMEOUT, remote_origins: frozenset[RemoteOrigin] = frozenset(),
     approve_remote: Callable[[MCPServerConfig, RemoteOrigin], bool] | None = None,
-    workspace=None, network=None, backend_problem=None, notice=None,
+    workspace=None, network=None, backend_problem=None, notice=None, require_remote_approval=False,
 ) -> Iterator[tuple[Tool, ...]]:
     """Discover eligible servers, keep tools fixed, and isolate lifecycle failures."""
     if not servers:
@@ -330,7 +330,8 @@ def open_mcp_tools(
                 except ValueError:
                     emit({**scope, "status": "failed", "reason": "invalid_destination"})
                     continue
-                if origin not in remote_origins and (approve_remote is None or not approve_remote(server, origin)):
+                requires_approval = require_remote_approval or origin not in remote_origins
+                if requires_approval and (approve_remote is None or not approve_remote(server, origin)):
                     emit({**scope, "status": "failed", "reason": "destination_not_approved"})
                     continue
             emit({**scope, "status": "starting"})
@@ -390,7 +391,7 @@ class ScopedRemoteMCP:
     """
 
     def __init__(self, servers, workdir, emit, origins, scope, *, approve_remote=None, workspace=None,
-                 network=None, backend_problem=None, notice=None):
+                 network=None, backend_problem=None, notice=None, require_human=lambda: False):
         self.servers = servers
         self.workdir = workdir
         self.emit = emit
@@ -402,6 +403,7 @@ class ScopedRemoteMCP:
         self.network = network
         self.backend_problem = backend_problem
         self.notice = notice
+        self.require_human = require_human
         self.active_scope = None
         self.resources = ExitStack()
         self.current = {}
@@ -411,6 +413,8 @@ class ScopedRemoteMCP:
         self.prompt_decisions.clear()
 
     def _approve(self, server, origin):
+        if self.require_human():
+            return self.approve_remote is not None and self.approve_remote(server, origin)
         if origin not in self.prompt_decisions:
             self.prompt_decisions[origin] = self.approve_remote is not None and self.approve_remote(server, origin)
         return self.prompt_decisions[origin]
@@ -422,6 +426,7 @@ class ScopedRemoteMCP:
             tools = self.resources.enter_context(open_mcp_tools(
                 self.servers, self.workdir, self.emit, remote_origins=self.origins, approve_remote=self._approve,
                 workspace=self.workspace, network=self.network, backend_problem=self.backend_problem, notice=self.notice,
+                require_remote_approval=self.require_human(),
             ))
             self.current = {tool.definition.name: tool for tool in tools}
             self.active_scope = scope
