@@ -5,7 +5,6 @@ from pathlib import Path
 import json
 import multiprocessing
 import os
-import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -27,6 +26,24 @@ def _hold_log(directory, pipe):
         pipe.send((log.path, log.session_id, log.sequence, log.path.stat().st_size))
         if pipe.poll(20):
             pipe.recv()
+
+
+def _reparse_tag(path):
+    """The reparse tag seen by a handle that does not follow the reparse point, or None."""
+    import ctypes
+    from wippen.safety import windows_paths
+
+    # FILE_READ_ATTRIBUTES; share all; OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+    handle = windows_paths._create_file(str(path), 0x80, 7, None, 3, 0x02200000, None)
+    if handle == windows_paths._INVALID:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info = windows_paths._AttributeTag()
+        if not windows_paths._get_file_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return info.ReparseTag if info.Attributes & 0x400 else None
+    finally:
+        windows_paths._close(handle)
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires native Windows")
@@ -119,10 +136,12 @@ class WindowsCoreTests(unittest.TestCase):
         path = self.root / "compressed.txt"
         path.write_text("wippen compression fixture\n" * 4000)
         compact = subprocess.run(["compact.exe", "/c", "/exe:xpress4k", str(path)], capture_output=True, text=True)
-        info = os.lstat(path)
-        if compact.returncode != 0 or not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            self.skipTest(f"single-file compression is unavailable here: {compact.stdout.strip()}")
-        self.assertEqual(info.st_reparse_tag, 0x80000017)  # IO_REPARSE_TAG_WOF
+        # os.lstat reopens a non-surrogate reparse point normally, and the compression filter then hides it. Ask the
+        # way the workspace tools open a component: without following the reparse point.
+        tag = _reparse_tag(path)
+        if compact.returncode != 0 or tag is None:
+            self.skipTest(f"no reparse point after compact (exit {compact.returncode})")
+        self.assertEqual(tag, 0x80000017)  # IO_REPARSE_TAG_WOF
         read = self.registry.execute(ToolCall("read", "read_file", {"path": str(path)}),
                                      approve=lambda _: ToolApproval(True, "user"))
         self.assertFalse(read.is_error, read.text)
