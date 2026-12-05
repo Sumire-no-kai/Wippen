@@ -480,7 +480,8 @@ def _run_provider(
             child_workspace = parent_workspace.snapshot()
             nested = child_capabilities(child_workspace, depth + 1, write) if depth < tree.max_depth else ()
             registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
-                                           policy=config.policy, offline_shell=True, tree=tree)
+                                           policy=config.policy, offline_shell=True, tree=tree,
+                                           child_shell=True, backend_problem=backend_problem)
             return registry
 
         def log_configuration():
@@ -498,7 +499,8 @@ def _run_provider(
             log_configuration=log_configuration, tree=tree, depth=depth,
         )
         current = SubagentTool(child_session, lambda: child_registry(False), select_access=True,
-                               write_tools=(lambda: child_registry(True)) if can_write else None, **common)
+                               write_tools=(lambda: child_registry(True)) if can_write else None,
+                               allow_commands=can_write, **common)
         if depth == 1:
             # Historical parent logs can still dispatch their recorded tool.
             return current, SubagentTool(child_session, lambda: child_registry(False), **common)

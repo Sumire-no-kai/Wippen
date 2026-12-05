@@ -2,9 +2,12 @@
 
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
+import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread, get_ident
+from time import monotonic, sleep
 import unittest
 
 from test_subagents import Session, entries, make_tool, reply
@@ -203,6 +206,81 @@ class ChildExecutionTests(unittest.TestCase):
                 worker.join()
             self.assertTrue(worker_results[0].is_error)
             with tree.child(1):
+                pass
+
+    @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1"
+                         and sys.platform in {"darwin", "linux"}, "requires a native sandbox")
+    def test_native_write_child_runs_only_after_primary_approval(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tree = ChildTree(max_depth=2, max_concurrent=6)
+            log = EventLog(root / "logs")
+            registry, _ = builtin_registry(Workspace(root), log, tree=tree, offline_shell=True, child_shell=True)
+            approved = []
+
+            @contextmanager
+            def factory(definitions):
+                shell = next((tool for tool in definitions if tool.name == "run_command"), None)
+                if shell is None:
+                    yield Session(reply("Read only."))
+                    return
+                self.assertIn("confined and offline", shell.description)
+                yield Session(reply(calls=(ToolCall("command", "run_command", {"command": "printf once > ran"}),)),
+                              reply("Shell finished."))
+
+            child = SubagentTool(factory, lambda: registry, workdir=root, log_dir=root / "logs", model="fixture",
+                                 provider="fixture", system="Fixture", context_limits=ContextLimits(100), tree=tree,
+                                 select_access=True, write_tools=lambda: registry, allow_commands=True)
+
+            def approve(call):
+                self.assertFalse((root / "ran").exists())
+                approved.append((call.id, get_ident()))
+                return ToolApproval(True, "user")
+
+            with log:
+                result = execute_tool_batch((
+                    ToolCall("reader", "run_subagent", {"task": "Read.", "access": "read"}),
+                    ToolCall("writer", "run_subagent", {"task": "Write a marker.", "access": "write"}),
+                ), ToolRegistry((child,)), log, 1, approve=approve)
+            self.assertEqual([item.text for item in result.results], ["Read only.", "Shell finished."])
+            self.assertEqual(approved, [("command", get_ident())])
+            self.assertEqual((root / "ran").read_text(), "once")
+
+    @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1"
+                         and sys.platform in {"darwin", "linux"}, "requires a native sandbox")
+    def test_native_cancelled_child_shell_stops_before_releasing_lease(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tree = ChildTree(max_depth=2, max_concurrent=6)
+            cancelled = Event()
+            registry, _ = builtin_registry(Workspace(root), EventLog(root / "logs"), tree=tree,
+                                           offline_shell=True, child_shell=True)
+            context = ToolContext("child", 1, cancelled.is_set, lambda *_: True)
+            call = ToolCall("test", "run_command", {"command": "touch started; sleep 8; touch late"})
+            finished = []
+
+            def run():
+                try:
+                    registry.execute(call, approve=lambda _: ToolApproval(True, "user"), context=context)
+                except KeyboardInterrupt:
+                    finished.append(True)
+
+            thread = Thread(target=run)
+            thread.start()
+            try:
+                deadline = monotonic() + 3
+                while not (root / "started").exists() and monotonic() < deadline:
+                    sleep(.02)
+                self.assertTrue((root / "started").exists())
+                with self.assertRaisesRegex(ToolError, "already writing"), tree.write(lambda: False):
+                    self.fail("The shell should retain the writer lease.")
+            finally:
+                cancelled.set()
+                thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(finished, [True])
+            self.assertFalse((root / "late").exists())
+            with tree.write(lambda: False):
                 pass
 
     def test_cancelled_writer_keeps_lease_until_handler_exits(self):

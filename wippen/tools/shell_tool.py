@@ -41,11 +41,13 @@ class ShellTool:
             raise ToolError("Shell sandbox unavailable. See the startup notice.")
         return run_command(self.workspace, call.arguments, offline=self.offline,
                            network=self.network, notice=self.notice, call_id=call.id,
-                           report_approval_wait=context.report_approval_wait if context is not None else None)
+                           report_approval_wait=context.report_approval_wait if context is not None else None,
+                           cancelled=context.cancelled if context is not None else None)
 
 
 def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
-                network=None, notice=None, call_id="shell", network_grants=(), report_approval_wait=None) -> str:
+                network=None, notice=None, call_id="shell", network_grants=(), report_approval_wait=None,
+                cancelled=None) -> str:
     """Launch a command only after the registry has approved this tool call."""
     try:
         directory = workspace.resolve(args.get("cwd") or ".", write=True)
@@ -99,7 +101,8 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
         error = None
         try:
             result = _execute(argv, directory, env, timeout, offline=offline, descriptors=descriptors,
-                              lifetime=lifetime, managed=managed, transfer=transfer, deadline=deadline)
+                              lifetime=lifetime, managed=managed, transfer=transfer, deadline=deadline,
+                              cancelled=cancelled)
         except (ToolError, KeyboardInterrupt) as exc:
             error = exc
 
@@ -133,10 +136,16 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
 
 
 def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple,
-             lifetime=None, managed=None, transfer=None, deadline):
+             lifetime=None, managed=None, transfer=None, deadline, cancelled=None):
     def remaining():
         return managed.remaining() if managed is not None else deadline - monotonic()
 
+    def check_cancelled():
+        if cancelled is not None and cancelled():
+            raise KeyboardInterrupt
+
+    poll = managed is not None or cancelled is not None
+    check_cancelled()
     head = bytearray()
     tail = bytearray()
     head_limit = TEXT_LIMIT // 2
@@ -156,6 +165,7 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
                     while selector.get_map():
+                        check_cancelled()
                         if managed is not None:
                             managed.pump()
                         time_left = remaining()
@@ -163,7 +173,7 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                             raise subprocess.TimeoutExpired(argv, timeout)
                         # Poll while managed so approval requests reach the
                         # terminal even when the client has no output yet.
-                        if not selector.select(min(time_left, .05) if managed is not None else time_left):
+                        if not selector.select(min(time_left, .05) if poll else time_left):
                             continue
                         chunk = os.read(process.stdout.fileno(), 8192)
                         if not chunk:
@@ -180,6 +190,7 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                     # Keep the leader unreaped until group cleanup. Its PID
                     # then cannot be recycled for an unrelated process group.
                     while not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+                        check_cancelled()
                         if remaining() <= 0:
                             raise subprocess.TimeoutExpired(argv, timeout)
                         sleep(0.01)

@@ -76,6 +76,7 @@ def builtin_registry(
     workspace: Workspace, log: EventLog | CurrentLog, *, extra_tools: Iterable[Capability] = (),
     policy: PermissionPolicy = PermissionPolicy(), offline_shell: bool = False,
     network=None, shell_notice=None, tree: ChildTree | None = None, backend_problem=None,
+    child_shell: bool = False,
     resolve_skill: Callable[[str], Resource] | None = None,
     wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
@@ -95,7 +96,8 @@ def builtin_registry(
     )
     shell = _definition(
         "run_command",
-        f"Run a shell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout.",
+        f"Run a shell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout."
+        + (" The child shell is confined and offline." if child_shell else ""),
         {
             "command": {**text, "minLength": 1},
             "cwd": {"type": ["string", "null"], "description": "Defaults to the primary workspace"},
