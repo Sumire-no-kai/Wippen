@@ -131,7 +131,7 @@ raise SystemExit(code)
             else:
                 self.fail(log.read_text(encoding="utf-8") if log.exists() else "The updater did not create its log")
         self.assertEqual(json.loads(self.calls.read_text()), [
-            "tool", "upgrade", "--no-config", "--default-index", "https://pypi.org/simple", "--prerelease", "allow", "wippen",
+            "tool", "upgrade", "--no-config", "--default-index", "https://pypi.org/simple", "--prerelease", "if-necessary", "wippen",
         ])
         self.calls.unlink()
         self.marker.write_text("wippen-installer-v1\nwippen==0.1.0b2\n")

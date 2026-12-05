@@ -98,7 +98,7 @@ def _update_installed_tool(prefix: Path, current: str, requirement: str) -> int:
     # Target the environment that owns this CLI even if the invoking shell
     # has a different UV_TOOL_DIR or a project-local uv configuration.
     command = [uv, "tool", "upgrade", "--no-config", "--default-index", "https://pypi.org/simple",
-               "--prerelease", "allow", "wippen"]
+               "--prerelease", "if-necessary", "wippen"]
     environment = {**os.environ, "UV_TOOL_DIR": str(prefix.parent)}
     print(f"Checking for Wippen updates (installed: {current}).", flush=True)
     try:
