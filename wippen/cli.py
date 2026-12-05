@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 
 from .providers import _fake_adapter
 from .tools.builtins import SessionTodos, builtin_registry
+from .tools.ask_user import AskUser
 from .config import (
     PROVIDERS, ConfigError, RuntimeConfig, _user_directory, cli_overrides, endpoint_origin, load_config, parse_cost_limit,
 )
@@ -386,6 +387,9 @@ def _run_provider(
 
         session_options = {}
 
+    ask_user = AskUser(
+        (lambda questions: repl.ask_questions(questions)) if args.task is None and sys.stdin.isatty() else None,
+    )
     workdir = workspace.primary
     directory = _session_directory(args.log_dir)
 
@@ -633,7 +637,7 @@ def _run_provider(
                 if args.task is not None:
                     tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
-                workspace, current_log, extra_tools=(*child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
+                workspace, current_log, extra_tools=(ask_user, *child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=primary_shell_offline,
                 network=network, tree=tree, backend_problem=backend_problem,
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
