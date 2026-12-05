@@ -7,10 +7,12 @@ loop changes the conversation.
 
 import json
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import NoneType
+from typing import BinaryIO
 
 from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
 from .context import ContextMeter
@@ -95,27 +97,32 @@ def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = 
     sessions = []
     for path in log_dir.glob("*.jsonl") if log_dir.is_dir() else ():
         try:
-            records = _records(path.read_bytes())
+            with path.open("rb") as stream:
+                records = _records(stream)
+                last = opening = next(records, None)
+                if opening is None or opening["event"] != "session.started" or opening["session_id"] == exclude:
+                    continue
+                first = opening["data"]
+                if "parent_session_id" in first:
+                    continue
+                if started is not None and any(first.get(field) != started.get(field) for field in MATCHING_FIELDS):
+                    continue
+                inputs = {1: first["task"]} if first.get("task") is not None else {}
+                withdrawn = False
+                for last in records:
+                    event, data = last["event"], last["data"]
+                    if event == "user.message":
+                        inputs[last["sequence"]] = data["text"]
+                    elif event in {"reply.finished", "session.finished"} and data.get("input_disposition") == "withdrawn":
+                        inputs.pop(data["input_sequence"], None)
+                        withdrawn = True
         except ResumeError:
             continue
-        first = records[0]["data"] if records and records[0]["event"] == "session.started" else None
-        if first is None or "parent_session_id" in first or records[0]["session_id"] == exclude:
-            continue
-        if started is not None and any(first.get(field) != started.get(field) for field in MATCHING_FIELDS):
-            continue
-        withdrawn = {
-            record["data"].get("input_sequence") for record in records
-            if record["event"] in {"reply.finished", "session.finished"} and record["data"].get("input_disposition") == "withdrawn"
-        }
-        inputs = [record["data"]["text"] for record in records if record["event"] == "user.message"
-                  and record["sequence"] not in withdrawn]
-        if first.get("task") is not None and 1 not in withdrawn:
-            inputs.insert(0, first["task"])
         if (not inputs and not withdrawn) or log_in_use(path):
             continue
-        updated = records[-1]["time"].astimezone()
+        updated = last["time"].astimezone()
         sessions.append(SessionSummary(
-            path, records[0]["session_id"], updated, inputs[0] if inputs else "[Withdrawn input]",
+            path, opening["session_id"], updated, next(iter(inputs.values()), "[Withdrawn input]"),
             len(inputs), first.get("workdir"),
         ))
     return sorted(sessions, key=lambda session: session.updated, reverse=True)
@@ -146,10 +153,10 @@ def find_session(
 def session_start(path: Path) -> dict:
     """Return validated start metadata for choosing a startup workspace."""
     with path.open("rb") as stream:
-        records = _records(stream.readline())
-    if not records or records[0]["event"] != "session.started":
+        record = next(_records(stream), None)
+    if record is None or record["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
-    data = records[0]["data"]
+    data = record["data"]
     _field(data, "workdir", str)
     _field(data, "provider", str)
     _field(data, "preset", str, NoneType, default=None)
@@ -177,9 +184,13 @@ def restore_child(directory: Path, parent_id: str, child_id: str, started: dict,
     if not re.fullmatch(r"[0-9a-f]{32}", parent_id) or not re.fullmatch(r"[0-9a-f]{32}", child_id):
         raise ResumeError("The child session ID is invalid.")
     parent = directory / f"{parent_id}.jsonl"
-    records = _records(parent.read_bytes())
-    if not any(record["session_id"] == parent_id and record["event"] == "subagent.linked"
-               and record["data"].get("child_session_id") == child_id for record in records):
+    linked = False
+    with parent.open("rb") as stream:
+        for record in _records(stream):
+            if (record["session_id"] == parent_id and record["event"] == "subagent.linked"
+                    and record["data"].get("child_session_id") == child_id):
+                linked = True
+    if not linked:
         raise ResumeError("This session did not start that child.")
     child = directory / f"{child_id}.jsonl"
     if log_in_use(child):
@@ -193,13 +204,18 @@ def restore_child(directory: Path, parent_id: str, child_id: str, started: dict,
 def restore(path: Path, started: dict, *, price: PriceCall | None = None,
             require_finished: bool = False) -> RestoredSession:
     """Rebuild a session's conversation and check that it can continue with `started`."""
-    raw = path.read_bytes()
-    records = _records(raw, AttachmentStore(path))
-    if not records or records[0]["event"] != "session.started":
+    with path.open("rb") as stream:
+        return _restore(path, stream, started, price=price, require_finished=require_finished)
+
+
+def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | None,
+             require_finished: bool) -> RestoredSession:
+    # Replay in order so only data still needed by the conversation stays live.
+    records = _records(stream, AttachmentStore(path))
+    record = next(records, None)
+    if record is None or record["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
-    if require_finished and records[-1]["event"] != "session.finished":
-        raise ResumeError("The child session has not finished.")
-    first = records[0]["data"]
+    first = record["data"]
     if "workspace_roots" in first:
         try:
             for root in _field(first, "workspace_roots", list):
@@ -266,7 +282,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None,
     loaded: tuple[ToolDefinition, ...] = ()
     costs = CostLedger(started=first, price=price)
     meter = ContextMeter()
-    for record in records[1:]:
+    for record in records:
         event, data = record["event"], record["data"]
         try:
             costs, _ = costs.advance(event, data, record["time"])
@@ -477,6 +493,8 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None,
                 exchanges[-1][1] = answer
         except ResumeError as exc:
             raise ResumeError(f"Cannot resume at record {record['sequence']}: {exc}") from exc
+    if require_finished and record["event"] != "session.finished":
+        raise ResumeError("The child session has not finished.")
     interrupted_batch = None
     retained_tool_turn = None
     if calls and conversation is not None and (open_input or one_shot_open):
@@ -499,9 +517,9 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None,
     if conversation is not None:
         _check_pairs(conversation)
     return RestoredSession(
-        path, records[0]["session_id"], first, conversation, last_turn, tokens, answer,
-        tuple((user, reply) for user, reply in exchanges), records[-1]["sequence"], len(raw),
-        tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=records[-1]["version"], retry_text=retry_text,
+        path, record["session_id"], first, conversation, last_turn, tokens, answer,
+        tuple((user, reply) for user, reply in exchanges), record["sequence"], stream.tell(),
+        tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], retry_text=retry_text,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter,
         retained_tool_turn=retained_tool_turn, file_versions=file_versions,
@@ -514,15 +532,14 @@ def instructions_message(instructions: str) -> UserMessage:
                        + (instructions or "The workspace has no AGENTS.md instructions."))
 
 
-def _records(raw: bytes, store: AttachmentStore | None = None) -> list[dict]:
-    """Read one version progression and validate references before applying any recovery policy."""
-    if raw and not raw.endswith(b"\n"):
-        sequence = raw.count(b"\n") + 1
-        raise ResumeError(f"The log ends with an incomplete record {sequence}.")
-    records = []
+def _records(lines: Iterable[bytes], store: AttachmentStore | None = None) -> Iterator[dict]:
+    """Read one version progression and validate each record before replaying it."""
     # A log only promotes at a record which requires a newer reader.
     version = LOG_VERSION
-    for index, line in enumerate(raw.splitlines(), 1):
+    session_id = None
+    for index, line in enumerate(lines, 1):
+        if not line.endswith(b"\n"):
+            raise ResumeError(f"The log ends with an incomplete record {index}.")
         try:
             record = json.loads(line.decode("utf-8"))
         except ValueError as exc:
@@ -531,8 +548,9 @@ def _records(raw: bytes, store: AttachmentStore | None = None) -> list[dict]:
             raise ResumeError(f"Cannot decode record {index}: expected a JSON object.")
         if (type(record.get("sequence")) is not int or record["sequence"] != index
                 or not isinstance(record.get("session_id"), str)
-                or (records and record["session_id"] != records[0]["session_id"])):
+                or (session_id is not None and record["session_id"] != session_id)):
             raise ResumeError(f"The log is out of order or belongs to a different session at record {index}.")
+        session_id = record["session_id"]
         data = record.get("data")
         if not isinstance(data, dict) or not isinstance(record.get("event"), str):
             raise ResumeError(f"Cannot decode record {index}: invalid event or data.")
@@ -569,8 +587,7 @@ def _records(raw: bytes, store: AttachmentStore | None = None) -> list[dict]:
             record["time"] = timestamp
         except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
             raise ResumeError(f"Cannot decode record {index}: invalid timestamp.") from exc
-        records.append(record)
-    return records
+        yield record
 
 
 _MISSING = object()
