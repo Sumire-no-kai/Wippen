@@ -163,6 +163,13 @@ class ToolRegistry:
             bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot,
         )
 
+    def with_tools(self, extra: Iterable[Capability]) -> "ToolRegistry":
+        """Add session-discovered capabilities without losing resource admission."""
+        return ToolRegistry(
+            (*self._tools.values(), *extra), policy=self._policy,
+            bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot,
+        )
+
     def is_read_only(self, name: str) -> bool:
         """Treat an unregistered capability as ineligible for parallel execution."""
         definition = self._definitions.get(name)

@@ -91,6 +91,8 @@ class ReplSettings:
     offline_shell: bool = False
     network: "NetworkSession | None" = None
     resume_session: Callable[[RestoredSession], tuple[ModelSession, ToolRegistry, dict]] | None = None
+    prepare_session: Callable[[RestoredSession | None], tuple[ModelSession, ToolRegistry, dict]] | None = None
+    close_session_extensions: Callable[[], None] | None = None
 
 
 class SlashCommands:
@@ -643,7 +645,10 @@ class Repl:
         """
         registry, fields = self.settings.registry, self.settings.started
         model = self.settings.new_session
-        if restored is not None and self.settings.resume_session is not None:
+        if self.settings.prepare_session is not None:
+            prepared, registry, fields = self.settings.prepare_session(restored)
+            model = lambda: prepared
+        elif restored is not None and self.settings.resume_session is not None:
             resumed_model, registry, fields = self.settings.resume_session(restored)
             model = lambda: resumed_model
         with ExitStack() as resources:
@@ -735,13 +740,15 @@ class Repl:
         if self._log is None:
             return
         log, self._log = self._log, None
-        if self.settings.current_log is not None:
-            self.settings.current_log.attach(None)
         try:
+            if self.settings.close_session_extensions is not None:
+                self.settings.close_session_extensions()
             # A failed recovery leaves the session totals unknown. Keep the last durable event.
             if self._exit_status != 1:
                 log.append("session.finished", answer=self.answer, stop_reason="exit", tokens=self.tokens)
         finally:
+            if self.settings.current_log is not None:
+                self.settings.current_log.attach(None)
             self._session_resources.close()
 
     def _on_event(self, name: str, data: dict) -> None:

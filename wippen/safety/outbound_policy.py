@@ -47,6 +47,7 @@ class EndpointGrant:
     destination: Destination
     expires_at: float
     private_addresses: frozenset[Address] = frozenset()
+    loopback_only: bool = False
 
     def __post_init__(self):
         if not math.isfinite(self.expires_at):
@@ -109,6 +110,10 @@ def decide_destination(
     for candidate in resolved:
         address = numeric_address(str(candidate))
         if address.is_multicast or address.is_unspecified:
+            continue
+        if grant.loopback_only:
+            if address.is_loopback:
+                allowed.append(address)
             continue
         if address in grant.private_addresses or (_public(address) and not destination.local_name):
             allowed.append(address)

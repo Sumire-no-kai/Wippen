@@ -96,6 +96,8 @@ The model base URL can point to Tapedeck. The API key is used only to send reque
 
 ### Deferred loading of MCP tool definitions
 
+Remote MCP discovery requires a matching origin admitted on the command line or in the current interactive session. Interactive grants are cleared on `/new` and `/resume`. [The remote transport](../wippen/safety/remote_endpoint.py) checks each HTTP exchange and connects through the broker, retaining normal HTTPS certificate checks. [The scope owner](../wippen/tools/mcp_tools.py) closes a remote server before discovering its replacement after a workspace change. Advertised tools keep their original schemas and dispatch only to a replacement with a matching definition.
+
 The registry fixes the names, complete parameter schemas and permissions of MCP tools when the session starts. Adapters that support appending definitions put the complete built-in tools and `load_tool` in the initial `tools`. The catalog is sent with the description of `load_tool`, and each MCP tool has only its name and a one-line summary in the catalog. Other tools are declared in full at startup as usual.
 
 The model first calls `load_tool` with an exact name from the catalog. The core takes the definition from the registry's snapshot and appends it only after all call results in the batch are paired. The same name is appended only once. An early call in the same batch still gets an error, because the model made that call before it saw the schema. When the model calls the MCP tool normally in the next turn, the registry still checks the arguments and the execution permission.

@@ -186,6 +186,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
                         help="Override an MCP server definition")
     parser.add_argument("--allow-project-mcp", action="append", default=[], metavar="NAME",
                         help="Permit the named project MCP server to start for this run")
+    parser.add_argument("--allow-remote-mcp", action="append", default=[], metavar="ORIGIN",
+                        help="Approve one exact HTTP(S) origin for remote MCP discovery and requests")
     parser.add_argument("--allow-project-base-url", action="store_true",
                         help="Permit a project API endpoint on a different origin")
     parser.add_argument("--skill-dir", dest="skill_dirs", action="append", metavar="PATH",
@@ -486,18 +488,29 @@ def _run_provider(
         )
 
     servers = config.allowed_mcp_servers(args.allow_project_mcp)
+    from .safety.remote_endpoint import RemoteOrigin
+
+    try:
+        remote_origins = frozenset(RemoteOrigin.from_url(origin, approval=True) for origin in args.allow_remote_mcp)
+    except ValueError as exc:
+        parser.error(str(exc))
+    stdio_servers = tuple(server for server in servers if server.transport == "stdio")
+    remote_servers = tuple(server for server in servers if server.transport == "streamable-http")
+    scoped_remote = None
 
     def open_extensions(record):
         """Start the allowed MCP servers for the length of the run or session."""
-        if not servers:
+        if not stdio_servers:
             return nullcontext(())
         from .tools.mcp_tools import open_mcp_tools
 
-        return open_mcp_tools(servers, workdir, record)
+        return open_mcp_tools(stdio_servers, workdir, record)
 
     def report_mcp(event: dict) -> None:
         if event["status"] in {"failed", "exit_failed"}:
-            print(f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).", file=sys.stderr)
+            hint = (" Pass --allow-remote-mcp with its exact HTTP(S) origin."
+                    if event["reason"] == "destination_not_approved" else "")
+            print(f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).{hint}", file=sys.stderr)
 
     current_log = CurrentLog()
     network = None
@@ -514,9 +527,17 @@ def _run_provider(
     @contextmanager
     def open_parent(resources: ExitStack):
         """Share the parent client, registry and MCP connections across its sessions."""
+        nonlocal scoped_remote
         client = resources.enter_context(open_client())
         with ExitStack() as extensions:
             tools = extensions.enter_context(open_extensions(record_mcp))
+            if remote_servers:
+                from .tools.mcp_tools import ScopedRemoteMCP
+
+                scoped_remote = ScopedRemoteMCP(remote_servers, workdir, record_mcp, remote_origins, lambda: workspace.roots)
+                extensions.callback(scoped_remote.close)
+                if args.task is not None:
+                    tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.offline_shell,
@@ -564,7 +585,7 @@ def _run_provider(
                 def new_session():
                     return model_for(client, registry.definitions)
 
-                def resume_session(restored):
+                def resume_session(restored, current_registry=registry):
                     saved = restored.started
                     current_options = started["request_options"]
                     request_options = current_options | saved.get("request_options", {})
@@ -574,8 +595,8 @@ def _run_provider(
                         options["request_options"] = request_options
 
                     inline = saved.get("tool_loading") == "inline"
-                    declared, deferred = _recorded_tools(saved["tools"], registry.definitions, restored.deferred_tools)
-                    available = registry.restrict(declared | {tool.name for tool in deferred})
+                    declared, deferred = _recorded_tools(saved["tools"], current_registry.definitions, restored.deferred_tools)
+                    available = current_registry.restrict(declared | {tool.name for tool in deferred})
                     resumed = Session(
                         client, model, saved["system"], request_options[output_key],
                         final_turn_prompt=saved["final_turn_prompt"], tools=available.definitions, **options,
@@ -591,6 +612,26 @@ def _run_provider(
                     }
                     return resumed, available, fields
 
+                def approve_remote(server, origin):
+                    try:
+                        return confirm(
+                            "Allow remote MCP discovery?",
+                            f"{server.name} ({server.source} configuration)\n{origin}",
+                            "Allow for this session", "Deny",
+                        )
+                    except (EOFError, KeyboardInterrupt):
+                        return False
+
+                def prepare_session(restored):
+                    scoped_remote.new_session()
+                    updated = registry.with_tools(scoped_remote.tools())
+                    if restored is not None:
+                        return resume_session(restored, updated)
+                    session_model = model_for(client, updated.definitions)
+                    return session_model, updated, startup_fields(session_model, started)
+
+                if scoped_remote is not None:
+                    scoped_remote.approve_remote = approve_remote
                 repl = Repl(ReplSettings(
                     new_session=new_session, log_dir=directory, workdir=workdir,
                     started=startup_fields(new_session(), started), limits=limits,
@@ -601,11 +642,17 @@ def _run_provider(
                     close_extensions=close_extensions, offline_shell=config.offline_shell, network=network,
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
+                    prepare_session=prepare_session if scoped_remote is not None else None,
+                    close_session_extensions=scoped_remote.close if scoped_remote is not None else None,
                 ))
                 shell_notice = repl.display.notice
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
                                          connection_settings))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
+                if scoped_remote is not None:
+                    # Restore the workspace first. A changed scope closes the
+                    # previous remote connection before replacement discovery.
+                    repl.session_hooks.append(lambda *_: scoped_remote.refresh())
                 result = repl.run(resume="latest" if args.continue_session else args.resume)
                 return relaunch if relaunch is not None else result
         except OSError as exc:
