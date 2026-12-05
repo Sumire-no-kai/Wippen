@@ -61,6 +61,17 @@ class SecurityDecisionTests(unittest.TestCase):
         self.assertEqual(rows["tool.approval"]["source"], "hard_boundary")
         self.assertEqual(rows["tool.finished"]["failure"], "policy_denied")
 
+    def test_a_failed_approval_prompt_is_not_recorded_as_a_policy_denial(self):
+        def broken(_):
+            raise RuntimeError("synthetic prompt failure")
+
+        rows = self.batch(ToolCall("write", "write_file", {"path": "value", "text": "fixture"}), approve=broken)
+        decision, finished = rows["tool.approval"], rows["tool.finished"]
+        self.assertEqual((decision["approved"], decision["by"]), (False, "policy"))
+        self.assertEqual(decision["error"], "The approval prompt failed (RuntimeError).")
+        self.assertEqual(finished["failure"], "approval_unavailable")
+        self.assertFalse((self.root / "value").exists())
+
     @unittest.skipIf(sys.platform == "win32", "uses POSIX process fixtures")
     def test_launch_status_timeout_and_command_status_are_distinct(self):
         approve = lambda _: ToolApproval(True, "--yes")
