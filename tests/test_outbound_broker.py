@@ -132,6 +132,29 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         self.resolve.assert_awaited_once_with(target)
         self.assertEqual([event.outcome for event in self.events], ["allowed", "ungranted"])
 
+    async def test_marked_connections_reprompt_for_a_preapproved_endpoint(self):
+        async def serve(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+
+        async with self.origin(serve) as port:
+            target = Destination("127.0.0.1", port)
+            initial = self.grant(target)
+
+            async def approve(destination):
+                return EndpointGrant(destination, self.deadline(), by="user", scope="once")
+
+            ask = AsyncMock(side_effect=approve)
+            async with self.broker.invocation("marked", deadline=self.deadline(), grants=[initial],
+                                              approve=ask, require_human=lambda: True) as proxy:
+                for _ in range(2):
+                    self.assertIn(b"200 OK", await self.http_request(proxy, target.host, port))
+            self.assertEqual(ask.await_count, 2)
+            async with self.broker.invocation("unattended", deadline=self.deadline(), grants=[initial],
+                                              require_human=lambda: True) as proxy:
+                self.assertIn(b"403 Forbidden", await self.http_request(proxy, target.host, port))
+            self.assertEqual([event.outcome for event in self.events], ["allowed", "allowed", "human_required"])
+
     async def test_private_resolution_requires_explicit_address_grant(self):
         accessed = asyncio.Event()
 

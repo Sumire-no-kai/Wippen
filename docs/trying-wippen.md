@@ -250,6 +250,9 @@ Servers from the user file and from `--mcp-server NAME=JSON` start without a fla
 Use /audit to show the last 25 security decisions in the current session, including after resume or compaction. Use /audit 50 for a longer view (maximum 100). An entry identifies the call, tool or endpoint, decision source and outcome when those fields are recorded. The view omits command text, input and output bodies, and free-form denial reasons. Earlier logs show the fields that were available when they were written.
 
 
+
+After an MCP tool returns, a shell command reaches an approved destination, or a marked child returns, the status line shows "untrusted context". The marker survives compaction and resume. In a marked session each outbound connection or external tool invocation needs one-time approval. Earlier grants and --yes do not settle it. The same rule applies to every host-mode shell command, including native PowerShell, because Wippen cannot confine its network access.
+
 ## Logs
 
 Each session writes one JSONL file, named after its session ID, to `$XDG_STATE_HOME/wippen/` (by default `~/.local/state/wippen/`) or to `--log-dir`. All projects share this directory, and child sessions write their own files there. Each file is created readable only by you.

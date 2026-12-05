@@ -249,13 +249,13 @@ class MCPToolsTests(unittest.TestCase):
                     compressed = b64decode(tool["content"][1]["source"]["data"])
                     self.assertNotEqual(compressed, b64decode(IMAGE_DATA))
                     self.assertEqual(image_size(ImageBlock(compressed, "image/png")), (1, 1))
-                    self.assertEqual(finished["version"], 2)
+                    self.assertEqual(finished["version"], 4)
                     archived, = tuple((log.path.parent / (log.path.stem + ".attachments") / "sha256").iterdir())
                     self.assertEqual(archived.read_bytes(), compressed)
                 else:
                     self.assertTrue(json.loads(outgoing)["is_error"])
                     self.assertIn("Attachment omitted: image/png", outgoing)
-                    self.assertEqual(finished["version"], 1)
+                    self.assertEqual(finished["version"], 4)
                     self.assertFalse((log.path.parent / (log.path.stem + ".attachments")).exists())
 
     def test_stdio_reports_invalid_images_and_preserves_valid_images_on_tool_errors(self):

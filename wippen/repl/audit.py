@@ -39,6 +39,8 @@ def audit_rows(path: Path, limit: int) -> tuple[str, ...]:
                 name = _text(data.get("name"), active.pop(call, "tool"))
                 if isinstance(data.get("failure"), str):
                     entries.append(f"{prefix} · {name} · {_text(data['failure'])}")
+            elif event == "security.context_marked":
+                entries.append(f"{prefix} · context marked untrusted ({_text(data.get('source'))})")
             elif event == "network.connection":
                 try:
                     endpoint = str(Destination(data["host"], data["port"]))

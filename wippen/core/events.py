@@ -20,11 +20,14 @@ else:
     import fcntl
 
 LOG_VERSION = 1
+UNTRUSTED_SOURCES = frozenset({"mcp", "shell_network", "child", "parent"})
 REPLAY_EVENTS_V3 = frozenset({"input.tool_progress_retained", "tool.batch_recovered", "workspace.instructions_updated"})
 
 
 def event_log_version(version: int, event: str, has_media: bool) -> int:
     """Promote at the first record an older reader cannot safely replay."""
+    if event == "security.context_marked":
+        return max(version, 4)
     required = 3 if event in REPLAY_EVENTS_V3 else 2 if has_media else LOG_VERSION
     return max(version, required)
 
@@ -102,6 +105,7 @@ class EventLog:
         self._costs = CostLedger(price=price)
         self._sequence = 0
         self.file_versions: dict[str, str | None] = {}
+        self.untrusted = False
         self._file: TextIO | None = None
         self._listeners = tuple(listeners)
         self._read_size: int | None = None
@@ -111,13 +115,14 @@ class EventLog:
         cls, path: Path, session_id: str, sequence: int, read_size: int,
         listeners: Sequence[Callable[[str, dict], None]] = (), *, version: int | None = None,
         cost: SessionCost = SessionCost(), price: PriceCall | None = None,
-        file_versions: dict[str, str | None] | None = None,
+        file_versions: dict[str, str | None] | None = None, untrusted: bool = False,
     ) -> "EventLog":
         """Continue a session's own log after it was read up to `read_size` bytes."""
         log = cls(path.parent, listeners, price=price)
         log.session_id = session_id
         log.path = path
         log.version = version
+        log.untrusted = untrusted
         log._sequence = sequence
         log._read_size = read_size
         log._costs = CostLedger(total=cost, price=price)
@@ -173,6 +178,12 @@ class EventLog:
     @property
     def cost(self) -> SessionCost:
         return self._costs.cost
+
+    def mark_untrusted(self, call_id: str, source: str) -> None:
+        """Record the first transition before admitting another tool."""
+        if not self.untrusted:
+            self.append("security.context_marked", call_id=call_id, source=source)
+            self.untrusted = True
 
     def append(self, event: str, **data: object) -> None:
         """Flush one complete record and then advance the in-memory sequence."""

@@ -233,10 +233,13 @@ class SubagentTool:
             else:
                 opening.start(fields)
                 log.append("user.message", turn=turn, text=task)
+            input_sequence = log.sequence
+            if parent.untrusted:
+                log.mark_untrusted(call.id, "parent")
             conversation = (restored.conversation.append(message) if restored is not None and restored.conversation is not None
                             else Conversation.start(message))
             result = run(
-                opening.model, log, self._workdir, conversation=conversation, first_turn=turn, input_sequence=log.sequence,
+                opening.model, log, self._workdir, conversation=conversation, first_turn=turn, input_sequence=input_sequence,
                 context_limits=self._context_limits,
                 max_turns=self._max_turns, token_budget=token_budget, max_cost=max_cost, on_text=lambda _: None,
                 registry=opening.registry, should_cancel=cancelled, approve_tool=parent.approve_child,
@@ -250,6 +253,8 @@ class SubagentTool:
                 log.append("reply.finished", **reply)
                 reply["tokens"] += restored.tokens
             log.append("session.finished", **reply)
+            if log.untrusted and parent.report_untrusted is not None:
+                parent.report_untrusted("child")
 
         suffix = f"\n\nChild session ID: {log.session_id}"
 

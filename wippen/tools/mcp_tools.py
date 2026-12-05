@@ -271,7 +271,7 @@ def _open_client(portal, manager, pump):
 
 def _tool(
     portal: BlockingPortal, client: Client, spec, server: MCPServerConfig,
-    emit: Callable[[MCPEvent], None], timeout: float, pump=None,
+    emit: Callable[[MCPEvent], None], timeout: float, pump=None, *, external=True,
 ) -> Tool:
     name = _tool_name(server.name, spec.name)
 
@@ -297,7 +297,7 @@ def _tool(
     # Read-only server annotations are hints. Every external call uses the
     # same execution approval path as other side-effect tools.
     definition = ToolDefinition(name, spec.description or "MCP tool.", spec.input_schema, source="mcp", read_only=False)
-    return Tool(definition, invoke)
+    return Tool(definition, invoke, external=external)
 
 
 @contextmanager
@@ -355,7 +355,7 @@ def open_mcp_tools(
                         portal, _connect(server, workdir, timeout, disconnected, origin, launch), pump,
                     ))
                     specs = _wait_for_server(portal.start_task_soon(_discover, client, timeout), pump)
-                    tools = [_tool(portal, client, spec, server, emit, timeout, pump) for spec in specs]
+                    tools = [_tool(portal, client, spec, server, emit, timeout, pump, external=launch is None) for spec in specs]
                     ToolRegistry(tools)
                     if any(tool.definition.name in active for tool in tools):
                         raise ToolError("MCP tool names collide across configured servers.")
@@ -433,7 +433,7 @@ class ScopedRemoteMCP:
 
     def tools(self):
         self.refresh()
-        return tuple(Tool(tool.definition, self._dispatch(tool.definition), parallel_safe=False)
+        return tuple(Tool(tool.definition, self._dispatch(tool.definition), parallel_safe=False, external=tool.external)
                      for tool in self.current.values())
 
     def _dispatch(self, definition):

@@ -22,14 +22,16 @@ class NetworkRequest:
     directory: Path
     destination: Destination
     tool: str = "run_command"
+    human_only: bool = False
 
 
 class NetworkSession:
     """Own the broker and remembered destinations for one live session."""
 
-    def __init__(self, *, choose=None, record=None, preapproved=()):
+    def __init__(self, *, choose=None, record=None, preapproved=(), require_human=lambda: False):
         self.choose = choose
         self.record = record
+        self.require_human = require_human
         self.preapproved = frozenset(preapproved)
         self._remembered = set()
         self._loop = None
@@ -65,8 +67,8 @@ class NetworkSession:
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result()
 
     @contextmanager
-    def command(self, call_id, directory, roots, deadline, notify, *, grants=(), report_approval_wait=None, tool="run_command"):
-        invocation = _CommandNetwork(self, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool)
+    def command(self, call_id, directory, roots, deadline, notify, *, grants=(), report_approval_wait=None, tool="run_command", on_connected=None):
+        invocation = _CommandNetwork(self, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool, on_connected)
         try:
             yield invocation
         finally:
@@ -74,10 +76,11 @@ class NetworkSession:
 
 
 class _CommandNetwork:
-    def __init__(self, session, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool):
+    def __init__(self, session, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool, on_connected):
         self.session = session
         self.call_id = call_id
         self.tool = tool
+        self.on_connected = on_connected
         self.directory = directory
         self.scope = roots
         self.deadline = deadline
@@ -119,7 +122,7 @@ class _CommandNetwork:
             context = broker.invocation(
                 self.call_id, deadline=self.deadline, grants=grants,
                 approve=self._ask if self.session.choose is not None else None,
-                listener=listener, authorization=authorization, clock=self.clock,
+                listener=listener, authorization=authorization, clock=self.clock, require_human=self.session.require_human,
             )
             endpoint = await context.__aenter__()
             self.context = context
@@ -145,6 +148,10 @@ class _CommandNetwork:
             except Empty:
                 return
             if isinstance(item, BrokerEvent):
+                if item.outcome == "allowed" and self.on_connected is not None:
+                    self.on_connected()
+                if item.outcome == "human_required":
+                    self.notify("Untrusted context requires interactive approval for each outbound connection.")
                 if item.outcome == "allowed" and item.destination in self.remember:
                     self.session._remembered.add((self.scope, item.destination))
                     self.remember.discard(item.destination)
@@ -156,7 +163,10 @@ class _CommandNetwork:
                 continue
             self.session._run(self.clock.pause())
             try:
-                choice = self.session.choose(NetworkRequest(self.call_id, self.directory, destination, self.tool))
+                human_only = self.session.require_human()
+                choice = self.session.choose(NetworkRequest(self.call_id, self.directory, destination, self.tool, human_only))
+                if human_only and choice != "once":
+                    choice = "deny"
             finally:
                 waited = self.session._run(self.clock.resume())
                 if self.report_approval_wait is not None:

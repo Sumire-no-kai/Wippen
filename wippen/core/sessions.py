@@ -17,7 +17,7 @@ from typing import BinaryIO
 from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
 from .context import ContextMeter
 from .cost import CostLedger, PriceCall, SessionCost
-from .events import EventLog, LOG_VERSION, block_locations, event_log_version, log_in_use
+from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, block_locations, event_log_version, log_in_use
 from .file_versions import FileVersion
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
@@ -76,6 +76,7 @@ class RestoredSession:
     context_meter: ContextMeter = field(default_factory=ContextMeter)
     retained_tool_turn: int | None = None
     file_versions: dict[str, str | None] = field(default_factory=dict)
+    untrusted: bool = False
 
     def record_recovery(self, log: EventLog) -> bool:
         """Commit the same interruption decision for startup and an in-process cancel."""
@@ -282,10 +283,16 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     loaded: tuple[ToolDefinition, ...] = ()
     costs = CostLedger(started=first, price=price)
     meter = ContextMeter()
+    untrusted = False
     for record in records:
         event, data = record["event"], record["data"]
         try:
             costs, _ = costs.advance(event, data, record["time"])
+            if event == "security.context_marked":
+                _field(data, "call_id", str)
+                if untrusted or _field(data, "source", str) not in UNTRUSTED_SOURCES:
+                    raise ResumeError("Invalid security context marker.")
+                untrusted = True
             if event in {"model.finished", "subagent.linked", "context.compacted"} and data.get("trigger") != "user":
                 reply_tokens += _field(data, "tokens", int, NoneType, default=None) or 0
             if event in {"reply.finished", "session.finished"} and "input_disposition" in data:
@@ -522,7 +529,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], retry_text=retry_text,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter,
-        retained_tool_turn=retained_tool_turn, file_versions=file_versions,
+        retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=untrusted,
     )
 
 
