@@ -51,8 +51,8 @@ or choose another. During a conversation, open the same screen with `/settings` 
 status bar. `wippen setup` opens it directly from the shell. Use either entry point to
 add another provider or replace a key, and choose whether to set a new default.
 
-Wippen saves keys in macOS Keychain or Linux Secret Service. If the system store is
-unavailable, the in-app settings can use the key until Wippen exits. An environment key
+Wippen saves keys in macOS Keychain, Windows Credential Manager, or Linux Secret Service.
+If the system store is unavailable, the in-app settings can use the key until Wippen exits. An environment key
 takes precedence. Saved keys are sent only to each provider's official API endpoint, so a
 custom base URL needs its key in the environment. After you save, Wippen can open a new
 conversation with the provider and model you chose. The earlier session keeps its original
