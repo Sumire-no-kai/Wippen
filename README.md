@@ -27,7 +27,7 @@ Wippen is an open-source Python harness for running a coding agent locally from 
 
 The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, compatible Chat Completions endpoints and Gemini Interactions. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
 
-**In development · Stage 2.** The `wippen` package runs tasks through four protocols, with optional approval for edits and shell commands. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
+**In development · Stage 3.** The `wippen` package runs tasks through four protocols. By default it asks before edits and shell commands. On macOS and Linux, approved commands run in a sandbox by default and reach the network only through approved destinations. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
 
 ## The name
 
@@ -61,7 +61,7 @@ can pick up newer betas. Installs managed by pipx, uv, or a source checkout use 
 update mechanisms. The command reports the applicable path. To pass a literal task named
 `setup` or `update`, use `wippen -- setup` or `wippen -- update`.
 
-On Windows, install inside a Linux distribution under WSL. Approved shell commands use confinement by default. An unavailable backend refuses the command. See the [shell qualification](docs/stage-3-shell-qualification.md) for the tested platforms and known limits.
+On Windows, install inside a Linux distribution under WSL. Approved shell commands use confinement by default. Wippen checks the sandbox backend at startup and says what is missing if it cannot start. See the [shell qualification](docs/stage-3-shell-qualification.md) for the tested platforms and known limits.
 
 ## Running the offline CLI
 
