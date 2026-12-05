@@ -536,7 +536,8 @@ def _run_provider(
 
                 scoped_remote = ScopedRemoteMCP(remote_servers, workdir, record_mcp, remote_origins, lambda: workspace.roots)
                 extensions.callback(scoped_remote.close)
-                tools = (*tools, *scoped_remote.tools())
+                if args.task is not None:
+                    tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.offline_shell,
@@ -584,7 +585,7 @@ def _run_provider(
                 def new_session():
                     return model_for(client, registry.definitions)
 
-                def resume_session(restored):
+                def resume_session(restored, current_registry=registry):
                     saved = restored.started
                     current_options = started["request_options"]
                     request_options = current_options | saved.get("request_options", {})
@@ -594,8 +595,8 @@ def _run_provider(
                         options["request_options"] = request_options
 
                     inline = saved.get("tool_loading") == "inline"
-                    declared, deferred = _recorded_tools(saved["tools"], registry.definitions, restored.deferred_tools)
-                    available = registry.restrict(declared | {tool.name for tool in deferred})
+                    declared, deferred = _recorded_tools(saved["tools"], current_registry.definitions, restored.deferred_tools)
+                    available = current_registry.restrict(declared | {tool.name for tool in deferred})
                     resumed = Session(
                         client, model, saved["system"], request_options[output_key],
                         final_turn_prompt=saved["final_turn_prompt"], tools=available.definitions, **options,
@@ -611,6 +612,26 @@ def _run_provider(
                     }
                     return resumed, available, fields
 
+                def approve_remote(server, origin):
+                    try:
+                        return confirm(
+                            "Allow remote MCP discovery?",
+                            f"{server.name} ({server.source} configuration)\n{origin}",
+                            "Allow for this session", "Deny",
+                        )
+                    except (EOFError, KeyboardInterrupt):
+                        return False
+
+                def prepare_session(restored):
+                    scoped_remote.new_session()
+                    updated = registry.with_tools(scoped_remote.tools())
+                    if restored is not None:
+                        return resume_session(restored, updated)
+                    session_model = model_for(client, updated.definitions)
+                    return session_model, updated, startup_fields(session_model, started)
+
+                if scoped_remote is not None:
+                    scoped_remote.approve_remote = approve_remote
                 repl = Repl(ReplSettings(
                     new_session=new_session, log_dir=directory, workdir=workdir,
                     started=startup_fields(new_session(), started), limits=limits,
@@ -621,6 +642,8 @@ def _run_provider(
                     close_extensions=close_extensions, offline_shell=config.offline_shell, network=network,
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
+                    prepare_session=prepare_session if scoped_remote is not None else None,
+                    close_session_extensions=scoped_remote.close if scoped_remote is not None else None,
                 ))
                 shell_notice = repl.display.notice
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",

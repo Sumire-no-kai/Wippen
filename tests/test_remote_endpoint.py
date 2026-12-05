@@ -1,16 +1,28 @@
 """Remote MCP must name an approved origin before doing discovery."""
 
 import asyncio
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+import io
+import json
+import os
+from ipaddress import ip_address
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import AsyncMock, patch
 
 import httpx2
 from pathlib import Path
 
+from catalog_fixture import cli_main
 from test_mcp_tools import http_fixture
+from wippen import cli
 from wippen.config import MCPServerConfig
 from wippen.core.messages import ToolCall
+from wippen.core.sessions import restore
+from wippen.repl.session import Repl
 from wippen.core.tool_registry import ToolApproval, ToolRegistry
+from wippen.safety.outbound_broker import OutboundBroker
 from wippen.safety.outbound_policy import Destination
 from wippen.safety.remote_endpoint import ApprovedRemoteTransport, RemoteOrigin
 from wippen.tools.mcp_tools import ScopedRemoteMCP, open_mcp_tools
@@ -26,6 +38,86 @@ class RemoteAdmissionTests(unittest.TestCase):
         self.assertEqual(packets, [])
         self.assertEqual(events, [{"server": "remote", "transport": "streamable-http",
                                    "status": "failed", "reason": "destination_not_approved"}])
+
+    def test_prompt_grant_is_reset_on_session_switch(self):
+        packets, events, prompts = [], [], []
+        with http_fixture(packets) as url:
+            server = MCPServerConfig("remote", "project", "streamable-http", url=url)
+
+            def choose(selected, origin):
+                prompts.append((selected.name, selected.source, origin))
+                return len(prompts) != 1
+
+            scoped = ScopedRemoteMCP((server,), Path.cwd(), events.append, frozenset(), lambda: (),
+                                     approve_remote=choose)
+            self.addCleanup(scoped.close)
+            self.assertEqual(scoped.tools(), ())
+            self.assertEqual(packets, [])
+            scoped.new_session()
+            self.assertEqual(len(scoped.tools()), 1)
+            self.assertEqual(len(packets), 2)
+            scoped.new_session()
+            self.assertEqual(len(scoped.tools()), 1)
+            self.assertEqual(len(packets), 4)
+            self.assertEqual(prompts, [("remote", "project", RemoteOrigin.from_url(url))] * 3)
+
+    def test_cli_interactive_resume_asks_again_before_discovery(self):
+        packets, prompts = [], []
+        with TemporaryDirectory() as folder, http_fixture(packets) as url:
+            base = Path(folder)
+            configuration = base / "config" / "wippen"
+            configuration.mkdir(parents=True)
+            (configuration / "config.json").write_text(json.dumps({
+                "mcp_servers": {"web": {"transport": "streamable-http", "url": url}},
+            }))
+            work = base / "work"
+            work.mkdir()
+
+            def choose(_title, details, _yes, _no):
+                prompts.append((details, len(packets)))
+                return True
+
+            def run(repl, resume=None):
+                self.assertEqual(packets, [])
+                repl._open_session()
+                previous = repl.log.path
+                self.assertIn("mcp__web__echo", {item.name for item in repl._registry.definitions})
+                repl.new_session()
+                repl._close_session()
+                resumed = restore(previous, repl.settings.started)
+                repl._open_session(resumed)
+                repl._close_session()
+                return 0
+
+            environment = {"XDG_CONFIG_HOME": str(configuration.parent), "WIPPEN_CHAT_API_KEY": "fixture"}
+            with patch.dict(os.environ, environment, clear=True), patch.object(cli, "load_dotenv"), \
+                 patch.object(Repl, "run", run), patch("wippen.repl.provider_dialog.confirm", side_effect=choose), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(cli_main([
+                    "--provider", "chat-completions", "--base-url", "http://fixture.test/v1",
+                    "--model", "fixture", "--context-window", "16000",
+                    "--workdir", str(work), "--log-dir", str(base / "logs"),
+                ]), 0)
+        self.assertEqual([count for _, count in prompts], [0, 2, 4])
+        self.assertTrue(all("web (user configuration)" in details and str(RemoteOrigin.from_url(url)) in details
+                            for details, _ in prompts))
+        self.assertEqual(len(packets), 6)
+
+    def test_localhost_grant_allows_loopback_and_reports_rejected_private_answers(self):
+        packets, events = [], []
+        with http_fixture(packets) as fixture_url:
+            url = fixture_url.replace("127.0.0.1", "fixture.localhost")
+            server = MCPServerConfig("remote", "user", "streamable-http", url=url)
+            approved = frozenset({RemoteOrigin.from_url(url)})
+            for ip, expected in (("127.0.0.1", "ready"), ("10.0.0.2", "failed")):
+                answer = AsyncMock(return_value=(ip_address(ip),))
+                with patch("wippen.safety.remote_endpoint.OutboundBroker",
+                           side_effect=lambda **kw: OutboundBroker(resolve=answer, **kw)):
+                    with open_mcp_tools((server,), Path.cwd(), events.append, remote_origins=approved) as tools:
+                        self.assertEqual(len(tools), expected == "ready", events)
+                self.assertTrue(any(event["status"] == expected for event in events))
+            self.assertEqual(events[-1]["reason"], "address_denied")
+            self.assertEqual(len(packets), 2)
 
     def test_origin_must_match_scheme_hostname_and_port(self):
         packets, events = [], []
