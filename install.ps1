@@ -34,8 +34,10 @@ function Invoke-Uv([string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "uv exited with status $LASTEXITCODE." }
 }
 
+# Take a pre-release only while no stable release satisfies the requirement: uv keeps
+# this choice for later upgrades, so 'allow' would track betas after a stable release.
 Invoke-Uv @('tool', 'install', '--no-config', '--default-index', 'https://pypi.org/simple', '--upgrade',
-    '--managed-python', '--python', '3.13', '--prerelease', 'allow', $requirement)
+    '--managed-python', '--python', '3.13', '--prerelease', 'if-necessary', $requirement)
 $toolRoot = (Invoke-Uv @('tool', 'dir')).Trim()
 $marker = Join-Path $toolRoot '.wippen-install'
 $temporary = Join-Path $toolRoot ('.wippen-install-' + [guid]::NewGuid().ToString('N'))
