@@ -36,6 +36,7 @@ from .tools.attachments import read_attachment, resize_new_images
 from .tools.child_limits import ChildTree
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
+from .safety.hook_settings import choose_hooks
 from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
@@ -94,10 +95,16 @@ def _apply_relaunch(args: argparse.Namespace, relaunch: _Relaunch) -> None:
         args.continue_session, args.resume = False, None
 
 
-def _connection_choices() -> dict[str, tuple[str, str, str]]:
-    choices = {name: ("provider", f"{name.upper()}_API_KEY", DEFAULT_MODELS[name]) for name in DEFAULT_ENDPOINTS}
+def _connection_choices() -> dict[str, tuple[str, str, str, str]]:
+    """Setting name, key variable, suggested model and official endpoint for each provider."""
+    choices = {
+        name: ("provider", f"{name.upper()}_API_KEY", DEFAULT_MODELS[name], endpoint)
+        for name, (_variable, endpoint) in DEFAULT_ENDPOINTS.items()
+    }
     preset_models = {"deepseek": "deepseek-v4-pro", "kimi": "kimi-k3.1-pro"}
-    choices.update({name: ("preset", preset.key_env, preset_models[name]) for name, preset in CHAT_PRESETS.items()})
+    choices.update({
+        name: ("preset", preset.key_env, preset_models[name], preset.base_url) for name, preset in CHAT_PRESETS.items()
+    })
     return choices
 
 
@@ -115,19 +122,10 @@ def _connection_prompt(
         print(f"wippen: {message}", file=sys.stderr)
     change = edit_settings(_connection_choices(), session_keys, preferred=args.preset or args.provider,
                            preferred_model=args.model)
-    while change is None:
-        print("Type /settings to connect a provider or /quit to exit.")
-        try:
-            command = input("Wippen › ").strip()
-        except EOFError:
-            return 0
-        except KeyboardInterrupt:
-            print()
-            return 0
-        if command == "/quit":
-            return 0
-        if command == "/settings":
-            change = edit_settings(_connection_choices(), session_keys)
+    if change is None:
+        # Cancelling the settings is how a first-time user leaves.
+        print("No provider connected. Run wippen again when you have an API key.")
+        return 0
     return _Relaunch(change.option, change.provider, change.model, previous, previous_model)
 
 
@@ -505,7 +503,7 @@ def _run_provider(
             nested = child_capabilities(child_workspace, depth + 1, write) if depth < tree.max_depth else ()
             registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
                                            policy=config.policy, offline_shell=True, tree=tree,
-                                           child_shell=True, backend_problem=backend_problem)
+                                           child_shell=True, backend_problem=backend_problem, hooks=hooks)
             return registry
 
         def log_configuration():
@@ -585,6 +583,22 @@ def _run_provider(
         except (EOFError, KeyboardInterrupt):
             return False
 
+    def confirm_project_hooks(definitions):
+        from .repl.provider_dialog import confirm
+
+        entries = "\n".join(f"{hook.tool}: {json.dumps(hook.argv)}" for hook in definitions)
+        try:
+            return confirm(
+                "Trust these project hooks?", f"{json.dumps(str(workdir))}\n{entries}",
+                "Trust for this launch", "Skip hooks", default_no=True,
+            )
+        except (EOFError, KeyboardInterrupt):
+            return False
+
+    hooks = choose_hooks(config.user_hooks, config.project_hooks, confirm_project_hooks if args.task is None else None)
+    if config.project_hooks and hooks == config.user_hooks:
+        print("wippen: Project pre-tool hooks were skipped. Review and trust them in an interactive launch.", file=sys.stderr)
+
     def record_network(event):
         current_log.append("network.connection", call_id=event.scope, host=event.destination.host,
                            port=event.destination.port, outcome=event.outcome, by=event.by,
@@ -659,7 +673,7 @@ def _run_provider(
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(*child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=primary_shell_offline,
-                network=network, tree=tree, backend_problem=backend_problem,
+                network=network, tree=tree, backend_problem=backend_problem, hooks=hooks,
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
             )
@@ -680,17 +694,10 @@ def _run_provider(
                 session.display.error("Use /settings without arguments.")
                 return
             change = edit_settings(_connection_choices(), session_keys, preferred=args.preset or args.provider,
-                                   preferred_model=model)
+                                   preferred_model=model, ask_new_chat=True)
             if change is None:
                 return
-            try:
-                start_new = confirm(
-                    "Apply provider settings", f"Start a new conversation with {change.model}?",
-                    "New chat", "Keep chat",
-                )
-            except (EOFError, KeyboardInterrupt):
-                return
-            if start_new:
+            if change.start_new:
                 relaunch = _Relaunch(change.option, change.provider, change.model, args.preset or args.provider, model,
                                      workdir=workdir, new_chat=True)
                 session.quit()
