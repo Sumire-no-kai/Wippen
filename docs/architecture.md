@@ -328,4 +328,4 @@ The compaction threshold and Python's overhead depend on measured data from stag
 
 ### Asking the user questions
 
-The main registry includes ask_user even in unattended runs. The interactive handler delegates to the active terminal, returns answers as tool-result data, and reports user wait time through the existing approval timing callback. Child registries do not offer the capability. Question results cannot modify live grants.
+The main registry includes ask_user even in unattended runs. The interactive handler delegates to the active terminal, returns answers as tool-result data, and reports user wait time through the existing approval timing callback. Child registries do not offer the capability. Finishing a question group early retains the submitted answers and reports which questions are unanswered. Question results cannot modify live grants.

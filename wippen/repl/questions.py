@@ -13,8 +13,8 @@ def _line(value: str) -> str:
     return "".join(char if char.isprintable() else " " for char in value)
 
 
-def ask_questions(display, prompt: Callable[[str], str], questions: list[dict]) -> list[dict] | None:
-    """Collect each answer in order with an explicit free-form choice."""
+def ask_questions(display, prompt: Callable[[str], str], questions: list[dict]) -> list[dict]:
+    """Collect submitted answers in order, including when the user finishes early."""
     answers = []
     for question in questions:
         options = question["options"]
@@ -33,7 +33,7 @@ def ask_questions(display, prompt: Callable[[str], str], questions: list[dict]) 
                 summary = ", ".join(part for part in (choices, "own answer" if own else "") if part)
                 hint += f" · selected {summary}"
             try:
-                value = prompt(f"      {hint} (Esc to dismiss): ").strip()
+                value = prompt(f"      {hint} (Esc to finish early): ").strip()
                 if multiple and not value and (selected or own):
                     break
                 if not value.isascii() or not value.isdecimal() or len(value) > len(str(free)):
@@ -41,7 +41,7 @@ def ask_questions(display, prompt: Callable[[str], str], questions: list[dict]) 
                     continue
                 index = int(value)
                 if index == free:
-                    own = prompt("      Your answer: ").strip()
+                    own = prompt("      Your answer (Esc to finish early): ").strip()
                     if own and not multiple:
                         break
                 elif 1 <= index < free:
@@ -52,7 +52,9 @@ def ask_questions(display, prompt: Callable[[str], str], questions: list[dict]) 
                 else:
                     display.error("Choose a number from the list.")
             except (EOFError, KeyboardInterrupt):
-                return None
+                # Only completed questions have reached the answer list.
+                display.notice(f"Kept {len(answers)} of {len(questions)} answers.")
+                return answers
         answer = {"header": question["header"], "choices": [options[index - 1]["label"] for index in sorted(selected)]}
         if own:
             answer["text"] = own
@@ -60,8 +62,8 @@ def ask_questions(display, prompt: Callable[[str], str], questions: list[dict]) 
     return answers
 
 
-def question_dialog(display, input, output, questions: list[dict]) -> list[dict] | None:
-    """Use the approval interface's current terminal and cancel keys."""
+def question_dialog(display, input, output, questions: list[dict]) -> list[dict]:
+    """Use the current terminal and finish early on Escape or Ctrl+C."""
     bindings = KeyBindings()
 
     @bindings.add("escape", eager=True)

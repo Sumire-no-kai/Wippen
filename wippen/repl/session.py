@@ -220,7 +220,7 @@ class Repl:
             raise RuntimeError("No session is open.")
         return self._log
 
-    def ask_questions(self, questions: list[dict]) -> list[dict] | None:
+    def ask_questions(self, questions: list[dict]) -> list[dict]:
         from .questions import question_dialog
 
         return question_dialog(self.display, self._input, self._output, questions)

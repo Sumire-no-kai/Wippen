@@ -57,14 +57,39 @@ class AskUserTests(unittest.TestCase):
         ])
         self.assertIn("3. Type your own answer", [call.args[0] for call in display.notice.call_args_list])
 
-    def test_escape_and_control_c_dismiss_the_live_prompt(self):
+    def test_escape_and_control_c_keep_submitted_answers_in_the_live_prompt(self):
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
 
+        questions = [QUESTION, {**QUESTION, "header": "Scope"}]
         for key in ("\x1b", "\x03"):
             with self.subTest(key=key), create_pipe_input() as terminal:
-                terminal.send_text(key)
-                self.assertIsNone(question_dialog(Mock(), terminal, DummyOutput(), [QUESTION]))
+                terminal.send_text("1\r")
+                display = Mock()
+                display.notice.side_effect = lambda text: terminal.send_text(key) if text.startswith("Scope") else None
+                self.assertEqual(question_dialog(display, terminal, DummyOutput(), questions), [
+                    {"header": "Approach", "choices": ["Small change"]},
+                ])
+
+    def test_early_finish_returns_completed_answers_and_identifies_unanswered_questions(self):
+        # The second question has a draft selection, but Enter has not submitted it.
+        questions = [QUESTION, {**QUESTION, "header": "Scope", "multiple": True}, QUESTION]
+        for values, expected_answers, first_unanswered in (
+            (["1", "2", KeyboardInterrupt], [{"header": "Approach", "choices": ["Small change"]}], 2),
+            ([EOFError], [], 1),
+        ):
+            with self.subTest(first_unanswered=first_unanswered):
+                prompt = Mock(side_effect=values)
+                registry = ToolRegistry((AskUser(lambda items: ask_questions(Mock(), prompt, items)),))
+                result = registry.execute(ToolCall("partial", "ask_user", {"questions": questions}))
+                self.assertFalse(result.is_error)
+                self.assertEqual(json.loads(result.text), {
+                    "answers": expected_answers,
+                    "unanswered": [
+                        {"question_number": number, "header": questions[number - 1]["header"]}
+                        for number in range(first_unanswered, len(questions) + 1)
+                    ],
+                })
 
     def test_answer_is_timed_and_cannot_settle_later_approval(self):
         write = Mock(return_value="written")

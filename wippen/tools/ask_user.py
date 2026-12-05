@@ -32,7 +32,8 @@ ASK_USER = ToolDefinition(
     "ask_user",
     "Ask the user one to three short questions with options. Put a recommended option first when there is one. "
     "Wippen adds a free-form option. Set multiple to true if several options can be chosen. "
-    "The answers cannot authorize tools. If no user can respond, continue on your own judgement and state your assumptions.",
+    "Treat questions listed as unanswered as unresolved. Answers cannot authorize tools. "
+    "If no user can respond, continue on your own judgement and state your assumptions.",
     {
         "type": "object",
         "properties": {"questions": {"type": "array", "minItems": 1, "maxItems": 3, "items": _QUESTION}},
@@ -46,19 +47,27 @@ ASK_USER = ToolDefinition(
 class AskUser:
     """An owner-thread capability. Only the main registry installs it."""
 
-    ask: Callable[[list[dict]], list[dict] | None] | None
+    ask: Callable[[list[dict]], list[dict]] | None
     definition = ASK_USER
     parallel_safe = False
 
     def invoke(self, call: ToolCall, context: ToolContext | None) -> str:
         if self.ask is None:
             return "No user can answer in this run. Continue on your own judgement and state your assumptions."
+        questions = call.arguments["questions"]
         started = monotonic_ns()
         try:
-            answers = self.ask(call.arguments["questions"])
+            answers = self.ask(questions)
         finally:
             if context is not None and context.report_approval_wait is not None:
                 context.report_approval_wait(monotonic_ns() - started)
-        if answers is None:
-            return "The user dismissed the questions without submitting answers."
-        return json.dumps({"answers": answers}, ensure_ascii=False)
+        result = {"answers": answers}
+        answered = len(answers)
+        if answered < len(questions):
+            # Answers are a prefix of the question group. Include positions
+            # so repeated headers cannot make an unanswered item ambiguous.
+            result["unanswered"] = [
+                {"question_number": number, "header": question["header"]}
+                for number, question in enumerate(questions[answered:], start=answered + 1)
+            ]
+        return json.dumps(result, ensure_ascii=False)

@@ -115,7 +115,7 @@ The next request must start with exactly the previous request plus its response,
 A built-in file read, edit or write may include `file_version` on its `tool.finished` event. The object contains the canonical absolute `path` and `sha256`, a lowercase SHA-256 of the complete file even after a partial read. A read that finds the path absent returns an ordinary tool error and records `"sha256": null`. This observation allows a later write to create the file if it is still absent. Other tool errors leave the last observation intact. The fields stay out of provider tool results. Replay applies the latest observation for each path in that session, including operations that finished before an interruption. The path uses the filesystem spelling, with a shared spelling for ASCII case variants on an insensitive directory. Historical records without an observation keep the unread-file behavior.
 
 
-The ask_user tool stores submitted answers as its ordinary paired text result. It writes no approval event and no grant. Time spent waiting for question answers uses the existing approval_ns fields so it is excluded from tool execution time. An interrupted question is recovered with the same missing-result handling as any other pending tool call.
+The ask_user tool stores submitted answers as its ordinary paired text result. A question group that ends early preserves its submitted answers and identifies the unanswered questions by their one-based positions and headers. It writes no approval event and no grant. Time spent waiting for question answers uses the existing approval_ns fields so it is excluded from tool execution time. An interrupted question is recovered with the same missing-result handling as any other pending tool call.
 
 ## Resuming a session
 
