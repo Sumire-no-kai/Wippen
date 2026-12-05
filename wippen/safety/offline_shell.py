@@ -1,0 +1,90 @@
+"""Prepare one opt-in offline shell launch. All sandbox executables have trusted absolute paths."""
+
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+
+from ..core.tool_registry import ToolError
+from ..tools.workspace import ENV_TEMPLATES, ReadError, ShellScope, Workspace
+
+
+def _seatbelt(scope: ShellScope, temp: Path, command: str) -> list[str]:
+    # Pass paths as sandbox parameters. Quotes or parentheses in a workspace
+    # name must never become part of the profile language.
+    params = []
+    rules = [
+        "(version 1)", "(deny default)", '(import "dyld-support.sb")',
+        "(allow process-fork process-exec sysctl-read file-read* file-map-executable)",
+        '(allow file-write-data (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))',
+        "(allow signal (target same-sandbox))",
+        "(deny syscall-unix (syscall-number SYS_setsid SYS_setpgid))",
+    ]
+
+    def restriction(operation, path, match="subpath"):
+        key = f"P{len(params)}"
+        params.extend(["-D", f"{key}={path}"])
+        rules.append(f'({operation} ({match} (param "{key}")))')
+
+    # Outside an explicit write grant, deny-default already protects the host.
+    # A read-only ancestor can contain a writable primary (the reverse cannot).
+    roots = [(path, "allow file-write*") for path in scope.writable]
+    roots += [(path, "deny file-write*") for path in scope.read_only]
+    for path, operation in sorted(roots, key=lambda item: len(item[0].parts)):
+        restriction(operation, path)
+    restriction("allow file-write*", temp)
+    for path in scope.protected:
+        restriction("deny file-write*", path)
+    for path in scope.private:
+        restriction("deny file-read-data file-map-executable file-write*", path)
+    # Protect directory identities as well as their contents. Renaming a
+    # parent must not move a protected subtree out from under its path rule.
+    for path in set(scope.protected + scope.private + scope.read_only):
+        for parent in path.parents:
+            if any(parent.is_relative_to(root) for root in scope.writable):
+                restriction("deny file-write-unlink", parent, "literal")
+    # Seatbelt regexes are case-sensitive even on common case-insensitive
+    # volumes. Match the same mixed-case template spellings as the file reader.
+    def spelling(name):
+        return "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else "[.]" for c in name)
+
+    templates = "|".join(spelling(name) for name in ENV_TEMPLATES)
+    params.extend(["-D", f"SCRATCH={temp}"])
+    # Refs and reflogs can legitimately contain components named config or
+    # hooks. Workspace supplies physical control paths. The regex also reaches
+    # Git control names in existing nested repositories.
+    rules.extend([
+        '(deny file-write* (regex #"/[.][wW][iI][pP][pP][eE][nN](/|$)"))',
+        '(deny file-write* (require-all (require-not (subpath (param "SCRATCH"))) '
+        '(require-any (regex #"/[.][gG][iI][tT]$") '
+        '(regex #"/[.][gG][iI][tT]/(worktrees/[^/]+/)?'
+        f'(hooks|config|config[.]worktree|commondir|gitdir|{spelling("modules")})(/|$)"))))',
+        '(deny file-read-data file-map-executable file-write* (regex #"/[.][eE][nN][vV]([.][^/]*)?/"))',
+        '(deny file-read-data file-map-executable file-write* (require-all '
+        '(regex #"/[.][eE][nN][vV]([.][^/]*)?$") '
+        f'(require-not (regex #"/({templates})$"))))',
+    ])
+    return ["/usr/bin/sandbox-exec", *params, "-p", "\n".join(rules), "/bin/sh", "-c", command]
+
+
+@contextmanager
+def offline_launch(workspace: Workspace, directory: Path, command: str):
+    """Own the private scratch directory until the launcher and its subprocesses finish."""
+    try:
+        scope = workspace.shell_scope(expand_names=sys.platform == "linux")
+        with TemporaryDirectory(prefix="wippen-shell-") as tmp:
+            temp = Path(tmp).resolve()
+            environment = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", os.defpath),
+                           "TMPDIR": str(temp), "XDG_CACHE_HOME": str(temp), "LANG": "C"}
+            if sys.platform == "darwin":
+                yield _seatbelt(scope, temp, command), environment, (), None
+            elif sys.platform == "linux":
+                from .linux_shell import linux_launch
+
+                with linux_launch(scope, temp, directory, command) as (argv, descriptors, lifetime):
+                    yield argv, environment, descriptors, lifetime
+            else:
+                raise ToolError("The offline shell backend is unavailable on this platform.")
+    except (OSError, ReadError, RuntimeError, ValueError) as exc:
+        raise ToolError("The offline shell boundary could not be established or closed.") from exc

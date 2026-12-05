@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..safety.policy import within
 
+ENV_TEMPLATES = (".env.example", ".env.sample", ".env.template", ".env.dist")
 TEXT_LIMIT = 10_000
 READ_FILE_NAME = "read_file"
 READ_FILE_DESCRIPTION = (
@@ -63,6 +64,19 @@ class WorkspaceRoot:
         return {"path": str(self.path), "load_config": self.load_config, "read_only": self.read_only}
 
 
+@dataclass(frozen=True)
+class ShellScope:
+    """Canonical paths shared by both OS launchers for the duration of one call."""
+
+    writable: tuple[Path, ...]
+    read_only: tuple[Path, ...]
+    protected: tuple[Path, ...]
+    private: tuple[Path, ...]
+    git_self_pointers: frozenset[Path]
+    scan_roots: tuple[Path, ...]
+    git_entries: frozenset[Path]
+
+
 class Workspace:
     """An ordered allowlist shared by the tools in an active session."""
 
@@ -74,6 +88,7 @@ class Workspace:
         home = Path.home()
         self.private_paths = tuple(home / name for name in (
             ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config/gh/hosts.yml",
+            "Library/Keychains", ".local/share/keyrings",
         ))
         # Read-only wins even if the same root is supplied under both flags.
         for path in added:
@@ -151,15 +166,89 @@ class Workspace:
             if git_protected:
                 raise ReadError("Git hooks and configuration are protected.")
         if write:
-            restricting = [root.path for root in owners if root.read_only]
-            restricting += [path for path in self._read_only_ceiling if within(target, path, restrictive=True)]
-            # Adding a broader folder for reference must not lock the working
-            # directory. A read-only root at or below it still restricts its subtree.
-            if within(target, self.primary):
-                restricting = [path for path in restricting if not within(self.primary, path)]
-            if restricting:
+            if self._read_only_at(target):
                 raise ReadError("Path is in a read-only workspace directory.")
         return target
+
+    def _read_only_at(self, target: Path) -> bool:
+        restrictions = (*self._read_only_ceiling, *(root.path for root in self.roots if root.read_only))
+        return any(
+            within(target, path, restrictive=True) and not (within(target, self.primary) and within(self.primary, path))
+            for path in restrictions
+        )
+
+    def shell_scope(self, *, expand_names: bool = False) -> ShellScope:
+        """Freeze current grants after approval, including physical targets of protected aliases."""
+        writable = {root.path for root in self.roots if not root.read_only and not self._read_only_at(root.path)}
+        read_only = set(self._read_only_ceiling) | {root.path for root in self.roots if root.read_only}
+        protected = set(self.protected_write) | {root.path / ".wippen" for root in self.roots}
+        protected.update(folder / "config.json" for folder in tuple(protected))
+        self_pointers = set()
+        scan_roots = tuple(root for root in self.roots if root.path in writable)
+        git_roots = scan_roots if expand_names else self.roots
+        for root, marker, admin, common in self._checkout_layouts(git_roots):
+            protected.update(self._checkout_controls(marker, admin, common, self_pointers))
+            # A gitfile is repository content. Only a reciprocal registration in
+            # the common directory can authorize writes outside the working tree.
+            if (root.path in writable and marker.is_file() and not marker.is_symlink()
+                    and admin.parent == common / "worktrees"
+                    and (common / "objects").is_dir() and (common / "refs").is_dir()
+                    and (common / "HEAD").is_file() and (admin / "HEAD").is_file()
+                    and (admin / "gitdir").is_file()
+                    and self._git_pointer(admin / "gitdir") == marker):
+                for location in (admin, common):
+                    self.check_private(location)
+                    if not self._read_only_at(location):
+                        writable.add(location)
+                # Other linked checkouts own their own index and configuration.
+                protected.update(path for path in admin.parent.iterdir() if path != admin)
+        private = set(self.private_paths)
+        git_entries = set()
+        if expand_names:
+            self._expand_shell_names(scan_roots, read_only, protected, private, self_pointers, git_entries)
+        return ShellScope(tuple(sorted(writable)), tuple(sorted(read_only)), _physical_paths(protected),
+                          _physical_paths(private), frozenset(self_pointers),
+                          tuple(root.path for root in scan_roots), frozenset(git_entries))
+
+    def _expand_shell_names(self, roots, read_only, protected, private, self_pointers, git_entries):
+        # Bind mounts describe names visible at launch. Scan writable grants
+        # and prune any read-only directories before visiting their contents.
+        def handle_scan_error(error):
+            if not isinstance(error, PermissionError):
+                raise error
+            directory = Path(error.filename)
+            # A command runs as the host user. It can chmod a directory it
+            # owns, so mask the unreadable contents as a unit before launch.
+            if directory.stat().st_uid == os.getuid():
+                private.add(directory)
+
+        for root in roots:
+            for base, directories, files in os.walk(root.path, onerror=handle_scan_error):
+                parent = Path(base)
+                for name in (*directories, *files):
+                    path = parent / name
+                    if path in read_only:
+                        continue
+                    if name == ".git":
+                        git_entries.add(path)
+                    if is_environment_path(path):
+                        private.update((path, path.resolve()))
+                    elif name.casefold() == ".wippen":
+                        protected.update((path, path.resolve()))
+                    elif name == ".git" and parent != root.path:
+                        if path.is_dir():
+                            admin = path.resolve()
+                        else:
+                            admin = self._git_pointer(path, prefix="gitdir: ")
+                        pointer = admin / "commondir"
+                        common = self._git_pointer(pointer) if pointer.is_file() else admin
+                        for control in self._checkout_controls(path, admin, common, self_pointers):
+                            protected.update((control, control.resolve()))
+                directories[:] = [
+                    name for name in directories
+                    if name != ".git" and parent / name not in read_only
+                    and parent / name not in protected and parent / name not in private
+                ]
 
     def check_private(self, target: Path) -> None:
         """Apply global file-content restrictions even to separately granted skill bundles."""
@@ -175,8 +264,15 @@ class Workspace:
 
     def _git_alias(self, target: Path) -> bool:
         """Protect the physical targets of linked configuration and hooks as well as their Git names."""
-        visited = set()
-        for root in self.roots:
+        return any(within(target, path.resolve(), restrictive=True) for path in self._git_controls())
+
+    def _git_controls(self):
+        """Include common Git directories and physical hook targets of each workspace checkout."""
+        for _, marker, admin, common in self._checkout_layouts(self.roots):
+            yield from self._checkout_controls(marker, admin, common)
+
+    def _checkout_layouts(self, roots):
+        for root in roots:
             for directory in (root.path, *root.path.parents):
                 marker = directory / ".git"
                 if marker.is_dir():
@@ -185,24 +281,44 @@ class Workspace:
                     admin = self._git_pointer(marker, prefix="gitdir: ")
                 else:
                     continue
-                common = admin / "commondir"
-                admins = (admin, self._git_pointer(common)) if common.is_file() else (admin,)
-                for location in admins:
-                    if location in visited:
-                        continue
-                    visited.add(location)
-                    for name in ("config", "config.worktree", "hooks"):
-                        control = location / name
-                        if within(target, control.resolve(), restrictive=True):
-                            return True
-                    hooks = location / "hooks"
-                    if hooks.is_dir():
-                        self.check_private(hooks.resolve())
-                        for hook in hooks.iterdir():
-                            if hook.is_symlink() and within(target, hook.resolve(), restrictive=True):
-                                return True
+                pointer = admin / "commondir"
+                common = self._git_pointer(pointer) if pointer.is_file() else admin
+                yield root, marker, admin, common
                 break
-        return False
+
+    def _checkout_controls(self, marker, admin, common, self_pointers=None):
+        locations = {admin, common}
+        # The common object store can refer to itself. A linked worktree's
+        # private admin directory needs its real pointer to that object store.
+        in_modules = any(p.name == "modules" and p.parent.name == ".git" for p in common.parents)
+        standard_common = common.name == ".git" or in_modules
+        if self_pointers is not None and standard_common and (common / "objects").is_dir() and (common / "HEAD").is_file():
+            self_pointers.add(common / "commondir")
+        worktrees = common / "worktrees"
+        if worktrees.is_dir():
+            locations.update(path for path in worktrees.iterdir() if path.is_dir() and not path.is_symlink())
+        # A submodule name can have multiple path components. Identify real
+        # admin roots, then skip their refs/logs and descend only into modules.
+        modules = common / "modules"
+        # Git can reuse this directory when it initializes a submodule.
+        # Protect the entire namespace, including names that do not exist yet.
+        yield modules
+        if modules.is_dir():
+            for base, children, files in os.walk(modules, onerror=_check_module_scan_error):
+                if "HEAD" in files and "objects" in children:
+                    locations.add(Path(base))
+                    if self_pointers is not None and standard_common:
+                        self_pointers.add(Path(base) / "commondir")
+                    children[:] = [name for name in children if name == "modules"]
+        for location in locations:
+            for name in ("config", "config.worktree", "hooks", "commondir", "gitdir"):
+                yield location / name
+            hooks = location / "hooks"
+            if hooks.is_dir():
+                self.check_private(hooks.resolve())
+                yield from (hook for hook in hooks.iterdir() if hook.is_symlink())
+        if marker.is_file():
+            yield marker
 
     def _git_pointer(self, marker: Path, prefix: str = "") -> Path:
         """Read bounded Git path metadata without running a repository command."""
@@ -225,6 +341,21 @@ class Workspace:
             if within(target, folder.resolve(), restrictive=True) or within(target, (folder / "config.json").resolve(), restrictive=True):
                 return True
         return False
+
+
+def _check_module_scan_error(error: OSError) -> None:
+    # The whole modules tree is protected from writes. A directory the user
+    # cannot search cannot supply a hook, and confined commands cannot chmod
+    # it to gain access. A searchable directory can still supply a known hook
+    # name, so failure to enumerate its aliases must stop the launch.
+    if isinstance(error, PermissionError) and error.filename and not os.access(error.filename, os.X_OK):
+        return
+    raise error
+
+
+def _physical_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
+    # Keep both spellings when a parent, or the leaf itself, is a symlink.
+    return tuple(sorted({entry for path in paths for entry in (path, path.resolve())}))
 
 
 def is_git_control_file(target: Path) -> bool:
@@ -281,12 +412,11 @@ def open_text(target: Path, *, newline=None):
 
 def is_environment_path(path: Path) -> bool:
     """Block environment files and path components such as an environment directory."""
-    templates = {".env.example", ".env.sample", ".env.template", ".env.dist"}
     for index, component in enumerate(path.parts):
         name = component.casefold()
         if name == ".env":
             return True
-        if name.startswith(".env.") and (index != len(path.parts) - 1 or name not in templates):
+        if name.startswith(".env.") and (index != len(path.parts) - 1 or name not in ENV_TEMPLATES):
             return True
     return False
 

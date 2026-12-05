@@ -9,7 +9,7 @@ from time import monotonic_ns
 from .cost import SessionCost, SharedCostAllowance
 from .events import EventLog
 from .messages import ToolCall, ToolResult, result_record
-from .tool_registry import ToolApproval, ToolBudget, ToolContext, ToolRegistry
+from .tool_registry import ToolApproval, ToolBudget, ToolContext, ToolRegistry, ToolInterrupted
 
 MAX_READ_WORKERS = 8
 ToolSchedule = tuple[tuple[int, ...], ...]
@@ -92,6 +92,7 @@ class _Invocation:
     started_ns: int | None = None
     finished_ns: int | None = None
     result: ToolResult | None = None
+    interruption: str | None = None
     child_session_id: str | None = None
     child_tokens: int | None = None
     child_cost: SessionCost | None = None
@@ -165,7 +166,9 @@ def execute_tool_batch(
                     on_approval=lambda decision: _record_approval(log, turn, call, decision),
                     context=context,
                 )
-            except KeyboardInterrupt:
+            except KeyboardInterrupt as exc:
+                if isinstance(exc, ToolInterrupted):
+                    invocation.interruption = str(exc)
                 cancelled = True
             else:
                 cancelled = False
@@ -298,7 +301,7 @@ def _finished(
     result = invocation.result
     status = "completed"
     if result is None:
-        result = ToolResult(invocation.call.id, "Run cancelled during tool execution.", True)
+        result = ToolResult(invocation.call.id, invocation.interruption or "Run cancelled during tool execution.", True)
         status = "interrupted"
     if result.content_blocks and normalize_result is not None:
         # Earlier siblings are already durable, including any archive-error fallback.
