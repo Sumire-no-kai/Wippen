@@ -410,6 +410,7 @@ class SubagentTests(unittest.TestCase):
                     link, = [r["data"] for r in entries(log.path) if r["event"] == "subagent.linked"]
                     self.assertEqual((link["cost"]["priced_calls"], link["cost"]["unpriced_calls"]), (1, 1))
                     self.assertGreater(Decimal(link["cost"]["known_usd"]), 0)
+                    self.assertIn(f"Child session ID: {link['child_session_id']}", batch.results[0].text)
                 finally:
                     release.set()
                     self.assertTrue(finished.wait(5))

@@ -364,6 +364,12 @@ def _finished(
     if result is None:
         result = ToolResult(invocation.call.id, invocation.interruption or "Run cancelled during tool execution.", True)
         status = "interrupted"
+    if invocation.child_session_id is not None and not result.content_blocks:
+        # An interrupted worker may never return its own answer. Preserve
+        # the ID already linked by the primary session in its paired result.
+        reference = f"Child session ID: {invocation.child_session_id}"
+        if not result.text.endswith(reference):
+            result = replace(result, text=f"{result.text}\n\n{reference}")
     if result.content_blocks and normalize_result is not None:
         # Earlier siblings are already durable, including any archive-error fallback.
         result = normalize_result(result, tuple(earlier))
