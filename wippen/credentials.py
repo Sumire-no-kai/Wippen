@@ -25,6 +25,8 @@ class SettingsChange(NamedTuple):
     provider: str
     model: str
     made_default: bool
+    # Only asked from inside a session, where the answer opens a new conversation.
+    start_new: bool = False
 
 
 def _store_errors() -> tuple[type[BaseException], ...]:
@@ -104,7 +106,7 @@ def _write_defaults(path: Path, settings: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def setup(argv: Sequence[str], providers: dict[str, tuple[str, str, str]]) -> int:
+def setup(argv: Sequence[str], providers: dict[str, tuple[str, str, str, str]]) -> int:
     """Open provider settings directly from the shell."""
     parser = argparse.ArgumentParser(prog="wippen setup", description=__doc__)
     parser.parse_args(argv)
@@ -112,10 +114,14 @@ def setup(argv: Sequence[str], providers: dict[str, tuple[str, str, str]]) -> in
 
 
 def edit_settings(
-    providers: dict[str, tuple[str, str, str]], session_keys: dict[str, str] | None = None,
-    *, preferred: str | None = None, preferred_model: str | None = None,
+    providers: dict[str, tuple[str, str, str, str]], session_keys: dict[str, str] | None = None,
+    *, preferred: str | None = None, preferred_model: str | None = None, ask_new_chat: bool = False,
 ) -> SettingsChange | None:
-    """Edit the user's default connection and optionally add or rotate its key."""
+    """Edit the user's default connection and optionally add or rotate its key.
+
+    Each provider maps to its setting name, key variable, suggested model and
+    official endpoint. A key is saved only after that endpoint lists models for it.
+    """
     if not sys.stdin.isatty():
         print("Open settings in an interactive terminal, or set the API key in your environment.", file=sys.stderr)
         return None
@@ -126,22 +132,45 @@ def edit_settings(
         settings = _read_layer(settings_path)
         previous = settings.get("provider") or settings.get("preset")
         focused = preferred if preferred in providers else previous
-        provider = provider_dialog.choose_provider(tuple(providers), focused if focused in providers else None)
-        if provider is None:
-            return None
-        option, key_name, suggested_model = providers[provider]
-        if provider == preferred and preferred_model:
-            model = preferred_model
-        else:
-            model = settings.get("model") if previous == provider else None
-        existing = os.getenv(key_name) or (session_keys or {}).get(key_name) or load_saved_key(key_name)
-        connection = provider_dialog.enter_connection(
-            provider, model or suggested_model, previous in (None, provider),
-            require_key=not existing, replaces_endpoint=bool(settings.get("base_url")),
-            first_connection=previous is None,
+
+        def saved_key(name: str) -> str | None:
+            # Only a key saved here is known to belong to the official endpoint.
+            # An environment key may be meant for a custom base URL, so it is
+            # never sent to check it.
+            key_name = providers[name][1]
+            return (session_keys or {}).get(key_name) or load_saved_key(key_name)
+
+        def prepare(name: str) -> "provider_dialog.ProviderStep":
+            key_name = providers[name][1]
+            note = (f"{key_name} from the environment is not sent to check it, because it may be meant for a "
+                    "custom endpoint." if os.getenv(key_name) else "")
+            return provider_dialog.ProviderStep(not saved_key(name), previous in (None, name), note)
+
+        def check(name: str, key: str) -> "provider_dialog.ModelChoice":
+            from .providers.model_list import KeyRejected, ListFailed, list_models
+
+            option, _key_name, suggested, endpoint = providers[name]
+            kind = "chat-completions" if option == "preset" else name
+            current = preferred_model if name == preferred and preferred_model else (
+                settings.get("model") if previous == name else None
+            )
+            try:
+                listed = list_models(kind, endpoint, key or saved_key(name) or "")
+            except KeyRejected as exc:
+                raise provider_dialog.KeyCheckError(str(exc), rejected=True) from None
+            except ListFailed as exc:
+                raise provider_dialog.KeyCheckError(str(exc), rejected=False) from None
+            return _model_choice(kind, endpoint, listed, current, suggested)
+
+        connection = provider_dialog.connection_settings(
+            tuple(providers), focused if focused in providers else None, prepare=prepare, check=check,
+            first_connection=previous is None, replaces_endpoint=bool(settings.get("base_url")),
+            ask_new_chat=ask_new_chat,
         )
         if connection is None:
             return None
+        provider = connection.provider
+        option, key_name, _suggested, _endpoint = providers[provider]
         if connection.key:
             try:
                 _credential_store().set_password(_SERVICE, key_name, connection.key)
@@ -184,4 +213,24 @@ def edit_settings(
     print("Saved provider settings." if connection.make_default else "Updated the provider credential.")
     if removed:
         print(f"Removed settings for the previous provider or model: {', '.join(removed)}.")
-    return SettingsChange(option, provider, connection.model, connection.make_default)
+    return SettingsChange(option, provider, connection.model, connection.make_default, connection.start_new)
+
+
+def _model_choice(kind: str, endpoint: str, listed: Sequence[str], current: str | None, suggested: str):
+    """Offer the listed models Wippen knows the context limit of, so the next start succeeds.
+
+    The suggested model comes first. The current model stays available even when
+    its limit is unknown, because the user's settings may already provide one.
+    """
+    from .config import endpoint_origin
+    from .providers.limits import MODEL_LIMITS
+    from .providers.pricing import model_limits
+    from .repl.provider_dialog import ModelChoice
+
+    origin = endpoint_origin(endpoint)
+    unique = list(dict.fromkeys(listed))
+    known = sorted(model for model in unique if model == current or (kind, model) in MODEL_LIMITS
+                   or model_limits(kind, origin, model) is not None)
+    offered = tuple(sorted(known, key=lambda model: (model != suggested, model != current)))
+    selected = next((model for model in (current, suggested) if model in offered), offered[0] if offered else "")
+    return ModelChoice(offered, selected, len(unique) - len(offered), suggested if suggested in offered else None)

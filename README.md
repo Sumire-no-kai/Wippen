@@ -40,13 +40,13 @@ One command installs Wippen with uv and a managed Python 3.13, so Python does no
 **macOS, Linux and WSL**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b2/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b3/install.sh | sh
 ```
 
 **Native Windows PowerShell**
 
 ```powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b2/install.ps1')))
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b3/install.ps1')))
 ```
 
 Run `wippen` afterward. Open a new terminal first if the executable directory was just added to `PATH`. Run the same installer again to upgrade, or set `WIPPEN_VERSION` to install an exact version. Linux and WSL need the distribution's `bubblewrap` package for the confined shell. The scripts print its install command when it is missing.
@@ -64,10 +64,15 @@ wippen
 Wippen has only beta releases so far, so pip installs the newest beta. After the first stable release, `python -m pip install --pre wippen` selects a beta. To install one exact release, name its version, for example `wippen==0.1.0b1`.
 
 On first launch, Wippen opens a separate API settings screen. Choose the company that
-issued your key, paste the key into the hidden field, and save with the suggested model
-or choose another. During a conversation, open the same screen with `/settings` in the
-status bar. `wippen setup` opens it directly from the shell. Use either entry point to
-add another provider or replace a key, and choose whether to set a new default.
+issued your key and paste the key into the hidden field. Wippen then asks the provider's
+official endpoint which models the key can use. This checks the key before anything is
+saved. A key left blank is checked only if Wippen saved it; a key from the environment is
+never sent for the check, because it may belong to a custom endpoint. Choose one of the listed models; the suggested one comes first. The list shows only
+models whose context limit Wippen knows, and says how many it left out. Press Esc to
+cancel; on first launch this exits Wippen. During a conversation, open the same screen
+with `/settings` in the status bar. `wippen setup` opens it directly from the shell. Use
+either entry point to add another provider, replace a key or change the model, and choose
+whether to set a new default.
 
 Wippen saves keys in macOS Keychain, Windows Credential Manager, or Linux Secret Service.
 If the system store is unavailable, the in-app settings can use the key until Wippen exits. An environment key
