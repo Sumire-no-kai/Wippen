@@ -22,7 +22,7 @@ dependencies = [
 test = []
 
 [project.scripts]
-wippen = "wippen.cli:main"
+wippen = "wippen.launcher:main"
 
 [tool.setuptools]
 packages = ["wippen", "wippen.core", "wippen.providers", "wippen.tools", "wippen.repl", "wippen.safety"]
