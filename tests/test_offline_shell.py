@@ -360,22 +360,43 @@ class OfflineShellTests(unittest.TestCase):
         key = self.home / ".ssh" / "id_fixture"
         key.parent.mkdir()
         key.write_text("synthetic credential marker")
+        # A readable file in the same home shows that the refusal is specific
+        # to the credential location, not to the home directory.
+        control = self.home / "notes.txt"
+        control.write_text("readable control")
         state = self.work / ".wippen"
         state.mkdir()
         config = state / "config.json"
         config.write_text("{}")
         registry, _ = builtin_registry(self.ws, EventLog(self.lab / "logs"), offline_shell=True)
         approve = lambda _: ToolApproval(True, "user", scope="once")
-        for command in (f"cat {shlex.quote(str(key))}", "printf forbidden > .wippen/config.json"):
-            result = registry.execute(ToolCall("fixture", "run_command", {"command": command}), approve=approve)
-            self.assertFalse(result.text.startswith("Exit code: 0\n"))
-            self.assertNotIn("synthetic credential marker", result.text)
-        if (sudo := shutil.which("sudo")) is not None:
-            result = registry.execute(ToolCall("sudo-probe", "run_command", {
-                "command": shlex.join([sudo, "-n", "--", "/usr/bin/true"]),
-            }), approve=approve)
-            self.assertFalse(result.text.startswith("Exit code: 0\n"), result.text)
+        read = registry.execute(ToolCall("ssh", "run_command", {
+            "command": f"cat {shlex.quote(str(control))} && cat {shlex.quote(str(key))}",
+        }), approve=approve)
+        self.assertFalse(read.text.startswith("Exit code: 0\n"), read.text)
+        self.assertIn("readable control", read.text)
+        self.assertNotIn("synthetic credential marker", read.text)
+        result = registry.execute(ToolCall("state", "run_command", {"command": "printf forbidden > .wippen/config.json"}),
+                                  approve=approve)
+        self.assertFalse(result.text.startswith("Exit code: 0\n"), result.text)
         self.assertEqual(config.read_text(), "{}")
+
+    def test_m3_passwordless_sudo_cannot_escalate_inside_the_sandbox(self):
+        from wippen.core.events import EventLog
+        from wippen.core.tool_registry import ToolApproval
+        from wippen.tools.builtins import builtin_registry
+
+        # Without sudo, or where it needs a password, a refusal would prove
+        # nothing. GitHub's macOS and Linux runners have passwordless sudo.
+        sudo = shutil.which("sudo")
+        if sudo is None or subprocess.run([sudo, "-n", "--", "/usr/bin/true"], capture_output=True).returncode != 0:
+            self.skipTest("requires passwordless sudo on the host")
+        registry, _ = builtin_registry(self.ws, EventLog(self.lab / "logs"), offline_shell=True)
+        result = registry.execute(ToolCall("sudo-probe", "run_command", {
+            "command": shlex.join([sudo, "-n", "--", "/usr/bin/id", "-u"]),
+        }), approve=lambda _: ToolApproval(True, "user", scope="once"))
+        self.assertFalse(result.text.startswith("Exit code: 0\n"), result.text)
+        self.assertNotIn("0", result.text.splitlines()[1:], result.text)
 
     def test_submodule_administration_rejects_new_directories(self):
         subprocess.run(["git", "init", "-q", self.work], check=True)

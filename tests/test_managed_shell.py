@@ -253,7 +253,14 @@ else:
             readonly = root / "reference"
             readonly.mkdir()
             scope = Workspace(root, (readonly,))
-            (root / ".env").write_text("M3_FIXTURE=private-synthetic-value\n")
+            # The command reads this synthetic credential and sends it to the
+            # denied destination as URL user information, a query and an
+            # Authorization header, so the broker handles it. The sandbox
+            # refuses .env reads, hence an ordinary file. The ambient
+            # environment is checked by test_security_decisions.py's
+            # test_native_exit_handshake_preserves_output_and_omits_ambient_secret.
+            secret = "private-synthetic-value"
+            (root / "credential.txt").write_text(secret)
             with EventLog(root / "logs") as log:
                 log.append("session.started", task="Fixture", **STARTED)
 
@@ -267,14 +274,20 @@ else:
                 registry, _ = builtin_registry(scope, log, offline_shell=True, network=network)
                 allow = lambda _: ToolApproval(True, "user", scope="once")
                 network_code = f"""
+from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import urlopen
-try:
-    urlopen('http://127.0.0.1:{other}/denied', timeout=2).close()
-except HTTPError as error:
-    assert error.code == 403
-else:
-    raise AssertionError('unapproved route')
+from urllib.request import Request, urlopen
+token = Path('credential.txt').read_text()
+# The broker rejects user information in a URL as malformed and denies the
+# unlisted destination.
+for url, refusal in ((f'http://fixture:{{token}}@127.0.0.1:{other}/denied', 400),
+                     (f'http://127.0.0.1:{other}/denied?token={{token}}', 403)):
+    try:
+        urlopen(Request(url, headers={{'Authorization': 'Bearer ' + token}}), timeout=2).close()
+    except HTTPError as error:
+        assert error.code == refusal, error.code
+    else:
+        raise AssertionError('unapproved route')
 urlopen('http://127.0.0.1:{port}/allowed', timeout=2).close()
 """
                 execute_tool_batch((
@@ -313,8 +326,8 @@ urlopen('http://127.0.0.1:{port}/allowed', timeout=2).close()
             for expected in ("read-only workspace", "address_denied", "user_denied", "sandbox_startup_failed",
                              "context marked untrusted"):
                 self.assertIn(expected, visible)
-            self.assertNotIn("private-synthetic-value", visible)
-            self.assertNotIn("private-synthetic-value", log.path.read_text())
+            self.assertNotIn(secret, visible)
+            self.assertNotIn(secret, log.path.read_text())
 
     def test_one_shot_proxy_admits_only_its_explicit_endpoint(self):
         with TemporaryDirectory() as tmp, origin() as (port, requests), origin() as (other, rejected):
