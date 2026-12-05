@@ -1,8 +1,9 @@
 """Run a tool batch while the session remains the sole event writer."""
 
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from dataclasses import asdict, dataclass, field, replace
+from queue import Empty, SimpleQueue
 from threading import Event, Lock
 from time import monotonic_ns
 
@@ -108,6 +109,9 @@ class _Invocation:
         self.child_tokens = tokens
         return True
 
+    def report_approval_wait(self, elapsed_ns: int) -> None:
+        self.approval_ns += elapsed_ns
+
     def report_child_cost(self, cost: SessionCost) -> None:
         self.child_cost = cost
 
@@ -123,6 +127,7 @@ def execute_tool_batch(
     available_tokens: int | None = None,
     normalize_result: Callable[[ToolResult, Sequence[ToolResult]], ToolResult] | None = None,
     cost_allowance: SharedCostAllowance | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
     eligible = tuple(registry.can_run_concurrently(call.name) for call in calls)
@@ -143,7 +148,13 @@ def execute_tool_batch(
     child_tokens = 0
     approval_ns = 0
     budget = ToolBudget(available_tokens) if available_tokens is not None else None
+    child_calls = max(1, sum(registry.is_child_call(call.name) for call in calls))
+    cancelled_by_parent = should_cancel if should_cancel is not None else lambda: False
     for group in groups:
+        if cancelled_by_parent():
+            outcomes.extend(record_skipped(log, turn, calls[group[0]:], "Run cancelled before execution."))
+            return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns,
+                                   True, child_tokens, approval_ns, media_sequences)
         if budget is not None and budget.exhausted():
             outcomes.extend(record_skipped(log, turn, calls[group[0]:], "Tool skipped: token_budget."))
             break
@@ -151,10 +162,6 @@ def execute_tool_batch(
             call = calls[group[0]]
             _started(log, turn, call)
             invocation = _Invocation(call, monotonic_ns())
-            context = ToolContext(log.session_id, turn, lambda: False, invocation.report_child, budget,
-                                  report_child_cost=invocation.report_child_cost, cost_allowance=cost_allowance,
-                                  file_tracking=FileTracking(log.file_versions, invocation.report_file_version))
-
             def timed_approve(proposed: ToolCall, invocation: _Invocation = invocation) -> ToolApproval:
                 # Approval only happens for a call that runs alone, on this
                 # thread, so its wait lies inside this call's interval and
@@ -165,6 +172,11 @@ def execute_tool_batch(
                 finally:
                     invocation.approval_ns += monotonic_ns() - started
 
+            context = ToolContext(log.session_id, turn, cancelled_by_parent, invocation.report_child, budget,
+                                  report_child_cost=invocation.report_child_cost, cost_allowance=cost_allowance,
+                                  approve_child=timed_approve if approve is not None else None,
+                                  report_approval_wait=invocation.report_approval_wait, child_calls=child_calls,
+                                  file_tracking=FileTracking(log.file_versions, invocation.report_file_version))
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
@@ -183,7 +195,7 @@ def execute_tool_batch(
         else:
             invocations, cancelled = _run_read_group(
                 [calls[index] for index in group], registry, log.session_id, turn, budget, resolve, cost_allowance,
-                file_versions=log.file_versions.copy(),
+                approve, should_cancel, child_calls, file_versions=log.file_versions.copy(),
             )
             # Workers can only perform eligible reads and never write the log.
             for invocation in sorted(invocations, key=lambda item: item.started_ns or 0):
@@ -212,12 +224,36 @@ def execute_tool_batch(
 def _run_read_group(
     calls: Sequence[ToolCall], registry: ToolRegistry, session_id: str, turn: int,
     budget: ToolBudget | None, resolve: Callable[[ToolCall], ToolResult | None] | None,
-    cost_allowance: SharedCostAllowance | None = None, *, file_versions: dict[str, str],
+    cost_allowance: SharedCostAllowance | None,
+    approve: Callable[[ToolCall], ToolApproval] | None,
+    should_cancel: Callable[[], bool] | None,
+    child_calls: int,
+    *,
+    file_versions: dict[str, str],
 ) -> tuple[list[_Invocation], bool]:
     """Collect read outcomes and freeze the exact started set when interrupted."""
     stop = Event()
     lock = Lock()
     invocations = [_Invocation(call) for call in calls]
+    prompts = SimpleQueue()
+
+    def cancelled():
+        return stop.is_set() or (should_cancel is not None and should_cancel())
+
+    def prompt(proposed, invocation):
+        # A child can request an edit from a worker. Only the owning session
+        # thread calls the terminal or unattended approval policy.
+        response = Future()
+        prompts.put((proposed, invocation, response))
+        while not cancelled():
+            try:
+                return response.result(timeout=.05)
+            except TimeoutError:
+                if response.done():
+                    # Distinguish an approval callback's TimeoutError from
+                    # a polling timeout while the callback is still pending.
+                    return response.result()
+        raise KeyboardInterrupt
 
     def read(invocation: _Invocation) -> None:
         def report_child(child_id: str, tokens: int | None) -> bool:
@@ -236,8 +272,10 @@ def _run_read_group(
                 return
             invocation.started_ns = monotonic_ns()
         try:
-            context = ToolContext(session_id, turn, stop.is_set, report_child, budget,
+            context = ToolContext(session_id, turn, cancelled, report_child, budget,
                                   report_child_cost=report_child_cost, cost_allowance=cost_allowance,
+                                  approve_child=(lambda call: prompt(call, invocation)) if approve is not None else None,
+                                  child_calls=child_calls,
                                   file_tracking=FileTracking(file_versions, invocation.report_file_version))
             intercepted = resolve(invocation.call) if resolve is not None else None
             decisions = []
@@ -253,11 +291,35 @@ def _run_read_group(
                 invocation.decision = decisions[0] if decisions else None
                 invocation.finished_ns = monotonic_ns()
 
-    executor = ThreadPoolExecutor(max_workers=min(MAX_READ_WORKERS, len(calls)))
+    executor = ThreadPoolExecutor(max_workers=min(registry.worker_limit(calls, MAX_READ_WORKERS), len(calls)))
     try:
-        futures = [executor.submit(read, invocation) for invocation in invocations]
-        for future in as_completed(futures):
-            future.result()
+        pending = {executor.submit(read, invocation) for invocation in invocations}
+        if approve is None and should_cancel is None:
+            for future in as_completed(pending):
+                future.result()
+            pending.clear()
+        while pending:
+            if cancelled():
+                raise KeyboardInterrupt
+            try:
+                proposed, invocation, response = prompts.get_nowait()
+            except Empty:
+                pass
+            else:
+                started = monotonic_ns()
+                try:
+                    try:
+                        decision = approve(proposed)
+                    finally:
+                        invocation.approval_ns += monotonic_ns() - started
+                except Exception as exc:
+                    response.set_exception(exc)
+                else:
+                    response.set_result(decision)
+                continue
+            ready, pending = wait(pending, timeout=.05, return_when=FIRST_COMPLETED)
+            for future in ready:
+                future.result()
     except KeyboardInterrupt:
         with lock:
             stop.set()
@@ -311,6 +373,12 @@ def _finished(
     if result is None:
         result = ToolResult(invocation.call.id, invocation.interruption or "Run cancelled during tool execution.", True)
         status = "interrupted"
+    if invocation.child_session_id is not None and not result.content_blocks:
+        # An interrupted worker may never return its own answer. Preserve
+        # the ID already linked by the primary session in its paired result.
+        reference = f"Child session ID: {invocation.child_session_id}"
+        if not result.text.endswith(reference):
+            result = replace(result, text=f"{result.text}\n\n{reference}")
     if result.content_blocks and normalize_result is not None:
         # Earlier siblings are already durable, including any archive-error fallback.
         result = normalize_result(result, tuple(earlier))

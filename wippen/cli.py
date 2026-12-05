@@ -12,7 +12,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from .providers import _fake_adapter
-from .tools.builtins import SessionTodos, builtin_registry, workspace_read_tools, workspace_registry
+from .tools.builtins import SessionTodos, builtin_registry
 from .config import (
     PROVIDERS, ConfigError, RuntimeConfig, _user_directory, cli_overrides, endpoint_origin, load_config, parse_cost_limit,
 )
@@ -32,6 +32,7 @@ from .core.sessions import ResumeError, SessionNotFound, find_session, session_s
 from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.attachments import read_attachment, resize_new_images
+from .tools.child_limits import ChildTree
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
 from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructions
@@ -171,9 +172,11 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--token-budget", type=int,
                         help="Stop each message before another call after this many tokens (default: no limit)")
     parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD", help="Set a billed cost limit per message in USD")
-    parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for read-only child sessions")
-    parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a read-only child session")
-    parser.add_argument("--child-timeout", type=int, help="Set a read-only child session deadline in seconds")
+    parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for child sessions")
+    parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a child session")
+    parser.add_argument("--child-timeout", type=int, help="Set a child session deadline in seconds")
+    parser.add_argument("--child-depth", type=int, help="Set the maximum child depth (default: 2)")
+    parser.add_argument("--child-concurrency", type=int, help="Set the maximum active descendants (default: 6)")
     parser.add_argument("--max-output-tokens", type=int,
                         help="Cap output tokens for each response")
     parser.add_argument("--context-window", type=int, help="Set a lower context window or declare one for a custom model")
@@ -186,6 +189,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
                         help="Override an MCP server definition")
     parser.add_argument("--allow-project-mcp", action="append", default=[], metavar="NAME",
                         help="Permit the named project MCP server to start for this run")
+    parser.add_argument("--allow-remote-mcp", action="append", default=[], metavar="ORIGIN",
+                        help="Approve one exact HTTP(S) origin for remote MCP discovery and requests")
     parser.add_argument("--allow-project-base-url", action="store_true",
                         help="Permit a project API endpoint on a different origin")
     parser.add_argument("--skill-dir", dest="skill_dirs", action="append", metavar="PATH",
@@ -418,6 +423,7 @@ def _run_provider(
         },
         "context_window_tokens": limits.window_tokens, "max_input_tokens": limits.max_input_tokens,
         "max_turns": args.max_turns, "token_budget": args.token_budget,
+        "child_limits": {"max_depth": args.child_depth, "max_concurrent": args.child_concurrency},
         "max_cost": str(args.max_cost) if args.max_cost is not None else None,
         "compact_after_turn": args.compact_after_turn, "compact_at": args.compact_at,
         "configuration": config.log_data(endpoint, args.allow_project_mcp),
@@ -459,63 +465,175 @@ def _run_provider(
         """Apply the resolved CLI configuration to an already owned client."""
         return Session(client, model, started["system"], args.max_output_tokens, tools=definitions, **session_options)
 
+    def replay_model(client, definitions, restored):
+        """Reuse the saved wire prefix with only the handlers admitted for this run."""
+        saved = restored.started
+        request_options = started["request_options"] | saved.get("request_options", {})
+        output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
+        options = {key: saved.get(key, default) for key, default in session_options.items()}
+        if args.provider in ("openai", "chat-completions"):
+            options["request_options"] = request_options
+        resumed = Session(client, model, saved["system"], request_options[output_key],
+                          final_turn_prompt=saved["final_turn_prompt"], tools=definitions, **options)
+        resumed.tools = tuple(saved["tools"])
+        _, deferred = _recorded_tools(saved["tools"], definitions, restored.deferred_tools)
+        resumed.tool_loading.restore_catalog(deferred, inline=saved.get("tool_loading") == "inline")
+        return resumed, request_options, options
+
+    def recorded_registry(registry, restored):
+        names, deferred = _recorded_tools(restored.started["tools"], registry.definitions, restored.deferred_tools)
+        return registry.restrict(names | {tool.name for tool in deferred})
+
     @contextmanager
-    def child_session(definitions):
+    def child_session(definitions, restored=None):
         """Give each child an independent client with the parent's provider settings."""
         with open_client() as child_client:
-            yield model_for(child_client, definitions)
+            if restored is None:
+                yield model_for(child_client, definitions)
+            else:
+                resumed, _, _ = replay_model(child_client, definitions, restored)
+                yield resumed
 
-    def child_read_registry():
-        child_workspace = workspace.snapshot()
-        return workspace_registry(child_workspace, workspace_read_tools(child_workspace, bound_paths=True), config.policy)
+    # Keep the tree until cancelled workers finish, even if the REPL has
+    # already begun another session in the same workspace.
+    tree = ChildTree(max_depth=args.child_depth, max_concurrent=args.child_concurrency)
 
-    def child_tool() -> SubagentTool:
-        return SubagentTool(
-            child_session, child_read_registry, workdir=workdir, log_dir=directory,
-            model=model, provider=args.provider, system=started["system"], context_limits=limits, price=price_call,
-            max_turns=args.child_max_turns, token_budget=args.child_token_budget, timeout=args.child_timeout,
-            log_configuration=lambda: {
-                key: started[key] for key in (
-                    "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
-                    "preset",
-                )
-            } | session_options | {
+    def child_capabilities(parent_workspace: Workspace, depth: int, can_write: bool):
+        def child_registry(write: bool):
+            child_workspace = parent_workspace.snapshot()
+            nested = child_capabilities(child_workspace, depth + 1, write) if depth < tree.max_depth else ()
+            registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
+                                           policy=config.policy, offline_shell=True, tree=tree,
+                                           child_shell=True, backend_problem=backend_problem)
+            return registry
+
+        def log_configuration():
+            keys = ("request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
+                    "preset", "child_limits")
+            return {key: started[key] for key in keys} | session_options | {
                 "configuration": {"endpoint_origin": started["configuration"]["endpoint_origin"]},
-                "workspace_roots": [{**root.record(), "read_only": True} for root in workspace.roots],
-            },
+                "workspace_roots": [root.record() for root in parent_workspace.roots],
+            }
+
+        common = dict(
+            workdir=workdir, log_dir=directory, model=model, provider=args.provider,
+            system=started["system"], context_limits=limits, price=price_call,
+            max_turns=args.child_max_turns, token_budget=args.child_token_budget, timeout=args.child_timeout,
+            log_configuration=log_configuration, tree=tree, depth=depth,
         )
+        current = SubagentTool(child_session, lambda: child_registry(False), select_access=True,
+                               write_tools=(lambda: child_registry(True)) if can_write else None,
+                               allow_commands=can_write, resume_registry=recorded_registry,
+                               resume_factory=child_session, **common)
+        if depth == 1:
+            # Historical parent logs can still dispatch their recorded tool.
+            return current, SubagentTool(child_session, lambda: child_registry(False), **common)
+        return (current,)
+
+    def fresh_registry(registry):
+        return registry.restrict({definition.name for definition in registry.definitions
+                                  if definition.name != "run_readonly_subagent"})
 
     servers = config.allowed_mcp_servers(args.allow_project_mcp)
+    from .safety.remote_endpoint import RemoteOrigin
+
+    try:
+        remote_origins = frozenset(RemoteOrigin.from_url(origin, approval=True) for origin in args.allow_remote_mcp)
+    except ValueError as exc:
+        parser.error(str(exc))
+    stdio_servers = tuple(server for server in servers if server.transport == "stdio")
+    remote_servers = tuple(server for server in servers if server.transport == "streamable-http")
+    scoped_remote = None
 
     def open_extensions(record):
         """Start the allowed MCP servers for the length of the run or session."""
-        if not servers:
+        if not stdio_servers:
             return nullcontext(())
         from .tools.mcp_tools import open_mcp_tools
 
-        return open_mcp_tools(servers, workdir, record)
+        return open_mcp_tools(stdio_servers, workdir, record)
 
     def report_mcp(event: dict) -> None:
         if event["status"] in {"failed", "exit_failed"}:
-            print(f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).", file=sys.stderr)
+            hint = (" Pass --allow-remote-mcp with its exact HTTP(S) origin."
+                    if event["reason"] == "destination_not_approved" else "")
+            print(f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).{hint}", file=sys.stderr)
 
     current_log = CurrentLog()
+    network = None
+    repl = None
+    shell_notice = None
+
+    def confirm_project_network(project, destinations):
+        from .repl.provider_dialog import confirm
+
+        entries = "\n".join(str(item) for item in destinations)
+        try:
+            return confirm(
+                "Approve project network destinations?", f"{project}\n{entries}",
+                "Approve this list", "Deny",
+            )
+        except (EOFError, KeyboardInterrupt):
+            return False
+
+    def record_network(event):
+        current_log.append("network.connection", call_id=event.scope, host=event.destination.host,
+                           port=event.destination.port, outcome=event.outcome)
 
     def record_mcp(event: dict) -> None:
         current_log.append("mcp.server", **event)
         report_mcp(event)
 
+    backend_problem = None
+    if config.shell_sandbox:
+        from .safety.offline_shell import sandbox_problem
+
+        backend_problem = sandbox_problem()
+    if backend_problem is not None:
+        print(f'wippen: {backend_problem}. Set "shell_sandbox": false in user configuration to use the host shell.',
+              file=sys.stderr)
+    if config.shell_sandbox and backend_problem is None:
+        from .safety.managed_network import NetworkSession
+        from .safety.network_consents import approved_destinations
+
+        interactive = args.task is None
+        try:
+            destinations = approved_destinations(
+                config.network_allow, config.project_network_allow, _user_directory(),
+                confirm_project_network if interactive else None,
+            )
+        except OSError:
+            print("wippen: could not read or save project network consent. Using user destinations.", file=sys.stderr)
+            destinations = frozenset(config.network_allow)
+        started["configuration"]["network_allow"] = sorted(str(item) for item in destinations)
+        if interactive or destinations:
+            network = NetworkSession(
+                choose=(lambda request: repl.approve_network(request)) if interactive else None,
+                record=record_network, preapproved=destinations,
+            )
+
     @contextmanager
     def open_parent(resources: ExitStack):
         """Share the parent client, registry and MCP connections across its sessions."""
+        nonlocal scoped_remote
         client = resources.enter_context(open_client())
         with ExitStack() as extensions:
             tools = extensions.enter_context(open_extensions(record_mcp))
+            if remote_servers:
+                from .tools.mcp_tools import ScopedRemoteMCP
+
+                scoped_remote = ScopedRemoteMCP(remote_servers, workdir, record_mcp, remote_origins, lambda: workspace.roots)
+                extensions.callback(scoped_remote.close)
+                if args.task is not None:
+                    tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
-                workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
-                resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.offline_shell,
+                workspace, current_log, extra_tools=(*child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
+                resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.shell_sandbox,
+                network=network, tree=tree, backend_problem=backend_problem,
+                shell_notice=lambda message: shell_notice(message) if shell_notice is not None
+                else print(f"wippen: {message}", file=sys.stderr, flush=True),
             )
-            yield client, registry, todos, extensions.close
+            yield client, fresh_registry(registry) if args.task is not None else registry, todos, extensions.close
 
     if args.task is None:
         from .repl.session import Repl, ReplSettings
@@ -549,27 +667,15 @@ def _run_provider(
 
         try:
             with ExitStack() as resources, open_parent(resources) as (client, registry, todos, close_extensions):
+                initial_registry = fresh_registry(registry)
+
                 def new_session():
-                    return model_for(client, registry.definitions)
+                    return model_for(client, initial_registry.definitions)
 
-                def resume_session(restored):
+                def resume_session(restored, current_registry=registry):
                     saved = restored.started
-                    current_options = started["request_options"]
-                    request_options = current_options | saved.get("request_options", {})
-                    output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
-                    options = {key: saved.get(key, default) for key, default in session_options.items()}
-                    if args.provider in ("openai", "chat-completions"):
-                        options["request_options"] = request_options
-
-                    inline = saved.get("tool_loading") == "inline"
-                    declared, deferred = _recorded_tools(saved["tools"], registry.definitions, restored.deferred_tools)
-                    available = registry.restrict(declared | {tool.name for tool in deferred})
-                    resumed = Session(
-                        client, model, saved["system"], request_options[output_key],
-                        final_turn_prompt=saved["final_turn_prompt"], tools=available.definitions, **options,
-                    )
-                    resumed.tools = tuple(saved["tools"])
-                    resumed.tool_loading.restore_catalog(deferred, inline=inline)
+                    available = recorded_registry(current_registry, restored)
+                    resumed, request_options, options = replay_model(client, available.definitions, restored)
                     fields = {
                         **started, **{key: saved[key] for key in (
                             "system", "workspace_instructions", "final_turn_prompt", "tools", "tool_loading", "deferred_tools",
@@ -579,25 +685,56 @@ def _run_provider(
                     }
                     return resumed, available, fields
 
+                def approve_remote(server, origin):
+                    try:
+                        return confirm(
+                            "Allow remote MCP discovery?",
+                            f"{server.name} ({server.source} configuration)\n{origin}",
+                            "Allow for this session", "Deny",
+                        )
+                    except (EOFError, KeyboardInterrupt):
+                        return False
+
+                def prepare_session(restored):
+                    scoped_remote.new_session()
+                    updated = registry.with_tools(scoped_remote.tools())
+                    if restored is not None:
+                        return resume_session(restored, updated)
+                    updated = fresh_registry(updated)
+                    session_model = model_for(client, updated.definitions)
+                    return session_model, updated, startup_fields(session_model, started)
+
+                if scoped_remote is not None:
+                    scoped_remote.approve_remote = approve_remote
                 repl = Repl(ReplSettings(
                     new_session=new_session, log_dir=directory, workdir=workdir,
                     started=startup_fields(new_session(), started), limits=limits,
                     max_turns=args.max_turns, token_budget=args.token_budget,
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
-                    registry=registry, approve_all=approve_yes, current_log=current_log,
-                    close_extensions=close_extensions, offline_shell=config.offline_shell,
+                    registry=initial_registry, approve_all=approve_yes, current_log=current_log,
+                    close_extensions=close_extensions, offline_shell=config.shell_sandbox, network=network,
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
+                    prepare_session=prepare_session if scoped_remote is not None else None,
+                    close_session_extensions=scoped_remote.close if scoped_remote is not None else None,
                 ))
+                shell_notice = repl.display.notice
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
                                          connection_settings))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
+                if scoped_remote is not None:
+                    # Restore the workspace first. A changed scope closes the
+                    # previous remote connection before replacement discovery.
+                    repl.session_hooks.append(lambda *_: scoped_remote.refresh())
                 result = repl.run(resume="latest" if args.continue_session else args.resume)
                 return relaunch if relaunch is not None else result
         except OSError as exc:
             print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
             return 1
+        finally:
+            if network is not None:
+                network.close()
 
     try:
         expanded = commands.expand(args.task)
@@ -632,6 +769,8 @@ def _run_provider(
 
     try:
         with ExitStack() as resources:
+            if network is not None:
+                resources.callback(network.close)
             with open_parent(resources) as (client, registry, todos, _):
                 # The writer remains open until the extensions have emitted
                 # their shutdown events and the CLI writes session.finished.

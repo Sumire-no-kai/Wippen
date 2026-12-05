@@ -27,6 +27,7 @@ from ..config import MCPServerConfig
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock, text_projection
 from ..core.messages import ModelError
 from ..core.tool_registry import Tool, ToolDefinition, ToolError, ToolRegistry
+from ..safety.remote_endpoint import ApprovedRemoteTransport, POLICY_DENIALS, RemoteDestinationDenied, RemoteOrigin
 from .attachments import ATTACHMENT_LIMIT, image_from_bytes
 from .workspace import TEXT_LIMIT
 
@@ -47,6 +48,8 @@ def _tool_name(server: str, name: str) -> str:
 
 def _failure(exc: Exception) -> str:
     """Identify timeouts and disconnects without forwarding transport diagnostics."""
+    if isinstance(exc, RemoteDestinationDenied):
+        return exc.outcome
     if isinstance(exc, (TimeoutError, httpx2.TimeoutException)):
         return "timeout"
     if isinstance(exc, MCPError):
@@ -57,7 +60,7 @@ def _failure(exc: Exception) -> str:
     for failure in getattr(exc, "exceptions", ()):
         if isinstance(failure, Exception):
             reason = _failure(failure)
-            if reason in {"timeout", "connection_closed"}:
+            if reason in {"timeout", "connection_closed"} or reason in POLICY_DENIALS:
                 return reason
     if isinstance(exc, (OSError, ValueError, SchemaError, MCPError, RuntimeError)):
         return type(exc).__name__
@@ -83,7 +86,8 @@ class _StdioReader(ObjectReceiveStream[SessionMessage | Exception]):
 
 
 @asynccontextmanager
-async def _connect(server: MCPServerConfig, workdir: Path, timeout: float, disconnected: Event):
+async def _connect(server: MCPServerConfig, workdir: Path, timeout: float, disconnected: Event,
+                   origin: RemoteOrigin | None):
     """Keep each transport in one async task for the life of its session."""
     # The pinned SDK negotiates current and older versions. In stdio its
     # default child environment is an allowlist and excludes provider keys.
@@ -101,7 +105,9 @@ async def _connect(server: MCPServerConfig, workdir: Path, timeout: float, disco
                 yield client
     else:
         # Bound transport shutdown and keep ambient HTTP credentials out.
-        async with httpx2.AsyncClient(timeout=timeout, trust_env=False) as http:
+        assert origin is not None  # Discovery admission precedes this branch.
+        async with httpx2.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False,
+                                      transport=ApprovedRemoteTransport(origin, timeout)) as http:
             transport = streamable_http_client(server.url, http_client=http)
             async with Client(transport, **options) as client:
                 yield client
@@ -230,7 +236,8 @@ def _tool(
 @contextmanager
 def open_mcp_tools(
     servers: Sequence[MCPServerConfig], workdir: Path, emit: Callable[[MCPEvent], None],
-    *, timeout: float = _SERVER_TIMEOUT,
+    *, timeout: float = _SERVER_TIMEOUT, remote_origins: frozenset[RemoteOrigin] = frozenset(),
+    approve_remote: Callable[[MCPServerConfig, RemoteOrigin], bool] | None = None,
 ) -> Iterator[tuple[Tool, ...]]:
     """Discover eligible servers, keep tools fixed, and isolate lifecycle failures."""
     if not servers:
@@ -248,12 +255,22 @@ def open_mcp_tools(
         active: dict[str, Tool] = {}
         for server in servers:
             scope = {"server": server.name, "transport": server.transport}
+            origin = None
+            if server.transport == "streamable-http":
+                try:
+                    origin = RemoteOrigin.from_url(server.url)
+                except ValueError:
+                    emit({**scope, "status": "failed", "reason": "invalid_destination"})
+                    continue
+                if origin not in remote_origins and (approve_remote is None or not approve_remote(server, origin)):
+                    emit({**scope, "status": "failed", "reason": "destination_not_approved"})
+                    continue
             emit({**scope, "status": "starting"})
             disconnected = Event()
             try:
                 with ExitStack() as pending:
                     client = pending.enter_context(portal.wrap_async_context_manager(
-                        _connect(server, workdir, timeout, disconnected),
+                        _connect(server, workdir, timeout, disconnected, origin),
                     ))
                     specs = portal.call(_discover, client, timeout)
                     tools = [_tool(portal, client, spec, server, emit, timeout) for spec in specs]
@@ -281,3 +298,62 @@ def open_mcp_tools(
             active.update((tool.definition.name, tool) for tool in tools)
             emit({**scope, "status": "ready", "tool_count": len(tools), "protocol_version": client.session.protocol_version})
         yield tuple(active.values())
+
+
+class ScopedRemoteMCP:
+    """Replace remote connections when their workspace scope changes.
+
+    Capabilities already advertised to a model keep the original schema.
+    A replacement server can satisfy them only with the same definitions.
+    """
+
+    def __init__(self, servers, workdir, emit, origins, scope, *, approve_remote=None):
+        self.servers = servers
+        self.workdir = workdir
+        self.emit = emit
+        self.origins = origins
+        self.approve_remote = approve_remote
+        self.prompt_decisions = {}
+        self.scope = scope
+        self.active_scope = None
+        self.resources = ExitStack()
+        self.current = {}
+
+    def new_session(self):
+        self.close()
+        self.prompt_decisions.clear()
+
+    def _approve(self, server, origin):
+        if origin not in self.prompt_decisions:
+            self.prompt_decisions[origin] = self.approve_remote is not None and self.approve_remote(server, origin)
+        return self.prompt_decisions[origin]
+
+    def refresh(self):
+        scope = self.scope()
+        if scope != self.active_scope:
+            self.close()
+            tools = self.resources.enter_context(open_mcp_tools(
+                self.servers, self.workdir, self.emit, remote_origins=self.origins, approve_remote=self._approve,
+            ))
+            self.current = {tool.definition.name: tool for tool in tools}
+            self.active_scope = scope
+
+    def close(self):
+        self.active_scope = None
+        self.current.clear()
+        self.resources.close()
+
+    def tools(self):
+        self.refresh()
+        return tuple(Tool(tool.definition, self._dispatch(tool.definition), parallel_safe=False)
+                     for tool in self.current.values())
+
+    def _dispatch(self, definition):
+        def dispatch(arguments):
+            self.refresh()
+            tool = self.current.get(definition.name)
+            if tool is None or tool.definition != definition:
+                raise ToolError("The remote MCP tool changed after reopening under the current scope. Restart Wippen to reload it.")
+            return tool.handler(arguments)
+
+        return dispatch

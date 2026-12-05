@@ -93,7 +93,9 @@ def open_session(
     The caller admits the input or links the child before calling start().
     Until then, the allocated log ID is available without creating a file.
     """
-    with ExitStack() as resources:
+    # Keep the writer lock until the model client has finished closing. A
+    # linked child may be selected for follow-up from another process.
+    with ExitStack() as writer, ExitStack() as resources:
         registry = tools if isinstance(tools, ToolRegistry) else ToolRegistry(tools)
         # Resume claims the original log's lock before opening a replacement
         # model session. Keep the original byte boundary, archive version and cost.
@@ -104,6 +106,6 @@ def open_session(
                 restored.path, restored.session_id, restored.sequence, restored.read_size,
                 listeners, version=restored.version, cost=restored.cost, price=price, file_versions=restored.file_versions,
             )
-            resources.enter_context(log)
+            writer.enter_context(log)
         model = resources.enter_context(open_model(registry.definitions))
-        yield SessionOpening(model, registry, log, resources, restored)
+        yield SessionOpening(model, registry, log, writer, restored)

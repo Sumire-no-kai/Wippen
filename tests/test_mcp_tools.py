@@ -29,6 +29,7 @@ from wippen.core.context import ContextLimits
 from wippen.core.events import EventLog
 from wippen.core.loop import RunResult, run
 from wippen.tools.mcp_tools import open_mcp_tools
+from wippen.safety.remote_endpoint import RemoteOrigin
 from wippen.core.messages import Conversation, ToolCall
 from wippen.core.sessions import restore
 from wippen.core.tool_registry import ToolApproval, ToolRegistry
@@ -152,7 +153,8 @@ class MCPToolsTests(unittest.TestCase):
         requests = []
         with http_fixture(requests) as url:
             server = MCPServerConfig("web", "user", "streamable-http", url=url)
-            with open_mcp_tools([server], Path.cwd(), events.append) as tools:
+            origin = RemoteOrigin.from_url(url)
+            with open_mcp_tools([server], Path.cwd(), events.append, remote_origins=frozenset({origin})) as tools:
                 registry = ToolRegistry(tools)
                 call = ToolCall("one", "mcp__web__echo", {"text": "loopback"})
                 registry.execute(call)

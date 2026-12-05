@@ -9,7 +9,8 @@ from ..core.messages import ToolCall
 from ..core.session_open import CurrentLog
 from .file_tools import FileTools, VersionedFileTool, read_file_tool
 from .search import search
-from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, run_command
+from .child_limits import ChildTree, WorkspaceWrite
+from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, ShellTool
 from ..core.tool_registry import Capability, ResourceUnavailable, Tool, ToolDefinition, ToolError, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS, PermissionPolicy, Resource
 from .workspace import MissingPathError, ReadError, Workspace
@@ -74,6 +75,8 @@ def workspace_read_tools(workspace: Workspace, *, bound_paths: bool = False) -> 
 def builtin_registry(
     workspace: Workspace, log: EventLog | CurrentLog, *, extra_tools: Iterable[Capability] = (),
     policy: PermissionPolicy = PermissionPolicy(), offline_shell: bool = False,
+    network=None, shell_notice=None, tree: ChildTree | None = None, backend_problem=None,
+    child_shell: bool = False,
     resolve_skill: Callable[[str], Resource] | None = None,
     wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
@@ -93,7 +96,8 @@ def builtin_registry(
     )
     shell = _definition(
         "run_command",
-        f"Run a shell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout.",
+        f"Run a shell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout."
+        + (" The child shell is confined and offline." if child_shell else ""),
         {
             "command": {**text, "minLength": 1},
             "cwd": {"type": ["string", "null"], "description": "Defaults to the primary workspace"},
@@ -119,12 +123,17 @@ def builtin_registry(
     )
     reader, search_tool = workspace_read_tools(workspace, bound_paths=True)
     readers = (reader,) if wrap_read_tool is None else wrap_read_tool(reader)
+    writes = (
+        VersionedFileTool(edit, files.edit),
+        VersionedFileTool(write, files.write),
+        ShellTool(shell, workspace, offline_shell, network, shell_notice, backend_problem=backend_problem),
+    )
+    if tree is not None:
+        writes = tuple(WorkspaceWrite(tool, tree) for tool in writes)
     return workspace_registry(workspace, (
         *readers,
         search_tool,
-        VersionedFileTool(edit, files.edit),
-        VersionedFileTool(write, files.write),
-        Tool(shell, partial(run_command, workspace, offline=offline_shell)),
+        *writes,
         Tool(todo, todos.update, parallel_safe=False),
         *extra_tools,
     ), policy, resolve_skill=resolve_skill if any(tool.definition.name == "use_skill" for tool in readers) else None), todos

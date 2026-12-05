@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import selectors
+import socket
 import struct
 from tempfile import TemporaryFile
 from time import monotonic
@@ -81,7 +82,7 @@ class LinuxSandboxLifetime:
             raise ToolError("The Git entry check could not start before the Linux sandbox exited. "
                             "Do not run host Git in the workspace until you have inspected it.")
 
-def _socket_filter(stream):
+def _socket_filter(stream, *, proxy=False):
     # A network namespace isolates IP and abstract Unix sockets. Filesystem
     # sockets (including a host session bus) also need a syscall boundary.
     # BPF reads seccomp_data.arch and .nr. Restrict execution to the native ABI
@@ -97,9 +98,20 @@ def _socket_filter(stream):
         (load, 0, 0, 0), (at_least, 0, 1, 0x40000000), (ret, 0, 0, deny),
     ]
     # An asynchronous socket can also be submitted through an io_uring ring.
-    for number in (socket_nr, 425):  # socket, io_uring_setup
-        program.extend([(equal, 0, 1, number), (ret, 0, 0, deny)])
-    program.append((ret, 0, 0, 0x7FFF0000))  # SECCOMP_RET_ALLOW
+    allow = 0x7FFF0000
+    program.extend([(equal, 0, 1, 425), (ret, 0, 0, deny)])  # io_uring_setup
+    if proxy:
+        # Only IPv4 TCP is needed to reach the namespace's local listener.
+        # Its isolated network namespace has no routes outside loopback.
+        program.extend([
+            (equal, 0, 6, socket_nr),
+            (load, 0, 0, 16), (equal, 0, 3, socket.AF_INET),
+            (load, 0, 0, 24), (0x54, 0, 0, 0xF),
+            (equal, 1, 0, socket.SOCK_STREAM), (ret, 0, 0, deny),
+        ])
+    else:
+        program.extend([(equal, 0, 1, socket_nr), (ret, 0, 0, deny)])
+    program.append((ret, 0, 0, allow))
     stream.write(b"".join(struct.pack("=HBBI", *instruction) for instruction in program))
     stream.seek(0)
 
@@ -141,7 +153,7 @@ def _check_write_alias(path, writable_parent):
 
 
 @contextmanager
-def linux_launch(scope: ShellScope, temp: Path, directory: Path, command: str):
+def linux_launch(scope: ShellScope, temp: Path, directory: Path, command: str, *, transfer=None):
     runtime = runtime_directory()
     protected, private = set(scope.protected), set(scope.private)
     private.add(runtime)
@@ -221,9 +233,13 @@ def linux_launch(scope: ShellScope, temp: Path, directory: Path, command: str):
                 option = "--ro-bind" if path in masks else mounts[path]
                 argv.extend((option, str(path), str(path)))
         instructions = stack.enter_context(TemporaryFile())
-        _socket_filter(instructions)
+        _socket_filter(instructions, proxy=transfer is not None)
         inherited.append(instructions.fileno())
-        argv.extend(("--seccomp", str(instructions.fileno()), "--chdir", str(directory), "--", "/bin/sh", "-c", command))
+        shell = ["/bin/sh", "-c", command]
+        if transfer is not None:
+            inherited.append(transfer.child.fileno())
+            shell = transfer.wrap(command)
+        argv.extend(("--seccomp", str(instructions.fileno()), "--chdir", str(directory), "--", *shell))
         lifetime = LinuxSandboxLifetime(stack, scope, set(masks) | {temp})
         info, gate = lifetime.descriptors
         argv[1:1] = ["--info-fd", str(info), "--block-fd", str(gate)]

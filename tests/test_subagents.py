@@ -86,7 +86,7 @@ class SubagentTests(unittest.TestCase):
                 ToolCall("x", tool.definition.name, {"task": "Inspect all six steps."}),
                 context=ToolContext("parent", 1, lambda: False, lambda *data: reports.append(data) or True),
             )
-            self.assertEqual((result.text, result.is_error), ("All checks complete.", False))
+            self.assertEqual((result.text.splitlines()[0], result.is_error), ("All checks complete.", False))
             child_id, tokens = reports[-1]
             self.assertEqual(tokens, 18_000)
             data = entries(root / "logs" / f"{child_id}.jsonl")[0]["data"]
@@ -97,7 +97,7 @@ class SubagentTests(unittest.TestCase):
         usage = chat_fixtures.USAGE
         call = {
             "index": 0, "id": "delegate", "type": "function",
-            "function": {"name": "run_readonly_subagent", "arguments": '{"task":"Inspect the fixture."}'},
+            "function": {"name": "run_subagent", "arguments": '{"task":"Inspect the fixture.","access":"read"}'},
         }
         step = chat_fixtures.chunk
         response = chat_fixtures.stream
@@ -131,17 +131,20 @@ class SubagentTests(unittest.TestCase):
                 code = cli_main([
                     "--provider", "chat-completions", "--base-url", "http://test.invalid/v1",
                     "--model", "fixture-model", "--context-window", "16000", "--max-turns", "3",
-                    "--workdir", tmp, "--log-dir", str(root / "logs"), "--child-max-turns", "1", "Parent task.",
+                    "--workdir", tmp, "--log-dir", str(root / "logs"), "--child-max-turns", "1", "--child-depth", "1", "Parent task.",
                 ])
             output = json.loads(stdout.getvalue())
             self.assertEqual((code, output["answer"], output["tokens"]), (0, "Parent result", 135))
             self.assertEqual(output["cost"]["unpriced_calls"], 3)  # Both parent calls and the child call.
             self.assertEqual(constructor.call_count, 2)
+            exposed = {item["function"]["name"] for item in requests[0]["tools"]}
+            self.assertIn("run_subagent", exposed)
+            self.assertNotIn("run_readonly_subagent", exposed)
             child_request = requests[1]
             self.assertEqual(child_request["model"], requests[0]["model"])
             self.assertEqual(child_request["messages"][-2]["content"], "Inspect the fixture.")
             self.assertEqual([item["function"]["name"] for item in child_request["tools"]], ["read_file", "search_files"])
-            self.assertEqual(requests[-1]["messages"][-1]["content"], "Child result")
+            self.assertEqual(requests[-1]["messages"][-1]["content"].splitlines()[0], "Child result")
             self.assertEqual(child_request["tool_choice"], "none")
             child_started, = [
                 rows[0]["data"] for path in (root / "logs").glob("*.jsonl")
@@ -196,7 +199,7 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(child.conversations[0].messages[0].text, "Inspect the score.")
         child_results = child.conversations[1].messages[-1].results
         self.assertEqual([item.is_error for item in child_results], [False, False, True, True])
-        self.assertEqual(parent.conversations[1].messages[-1].results[0].text, "Matches: 78.75")
+        self.assertEqual(parent.conversations[1].messages[-1].results[0].text.splitlines()[0], "Matches: 78.75")
 
     def test_timeout_is_a_paired_error_and_links_the_child(self):
         with TemporaryDirectory() as tmp:
@@ -407,6 +410,7 @@ class SubagentTests(unittest.TestCase):
                     link, = [r["data"] for r in entries(log.path) if r["event"] == "subagent.linked"]
                     self.assertEqual((link["cost"]["priced_calls"], link["cost"]["unpriced_calls"]), (1, 1))
                     self.assertGreater(Decimal(link["cost"]["known_usd"]), 0)
+                    self.assertIn(f"Child session ID: {link['child_session_id']}", batch.results[0].text)
                 finally:
                     release.set()
                     self.assertTrue(finished.wait(5))
