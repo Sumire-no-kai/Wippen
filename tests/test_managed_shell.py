@@ -2,10 +2,12 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import partial
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
+import json
 import os
 from pathlib import Path
 import shlex
@@ -18,9 +20,10 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic, sleep
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from zipfile import ZipFile
 
+from wippen.config import load_config
 from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
 from wippen.core.tool_batches import execute_tool_batch
@@ -103,6 +106,36 @@ def tls_fixture(root):
         finally:
             server.shutdown()
             thread.join()
+
+
+class ConfiguredLocalhostTests(unittest.TestCase):
+    def test_localhost_entries_allow_only_loopback_answers(self):
+        with TemporaryDirectory() as tmp, origin() as (port, requests):
+            root = Path(tmp).resolve()
+            user_config = root / "config" / "wippen"
+            user_config.mkdir(parents=True)
+            (user_config / "config.json").write_text(json.dumps({
+                "network_allow": [f"localhost:{port}", f"service.localhost:{port}"],
+            }))
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(user_config.parent)}):
+                preapproved = load_config(root, {}).network_allow
+            events = []
+            with closing(NetworkSession(preapproved=preapproved, record=events.append)) as network:
+                for name in ("localhost", "service.localhost"):
+                    for address, expected in (("127.0.0.1", 200), ("10.0.0.2", 403)):
+                        with self.subTest(name=name, address=address):
+                            resolve = AsyncMock(return_value=(ip_address(address),))
+                            with patch("wippen.safety.managed_network.OutboundBroker",
+                                       side_effect=lambda **kwargs: OutboundBroker(resolve=resolve, **kwargs)):
+                                with network.command("fixture", root, (), monotonic() + 5, lambda _: None) as route:
+                                    with closing(HTTPConnection(*route.open(), timeout=2)) as proxy:
+                                        proxy.request("GET", f"http://{name}:{port}/fixture")
+                                        response = proxy.getresponse()
+                                        self.assertEqual(response.status, expected)
+                                        response.read()
+            self.assertEqual(requests, ["/fixture", "/fixture"])
+            self.assertEqual([event.outcome for event in events],
+                             ["allowed", "address_denied", "allowed", "address_denied"])
 
 
 class ManagedProfileTests(unittest.TestCase):

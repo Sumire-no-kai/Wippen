@@ -97,7 +97,8 @@ def decide_destination(
 
     Pass no resolved addresses for the pre-DNS decision. An unapproved hostname
     never reaches the resolver. A local name or literal needs a pre-admitted
-    grant, and the resolved check always requires an explicit private address.
+    grant. Local names must resolve to loopback. Other private addresses
+    require an explicit address in the grant.
     """
     # System resolvers also accept legacy numeric spellings. Require a
     # canonical IP literal when a name ends in a numeric label.
