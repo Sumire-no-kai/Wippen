@@ -35,7 +35,7 @@ A wippen is the lever assembly in a piano action that passes the motion of a key
 
 ## Install the PyPI beta
 
-Starting with `0.1.0b2`, the installer uses uv and a managed Python 3.13. Run the command for your platform after that release tag is available.
+One command installs Wippen with uv and a managed Python 3.13, so Python does not need to be installed first.
 
 **macOS, Linux and WSL**
 
@@ -51,7 +51,9 @@ curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b2/insta
 
 Run `wippen` afterward. Open a new terminal first if the executable directory was just added to `PATH`. Run the same installer again to upgrade, or set `WIPPEN_VERSION` to install an exact version. Linux and WSL need the distribution's `bubblewrap` package for the confined shell. The scripts print its install command when it is missing.
 
-To install manually in a Python 3.13 or newer virtual environment, use pip. With an existing uv installation, use `uv tool install --managed-python --python 3.13 wippen` instead. uv takes a pre-release only while no stable release exists. The published `0.1.0b1` needs WSL on Windows.
+`0.1.0b1` installed with pip cannot start on native Windows, so its own `wippen update` cannot run there either. Remove it with `python -m pip uninstall wippen`, then run the PowerShell installer.
+
+To install manually in a Python 3.13 or newer virtual environment, use pip. With an existing uv installation, use `uv tool install --managed-python --python 3.13 wippen` instead. uv takes a pre-release only while no stable release exists. Native Windows needs `0.1.0b2` or later.
 
 ```bash
 python -m pip install wippen
