@@ -6,6 +6,7 @@ import errno
 import os
 from pathlib import Path
 from secrets import token_hex
+import stat
 
 from ..core.tool_registry import ToolError
 from ..tools.workspace import ShellScope, open_parent
@@ -17,11 +18,25 @@ def new_git_entries(scope: ShellScope, excluded: set[Path]) -> tuple[tuple[Path,
     failures: set[Path] = set()
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
+    def record_failure(directory, parent, name, error):
+        if isinstance(error, PermissionError):
+            try:
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                # Ownership allows chmod even without write access. For a
+                # foreign directory, ask the OS about write access so group
+                # grants and ACLs count along with the mode bits.
+                if (stat.S_ISDIR(info.st_mode) and info.st_uid != os.getuid()
+                        and not os.access(name, os.W_OK, dir_fd=parent, follow_symlinks=False)):
+                    return
+            except (OSError, NotImplementedError):
+                pass  # Report the failure if we cannot verify the exception.
+        failures.add(directory)
+
     def walk(directory, parent, name, blocked):
         try:
             fd = os.open(name, flags, dir_fd=parent)
-        except OSError:
-            failures.add(directory)
+        except OSError as error:
+            record_failure(directory, parent, name, error)
             return
         try:
             children = []
@@ -35,8 +50,8 @@ def new_git_entries(scope: ShellScope, excluded: set[Path]) -> tuple[tuple[Path,
                             found.add(path)
                         elif entry.is_dir(follow_symlinks=False):
                             children.append(entry.name)
-            except OSError:
-                failures.add(directory)
+            except OSError as error:
+                record_failure(directory, parent, name, error)
             for child in children:
                 # The parent handle anchors the walk. Never descend through
                 # a symlink that replaces a directory after it was listed.
@@ -51,8 +66,8 @@ def new_git_entries(scope: ShellScope, excluded: set[Path]) -> tuple[tuple[Path,
         if any(root.is_relative_to(path) for path in blocked):
             continue
         try:
-            with open_parent(root / ".git") as parent:
-                walk(root, parent, ".", blocked)
+            with open_parent(root) as parent:
+                walk(root, parent, root.name or ".", blocked)
         except OSError:
             failures.add(root)
     return tuple(sorted(found - scope.git_entries)), tuple(sorted(failures))

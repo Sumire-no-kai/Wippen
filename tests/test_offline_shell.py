@@ -114,6 +114,49 @@ class OfflineConfigTests(unittest.TestCase):
                 with patch("wippen.tools.workspace.os.getuid", return_value=unreadable.stat().st_uid + 1):
                     self.assertNotIn(unreadable, workspace.shell_scope(expand_names=True).private)
 
+    def test_git_entry_check_skips_unopenable_directory_if_other_owner_denies_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            directory = work / "container-data"
+            directory.mkdir()
+            owner = directory.stat().st_uid
+            try:
+                directory.chmod(0)
+                workspace = Workspace(work)
+                with patch("wippen.safety.git_entries.os.getuid", return_value=owner + 1):
+                    scope = workspace.shell_scope(expand_names=True)
+                    self.assertNotIn(directory, scope.private)
+                    self.assertEqual(new_git_entries(scope, set()), ((), ()))
+
+                # The same inaccessible directory must be reported if Wippen
+                # owns it, or if a different owner grants write permission.
+                self.assertEqual(new_git_entries(scope, set()), ((), (directory,)))
+                directory.chmod(0o300)
+                with patch("wippen.safety.git_entries.os.getuid", return_value=owner + 1):
+                    self.assertEqual(new_git_entries(scope, set()), ((), (directory,)))
+            finally:
+                directory.chmod(0o700)
+
+    def test_git_entry_check_applies_the_same_rule_when_listing_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            directory = work / "container-data"
+            directory.mkdir(mode=0o500)
+            info = directory.stat()
+            scope = Workspace(work).shell_scope(expand_names=True)
+            scandir = os.scandir
+
+            def cannot_list(descriptor):
+                if os.fstat(descriptor).st_ino == info.st_ino:
+                    raise PermissionError("fixture")
+                return scandir(descriptor)
+
+            with (patch("wippen.safety.git_entries.os.scandir", side_effect=cannot_list),
+                  patch("wippen.safety.git_entries.os.getuid", return_value=info.st_uid + 1)):
+                self.assertEqual(new_git_entries(scope, set()), ((), ()))
+                directory.chmod(0o700)
+                self.assertEqual(new_git_entries(scope, set()), ((), (directory,)))
+
     def test_git_entry_snapshot_compares_names_and_prunes_exclusions(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()
