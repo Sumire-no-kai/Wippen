@@ -264,6 +264,15 @@ class ApprovalTests(unittest.TestCase):
         (denied,), _ = self.answer("nNot in this repository.\r", self.REQUEST)
         self.assertEqual(denied, Approval(ApprovalChoice.DENY, "Not in this repository."))
 
+    def test_ctrl_c_stops_approval(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        with create_pipe_input() as keyboard, approval_keys(keyboard.send_text, "\x03"):
+            repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput())
+            with self.assertRaises(KeyboardInterrupt):
+                repl.approve(self.REQUEST)
+            self.assertFalse(repl._allowed)
+
     def test_the_default_terminal_input_can_answer(self):
         # A real terminal session passes no input, so prompt_toolkit resolves its own.
         directory, root = workspace()

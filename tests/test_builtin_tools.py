@@ -217,7 +217,9 @@ class BuiltinToolsTests(unittest.TestCase):
         blocked = self.call("write_file", {"path": str(self.root / "outside.txt"), "text": "bad"})
         self.assertTrue(blocked.is_error)
         self.assertFalse((self.root / "outside.txt").exists())
-        with patch("wippen.tools.file_tools.os.replace", side_effect=OSError("simulated rename failure")):
+        rename = ("wippen.safety.windows_paths._nt_set_file" if os.name == "nt"
+                  else "wippen.tools.file_tools.os.replace")
+        with patch(rename, side_effect=OSError("simulated rename failure")):
             failed = self.call("write_file", {**args, "text": "replacement"})
         self.assertTrue(failed.is_error)
         self.assertEqual(path.read_text(), "complete")
