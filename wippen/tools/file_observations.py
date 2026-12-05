@@ -47,6 +47,10 @@ def _existing_spelling(path: Path) -> Path:
     name = path.name
     try:
         info = path.lstat()
+        if _other_case_reaches(parent, name, info) is False:
+            # On a case-sensitive directory a successful lookup already used
+            # the on-disk name. Listing is only needed where aliases resolve.
+            return parent / name
         names = _names(parent)
         if name not in names:
             # Match a resolved alias by filesystem identity. If multiple real
@@ -62,8 +66,32 @@ def _existing_spelling(path: Path) -> Path:
     return parent / name
 
 
-def _case_insensitive(parent: Path) -> bool:
+def _other_case_reaches(parent: Path, name: str, info: os.stat_result) -> bool | None:
+    """Ask the directory directly whether another case of an existing name reaches the same file.
+
+    One lookup answers this for the common case. None means the lookup failed
+    for another reason, so the caller falls back to the slower checks.
+    """
+    other = name.swapcase()
+    if other == name:
+        # Without cased letters no case alias exists.
+        return False
+    try:
+        return os.path.samestat(info, (parent / other).lstat())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def _case_insensitive(parent: Path, name: str) -> bool:
     """Check how this directory handles ASCII case, including when empty."""
+    try:
+        answer = _other_case_reaches(parent, name, (parent / name).lstat())
+    except OSError:
+        answer = None  # The name is absent, so it cannot answer for its directory.
+    if answer is not None:
+        return answer
     if _GET_PATH is not None:
         try:
             # Darwin's _PC_CASE_SENSITIVE is not in Python's pathconf_names.
@@ -115,6 +143,6 @@ def observation_path(path: Path) -> Path:
     """Use one absolute spelling for both present and absent ASCII names."""
     spelling = _existing_spelling(path)
     name = spelling.name
-    if name.isascii() and name != name.lower() and _case_insensitive(spelling.parent):
+    if name.isascii() and name != name.lower() and _case_insensitive(spelling.parent, name):
         return spelling.with_name(name.lower())
     return spelling

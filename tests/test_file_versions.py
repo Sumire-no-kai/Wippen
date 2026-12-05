@@ -103,13 +103,12 @@ class StaleWriteTests(unittest.TestCase):
             original_lstat = Path.lstat
 
             def lstat(path):
-                aliases = {
-                    directory / "QUARTERLY.TXT": target,
-                    directory / "qUARTERLY.TXT": target,
-                    directory / "QUARTE~1.TXT": target,
-                    directory / "Quarterly.txt.": target,
-                }
-                return original_lstat(aliases.get(path, path))
+                # Simulate a case-insensitive directory with a short name and a
+                # trailing-dot alias: every spelling of these names reaches the file.
+                aliases = {"quarterly.txt", "quarte~1.txt", "quarterly.txt."}
+                if path.parent == directory and path.name.casefold() in aliases:
+                    path = target
+                return original_lstat(path)
 
             with patch("wippen.tools.file_observations._GET_PATH", None), patch.object(Path, "lstat", lstat):
                 with patch("wippen.tools.file_observations.os.scandir", wraps=os.scandir) as scans:
@@ -120,6 +119,22 @@ class StaleWriteTests(unittest.TestCase):
                     self.assertEqual(observation_path(directory / "Quarterly.txt."), expected)
                     self.assertEqual(observation_path(directory / "Other.TXT"), directory / "other.txt")
                     self.assertEqual(sum(call.args == (directory,) for call in scans.call_args_list), 1)
+
+    def test_portable_lookup_lists_no_directory_when_case_is_exact(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            directory = root / "src"
+            directory.mkdir()
+            for name in ("data.txt", "README.md"):
+                (directory / name).touch()
+            if (directory / "readme.MD").exists():
+                self.skipTest("requires a case-sensitive filesystem")
+            with patch("wippen.tools.file_observations._GET_PATH", None), \
+                    patch("wippen.tools.file_observations.os.scandir", wraps=os.scandir) as scans:
+                self.assertEqual(observation_path(directory / "data.txt"), directory / "data.txt")
+                self.assertEqual(observation_path(directory / "README.md"), directory / "README.md")
+            # Ancestors outside this temporary tree may sit on another volume.
+            self.assertNotIn((directory,), [call.args for call in scans.call_args_list])
 
     def test_case_sensitive_names_keep_separate_observations(self):
         with TemporaryDirectory() as tmp:
