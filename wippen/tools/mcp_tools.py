@@ -21,13 +21,16 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 from mcp.shared.message import SessionMessage
-from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, CallToolResult, ImageContent, TextContent
+from mcp.types import CONNECTION_CLOSED, PARSE_ERROR, REQUEST_TIMEOUT, CallToolResult, ImageContent, TextContent
 
 from ..config import MCPServerConfig
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock, text_projection
 from ..core.messages import ModelError
 from ..core.tool_registry import Tool, ToolDefinition, ToolError, ToolRegistry
-from ..safety.remote_endpoint import ApprovedRemoteTransport, POLICY_DENIALS, RemoteDestinationDenied, RemoteOrigin
+from ..safety.remote_endpoint import (
+    ApprovedRemoteTransport, POLICY_DENIALS, RESPONSE_ENCODING_ERROR, RESPONSE_LIMIT_ERROR,
+    RemoteDestinationDenied, RemoteOrigin,
+)
 from .attachments import ATTACHMENT_LIMIT, image_from_bytes
 from .workspace import TEXT_LIMIT
 
@@ -57,6 +60,13 @@ def _failure(exc: Exception) -> str:
             return "timeout"
         if exc.code == CONNECTION_CLOSED:
             return "connection_closed"
+        # The pinned SDK turns body-stream failures into a JSON-RPC parse error.
+        # Recognize only our fixed diagnostics and never pass on response data.
+        if exc.code == PARSE_ERROR:
+            if exc.message == f"Failed to parse JSON response: {RESPONSE_LIMIT_ERROR}":
+                return "response_too_large"
+            if exc.message == f"Failed to parse JSON response: {RESPONSE_ENCODING_ERROR}":
+                return "unsupported_response_encoding"
     for failure in getattr(exc, "exceptions", ()):
         if isinstance(failure, Exception):
             reason = _failure(failure)
@@ -224,6 +234,8 @@ def _tool(
                 raise ToolError(f"MCP server {server.name} timed out.") from exc
             if reason == "connection_closed":
                 raise ToolError(f"MCP server {server.name} disconnected.") from exc
+            if reason == "response_too_large":
+                raise ToolError(f"MCP server {server.name} returned too much data. Try a narrower request.") from exc
             raise ToolError(f"MCP server {server.name} could not complete the request ({reason}).") from exc
         return _result_content(result)
 
