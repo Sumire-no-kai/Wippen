@@ -3,7 +3,7 @@ import os
 import shlex
 import sys
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -12,7 +12,7 @@ from wippen.tools.builtins import builtin_registry, workspace_read_tools
 from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
 from wippen.core.tool_registry import ToolApproval, ToolRegistry
-from wippen.tools.workspace import TEXT_LIMIT, Workspace
+from wippen.tools.workspace import TEXT_LIMIT, Workspace, open_text
 
 
 class BuiltinToolsTests(unittest.TestCase):
@@ -81,6 +81,23 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertTrue(result.is_error)
         self.assertIn("size limit", result.text)
         self.assertEqual(path.read_bytes(), original)
+
+    def test_edit_sizes_the_read_to_the_open_file(self):
+        path = self.project / "sample.txt"
+        original = b"old\n"
+        path.write_bytes(original)
+
+        @contextmanager
+        def observe_read(*args, **kwargs):
+            with open_text(*args, **kwargs) as stream:
+                with patch.object(stream.buffer, "read", wraps=stream.buffer.read) as read:
+                    yield stream
+                    read.assert_called_once_with(len(original) + 1)
+
+        with patch("wippen.tools.file_tools.open_text", observe_read):
+            result = self.call("edit_file", {"path": path.name, "old_text": "old", "new_text": "new"})
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual(path.read_bytes(), b"new\n")
 
     def test_edit_validates_the_open_file_before_reading(self):
         path = self.project / "sample.txt"

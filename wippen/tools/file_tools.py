@@ -202,9 +202,11 @@ class FileTools:
                 version = os.fstat(stream.fileno())
                 if version.st_size > _EDIT_BYTE_LIMIT:
                     raise ToolError("This file exceeds the edit_file size limit. Use a targeted shell edit.")
-                raw = stream.buffer.read(_EDIT_BYTE_LIMIT + 1)
-                if len(raw) > _EDIT_BYTE_LIMIT:
-                    raise ToolError("This file exceeds the edit_file size limit. Use a targeted shell edit.")
+                # Read one extra byte to detect growth without reserving the
+                # maximum edit budget for every small file.
+                raw = stream.buffer.read(version.st_size + 1)
+                if len(raw) != version.st_size:
+                    raise ToolError("The file changed while reading it. Read it again.")
             content = raw.decode("utf-8")
             current = sha256(raw).hexdigest() if tracking is not None else None
             del raw
