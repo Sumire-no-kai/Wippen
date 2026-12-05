@@ -68,15 +68,21 @@ def _version(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _opened_version(stream, path: Path) -> os.stat_result:
+    # CPython's Windows fstat does not report all of the fields returned by
+    # stat. The Windows reader holds the file and its parents against rename.
+    return path.stat() if sys.platform == "win32" else os.fstat(stream.fileno())
+
+
 def _file_digest(path: Path, expected: os.stat_result) -> str:
     """Hash the complete regular file through an anchored filesystem handle."""
     digest = sha256()
     with open_text(path) as stream:
-        if _version(os.fstat(stream.fileno())) != _version(expected):
+        if _version(_opened_version(stream, path)) != _version(expected):
             raise ToolError("The file changed while checking its version. Read it again.")
         for chunk in iter(lambda: stream.buffer.read(64 * 1024), b""):
             digest.update(chunk)
-        if _version(os.fstat(stream.fileno())) != _version(expected):
+        if _version(_opened_version(stream, path)) != _version(expected):
             raise ToolError("The file changed while checking its version. Read it again.")
     return digest.hexdigest()
 
@@ -203,7 +209,7 @@ class FileTools:
             if not stat.S_ISREG(target.lstat().st_mode):
                 raise ToolError("Path must name a regular file.")
             with open_text(target, newline="") as stream:
-                version = os.fstat(stream.fileno())
+                version = _opened_version(stream, target)
                 if version.st_size > _EDIT_BYTE_LIMIT:
                     raise ToolError("This file exceeds the edit_file size limit. Use a targeted shell edit.")
                 # Read one extra byte to detect growth without reserving the

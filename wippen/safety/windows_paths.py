@@ -111,7 +111,7 @@ def _relative(parent, name, access, share, disposition, kind):
     handle = W.HANDLE()
     # Open a single component without following a reparse point. Deny delete
     # sharing on directory handles so an ancestor stays in place until close.
-    status = _nt_create(C.byref(handle), access | _SYNCHRONIZE, C.byref(attrs), C.byref(_IoStatus()),
+    status = _nt_create(C.byref(handle), access | _ATTRIBUTES | _SYNCHRONIZE, C.byref(attrs), C.byref(_IoStatus()),
                         None, 0, share, disposition, kind | 0x20 | 0x200000, None, 0)
     if status < 0:
         raise C.WinError(_dos_error(status))
@@ -166,7 +166,7 @@ class Directory:
         return bool(flags.value & 1)
 
     def open_file(self, name: str):
-        handle, _ = _relative(self.handle, name, 0x80000000, _SHARE_ALL, _OPEN, _FILE)
+        handle, _ = _relative(self.handle, name, 0x80000000, _SHARE_READ_WRITE, _OPEN, _FILE)
         try:
             if not same_spelling(_path(handle), self.path / name):
                 raise OSError("The opened Windows filename changed after admission.")
@@ -225,5 +225,6 @@ def open_directory(path: Path, *, create_from: int | None = None):
 
 
 def open_regular(path: Path) -> int:
+    path = resolve(path, allow_missing=False)
     with open_directory(path.parent) as directory:
         return directory.open_file(path.name)

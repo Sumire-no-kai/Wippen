@@ -101,7 +101,7 @@ class WorkspaceTests(unittest.TestCase):
         record, = [json.loads(line) for line in log.path.read_text().splitlines()]
         self.assertEqual(updated.messages[:-1], conversation.messages)
         self.assertIsInstance(updated.messages[-1], UserMessage)
-        self.assertIn(str(self.extra.resolve()), updated.messages[-1].text)
+        self.assertIn(json.dumps(str(self.extra.resolve()), ensure_ascii=False), updated.messages[-1].text)
         self.assertEqual(record["event"], "workspace.directory_added")
         self.assertEqual(record["data"]["root"], setup.roots[-1].record())
         self.assertEqual(record["data"]["message"]["text"], updated.messages[-1].text)
