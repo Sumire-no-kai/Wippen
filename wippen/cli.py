@@ -724,10 +724,6 @@ def _run_provider(
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
                                          connection_settings))
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
-                if scoped_remote is not None:
-                    # Restore the workspace first. A changed scope closes the
-                    # previous remote connection before replacement discovery.
-                    repl.session_hooks.append(lambda *_: scoped_remote.refresh())
                 result = repl.run(resume="latest" if args.continue_session else args.resume)
                 return relaunch if relaunch is not None else result
         except OSError as exc:

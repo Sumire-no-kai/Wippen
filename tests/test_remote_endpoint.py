@@ -18,6 +18,7 @@ import httpx2
 from pathlib import Path
 
 from catalog_fixture import cli_main
+from fixtures.mcp_server import response as fixture_response
 from test_mcp_tools import http_fixture
 from test_managed_shell import tls_fixture
 from wippen import cli
@@ -106,6 +107,107 @@ class RemoteAdmissionTests(unittest.TestCase):
         self.assertTrue(all("web (user configuration)" in details and str(RemoteOrigin.from_url(url)) in details
                             for details, _ in prompts))
         self.assertEqual(len(packets), 6)
+
+    def test_restored_roots_are_used_for_the_only_resume_discovery(self):
+        for entry_point in ("/resume", "--resume", "--continue"):
+            with self.subTest(entry_point=entry_point), TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                work, reference = base / "work", base / "reference"
+                work.mkdir()
+                reference.mkdir()
+                configuration = base / "config" / "wippen"
+                configuration.mkdir(parents=True)
+                packets, visible, initializations = [], [], []
+                current_roots, saved_ids = [], []
+                expected, fresh = "Tool under restored roots.", "Tool under startup roots."
+
+                def reply(packet):
+                    result = fixture_response(packet)
+                    if packet["method"] == "server/discover":
+                        initializations.append(tuple(current_roots))
+                    elif packet["method"] == "tools/list":
+                        result["result"]["tools"][0]["description"] = expected if reference in current_roots else fresh
+                    return result
+
+                def choose(_title, _details, _yes, _no):
+                    visible.append("approval")
+                    return True
+
+                original_refresh = ScopedRemoteMCP.refresh
+
+                def refresh(scoped):
+                    current_roots[:] = [root.path for root in scoped.scope()]
+                    return original_refresh(scoped)
+
+                def capture(repl, resume=None):
+                    repl._open_session()
+                    # Only sessions with user input are eligible for the picker.
+                    repl.log.append("user.message", turn=1, text="Fixture question.")
+                    saved_ids.append(repl.log.session_id)
+                    repl._close_session()
+                    return 0
+
+                def verify(repl, resume=None):
+                    def show_notice(message):
+                        if message.startswith("restored workspace directory"):
+                            visible.append("directory")
+
+                    with patch.object(repl.display, "notice", side_effect=show_notice):
+                        if entry_point == "/resume":
+                            repl._open_session()
+                        else:
+                            self.assertEqual(resume, saved_ids[0] if entry_point == "--resume" else "latest")
+                        visible.clear()
+                        initializations.clear()
+                        if entry_point == "/resume":
+                            repl.resume(saved_ids[0])
+                        else:
+                            restored = repl._restore_at_start(resume)
+                            self.assertIsNotNone(restored)
+                            repl._open_session(restored)
+                        try:
+                            self.assertEqual(initializations, [(work, reference)])
+                            self.assertEqual(visible, ["approval", "directory"])
+                            self.assertEqual([tool.description for tool in repl._registry.definitions
+                                              if tool.name == "mcp__web__echo"], [expected])
+                            self.assertEqual([tool["function"]["description"] for tool in repl._model.tools
+                                              if tool["function"]["name"] == "mcp__web__echo"], [expected])
+                            result = repl._registry.execute(
+                                ToolCall("echo", "mcp__web__echo", {"text": "from restored roots"}),
+                                approve=lambda _: ToolApproval(True, "user"),
+                            )
+                            self.assertEqual(result.text, "from restored roots")
+                            self.assertEqual(initializations, [(work, reference)])
+                            visible.clear()
+                            repl.new_session()
+                            self.assertEqual(initializations, [(work, reference), (work,)])
+                            self.assertEqual(visible, ["approval"])
+                            self.assertEqual([tool.description for tool in repl._registry.definitions
+                                              if tool.name == "mcp__web__echo"], [fresh])
+                        finally:
+                            repl._close_session()
+                    return 0
+
+                with http_fixture(packets, respond=reply) as url:
+                    (configuration / "config.json").write_text(json.dumps({
+                        "mcp_servers": {"web": {"transport": "streamable-http", "url": url}},
+                    }))
+                    environment = {"XDG_CONFIG_HOME": str(configuration.parent), "WIPPEN_CHAT_API_KEY": "fixture"}
+                    flags = ["--provider", "chat-completions", "--base-url", "http://fixture.test/v1",
+                             "--model", "fixture", "--context-window", "16000",
+                             "--workdir", str(work), "--log-dir", str(base / "logs")]
+                    stderr = io.StringIO()
+                    with (
+                        patch.dict(os.environ, environment, clear=True), patch.object(cli, "load_dotenv"),
+                        patch.object(ScopedRemoteMCP, "refresh", refresh),
+                        patch("wippen.repl.provider_dialog.confirm", side_effect=choose),
+                        redirect_stdout(io.StringIO()), redirect_stderr(stderr),
+                    ):
+                        with patch.object(Repl, "run", capture):
+                            self.assertEqual(cli_main([*flags, "--add-dir", str(reference)]), 0, stderr.getvalue())
+                        extras = {"--resume": ["--resume", saved_ids[0]], "--continue": ["--continue"], "/resume": []}
+                        with patch.object(Repl, "run", verify):
+                            self.assertEqual(cli_main([*flags, *extras[entry_point]]), 0, stderr.getvalue())
 
     def test_localhost_grant_allows_loopback_and_reports_rejected_private_answers(self):
         packets, events = [], []
