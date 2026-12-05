@@ -28,10 +28,12 @@ def pre_tool_check(workspace: Workspace, hooks: Iterable[PreToolHook], backend_p
             if backend_problem is not None:
                 failure = "sandbox_unavailable"
             else:
-                # Raw arguments can contain file bodies or credentials. Only
-                # the admitted path and metadata enter the hook process.
+                # A hook needs the arguments to refuse a particular command,
+                # as in Claude Code and Codex. They are the ones dispatched,
+                # after canonical resource binding. The hook runs offline with
+                # private stdin, and the log never records what it received.
                 payload = {"event": "PreToolUse", "tool": call.name, "call_id": call.id,
-                           "workdir": str(workspace.primary)}
+                           "arguments": call.arguments, "workdir": str(workspace.primary)}
                 if context is not None:
                     payload["session_id"] = context.session_id
                 if resource is not None:

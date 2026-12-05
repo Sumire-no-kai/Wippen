@@ -7,10 +7,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 from wippen.config import ConfigError, load_config
+from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
+from wippen.core.tool_batches import execute_tool_batch
 from wippen.core.tool_registry import ToolApproval, ToolRegistry, Tool, ToolDefinition
 from wippen.safety.hook_settings import PreToolHook, choose_hooks
 from wippen.safety.policy import PermissionPolicy, Rule
+from wippen.tools.builtins import builtin_registry
 from wippen.tools.hooks import pre_tool_check
 from wippen.tools.workspace import Workspace
 
@@ -59,7 +62,7 @@ class HookTests(unittest.TestCase):
         self.handler.assert_not_called()
         payload = json.loads(hook_process.call_args.args[2])
         self.assertEqual(payload, {"event": "PreToolUse", "tool": "write_file", "call_id": "fixture-call",
-                                   "workdir": str(self.workspace.primary)})
+                                   "arguments": {"text": "private tool input"}, "workdir": str(self.workspace.primary)})
 
     @patch("wippen.tools.hooks.run_pre_tool_hook", return_value=2)
     def test_veto_prevents_prompt_and_handler_even_if_user_would_allow(self, hook_process):
@@ -107,3 +110,17 @@ class HookTests(unittest.TestCase):
         self.assertGreaterEqual(hook["elapsed_ns"], 0)
         self.assertIn("hook pre_tool_1 · denied (veto)", "\n".join(audit_rows(log.path, 10)))
         self.assertNotIn("private tool input", json.dumps(hook))
+
+    @patch("wippen.tools.hooks.run_pre_tool_hook", return_value=0)
+    def test_hook_receives_the_arguments_as_dispatched(self, hook_process):
+        (self.path / "sub").mkdir()
+        call = ToolCall("canonical", "write_file", {"path": "sub/../value.txt", "text": "fixture body"})
+        with EventLog(self.path / "logs") as log:
+            registry, _ = builtin_registry(self.workspace, log, hooks=(self.hook,))
+            execute_tool_batch((call,), registry, log, 1, approve=lambda _: ToolApproval(True, "--yes"))
+        payload = json.loads(hook_process.call_args.args[2])
+        target = str(self.path / "value.txt")
+        self.assertEqual(payload["arguments"], {"path": target, "text": "fixture body"})
+        self.assertEqual(payload["resource"], target)
+        self.assertEqual(payload["session_id"], log.session_id)
+        self.assertEqual((self.path / "value.txt").read_text(), "fixture body")
