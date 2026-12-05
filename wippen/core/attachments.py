@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import stat
+import sys
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,6 +75,14 @@ class AttachmentStore:
     def _directory(self, create: bool):
         # Anchor both traversals and the final file operation to already-open directory
         # descriptors. Checking resolved path strings first would leave a rename race.
+        if sys.platform == "win32":
+            from ..safety.windows_paths import open_directory
+
+            parent = self.log_path.parent.resolve(strict=True)
+            with open_directory(parent / (self.log_path.stem + ".attachments") / "sha256",
+                                create_from=len(parent.parts) if create else None) as directory:
+                yield directory
+            return
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         with ExitStack() as stack:
             parent = os.open(self.log_path.parent, flags)
@@ -90,8 +99,9 @@ class AttachmentStore:
                 stack.callback(os.close, parent)
             yield parent
 
-    def _read(self, directory: int, digest: str, size: int) -> bytes:
-        fd = os.open(digest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    def _read(self, directory, digest: str, size: int) -> bytes:
+        fd = (directory.open_file(digest) if sys.platform == "win32"
+              else os.open(digest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory))
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size != size:
@@ -101,7 +111,7 @@ class AttachmentStore:
             raise ValueError("The archived attachment does not match its digest.")
         return data
 
-    def _verify_existing(self, directory: int, digest: str, size: int) -> None:
+    def _verify_existing(self, directory, digest: str, size: int) -> None:
         # Here the metadata comes from the new bytes. A mismatch means the store on disk is damaged.
         try:
             self._read(directory, digest, size)
@@ -116,21 +126,10 @@ class AttachmentStore:
             try:
                 self._verify_existing(directory, digest, size)
             except FileNotFoundError:
-                temporary = ".pending-" + uuid4().hex
-                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-                try:
-                    with os.fdopen(fd, "wb") as stream:
-                        stream.write(block.data)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    try:
-                        os.link(temporary, digest, src_dir_fd=directory, dst_dir_fd=directory)
-                    except FileExistsError:
-                        self._verify_existing(directory, digest, size)
-                finally:
-                    os.unlink(temporary, dir_fd=directory)
-            # Sync even on reuse: another writer may have linked the blob just now.
-            os.fsync(directory)
+                self._publish(directory, digest, block.data)
+            if sys.platform != "win32":
+                # Sync even on reuse: another writer may have linked the blob just now.
+                os.fsync(directory)
         record = {
             "type": "image" if isinstance(block, ImageBlock) else "pdf",
             "media_type": block.media_type, "size_bytes": size, "sha256": digest,
@@ -138,6 +137,31 @@ class AttachmentStore:
         if block.name is not None:
             record["name"] = block.name
         return record
+
+    def _publish(self, directory, digest: str, data: bytes) -> None:
+        temporary = ".pending-" + uuid4().hex
+        if sys.platform == "win32":
+            with directory.stage(temporary) as (stream, publish):
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+                try:
+                    publish(digest, replace=False)
+                except FileExistsError:
+                    self._verify_existing(directory, digest, len(data))
+            return
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temporary, digest, src_dir_fd=directory, dst_dir_fd=directory)
+            except FileExistsError:
+                self._verify_existing(directory, digest, len(data))
+        finally:
+            os.unlink(temporary, dir_fd=directory)
 
     def read(self, record: dict) -> MediaBlock:
         """Resolve only a validated digest, never a recorded display name or source path."""

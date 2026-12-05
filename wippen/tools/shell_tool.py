@@ -49,6 +49,8 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
                 network=None, notice=None, call_id="shell", network_grants=(), report_approval_wait=None,
                 cancelled=None) -> str:
     """Launch a command only after the registry has approved this tool call."""
+    if sys.platform == "win32":
+        raise ToolError("Native Windows shell execution is not available yet. Use WSL for shell commands.")
     try:
         directory = workspace.resolve(args.get("cwd") or ".", write=True)
         if not directory.is_dir():

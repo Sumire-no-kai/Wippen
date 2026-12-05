@@ -17,6 +17,9 @@ import time
 import unittest
 from unittest.mock import patch
 
+if sys.platform == "win32":
+    raise unittest.SkipTest("requires Seatbelt or bubblewrap and POSIX filesystem primitives")
+
 from wippen.config import ConfigError, load_config
 from wippen.core.messages import ToolCall
 from wippen.core.tool_registry import ToolDefinition, ToolError, ToolInterrupted

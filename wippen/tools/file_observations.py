@@ -1,12 +1,17 @@
 """Choose file-version keys using the names exposed by the filesystem."""
 
 from array import array
-import fcntl
 from functools import lru_cache
 import os
+import sys
 from pathlib import Path
 
-_GET_PATH = getattr(fcntl, "F_GETPATH", None)
+if sys.platform == "win32":
+    from ..safety import windows_paths
+    _GET_PATH = None
+else:
+    import fcntl
+    _GET_PATH = getattr(fcntl, "F_GETPATH", None)
 
 
 @lru_cache(maxsize=64)
@@ -141,6 +146,14 @@ def _case_insensitive(parent: Path, name: str) -> bool:
 
 def observation_path(path: Path) -> Path:
     """Use one absolute spelling for both present and absent ASCII names."""
+    if sys.platform == "win32":
+        spelling = windows_paths.resolve(path, allow_missing=True)
+        # Short aliases resolve to the same long name. Keep one spelling for
+        # absent and existing names while respecting case-sensitive NTFS folders.
+        if not spelling.name or not spelling.parent.is_dir():
+            return spelling
+        with windows_paths.open_directory(spelling.parent) as parent:
+            return spelling if parent.case_sensitive() else spelling.with_name(spelling.name.lower())
     spelling = _existing_spelling(path)
     name = spelling.name
     if name.isascii() and name != name.lower() and _case_insensitive(spelling.parent, name):

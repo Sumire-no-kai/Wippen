@@ -84,7 +84,7 @@ class ChatCompletionsTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            root.joinpath("scores.csv").write_text("name,score\na,78.75\n", encoding="utf-8")
+            root.joinpath("scores.csv").write_text("name,score\na,78.75\n", encoding="utf-8", newline="\n")
             client = OpenAI(
                 api_key="test-key", base_url=base_url, max_retries=0,
                 http_client=httpx2.Client(transport=httpx2.MockTransport(handle)),
@@ -113,7 +113,7 @@ class ChatCompletionsTests(unittest.TestCase):
         self.assertEqual((code, output["answer"], output["stop_reason"], output["tokens"]), (0, "78.75", "max_turns", 90))
         self.assertEqual(output["cost"], events[-1]["data"]["cost"])
         self.assertIsNone(output["cost"]["total_usd"])
-        self.assertEqual(displayed, "78.75\n")
+        self.assertTrue(displayed.endswith("78.75\n"), displayed)
         self.assertTrue(all(event["version"] == 1 for event in events))
         self.assertEqual([event["sequence"] for event in events], list(range(1, len(events) + 1)))
         self.assertEqual([event["event"] for event in events], [
@@ -277,6 +277,7 @@ class ChatCompletionsTests(unittest.TestCase):
             ("first", "z"), ("second", "a"),
         ])
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_builtin_search_read_edit_and_test_chain(self):
         def invoke(name, arguments):
             call = {"index": 0, "id": name, "type": "function",

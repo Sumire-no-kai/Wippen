@@ -2,7 +2,7 @@ import io
 import json
 import os
 import unittest
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -58,8 +58,9 @@ class ConfigTests(unittest.TestCase):
         present.mkdir()
         deleted = self.workdir / "deleted"
         self.write_layer(self.project, {"workspace_dirs": ["../allowed", "../deleted"]})
-        _, saved, stderr = self.run_cli("--provider", "anthropic", "--allow-project-folder", os.path.relpath(present))
-        self.assertIn(str(deleted), stderr)
+        with chdir(self.workdir.parent):
+            _, saved, stderr = self.run_cli("--provider", "anthropic", "--allow-project-folder", os.path.relpath(present))
+        self.assertIn(repr(str(deleted)), stderr)
         self.assertEqual([root["path"] for root in saved["workspace_roots"]], [str(self.workdir), str(present)])
         self.assertEqual([entry["source"] for entry in saved["configuration"]["workspace_dirs"]], ["project", "project"])
 

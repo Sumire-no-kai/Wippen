@@ -3,6 +3,7 @@
 import os
 import re
 import stat
+import sys
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -14,6 +15,9 @@ from .file_observations import observation_path
 from .workspace import (
     READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, TEXT_LIMIT, Workspace, open_parent, open_text, read_text,
 )
+
+if sys.platform == "win32":
+    from ..safety import windows_paths
 
 
 # A CRLF is one newline, even when searching for an overlapping second match.
@@ -64,15 +68,21 @@ def _version(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _opened_version(stream, path: Path) -> os.stat_result:
+    # CPython's Windows fstat does not report all of the fields returned by
+    # stat. The Windows reader holds the file and its parents against rename.
+    return path.stat() if sys.platform == "win32" else os.fstat(stream.fileno())
+
+
 def _file_digest(path: Path, expected: os.stat_result) -> str:
     """Hash the complete regular file through an anchored filesystem handle."""
     digest = sha256()
     with open_text(path) as stream:
-        if _version(os.fstat(stream.fileno())) != _version(expected):
+        if _version(_opened_version(stream, path)) != _version(expected):
             raise ToolError("The file changed while checking its version. Read it again.")
         for chunk in iter(lambda: stream.buffer.read(64 * 1024), b""):
             digest.update(chunk)
-        if _version(os.fstat(stream.fileno())) != _version(expected):
+        if _version(_opened_version(stream, path)) != _version(expected):
             raise ToolError("The file changed while checking its version. Read it again.")
     return digest.hexdigest()
 
@@ -199,7 +209,7 @@ class FileTools:
             if not stat.S_ISREG(target.lstat().st_mode):
                 raise ToolError("Path must name a regular file.")
             with open_text(target, newline="") as stream:
-                version = os.fstat(stream.fileno())
+                version = _opened_version(stream, target)
                 if version.st_size > _EDIT_BYTE_LIMIT:
                     raise ToolError("This file exceeds the edit_file size limit. Use a targeted shell edit.")
                 # Read one extra byte to detect growth without reserving the
@@ -261,7 +271,10 @@ class FileTools:
         return "Wrote the file."
 
     def _check_bound_path(self, name: str, target: Path) -> None:
-        if self._bound_paths and Path(name) != target:
+        if not self._bound_paths:
+            return
+        unchanged = (windows_paths.same_spelling(Path(name), target) if sys.platform == "win32" else Path(name) == target)
+        if not unchanged:
             raise ToolError("The file destination changed after admission.")
 
     def read_target(self, path: str) -> tuple[Path, os.stat_result]:
@@ -291,6 +304,25 @@ def _replace_file(workspace: Workspace, target: Path, text: str, previous: os.st
     """Write beside the destination and verify scope and version before replacement."""
     if previous is not None and not stat.S_ISREG(previous.st_mode):
         raise ToolError("Path must name a regular file.")
+    if sys.platform == "win32":
+        with windows_paths.open_directory(target.parent) as parent:
+            with parent.stage(".wippen-write-" + token_hex(16)) as (stream, publish):
+                stream.write(text.encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
+                checked = workspace.resolve(str(target), allow_missing=True, write=True)
+                if not windows_paths.same_spelling(checked, target):
+                    raise ToolError("The file destination changed. Check its path and retry.")
+                if previous is not None:
+                    try:
+                        current = target.lstat()
+                    except FileNotFoundError:
+                        current = None
+                    if current is None or _version(previous) != _version(current):
+                        raise ToolError("The file changed before writing. Read it again.")
+                # A no-replace rename also refuses a concurrently created name.
+                publish(target.name, replace=previous is not None)
+        return
     # Create, check, replace and clean up relative to one directory handle. A
     # change to a parent path must never redirect a temporary or its contents.
     with open_parent(target) as parent:

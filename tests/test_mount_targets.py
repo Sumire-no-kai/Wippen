@@ -3,10 +3,14 @@
 from contextlib import nullcontext
 import multiprocessing
 import os
+import sys
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+
+if sys.platform == "win32":
+    raise unittest.SkipTest("bubblewrap mount targets use POSIX descriptors and locks")
 
 from wippen.core.tool_registry import ToolError
 from wippen.safety.mount_targets import mount_target

@@ -2,12 +2,17 @@
 
 import os
 import stat
+import sys
 from contextlib import ExitStack, contextmanager
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..safety.policy import within
+from ..paths import home_directory
+
+if sys.platform == "win32":
+    from ..safety import windows_paths
 
 ENV_TEMPLATES = (".env.example", ".env.sample", ".env.template", ".env.dist")
 TEXT_LIMIT = 10_000
@@ -52,7 +57,9 @@ class WorkspaceRoot:
     ) -> "WorkspaceRoot":
         """Validate a directory before adding it to the workspace."""
         try:
-            canonical = path.expanduser().resolve(strict=True)
+            expanded = path.expanduser()
+            canonical = (windows_paths.resolve(expanded, allow_missing=False) if sys.platform == "win32"
+                         else expanded.resolve(strict=True))
             if not canonical.is_dir():
                 raise ReadError("Workspace paths must name existing directories.")
         except (OSError, ValueError, RuntimeError) as exc:
@@ -85,7 +92,7 @@ class Workspace:
     ):
         self._roots = [WorkspaceRoot.from_path(primary, load_config=True, read_only=False)]
         self.protected_write: tuple[Path, ...] = ()
-        home = Path.home()
+        home = home_directory()
         self.private_paths = tuple(home / name for name in (
             ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config/gh/hosts.yml",
             "Library/Keychains", ".local/share/keyrings",
@@ -140,15 +147,23 @@ class Workspace:
         if not name:
             raise ReadError("Give a path inside the working directory.")
         requested = Path(name)
+        if sys.platform == "win32":
+            try:
+                windows_paths.check_spelling(requested)
+            except ValueError as exc:
+                raise ReadError(str(exc)) from exc
         path = self.primary / requested
         if is_environment_path(path):
             raise ReadError("Environment files are private.")
         self.check_private(path)
         try:
-            target = path.resolve(strict=not allow_missing)
+            target = (windows_paths.resolve(path, allow_missing=allow_missing) if sys.platform == "win32"
+                      else path.resolve(strict=not allow_missing))
         except FileNotFoundError as exc:
             raise MissingPathError("File does not exist. Check the relative path.") from exc
         except (OSError, ValueError, RuntimeError) as exc:
+            if sys.platform == "win32":
+                raise ReadError("Windows could not verify this path without following a reparse point.") from exc
             raise ReadError("Unable to read this path.") from exc
         owners = [root for root in self._roots if within(target, root.path, restrictive=root.read_only and write)]
         if not owners:
@@ -402,6 +417,11 @@ def open_parent(target: Path):
 @contextmanager
 def open_text(target: Path, *, newline=None):
     """Open a checked file by its directory handle and inspect the opened object before reading."""
+    if sys.platform == "win32":
+        with windows_paths.open_directory(target.parent) as parent:
+            with os.fdopen(parent.open_file(target.name), encoding="utf-8", newline=newline) as stream:
+                yield stream
+        return
     with open_parent(target) as parent:
         descriptor = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(descriptor, encoding="utf-8", newline=newline) as stream:

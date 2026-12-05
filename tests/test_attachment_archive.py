@@ -26,8 +26,9 @@ class AttachmentArchiveTests(unittest.TestCase):
             self.assertEqual(decode_blocks(record["content_blocks"], msg.text, store), blocks)
             blobs = root / "parent.attachments" / "sha256"
             self.assertEqual(len(list(blobs.iterdir())), 2)
-            for path in (blobs.parent, blobs, *blobs.iterdir()):
-                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700 if path.is_dir() else 0o600)
+            if os.name != "nt":
+                for path in (blobs.parent, blobs, *blobs.iterdir()):
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700 if path.is_dir() else 0o600)
             tool = ToolResult.from_blocks("call", blocks, True)
             self.assertEqual(message_record(ToolMessage((tool,)), store)["results"][0]["content_blocks"],
                              record["content_blocks"])
@@ -69,14 +70,15 @@ class AttachmentArchiveTests(unittest.TestCase):
             for link in ("b.attachments", "c.attachments/sha256"):
                 path = root / link
                 path.parent.mkdir(exist_ok=True)
-                path.symlink_to(root)
+                path.symlink_to(root, target_is_directory=True)
                 bad_store = AttachmentStore(root / (link[0] + ".jsonl"))
                 with self.assertRaises(OSError):
                     bad_store.write(PdfBlock(b"x"))
-            blob.unlink()
-            os.mkfifo(blob)
-            with self.assertRaises(ValueError):
-                store.read(record)
+            if hasattr(os, "mkfifo"):
+                blob.unlink()
+                os.mkfifo(blob)
+                with self.assertRaises(ValueError):
+                    store.read(record)
 
     def test_reads_known_fields_and_ignores_unknown_metadata(self):
         with TemporaryDirectory() as directory:
@@ -96,6 +98,7 @@ class AttachmentArchiveTests(unittest.TestCase):
             self.assertEqual(message.content_blocks, (image, TextBlock(" ")))
             self.assertEqual(message.text, " ")
 
+    @unittest.skipIf(os.name == "nt", "Windows file publication uses a handle rename and does not fsync directories")
     def test_reference_waits_for_directory_sync_even_after_a_failed_publication(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

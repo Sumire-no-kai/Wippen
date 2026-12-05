@@ -19,6 +19,7 @@ from .config import (
 from .core.attachments import TextBlock
 from .core.context import MAX_DEFAULT_OUTPUT, UNKNOWN_MODEL_OUTPUT, DEFAULT_OUTPUT_TOKENS, ContextLimits, ContextPolicy
 from .core.events import EventLog
+from .paths import user_directory
 from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .core.loop import run
 from .core.media_submission import UnreadyAttachmentInput, validate_user_media
@@ -588,7 +589,7 @@ def _run_provider(
 
     # The primary shell can opt out, but a child shell always needs confinement.
     backend_problem = sandbox_problem()
-    if backend_problem is not None:
+    if backend_problem is not None and sys.platform != "win32":
         notice = f"wippen: {backend_problem}. Child agents have no shell tool."
         if config.shell_sandbox:
             notice += ' Set "shell_sandbox": false in user configuration to use the host shell for the primary agent.'
@@ -849,8 +850,7 @@ def _recorded_tools(native, current, deferred):
 
 
 def _session_directory(override: Path | None) -> Path:
-    state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-    return (override or state_home / "wippen").resolve()
+    return (override or user_directory("state")).resolve()
 
 
 def _resume_overrides(overrides: dict, saved: dict) -> tuple[str, ...]:

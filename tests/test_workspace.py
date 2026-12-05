@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,6 +33,12 @@ class WorkspaceTests(unittest.TestCase):
         (self.primary / "link").symlink_to(self.extra / "data.txt")
         (self.extra / "outside").symlink_to(self.outside / "data.txt")
         setup = Workspace(self.primary, [self.extra])
+        if os.name == "nt":
+            with self.assertRaisesRegex(ReadError, "reparse point"):
+                read_text(setup, "link")
+            with self.assertRaisesRegex(ReadError, "reparse point"):
+                read_text(setup, str(self.extra / "outside"))
+            return
         self.assertEqual(read_text(setup, "link"), "library")
         with self.assertRaisesRegex(ReadError, "outside"):
             read_text(setup, str(self.extra / "outside"))
@@ -42,7 +49,7 @@ class WorkspaceTests(unittest.TestCase):
         (self.primary / "link").symlink_to(secret)
         setup = Workspace(self.primary, [self.extra])
         for path in (secret, self.primary / "link"):
-            with self.subTest(path=path), self.assertRaisesRegex(ReadError, "private"):
+            with self.subTest(path=path), self.assertRaisesRegex(ReadError, "private|reparse point"):
                 read_text(setup, str(path))
 
     def test_additional_config_is_opt_in(self):
@@ -73,7 +80,7 @@ class WorkspaceTests(unittest.TestCase):
         (template_directory / "settings").write_text("fixture")
         setup = Workspace(self.primary)
         for path in (".env.example", ".env.sample/settings"):
-            with self.subTest(path=path), self.assertRaisesRegex(ReadError, "private"):
+            with self.subTest(path=path), self.assertRaisesRegex(ReadError, "private|reparse point"):
                 read_text(setup, path)
 
     def test_read_only_nested_root_cannot_be_written_through_the_primary_root(self):
@@ -94,7 +101,7 @@ class WorkspaceTests(unittest.TestCase):
         record, = [json.loads(line) for line in log.path.read_text().splitlines()]
         self.assertEqual(updated.messages[:-1], conversation.messages)
         self.assertIsInstance(updated.messages[-1], UserMessage)
-        self.assertIn(str(self.extra.resolve()), updated.messages[-1].text)
+        self.assertIn(json.dumps(str(self.extra.resolve()), ensure_ascii=False), updated.messages[-1].text)
         self.assertEqual(record["event"], "workspace.directory_added")
         self.assertEqual(record["data"]["root"], setup.roots[-1].record())
         self.assertEqual(record["data"]["message"]["text"], updated.messages[-1].text)

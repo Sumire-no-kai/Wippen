@@ -1,8 +1,9 @@
 """Versioned append-only JSONL, written by one process at a time."""
 
-import fcntl
+import errno
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
@@ -12,6 +13,11 @@ from uuid import uuid4
 
 from .attachments import AttachmentStore
 from .cost import CostLedger, PriceCall, SessionCost
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 LOG_VERSION = 1
 REPLAY_EVENTS_V3 = frozenset({"input.tool_progress_retained", "tool.batch_recovered", "workspace.instructions_updated"})
@@ -27,11 +33,30 @@ class LogUnavailable(Exception):
     """A session log cannot be written now; the message says why."""
 
 
+def _lock_writer(fd: int) -> None:
+    """Hold an exclusive lock until this file descriptor is closed."""
+    if sys.platform != "win32":
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    # Windows locks byte ranges. Use a byte beyond the end of any supported
+    # log so a locked writer never prevents readers from replaying records.
+    position = os.lseek(fd, 0, os.SEEK_CUR)
+    os.lseek(fd, 1 << 50, os.SEEK_SET)
+    try:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            raise BlockingIOError(exc.errno, "The session log is already locked.") from exc
+        raise
+    finally:
+        os.lseek(fd, position, os.SEEK_SET)
+
+
 def log_in_use(path: Path) -> bool:
     """Whether another process holds the session's lock."""
     fd = os.open(path, os.O_RDONLY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _lock_writer(fd)
     except BlockingIOError:
         return True
     finally:
@@ -121,7 +146,7 @@ class EventLog:
         else:
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_writer(fd)
             if self._read_size is not None and os.fstat(fd).st_size != self._read_size:
                 raise LogUnavailable("The session log changed after it was read.")
             if self.version is None:
@@ -136,7 +161,7 @@ class EventLog:
         except BaseException:
             os.close(fd)
             raise
-        self._file = os.fdopen(fd, "a", encoding="utf-8")
+        self._file = os.fdopen(fd, "a", encoding="utf-8", newline="\n")
         return self
 
     def __exit__(self, *_exc: object) -> None:

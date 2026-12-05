@@ -8,7 +8,7 @@ redrawn. Other features extend the session through `wippen.repl.interaction`.
 import json
 import os
 import select
-import termios
+import sys
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
@@ -19,18 +19,19 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import Application, run_in_terminal
+from prompt_toolkit.application import Application, get_app_session, run_in_terminal
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import to_filter
 from prompt_toolkit.formatted_text import FormattedText
-from prompt_toolkit.input import Input
+from prompt_toolkit.input import DummyInput, Input
 from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import Dimension, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import Output, create_output
+from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from ..core.attachments import MediaBlock, TextBlock
 from ..core.compaction import compact_context, without_trailing_reminder
@@ -139,6 +140,19 @@ class Repl:
     ):
         """Use the real terminal unless a test passes its own input and outputs."""
         self.settings = settings
+        if sys.platform == "win32":
+            if output is None and sys.stdout is not None and not sys.stdout.isatty():
+                # prompt_toolkit's Windows output requires a console screen buffer.
+                # Prefer the console on stderr when redirected, or use plain text.
+                output = (create_output(stdout=sys.stderr) if sys.stderr is not None and sys.stderr.isatty()
+                          else PlainTextOutput(sys.stdout))
+            if input is None:
+                try:
+                    input = get_app_session().input
+                except FileNotFoundError:
+                    # Without an attached console, opening CONIN$ fails. Treat
+                    # this as EOF rather than crashing or accepting redirected input.
+                    input = DummyInput()
         self._input = input
         self._output = output
         self.display = TerminalDisplay(display_output or output or create_output())
@@ -615,17 +629,8 @@ class Repl:
                 # Use the input the application resolved: in a real terminal
                 # `self._input` is None and prompt_toolkit opens the default one.
                 app.input.flush_keys()
-                fd = app.input.fileno()
-                if os.isatty(fd):
-                    termios.tcflush(fd, termios.TCIFLUSH)
-                else:
-                    # An injected pipe input has no terminal driver. Drain it
-                    # without waiting for more data or a continuously writing peer.
-                    deadline = monotonic() + 1
-                    while select.select([fd], [], [], 0)[0]:
-                        if monotonic() >= deadline or not os.read(fd, 4096):
-                            raise OSError("Could not drain the approval input")
-            except (OSError, ValueError, NotImplementedError, termios.error):
+                _discard_approval_input(app.input)
+            except (OSError, ValueError, NotImplementedError):
                 self.display.error("Could not discard pending input. Approval stopped.")
                 app.exit(result="stop")
 
@@ -828,6 +833,38 @@ class Repl:
             fragments += [("class:dim", " · ")] if index else []
             fragments.append(("", part))
         return FormattedText([*fragments, ("", " " * gap), ("class:dim", right)])
+
+
+def _discard_approval_input(terminal: Input) -> None:
+    deadline = monotonic() + 1
+    if sys.platform == "win32":
+        from ctypes import WinDLL, WinError, get_last_error, wintypes
+        from prompt_toolkit.input.win32 import Win32Input
+
+        if isinstance(terminal, Win32Input):
+            flush = WinDLL("kernel32", use_last_error=True).FlushConsoleInputBuffer
+            flush.argtypes = (wintypes.HANDLE,)
+            flush.restype = wintypes.BOOL
+            if not flush(terminal.handle):
+                raise WinError(get_last_error())
+            return
+        while terminal.read_keys():
+            if monotonic() >= deadline:
+                raise OSError("Could not drain the approval input")
+        return
+
+    import termios
+
+    fd = terminal.fileno()
+    if os.isatty(fd):
+        try:
+            termios.tcflush(fd, termios.TCIFLUSH)
+        except termios.error as exc:
+            raise OSError("Could not flush the approval terminal") from exc
+    else:
+        while select.select([fd], [], [], 0)[0]:
+            if monotonic() >= deadline or not os.read(fd, 4096):
+                raise OSError("Could not drain the approval input")
 
 
 def _approval_text(call: ToolCall, *, offline: bool = False) -> tuple[str, str, str]:

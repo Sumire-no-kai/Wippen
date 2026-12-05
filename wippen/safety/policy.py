@@ -1,6 +1,7 @@
 """Pure decisions for one tool invocation and its canonical resource."""
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Literal
 from unicodedata import normalize
@@ -17,7 +18,10 @@ def within(path: Path, root: Path, *, restrictive: bool = False) -> bool:
     Compare directory identities when the spellings only differ in case. This
     preserves distinct trees on case-sensitive volumes and covers new leaf files.
     """
-    if path.is_relative_to(root):
+    if os.name == "nt":
+        if path.drive.lower() == root.drive.lower() and path.parts[1:len(root.parts)] == root.parts[1:]:
+            return True
+    elif path.is_relative_to(root):
         return True
     for candidate in (path, *path.parents):
         if normalize("NFC", str(candidate)).casefold() == normalize("NFC", str(root)).casefold():
