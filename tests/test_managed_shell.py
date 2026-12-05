@@ -146,10 +146,14 @@ else:
                 endpoint = Destination("127.0.0.1", port)
                 grant = EndpointGrant(endpoint, monotonic() + 20, frozenset({ip_address(endpoint.host)}))
                 base = f"https://127.0.0.1:{port}"
-                query = shlex.join(["git", "-c", f"http.sslCAInfo={cert}", "ls-remote", f"{base}/fixtures.git"])
+                query = shlex.join(["git", "-c", "credential.helper=", "-c", f"http.sslCAInfo={cert}",
+                                    "ls-remote", f"{base}/fixtures.git"])
                 install = shlex.join([
                     sys.executable, "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
-                    "--no-deps", "--no-index", "--cert", str(cert), "--target", str(work / "packages"), f"{base}/{wheel}",
+                    # Use only the supplied fixture CA. System keychain access
+                    # is intentionally unavailable in the hosted sandbox.
+                    "--use-deprecated=legacy-certs", "--retries", "0", "--no-deps", "--no-index",
+                    "--cert", str(cert), "--target", str(work / "packages"), f"{base}/{wheel}",
                 ])
                 result = run_command(Workspace(work), {"command": f"{query} && {install}"},
                                      offline=True, network=network, network_grants=(grant,))
