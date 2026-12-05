@@ -175,6 +175,24 @@ class MCPToolsTests(unittest.TestCase):
         self.assertEqual([event["status"] for event in events], ["starting", "ready", "exited"])
         self.assertEqual(events[1]["protocol_version"], VERSION)
 
+    def test_marked_remote_mcp_discovery_rechecks_explicit_origin(self):
+        requests = []
+        with http_fixture(requests) as url:
+            server = MCPServerConfig("web", "user", "streamable-http", url=url)
+            origin = RemoteOrigin.from_url(url)
+            with open_mcp_tools((server,), Path.cwd(), lambda _: None, remote_origins=frozenset({origin}),
+                                require_remote_approval=True) as tools:
+                self.assertEqual(tools, ())
+            self.assertEqual(requests, [])
+            decisions = []
+            with open_mcp_tools(
+                (server,), Path.cwd(), lambda _: None, remote_origins=frozenset({origin}),
+                require_remote_approval=True, approve_remote=lambda _server, target: decisions.append(target) or True,
+            ) as tools:
+                self.assertTrue(tools)
+            self.assertEqual(decisions, [origin])
+            self.assertEqual([request["method"] for request in requests], ["server/discover", "tools/list"])
+
     def test_streamable_http_discovers_once_and_calls_only_with_approval(self):
         events = []
         requests = []

@@ -662,7 +662,7 @@ def _run_provider(
 
                 scoped_remote = ScopedRemoteMCP(
                     scoped_servers, workdir, record_mcp, remote_origins, lambda: workspace.roots,
-                    workspace=workspace if primary_shell_offline else None, network=network,
+                    workspace=workspace if primary_shell_offline else None, network=network, require_human=context_marked,
                     backend_problem=backend_problem, notice=lambda message: (
                         shell_notice(message) if shell_notice is not None else print(f"wippen: {message}", file=sys.stderr)
                     ),
@@ -724,10 +724,13 @@ def _run_provider(
 
                 def approve_remote(server, origin):
                     try:
+                        marked = context_marked()
+                        details = f"{server.name} ({server.source} configuration)\n{origin}"
+                        if marked:
+                            details += "\nUntrusted context requires approval for this connection."
                         return confirm(
-                            "Allow remote MCP discovery?",
-                            f"{server.name} ({server.source} configuration)\n{origin}",
-                            "Allow for this session", "Deny",
+                            "Allow remote MCP discovery?", details,
+                            "Allow once" if marked else "Allow for this session", "Deny",
                         )
                     except (EOFError, KeyboardInterrupt):
                         return False
