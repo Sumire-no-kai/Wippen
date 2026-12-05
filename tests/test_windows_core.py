@@ -5,7 +5,6 @@ from pathlib import Path
 import json
 import multiprocessing
 import os
-import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -113,22 +112,17 @@ class WindowsCoreTests(unittest.TestCase):
                 self.assertTrue(self._write(path).is_error)
                 self.assertEqual(path.read_text(), "original")
 
-    def test_compressed_file_is_a_reparse_point_the_tools_still_read_and_replace(self):
-        # Single-file compression is a reparse point that keeps its name, like a OneDrive placeholder. Only links,
-        # junctions and other name surrogates are refused.
-        path = self.root / "compressed.txt"
-        path.write_text("wippen compression fixture\n" * 4000)
-        compact = subprocess.run(["compact.exe", "/c", "/exe:xpress4k", str(path)], capture_output=True, text=True)
-        info = os.lstat(path)
-        if compact.returncode != 0 or not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            self.skipTest(f"single-file compression is unavailable here: {compact.stdout.strip()}")
-        self.assertEqual(info.st_reparse_tag, 0x80000017)  # IO_REPARSE_TAG_WOF
-        read = self.registry.execute(ToolCall("read", "read_file", {"path": str(path)}),
-                                     approve=lambda _: ToolApproval(True, "user"))
-        self.assertFalse(read.is_error, read.text)
-        self.assertTrue(read.text.startswith("wippen compression fixture"))
-        self.assertFalse(self._write(path).is_error)
-        self.assertEqual(path.read_text(), "updated")
+    def test_only_name_surrogate_reparse_points_count_as_links(self):
+        # Hosted runners cannot make a OneDrive placeholder, and the compression filter hides its reparse point even
+        # from an open that does not follow it, so check the rule on the documented tag values.
+        from wippen.safety.windows_paths import redirects
+
+        reparse = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+        self.assertTrue(redirects(reparse, 0xA000000C))  # IO_REPARSE_TAG_SYMLINK
+        self.assertTrue(redirects(reparse, 0xA0000003))  # IO_REPARSE_TAG_MOUNT_POINT, a junction
+        self.assertFalse(redirects(reparse, 0x9000601A))  # IO_REPARSE_TAG_CLOUD_6, a OneDrive placeholder
+        self.assertFalse(redirects(reparse, 0x80000017))  # IO_REPARSE_TAG_WOF, single-file compression
+        self.assertFalse(redirects(0x20, 0xA000000C))  # not a reparse point at all
 
     def test_junction_and_post_approval_replacement_are_refused(self):
         source = self.root / "project"

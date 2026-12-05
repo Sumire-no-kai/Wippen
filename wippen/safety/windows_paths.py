@@ -93,11 +93,16 @@ _REPARSE_POINT = 0x400
 _NAME_SURROGATE = 0x20000000
 
 
+def redirects(attributes: int, tag: int) -> bool:
+    """Whether an entry is a reparse point that stands for another name: a link, junction or mount point."""
+    return bool(attributes & _REPARSE_POINT and tag & _NAME_SURROGATE)
+
+
 def _attributes(handle) -> tuple[int, int]:
     info = _AttributeTag()
     if not _get_file_info(handle, 9, C.byref(info), C.sizeof(info)):
         raise C.WinError(C.get_last_error())
-    if info.Attributes & _REPARSE_POINT and info.ReparseTag & _NAME_SURROGATE:
+    if redirects(info.Attributes, info.ReparseTag):
         raise OSError("Windows links and junctions cannot be opened by workspace file tools.")
     return info.Attributes, info.ReparseTag
 
