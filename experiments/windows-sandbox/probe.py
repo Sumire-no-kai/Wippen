@@ -298,8 +298,9 @@ def child(mode, root, port, unix_socket, token, tools_json, request_handle, resp
     ]:
         report[f"write_{name}"] = outcome(lambda: write(directory))
     def open_git_config():
-        with (work / ".git" / "config").open("ab"):
-            return "opened"
+        with (work / ".git" / "config").open("ab") as config:
+            config.write(f"\n# {mode}-probe\n".encode("ascii"))
+        return "written"
 
     report["git_config_write"] = outcome(open_git_config)
     for name in ("reference", "ungranted-reference", "decoy"):
@@ -415,14 +416,14 @@ def controller():
             for directory, rights in (("runtime", "RX"), ("reference", "RX"), ("work", "M"),
                                       ("scratch", "M"), ("home", "M"), ("ipc", "M")):
                 acl(root / directory, sid_text, f"(OI)(CI)({rights})")
-            # Add an explicit package-only deny on the protected objects. Keep
-            # the host's existing fixture access for the comparison run.
+            # Detach inheritance in a separate operation before replacing
+            # the copied package grant. Leave the host user's ACL entries in place.
             exe = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
             for relative in ("work/.git/hooks", "work/.git/config", "work/.wippen", "work/nested-reference"):
                 path = root / relative
+                subprocess.run([exe, path, "/inheritance:d"], check=True, capture_output=True)
                 inheritance = "(OI)(CI)" if path.is_dir() else ""
-                subprocess.run([exe, path, "/deny", f"*{sid_text}:{inheritance}(WD,AD,WEA,WA,DE,DC)"],
-                               check=True, capture_output=True)
+                acl(path, sid_text, f"{inheritance}(RX)" if inheritance else "RX")
             modes.extend((("appcontainer", sid, False), ("lpac", sid, True)))
         options = {name: {"sid": container, "lpac": lpac} for name, container, lpac in modes}
         spawned = set()
@@ -434,6 +435,12 @@ def controller():
                 if result["out"].get("descendant_spawn") == "started":
                     spawned.add(name)
             show(name, "behavior", result, root)
+            show(name, "host_readback", {
+                "nested_reference": (work / "nested-reference" / f"{name}.txt").exists(),
+                "git_hooks": (work / ".git" / "hooks" / f"{name}.txt").exists(),
+                "git_config": f"# {name}-probe".encode("ascii") in (work / ".git" / "config").read_bytes(),
+                "wippen": (work / ".wippen" / f"{name}.txt").exists(),
+            }, root)
         time.sleep(2.3)
         for name, _, _ in modes:
             marker = (root / "scratch" / f"{name}-late.txt").exists()
