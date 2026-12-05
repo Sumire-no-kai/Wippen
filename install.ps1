@@ -39,15 +39,19 @@ Invoke-Uv @('tool', 'install', '--no-config', '--default-index', 'https://pypi.o
 $toolRoot = (Invoke-Uv @('tool', 'dir')).Trim()
 $marker = Join-Path $toolRoot '.wippen-install'
 $temporary = Join-Path $toolRoot ('.wippen-install-' + [guid]::NewGuid().ToString('N'))
+$backup = "$temporary.backup"
 try {
     [IO.File]::WriteAllLines($temporary, @('wippen-installer-v1', $requirement), [Text.Encoding]::ASCII)
     if ([IO.File]::Exists($marker)) {
-        [IO.File]::Replace($temporary, $marker, $null)
+        # Windows PowerShell converts a null string argument to an empty
+        # path. A private sibling backup works on both PowerShell runtimes.
+        [IO.File]::Replace($temporary, $marker, $backup)
     } else {
         [IO.File]::Move($temporary, $marker)
     }
 } finally {
     if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }
 }
 Invoke-Uv @('tool', 'update-shell')
 Write-Output 'Open a new terminal if needed, then run wippen to open provider settings.'
