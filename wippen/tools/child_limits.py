@@ -63,6 +63,10 @@ class WorkspaceWrite:
     def external(self) -> bool:
         return getattr(self.tool, "external", False)
 
+    def mandatory_operation(self, call: ToolCall) -> str | None:
+        check = getattr(self.tool, "mandatory_operation", None)
+        return check(call) if check is not None else None
+
     def invoke(self, call: ToolCall, context: ToolContext | None):
         cancelled = context.cancelled if context is not None else lambda: False
         with self.tree.write(cancelled):

@@ -253,6 +253,9 @@ Use /audit to show the last 25 security decisions in the current session, includ
 
 After an MCP tool returns, a shell command reaches an approved destination, or a marked child returns, the status line shows "untrusted context". The marker survives compaction and resume. In a marked session each outbound connection or external tool invocation needs one-time approval. Earlier grants and --yes do not settle it. The same rule applies to every host-mode shell command, including native PowerShell, because Wippen cannot confine its network access.
 
+
+Plainly written forced removes, hard Git resets, forced Git clean and forced Git push need one-time human approval. This includes PowerShell Remove-Item -Force and its common aliases. The prompt names the operation, and /audit records its category. Scripts and dynamic shell expansion can obscure the text of a command. This review step complements the filesystem and network restrictions the OS sandbox enforces.
+
 ## Logs
 
 Each session writes one JSONL file, named after its session ID, to `$XDG_STATE_HOME/wippen/` (by default `~/.local/state/wippen/`) or to `--log-dir`. All projects share this directory, and child sessions write their own files there. Each file is created readable only by you.

@@ -230,6 +230,9 @@ Confined [stdio MCP](../wippen/tools/confined_stdio.py) shares the shell launche
 
 Provenance is a session marker set by an MCP result, a shell result with an admitted broker connection, or the result of a marked child. The event log carries the first transition across compaction, resume and child handoff. Marking the session closes existing MCP routes before another tool can dispatch. Further broker requests, remote or unconfined MCP calls, and host shell commands need one-time human approval. A grant may still describe a private-address ceiling, but cannot settle the prompt.
 
+
+The shell capability identifies the agreed destructive command families before dispatch. That match flows through the same one-time human approval path as marked outbound tools. The audit entry names the matched family without copying the command operands. Parsing only covers plainly written forms, with OS confinement providing the execution boundary.
+
 ### Multiple working directories
 
 A multi-directory session consists of the primary directory and the directories added in input order. Relative paths resolve from the primary directory, and files in additional directories can be referenced by absolute path. Tools first resolve symbolic links, then check that the target is still inside an allowed directory. The restrictions on environment files apply in all directories. At startup, `--load-dir-config` explicitly allows loading the `AGENTS.md`, `.wippen/config.json`, skills and commands of additional directories. When a directory is added mid-session, the command layer appends a conversation message and records an event. The tool list and the system prefix keep their original values.

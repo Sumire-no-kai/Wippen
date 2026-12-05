@@ -151,6 +151,7 @@ class ToolApproval:
     admission: Decision | None = field(default=None, compare=False)
     resource: str | None = field(default=None, compare=False)
     source: str | None = field(default=None, compare=False)
+    operation: str | None = field(default=None, compare=False)
 
 
 class ToolRegistry:
@@ -275,7 +276,13 @@ class ToolRegistry:
         if binding is not None:
             call = replace(call, arguments={**call.arguments, binding.key: binding.argument})
         marked_outbound = context is not None and context.untrusted and getattr(tool, "external", False)
-        explanation = "Untrusted context requires approval for each outbound invocation." if marked_outbound else None
+        proposed_operation = getattr(tool, "mandatory_operation", None)
+        operation = proposed_operation(call) if proposed_operation is not None and not boundary else None
+        explanation = None
+        if operation is not None:
+            explanation = f"{operation} requires human approval for this invocation."
+        elif marked_outbound:
+            explanation = "Untrusted context requires approval for each outbound invocation."
         if explanation is not None:
             needs_human = True
         admission = self._policy.decide(
@@ -285,8 +292,13 @@ class ToolRegistry:
         def record(decision: ToolApproval) -> None:
             if on_approval is not None:
                 path = str(binding.path) if binding is not None else denied_path
-                source = "untrusted_context" if marked_outbound and admission.effect == "human" else None
-                on_approval(replace(decision, admission=admission, resource=path, source=source))
+                source = None
+                if admission.effect == "human":
+                    if operation is not None:
+                        source = "destructive_command"
+                    elif marked_outbound:
+                        source = "untrusted_context"
+                on_approval(replace(decision, admission=admission, resource=path, source=source, operation=operation))
 
         if admission.effect == "deny":
             record(ToolApproval(False, "policy", admission.reason))
