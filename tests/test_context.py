@@ -1,3 +1,4 @@
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,9 +26,15 @@ class ContextTests(unittest.TestCase):
             (root / "alias").symlink_to(workspace, target_is_directory=True)
             (workspace / "file.txt").write_text("fixture")
             (workspace / ".ENV").write_text("fixture")
-            self.assertEqual(read_text(root / "alias", "file.txt"), "fixture")
+            if os.name == "nt":
+                with self.assertRaises(ReadError):
+                    read_text(root / "alias", "file.txt")
+                access_path = workspace
+            else:
+                access_path = root / "alias"
+            self.assertEqual(read_text(access_path, "file.txt"), "fixture")
             with self.assertRaisesRegex(ReadError, "Environment files are private"):
-                read_text(root / "alias", ".ENV")
+                read_text(access_path, ".ENV")
 
     def test_pages_use_character_offsets_for_utf8_and_long_lines(self):
         with TemporaryDirectory() as directory:

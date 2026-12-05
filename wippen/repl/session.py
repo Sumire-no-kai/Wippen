@@ -19,18 +19,19 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import Application, run_in_terminal
+from prompt_toolkit.application import Application, get_app_session, run_in_terminal
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import to_filter
 from prompt_toolkit.formatted_text import FormattedText
-from prompt_toolkit.input import Input
+from prompt_toolkit.input import DummyInput, Input
 from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import Dimension, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import Output, create_output
+from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from ..core.attachments import MediaBlock, TextBlock
 from ..core.compaction import compact_context, without_trailing_reminder
@@ -139,6 +140,19 @@ class Repl:
     ):
         """Use the real terminal unless a test passes its own input and outputs."""
         self.settings = settings
+        if sys.platform == "win32":
+            if output is None and sys.stdout is not None and not sys.stdout.isatty():
+                # prompt_toolkit's Windows output requires a console screen buffer.
+                # Prefer the console on stderr when redirected, or use plain text.
+                output = (create_output(stdout=sys.stderr) if sys.stderr is not None and sys.stderr.isatty()
+                          else PlainTextOutput(sys.stdout))
+            if input is None:
+                try:
+                    input = get_app_session().input
+                except FileNotFoundError:
+                    # Without an attached console, opening CONIN$ fails. Treat
+                    # this as EOF rather than crashing or accepting redirected input.
+                    input = DummyInput()
         self._input = input
         self._output = output
         self.display = TerminalDisplay(display_output or output or create_output())
