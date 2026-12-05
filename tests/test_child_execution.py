@@ -1,6 +1,7 @@
 """Check tree-wide admission and cancellation without paid model requests."""
 
 from contextlib import ExitStack, contextmanager
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread, get_ident
@@ -8,12 +9,14 @@ import unittest
 
 from test_subagents import Session, entries, make_tool, reply
 from wippen.core.context import ContextLimits
+from wippen.core.cost import SharedCostAllowance
 from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
 from wippen.core.tool_batches import execute_tool_batch
 from wippen.core.tool_registry import Tool, ToolApproval, ToolContext, ToolDefinition, ToolError, ToolRegistry
 from wippen.tools.builtins import builtin_registry
 from wippen.tools.child_limits import ChildTree, WorkspaceWrite
+from wippen.tools.file_tools import read_file_tool
 from wippen.tools.subagents import SubagentTool
 from wippen.tools.workspace import Workspace, WorkspaceRoot
 
@@ -27,6 +30,33 @@ class ChildExecutionTests(unittest.TestCase):
         with tree.child(2):
             with self.assertRaisesRegex(ToolError, "depth limit"), tree.child(3):
                 self.fail("An over-depth descendant was admitted.")
+
+    def test_child_budget_divides_by_batch_count_not_the_slot_default(self):
+        for count in (1, 3):
+            with self.subTest(count=count), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log = EventLog(root / "logs")
+                tree = ChildTree(max_depth=2, max_concurrent=6)
+
+                @contextmanager
+                def factory(_):
+                    yield Session(reply("Done.", tokens=1))
+
+                tool = SubagentTool(
+                    factory, lambda: (read_file_tool(root),), workdir=root, log_dir=root / "logs",
+                    model="fixture", provider="fixture", system="Fixture", context_limits=ContextLimits(100),
+                    tree=tree, price=lambda *_, **__: Decimal("0.01"),
+                )
+                calls = tuple(ToolCall(str(i), tool.definition.name, {"task": "Read."}) for i in range(count))
+                with log:
+                    result = execute_tool_batch(calls, ToolRegistry((tool,)), log, 1, available_tokens=600,
+                                                cost_allowance=SharedCostAllowance(Decimal("1.20")))
+                self.assertTrue(all(not item.is_error for item in result.results), result.results)
+                children = [entries(path)[0]["data"] for path in (root / "logs").glob("*.jsonl") if path != log.path]
+                self.assertEqual(len(children), count)
+                for data in children:
+                    self.assertEqual(data["token_budget"], 600 // count)
+                    self.assertEqual(Decimal(data["max_cost"]), Decimal("1.20") / count)
 
     def test_user_can_configure_above_the_trial_limits(self):
         tree = ChildTree(max_depth=3, max_concurrent=9)

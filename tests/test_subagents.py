@@ -97,7 +97,7 @@ class SubagentTests(unittest.TestCase):
         usage = chat_fixtures.USAGE
         call = {
             "index": 0, "id": "delegate", "type": "function",
-            "function": {"name": "run_readonly_subagent", "arguments": '{"task":"Inspect the fixture."}'},
+            "function": {"name": "run_subagent", "arguments": '{"task":"Inspect the fixture.","access":"read"}'},
         }
         step = chat_fixtures.chunk
         response = chat_fixtures.stream
@@ -131,12 +131,15 @@ class SubagentTests(unittest.TestCase):
                 code = cli_main([
                     "--provider", "chat-completions", "--base-url", "http://test.invalid/v1",
                     "--model", "fixture-model", "--context-window", "16000", "--max-turns", "3",
-                    "--workdir", tmp, "--log-dir", str(root / "logs"), "--child-max-turns", "1", "Parent task.",
+                    "--workdir", tmp, "--log-dir", str(root / "logs"), "--child-max-turns", "1", "--child-depth", "1", "Parent task.",
                 ])
             output = json.loads(stdout.getvalue())
             self.assertEqual((code, output["answer"], output["tokens"]), (0, "Parent result", 135))
             self.assertEqual(output["cost"]["unpriced_calls"], 3)  # Both parent calls and the child call.
             self.assertEqual(constructor.call_count, 2)
+            exposed = {item["function"]["name"] for item in requests[0]["tools"]}
+            self.assertIn("run_subagent", exposed)
+            self.assertNotIn("run_readonly_subagent", exposed)
             child_request = requests[1]
             self.assertEqual(child_request["model"], requests[0]["model"])
             self.assertEqual(child_request["messages"][-2]["content"], "Inspect the fixture.")

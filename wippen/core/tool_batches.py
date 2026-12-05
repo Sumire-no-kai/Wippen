@@ -143,6 +143,7 @@ def execute_tool_batch(
     child_tokens = 0
     approval_ns = 0
     budget = ToolBudget(available_tokens) if available_tokens is not None else None
+    child_calls = max(1, sum(registry.is_child_call(call.name) for call in calls))
     cancelled_by_parent = should_cancel if should_cancel is not None else lambda: False
     for group in groups:
         if cancelled_by_parent():
@@ -169,7 +170,7 @@ def execute_tool_batch(
             context = ToolContext(log.session_id, turn, cancelled_by_parent, invocation.report_child, budget,
                                   report_child_cost=invocation.report_child_cost, cost_allowance=cost_allowance,
                                   approve_child=timed_approve if approve is not None else None,
-                                  report_approval_wait=invocation.report_approval_wait)
+                                  report_approval_wait=invocation.report_approval_wait, child_calls=child_calls)
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
@@ -188,7 +189,7 @@ def execute_tool_batch(
         else:
             invocations, cancelled = _run_read_group(
                 [calls[index] for index in group], registry, log.session_id, turn, budget, resolve, cost_allowance,
-                approve, should_cancel,
+                approve, should_cancel, child_calls,
             )
             # Workers can only perform eligible reads and never write the log.
             for invocation in sorted(invocations, key=lambda item: item.started_ns or 0):
@@ -220,6 +221,7 @@ def _run_read_group(
     cost_allowance: SharedCostAllowance | None,
     approve: Callable[[ToolCall], ToolApproval] | None,
     should_cancel: Callable[[], bool] | None,
+    child_calls: int,
 ) -> tuple[list[_Invocation], bool]:
     """Collect read outcomes and freeze the exact started set when interrupted."""
     stop = Event()
@@ -264,7 +266,8 @@ def _run_read_group(
         try:
             context = ToolContext(session_id, turn, cancelled, report_child, budget,
                                   report_child_cost=report_child_cost, cost_allowance=cost_allowance,
-                                  approve_child=(lambda call: prompt(call, invocation)) if approve is not None else None)
+                                  approve_child=(lambda call: prompt(call, invocation)) if approve is not None else None,
+                                  child_calls=child_calls)
             intercepted = resolve(invocation.call) if resolve is not None else None
             decisions = []
             result = intercepted if intercepted is not None else registry.execute(

@@ -478,7 +478,7 @@ def _run_provider(
     def child_capabilities(parent_workspace: Workspace, depth: int, can_write: bool):
         def child_registry(write: bool):
             child_workspace = parent_workspace.snapshot()
-            nested = child_capabilities(child_workspace, depth + 1, write)
+            nested = child_capabilities(child_workspace, depth + 1, write) if depth < tree.max_depth else ()
             registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
                                            policy=config.policy, offline_shell=True, tree=tree)
             return registry
@@ -497,11 +497,16 @@ def _run_provider(
             max_turns=args.child_max_turns, token_budget=args.child_token_budget, timeout=args.child_timeout,
             log_configuration=log_configuration, tree=tree, depth=depth,
         )
-        return (
-            SubagentTool(child_session, lambda: child_registry(False), **common),
-            SubagentTool(child_session, lambda: child_registry(False), select_access=True,
-                         write_tools=(lambda: child_registry(True)) if can_write else None, **common),
-        )
+        current = SubagentTool(child_session, lambda: child_registry(False), select_access=True,
+                               write_tools=(lambda: child_registry(True)) if can_write else None, **common)
+        if depth == 1:
+            # Historical parent logs can still dispatch their recorded tool.
+            return current, SubagentTool(child_session, lambda: child_registry(False), **common)
+        return (current,)
+
+    def fresh_registry(registry):
+        return registry.restrict({definition.name for definition in registry.definitions
+                                  if definition.name != "run_readonly_subagent"})
 
     servers = config.allowed_mcp_servers(args.allow_project_mcp)
     from .safety.remote_endpoint import RemoteOrigin
@@ -602,7 +607,7 @@ def _run_provider(
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
             )
-            yield client, registry, todos, extensions.close
+            yield client, fresh_registry(registry) if args.task is not None else registry, todos, extensions.close
 
     if args.task is None:
         from .repl.session import Repl, ReplSettings
@@ -636,8 +641,10 @@ def _run_provider(
 
         try:
             with ExitStack() as resources, open_parent(resources) as (client, registry, todos, close_extensions):
+                initial_registry = fresh_registry(registry)
+
                 def new_session():
-                    return model_for(client, registry.definitions)
+                    return model_for(client, initial_registry.definitions)
 
                 def resume_session(restored, current_registry=registry):
                     saved = restored.started
@@ -681,6 +688,7 @@ def _run_provider(
                     updated = registry.with_tools(scoped_remote.tools())
                     if restored is not None:
                         return resume_session(restored, updated)
+                    updated = fresh_registry(updated)
                     session_model = model_for(client, updated.definitions)
                     return session_model, updated, startup_fields(session_model, started)
 
@@ -692,7 +700,7 @@ def _run_provider(
                     max_turns=args.max_turns, token_budget=args.token_budget,
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
-                    registry=registry, approve_all=approve_yes, current_log=current_log,
+                    registry=initial_registry, approve_all=approve_yes, current_log=current_log,
                     close_extensions=close_extensions, offline_shell=config.shell_sandbox, network=network,
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,

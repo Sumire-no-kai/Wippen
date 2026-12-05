@@ -104,7 +104,7 @@ class SubagentTool:
 
     def _run_reserved(self, call: ToolCall, context: ToolContext) -> str:
         budget = context.budget
-        slots = self._tree.max_concurrent
+        slots = min(self._tree.max_concurrent, context.child_calls)
         reserved = budget.reserve(self._token_budget, slots) if budget is not None else self._token_budget
         cost_allowance = context.cost_allowance
         reserved_cost = cost_allowance.reserve(slots) if cost_allowance is not None else None
@@ -151,7 +151,8 @@ class SubagentTool:
             item.name for item in registry.definitions
             if (item.source == "builtin" and ((item.read_only and item.name in CHILD_TOOL_NAMES)
                                                or (writable and item.name in WRITE_TOOL_NAMES)))
-            or (self.definition is CHILD_EXECUTION and item.source == "subagent" and item.name in SPAWN_TOOL_NAMES)
+            or (self.definition is CHILD_EXECUTION and self._depth < self._tree.max_depth
+                and item.source == "subagent" and item.name in SPAWN_TOOL_NAMES)
         }
         tools = registry.restrict(names)
         if not (names & CHILD_TOOL_NAMES):

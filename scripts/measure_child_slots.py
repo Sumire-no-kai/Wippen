@@ -6,10 +6,12 @@ the provider, prompt and budget have been approved for paid calls.
 
 import argparse
 from datetime import datetime
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
 import shlex
+from statistics import median
 import subprocess
 import sys
 from time import monotonic
@@ -64,14 +66,32 @@ def measure(command, directory):
             "cost": result.get("cost"), **log_metrics(directory / "sessions")}
 
 
+def summarize(measurements):
+    result = {}
+    for slots in (2, 6):
+        runs = [row for row in measurements if row["slots"] == slots]
+        medians = {
+            field: median(row[field] for row in runs)
+            for field in ("elapsed_seconds", "peak_memory_bytes", "peak_logged_descendants", "tokens",
+                          "rate_limit_retries", "unfinished_child_logs")
+        }
+        costs = [(row["cost"] or {}).get("total_usd") for row in runs]
+        medians["total_usd"] = str(median(Decimal(cost) for cost in costs)) if all(cost is not None for cost in costs) else None
+        result[str(slots)] = medians
+    return {"runs": measurements, "median_by_slots": result}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workdir", type=Path, required=True)
     parser.add_argument("--task-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New directory for the comparison and logs")
+    parser.add_argument("--runs", type=int, default=3, help="Number of runs per setting (default: 3)")
     parser.add_argument("--execute", action="store_true", help="Run the comparison, which can incur API charges")
     parser.add_argument("wippen_args", nargs=argparse.REMAINDER, help="Provider and budget options after --")
     args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be positive.")
     if args.execute and sys.platform not in ("darwin", "linux"):
         parser.error("Measurement requires a macOS or Linux host.")
     extras = args.wippen_args[1:] if args.wippen_args[:1] == ["--"] else args.wippen_args
@@ -83,18 +103,19 @@ def main():
     if args.execute:
         root.mkdir()
     measurements = []
-    for slots in (2, 6):
-        directory = root / f"slots-{slots}"
-        command = [
-            sys.executable, "-m", "wippen", *extras, "--workdir", str(args.workdir.resolve()),
-            "--log-dir", str(directory / "sessions"), "--child-depth", "2", "--child-concurrency", str(slots), "--", task,
-        ]
-        if args.execute:
-            measurements.append({"slots": slots, "depth": 2, **measure(command, directory)})
-        else:
-            print(shlex.join(command))
+    for trial in range(1, args.runs + 1):
+        for slots in (2, 6):
+            directory = root / f"run-{trial:02d}-slots-{slots}"
+            command = [
+                sys.executable, "-m", "wippen", *extras, "--workdir", str(args.workdir.resolve()),
+                "--log-dir", str(directory / "sessions"), "--child-depth", "2", "--child-concurrency", str(slots), "--", task,
+            ]
+            if args.execute:
+                measurements.append({"run": trial, "slots": slots, "depth": 2, **measure(command, directory)})
+            else:
+                print(shlex.join(command))
     if args.execute:
-        summary = json.dumps(measurements, indent=2) + "\n"
+        summary = json.dumps(summarize(measurements), indent=2) + "\n"
         (root / "comparison.json").write_text(summary)
         print(summary, end="")
 
