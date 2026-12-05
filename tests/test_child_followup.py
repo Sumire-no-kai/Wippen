@@ -13,7 +13,7 @@ from wippen.core.loop import run
 from wippen.core.messages import Conversation, ToolCall
 from wippen.core.sessions import restore
 from wippen.core.tool_batches import execute_tool_batch
-from wippen.core.tool_registry import ToolContext, ToolRegistry
+from wippen.core.tool_registry import ToolApproval, ToolContext, ToolRegistry
 from wippen.tools.builtins import builtin_registry
 from wippen.tools.child_limits import ChildTree
 from wippen.tools.subagents import SubagentTool
@@ -83,6 +83,53 @@ class ChildFollowupTests(unittest.TestCase):
             child_log = parent.path.parent / f"{child_id}.jsonl"
             self.assertEqual([row["event"] for row in entries(child_log)].count("session.resumed"), 1)
             self.assertEqual(restore(child_log, params).tokens, 10)
+
+    def test_resumed_writer_keeps_versions_from_parallel_child_reads(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "notes.txt"
+            target.write_text("original", encoding="utf-8")
+            (root / "other.txt").write_text("another file", encoding="utf-8")
+            parent = EventLog(root / "logs")
+            read = ToolCall("read", "read_file", {"path": target.name})
+            other = ToolCall("other", "read_file", {"path": "other.txt"})
+            write = ToolCall("write", "write_file", {"path": target.name, "text": "replacement"})
+            initial = Session(reply(calls=(read, other)), reply("Read both files."))
+            follow = Session(reply(calls=(write,)), reply("Tried to write."))
+            sessions = iter((initial, follow))
+
+            @contextmanager
+            def factory(_):
+                yield next(sessions)
+
+            registry = ToolRegistry((self.tool(root, parent, factory),))
+
+            def execute(call_id, task, turn, **arguments):
+                return execute_tool_batch(
+                    (ToolCall(call_id, "run_subagent", {"task": task, "access": "write", **arguments}),),
+                    registry, parent, turn, approve=lambda _: ToolApproval(True, "user"),
+                ).results[0]
+
+            with parent:
+                parent.append("session.started", task="Delegate.", **started(root))
+                first = execute("first", "Read both files.", 1)
+                self.assertFalse(first.is_error, first.text)
+                first_link, = [row["data"] for row in entries(parent.path) if row["event"] == "subagent.linked"]
+                child_id = first_link["child_session_id"]
+                child_log = parent.path.parent / f"{child_id}.jsonl"
+                observations = restore(child_log, started(root)).file_versions
+                self.assertEqual(set(observations), {str(target), str(root / "other.txt")})
+                self.assertEqual(parent.file_versions, {})
+
+                target.write_text("outside change", encoding="utf-8")
+                continued = execute("follow", "Replace the notes.", 2, session_id=child_id)
+                self.assertFalse(continued.is_error, continued.text)
+
+            stale = follow.conversations[-1].messages[-1].results[0]
+            self.assertTrue(stale.is_error, stale.text)
+            self.assertIn("Read it again", stale.text)
+            self.assertEqual(target.read_text(), "outside change")
+            self.assertEqual(restore(child_log, started(root)).file_versions, observations)
 
     def test_refuses_unowned_and_running_children_before_model_startup(self):
         with TemporaryDirectory() as tmp:

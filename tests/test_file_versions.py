@@ -16,6 +16,7 @@ from wippen.core.sessions import restore
 from wippen.core.tool_batches import execute_tool_batch
 from wippen.core.tool_registry import ToolApproval
 from wippen.tools.builtins import builtin_registry
+from wippen.tools.extensions import SkillCatalog
 from wippen.tools.workspace import Workspace
 
 
@@ -26,6 +27,36 @@ def execute(registry, log, call, turn=1):
 
 
 class StaleWriteTests(unittest.TestCase):
+    def test_skill_resource_read_protects_the_same_workspace_path(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bundle = root / "library" / "demo"
+            bundle.mkdir(parents=True)
+            (bundle / "SKILL.md").write_text(
+                "---\nname: demo\ndescription: Test skill\n---\nRead the notes.", encoding="utf-8",
+            )
+            target = bundle / "notes.txt"
+            target.write_text("original", encoding="utf-8")
+            workspace = Workspace(root)
+            catalog = SkillCatalog((bundle.parent,), check_private=workspace.check_private)
+            log = EventLog(root / "logs")
+            registry, _ = builtin_registry(
+                workspace, log, wrap_read_tool=catalog.wrap_tools, resolve_skill=catalog.bind_resource,
+            )
+            read = ToolCall("read", "read_file", {"path": "skill:demo/notes.txt"})
+            write = ToolCall("write", "write_file", {"path": "library/demo/notes.txt", "text": "replacement"})
+
+            with log:
+                self.assertEqual(execute(registry, log, read).text, "original")
+                target.write_text("outside change", encoding="utf-8")
+                stale = execute(registry, log, write)
+                self.assertTrue(stale.is_error)
+                self.assertIn("Read it again", stale.text)
+                self.assertEqual(target.read_text(), "outside change")
+                self.assertEqual(execute(registry, log, read).text, "outside change")
+                self.assertFalse(execute(registry, log, write).is_error)
+            self.assertEqual(target.read_text(), "replacement")
+
     def test_partial_read_detects_changes_elsewhere_and_reread_allows_consecutive_edits(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
