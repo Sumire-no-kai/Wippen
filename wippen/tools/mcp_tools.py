@@ -116,6 +116,8 @@ async def _connect(server: MCPServerConfig, workdir: Path, timeout: float, disco
     else:
         # Bound transport shutdown and keep ambient HTTP credentials out.
         assert origin is not None  # Discovery admission precedes this branch.
+        # The SDK follows some redirects itself. The transport checks the
+        # exact approved origin on every request, including redirected ones.
         async with httpx2.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False,
                                       transport=ApprovedRemoteTransport(origin, timeout)) as http:
             transport = streamable_http_client(server.url, http_client=http)

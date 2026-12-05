@@ -34,6 +34,22 @@ from wippen.tools.mcp_tools import ScopedRemoteMCP, open_mcp_tools
 
 
 class RemoteAdmissionTests(unittest.TestCase):
+    def test_discovery_follows_redirects_only_within_the_approved_origin(self):
+        for same_origin in (True, False):
+            other_packets = []
+            with self.subTest(same_origin=same_origin), http_fixture(other_packets) as other_url:
+                packets, events = [], []
+                target = "/tools" if same_origin else other_url
+                with http_fixture(packets, redirects={"/mcp": target}) as url:
+                    server = MCPServerConfig("remote", "user", "streamable-http", url=url)
+                    origins = frozenset({RemoteOrigin.from_url(url)})
+                    with open_mcp_tools((server,), Path.cwd(), events.append, remote_origins=origins) as tools:
+                        self.assertEqual(bool(tools), same_origin)
+                expected = "ready" if same_origin else "failed"
+                self.assertIn(expected, [event["status"] for event in events])
+                self.assertTrue(packets)
+                self.assertEqual(other_packets, [])
+
     def test_rejects_response_over_budget_and_keeps_the_tool_usable(self):
         packets, events = [], []
         with http_fixture(packets) as url:

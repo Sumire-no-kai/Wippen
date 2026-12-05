@@ -46,7 +46,7 @@ def stdio(name="local", mode="normal"):
 
 
 @contextmanager
-def http_fixture(requests, *, connections=None, closed=None, respond=response):
+def http_fixture(requests, *, connections=None, closed=None, respond=response, redirects=None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1" if connections is not None else "HTTP/1.0"
 
@@ -56,6 +56,12 @@ def http_fixture(requests, *, connections=None, closed=None, respond=response):
         def do_POST(self):
             packet = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(packet)
+            if redirects and self.path in redirects:
+                self.send_response(307)
+                self.send_header("Location", redirects[self.path])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             reply = respond(packet)
             if reply is None:
                 self.send_response(202)
