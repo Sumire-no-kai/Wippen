@@ -107,6 +107,9 @@ class _Invocation:
         self.child_tokens = tokens
         return True
 
+    def report_approval_wait(self, elapsed_ns: int) -> None:
+        self.approval_ns += elapsed_ns
+
     def report_child_cost(self, cost: SessionCost) -> None:
         self.child_cost = cost
 
@@ -165,7 +168,8 @@ def execute_tool_batch(
 
             context = ToolContext(log.session_id, turn, cancelled_by_parent, invocation.report_child, budget,
                                   report_child_cost=invocation.report_child_cost, cost_allowance=cost_allowance,
-                                  approve_child=timed_approve if approve is not None else None)
+                                  approve_child=timed_approve if approve is not None else None,
+                                  report_approval_wait=invocation.report_approval_wait)
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(

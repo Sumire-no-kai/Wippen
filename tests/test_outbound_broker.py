@@ -4,9 +4,9 @@ import asyncio
 from contextlib import asynccontextmanager
 from ipaddress import ip_address
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from wippen.safety.outbound_broker import OutboundBroker
+from wippen.safety.outbound_broker import OutboundBroker, _Invocation
 from wippen.safety.outbound_http import parse_request
 from wippen.safety.outbound_policy import Destination, EndpointGrant, decide_destination
 
@@ -179,6 +179,57 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(b"200 OK", await self.http_request(first, target.host, port))
                     self.assertIn(b"403 Forbidden", await self.http_request(second, target.host, port))
         self.assertEqual(len(requests), 2)
+
+    async def test_parallel_clients_share_one_approval_and_one_refusal(self):
+        for approved in (True, False):
+            with self.subTest(approved=approved):
+                entered = asyncio.Event()
+                requests = 0
+                original = _Invocation.wait_for_approval
+
+                async def arrival(invocation, destination, client):
+                    nonlocal requests
+                    requests += 1
+                    if requests == 4:
+                        entered.set()
+                    return await original(invocation, destination, client)
+
+                async def choose(destination):
+                    await asyncio.wait_for(entered.wait(), 1)
+                    return self.grant(destination) if approved else None
+
+                async def serve(reader, writer):
+                    await reader.readuntil(b"\r\n\r\n")
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+
+                approval = AsyncMock(side_effect=choose)
+                with patch.object(_Invocation, "wait_for_approval", arrival):
+                    async with self.origin(serve) as port:
+                        async with self.broker.invocation("scope", deadline=self.deadline(), approve=approval) as proxy:
+                            replies = await asyncio.gather(*(self.http_request(proxy, "packages.test", port) for _ in range(4)))
+                            expected = b"200 OK" if approved else b"403 Forbidden"
+                            self.assertTrue(all(expected in reply for reply in replies), replies)
+                            if not approved:
+                                self.assertIn(expected, await self.http_request(proxy, "packages.test", port))
+                approval.assert_awaited_once()
+
+    async def test_failed_dial_retains_the_approved_destination(self):
+        destination = Destination("packages.test", 443)
+        approve = AsyncMock(return_value=self.grant(destination))
+        with patch("wippen.safety.outbound_broker._dial", side_effect=OSError):
+            async with self.broker.invocation("scope", deadline=self.deadline(), approve=approve) as proxy:
+                for _ in range(2):
+                    self.assertIn(b"502 Bad Gateway", await self.http_request(proxy, destination.host, destination.port))
+        approve.assert_awaited_once_with(destination)
+
+    async def test_ambiguous_numeric_hosts_never_reach_the_prompt(self):
+        approve = AsyncMock(return_value=None)
+        async with self.broker.invocation("scope", deadline=self.deadline(), approve=approve) as proxy:
+            for host in ("127.1", "2130706433", "0x7f.1", "0x7f000001"):
+                self.assertIn(b"403 Forbidden", await self.http_request(proxy, host, 80))
+        approve.assert_not_called()
+        self.resolve.assert_not_called()
+        self.assertEqual([event.outcome for event in self.events], ["address_denied"] * 4)
 
     async def test_refusal_does_not_resolve_or_dial(self):
         approve = AsyncMock(return_value=None)

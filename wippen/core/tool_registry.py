@@ -51,6 +51,7 @@ class ToolContext:
     report_child_cost: Callable[[SessionCost], None] | None = None
     cost_allowance: SharedCostAllowance | None = None
     approve_child: Callable[[ToolCall], "ToolApproval"] | None = None
+    report_approval_wait: Callable[[int], None] | None = None
 
 
 class ToolBudget:
@@ -160,6 +161,13 @@ class ToolRegistry:
         """Keep only the live handlers advertised by a resumed session."""
         return ToolRegistry(
             (tool for name, tool in self._tools.items() if name in names), policy=self._policy,
+            bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot,
+        )
+
+    def with_tools(self, extra: Iterable[Capability]) -> "ToolRegistry":
+        """Add session-discovered capabilities without losing resource admission."""
+        return ToolRegistry(
+            (*self._tools.values(), *extra), policy=self._policy,
             bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot,
         )
 

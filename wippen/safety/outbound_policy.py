@@ -37,6 +37,23 @@ class Destination:
                 raise ValueError("Invalid destination hostname.") from None
         object.__setattr__(self, "host", host)
 
+    @classmethod
+    def from_authority(cls, authority: str) -> "Destination":
+        host, separator, port = authority.rpartition(":")
+        if not separator or not port.isascii() or not port.isdecimal() or len(port) > 5:
+            raise ValueError("Use an exact host:port destination.")
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+            if ":" not in host:
+                raise ValueError("Use brackets only for an IPv6 address.")
+        elif ":" in host:
+            raise ValueError("An IPv6 destination needs brackets.")
+        return cls(host, int(port))
+
+    def __str__(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{host}:{self.port}"
+
     @property
     def local_name(self) -> bool:
         return self.host == "localhost" or self.host.endswith(".localhost")
@@ -47,6 +64,7 @@ class EndpointGrant:
     destination: Destination
     expires_at: float
     private_addresses: frozenset[Address] = frozenset()
+    loopback_only: bool = False
 
     def __post_init__(self):
         if not math.isfinite(self.expires_at):
@@ -81,6 +99,14 @@ def decide_destination(
     never reaches the resolver. A local name or literal needs a pre-admitted
     grant, and the resolved check always requires an explicit private address.
     """
+    # System resolvers also accept legacy numeric spellings. Require a
+    # canonical IP literal when a name ends in a numeric label.
+    last_label = destination.host.rsplit(".", 1)[-1]
+    if last_label.isdecimal() or re.fullmatch(r"0x[0-9a-f]+", last_label):
+        try:
+            numeric_address(destination.host)
+        except ValueError:
+            return DestinationDecision("deny")
     live = grant is not None and grant.destination == destination and now < grant.expires_at
     if resolved is None:
         if live:
@@ -101,6 +127,10 @@ def decide_destination(
     for candidate in resolved:
         address = numeric_address(str(candidate))
         if address.is_multicast or address.is_unspecified:
+            continue
+        if grant.loopback_only:
+            if address.is_loopback:
+                allowed.append(address)
             continue
         if address in grant.private_addresses or (_public(address) and not destination.local_name):
             allowed.append(address)

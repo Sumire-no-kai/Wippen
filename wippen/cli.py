@@ -530,7 +530,20 @@ def _run_provider(
 
     current_log = CurrentLog()
     network = None
+    repl = None
     shell_notice = None
+
+    def confirm_project_network(project, destinations):
+        from .repl.provider_dialog import confirm
+
+        entries = "\n".join(str(item) for item in destinations)
+        try:
+            return confirm(
+                "Approve project network destinations?", f"{project}\n{entries}",
+                "Approve this list", "Deny",
+            )
+        except (EOFError, KeyboardInterrupt):
+            return False
 
     def record_network(event):
         current_log.append("network.connection", call_id=event.scope, host=event.destination.host,
@@ -539,6 +552,34 @@ def _run_provider(
     def record_mcp(event: dict) -> None:
         current_log.append("mcp.server", **event)
         report_mcp(event)
+
+    backend_problem = None
+    if config.shell_sandbox:
+        from .safety.offline_shell import sandbox_problem
+
+        backend_problem = sandbox_problem()
+    if backend_problem is not None:
+        print(f'wippen: {backend_problem}. Set "shell_sandbox": false in user configuration to use the host shell.',
+              file=sys.stderr)
+    if config.shell_sandbox and backend_problem is None:
+        from .safety.managed_network import NetworkSession
+        from .safety.network_consents import approved_destinations
+
+        interactive = args.task is None
+        try:
+            destinations = approved_destinations(
+                config.network_allow, config.project_network_allow, _user_directory(),
+                confirm_project_network if interactive else None,
+            )
+        except OSError:
+            print("wippen: could not read or save project network consent. Using user destinations.", file=sys.stderr)
+            destinations = frozenset(config.network_allow)
+        started["configuration"]["network_allow"] = sorted(str(item) for item in destinations)
+        if interactive or destinations:
+            network = NetworkSession(
+                choose=(lambda request: repl.approve_network(request)) if interactive else None,
+                record=record_network, preapproved=destinations,
+            )
 
     @contextmanager
     def open_parent(resources: ExitStack):
@@ -552,27 +593,25 @@ def _run_provider(
 
                 scoped_remote = ScopedRemoteMCP(remote_servers, workdir, record_mcp, remote_origins, lambda: workspace.roots)
                 extensions.callback(scoped_remote.close)
-                tools = (*tools, *scoped_remote.tools())
+                if args.task is not None:
+                    tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(*child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
-                resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.offline_shell,
-                network=network, tree=tree, shell_notice=lambda message: shell_notice(message) if shell_notice is not None
+                resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.shell_sandbox,
+                network=network, tree=tree, backend_problem=backend_problem,
+                shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
             )
             yield client, registry, todos, extensions.close
 
     if args.task is None:
         from .repl.session import Repl, ReplSettings
-        from .safety.managed_network import NetworkSession
         from .credentials import edit_settings
         from .repl.features import connect_features
         from .repl.interaction import Command
         from .repl.provider_dialog import confirm
 
         relaunch = None
-        repl = None
-        if config.offline_shell:
-            network = NetworkSession(choose=lambda request: repl.approve_network(request), record=record_network)
 
         def connection_settings(session: Repl, command_args: str) -> None:
             nonlocal relaunch
@@ -600,7 +639,7 @@ def _run_provider(
                 def new_session():
                     return model_for(client, registry.definitions)
 
-                def resume_session(restored):
+                def resume_session(restored, current_registry=registry):
                     saved = restored.started
                     current_options = started["request_options"]
                     request_options = current_options | saved.get("request_options", {})
@@ -610,8 +649,8 @@ def _run_provider(
                         options["request_options"] = request_options
 
                     inline = saved.get("tool_loading") == "inline"
-                    declared, deferred = _recorded_tools(saved["tools"], registry.definitions, restored.deferred_tools)
-                    available = registry.restrict(declared | {tool.name for tool in deferred})
+                    declared, deferred = _recorded_tools(saved["tools"], current_registry.definitions, restored.deferred_tools)
+                    available = current_registry.restrict(declared | {tool.name for tool in deferred})
                     resumed = Session(
                         client, model, saved["system"], request_options[output_key],
                         final_turn_prompt=saved["final_turn_prompt"], tools=available.definitions, **options,
@@ -627,6 +666,26 @@ def _run_provider(
                     }
                     return resumed, available, fields
 
+                def approve_remote(server, origin):
+                    try:
+                        return confirm(
+                            "Allow remote MCP discovery?",
+                            f"{server.name} ({server.source} configuration)\n{origin}",
+                            "Allow for this session", "Deny",
+                        )
+                    except (EOFError, KeyboardInterrupt):
+                        return False
+
+                def prepare_session(restored):
+                    scoped_remote.new_session()
+                    updated = registry.with_tools(scoped_remote.tools())
+                    if restored is not None:
+                        return resume_session(restored, updated)
+                    session_model = model_for(client, updated.definitions)
+                    return session_model, updated, startup_fields(session_model, started)
+
+                if scoped_remote is not None:
+                    scoped_remote.approve_remote = approve_remote
                 repl = Repl(ReplSettings(
                     new_session=new_session, log_dir=directory, workdir=workdir,
                     started=startup_fields(new_session(), started), limits=limits,
@@ -634,9 +693,11 @@ def _run_provider(
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
                     registry=registry, approve_all=approve_yes, current_log=current_log,
-                    close_extensions=close_extensions, offline_shell=config.offline_shell, network=network,
+                    close_extensions=close_extensions, offline_shell=config.shell_sandbox, network=network,
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
+                    prepare_session=prepare_session if scoped_remote is not None else None,
+                    close_session_extensions=scoped_remote.close if scoped_remote is not None else None,
                 ))
                 shell_notice = repl.display.notice
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
@@ -688,6 +749,8 @@ def _run_provider(
 
     try:
         with ExitStack() as resources:
+            if network is not None:
+                resources.callback(network.close)
             with open_parent(resources) as (client, registry, todos, _):
                 # The writer remains open until the extensions have emitted
                 # their shutdown events and the CLI writes session.finished.

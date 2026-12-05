@@ -1,5 +1,6 @@
 """Qualify managed HTTP through the production shell backends."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
@@ -20,9 +21,15 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from wippen.core.events import EventLog
+from wippen.core.messages import ToolCall
+from wippen.core.tool_batches import execute_tool_batch
+from wippen.core.tool_registry import ToolApproval, ToolDefinition, ToolRegistry
 from wippen.safety.managed_network import NetworkSession
+from wippen.safety.offline_shell import _seatbelt
+from wippen.safety.outbound_broker import OutboundBroker
 from wippen.safety.outbound_policy import Destination, EndpointGrant
-from wippen.tools.shell_tool import run_command
+from wippen.tools.shell_tool import ShellTool, run_command
 from wippen.tools.workspace import Workspace
 
 
@@ -98,6 +105,15 @@ def tls_fixture(root):
             thread.join()
 
 
+class ManagedProfileTests(unittest.TestCase):
+    def test_trust_lookup_is_granted_only_with_the_managed_port(self):
+        workspace = Workspace(Path.cwd())
+        scope = workspace.shell_scope()
+        trust = '(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))'
+        self.assertNotIn(trust, " ".join(_seatbelt(scope, Path("/tmp"), "true")))
+        self.assertIn(trust, " ".join(_seatbelt(scope, Path("/tmp"), "true", 12345)))
+
+
 @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1" and sys.platform in {"darwin", "linux"},
                      "requires a native sandbox")
 class ManagedShellTests(unittest.TestCase):
@@ -135,6 +151,31 @@ else:
             self.assertEqual(requests, ["/allowed"])
             self.assertEqual([(event.scope, event.destination, event.outcome) for event in events],
                              [("shell-test", endpoint, "allowed")])
+
+    def test_one_shot_proxy_admits_only_its_explicit_endpoint(self):
+        with TemporaryDirectory() as tmp, origin() as (port, requests), origin() as (other, rejected):
+            workspace = Workspace(Path(tmp).resolve())
+            network = NetworkSession(preapproved={Destination("127.0.0.1", port)})
+            self.addCleanup(network.close)
+            code = """from urllib.error import HTTPError
+from urllib.request import urlopen
+import sys
+port, other = sys.argv[1:]
+print(urlopen(f"http://127.0.0.1:{port}/allowed", timeout=2).read().decode())
+try:
+    urlopen(f"http://127.0.0.1:{other}/unlisted", timeout=2)
+except HTTPError as exc:
+    assert exc.code == 403
+else:
+    raise AssertionError("the unlisted private address was reachable")
+"""
+            result = run_command(workspace, {
+                "command": shlex.join([sys.executable, "-c", code, str(port), str(other)]),
+            }, offline=True, network=network)
+            self.assertTrue(result.startswith("Exit code: 0\n"), result)
+            self.assertIn("managed response", result)
+            self.assertEqual(requests, ["/allowed"])
+            self.assertEqual(rejected, [])
 
     def test_two_confined_commands_cannot_borrow_each_others_grants(self):
         with TemporaryDirectory() as tmp, origin() as (port_a, seen_a), origin() as (port_b, seen_b):
@@ -218,6 +259,92 @@ else:
                     connection.sendall(b"CONNECT example.test:443 HTTP/1.1\r\n"
                                        b"Host: example.test:443\r\nProxy-Authorization: Basic " + auth + b"\r\n\r\n")
                     self.assertTrue(connection.recv(256).startswith(b"HTTP/1.1 407 "))
+
+    def test_parallel_connections_share_a_prompt_that_pauses_command_and_tool_time(self):
+        with TemporaryDirectory() as tmp, origin() as (port, requests):
+            root = Path(tmp).resolve()
+            subdir = root / "sub"
+            subdir.mkdir()
+            approvals = []
+
+            def choose(request):
+                approvals.append(request)
+                sleep(2.2)  # More than the command's two-second active-time budget.
+                return "remember"
+
+            async def resolve(_):
+                return (ip_address("192.0.0.9"),)
+
+            async def dial(_, requested_port):
+                self.assertEqual(requested_port, port)
+                return await asyncio.open_connection("127.0.0.1", port)
+
+            network = NetworkSession(choose=choose)
+            self.addCleanup(network.close)
+            code = """import sys
+from concurrent.futures import ThreadPoolExecutor
+from urllib.request import urlopen
+
+with ThreadPoolExecutor(2) as pool:
+    for contents in pool.map(lambda _: urlopen(sys.argv[1], timeout=8).read(), range(2)):
+        print(contents.decode())
+"""
+            command = "echo ran >> execution-count; " + shlex.join([sys.executable, "-c", code, f"http://packages.test:{port}"])
+            definition = ToolDefinition("run_command", "Native fixture", {"type": "object"}, read_only=False)
+            registry = ToolRegistry((ShellTool(definition, Workspace(root), True, network),))
+            log = EventLog(root / "logs")
+            with patch("wippen.safety.managed_network.OutboundBroker",
+                       side_effect=lambda **kw: OutboundBroker(resolve=resolve, **kw)), \
+                 patch("wippen.safety.outbound_broker._dial", side_effect=dial), log:
+                batch = execute_tool_batch((
+                    ToolCall("native", "run_command", {"command": command, "timeout_seconds": 2}),
+                ), registry, log, 1, approve=lambda _: ToolApproval(True, "user"))
+                self.assertEqual(batch.results[0].text.count("managed response"), 2, batch.results[0].text)
+                self.assertGreaterEqual(batch.approval_ns, 2_000_000_000)
+                self.assertLess(batch.elapsed_ns, 2_000_000_000)
+                again = run_command(Workspace(root), {"command": command, "cwd": "sub"}, offline=True, network=network)
+                self.assertEqual(again.count("managed response"), 2, again)
+            self.assertEqual(len(approvals), 1)
+            self.assertEqual((root / "execution-count").read_text(), "ran\n")
+            self.assertEqual((subdir / "execution-count").read_text(), "ran\n")
+            self.assertEqual(len(requests), 4)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin reports EPERM for a zombie-only group")
+    def test_interrupt_handles_a_command_that_exited_during_the_prompt(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            prompted = []
+
+            def choose(request):
+                prompted.append(request)
+                sleep(.65)
+                raise KeyboardInterrupt
+
+            network = NetworkSession(choose=choose)
+            self.addCleanup(network.close)
+            code = """from urllib.error import URLError
+from urllib.request import urlopen
+try:
+    urlopen("http://cancel.test/", timeout=.2)
+except (TimeoutError, URLError):
+    pass
+"""
+            with self.assertRaises(KeyboardInterrupt):
+                run_command(Workspace(root), {"command": shlex.join([sys.executable, "-c", code])},
+                            offline=True, network=network)
+            self.assertEqual(len(prompted), 1)
+
+    def test_transport_hint_is_shown_once_per_session(self):
+        with TemporaryDirectory() as tmp:
+            workspace = Workspace(Path(tmp).resolve())
+            network = NetworkSession()
+            self.addCleanup(network.close)
+            run = lambda: run_command(workspace, {"command": "false"}, offline=True, network=network)
+            self.assertIn("use an HTTPS URL", run())
+            network.forget()  # A changed workspace grant does not start a new session.
+            self.assertNotIn("use an HTTPS URL", run())
+            network.new_session()
+            self.assertIn("use an HTTPS URL", run())
 
     def test_cancel_pending_approval_stops_the_invocation(self):
         with TemporaryDirectory() as tmp:

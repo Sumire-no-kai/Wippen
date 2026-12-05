@@ -75,7 +75,7 @@ def workspace_read_tools(workspace: Workspace, *, bound_paths: bool = False) -> 
 def builtin_registry(
     workspace: Workspace, log: EventLog | CurrentLog, *, extra_tools: Iterable[Capability] = (),
     policy: PermissionPolicy = PermissionPolicy(), offline_shell: bool = False,
-    network=None, shell_notice=None, tree: ChildTree | None = None,
+    network=None, shell_notice=None, tree: ChildTree | None = None, backend_problem=None,
     resolve_skill: Callable[[str], Resource] | None = None,
     wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
@@ -124,7 +124,7 @@ def builtin_registry(
     writes = (
         Tool(edit, files.edit),
         Tool(write, files.write),
-        ShellTool(shell, workspace, offline_shell, network, shell_notice),
+        ShellTool(shell, workspace, offline_shell, network, shell_notice, backend_problem=backend_problem),
     )
     if tree is not None:
         writes = tuple(WorkspaceWrite(tool, tree) for tool in writes)

@@ -5,12 +5,13 @@ from base64 import b64encode
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from secrets import token_urlsafe
 from threading import Thread
-from time import monotonic
 
+from .invocation_clock import InvocationClock
 from .outbound_broker import BrokerEvent, OutboundBroker
 from .outbound_policy import Destination, EndpointGrant
 
@@ -26,15 +27,27 @@ class NetworkRequest:
 class NetworkSession:
     """Own the broker and remembered destinations for one live session."""
 
-    def __init__(self, *, choose=None, record=None):
+    def __init__(self, *, choose=None, record=None, preapproved=()):
         self.choose = choose
         self.record = record
+        self.preapproved = frozenset(preapproved)
         self._remembered = set()
         self._loop = None
         self._thread = None
+        self._hinted = False
 
     def forget(self):
         self._remembered.clear()
+
+    def new_session(self):
+        self.forget()
+        self._hinted = False
+
+    def transport_hint(self):
+        if self._hinted:
+            return None
+        self._hinted = True
+        return "Confined network access uses HTTP(S). For Git, use an HTTPS URL instead of SSH or git://."
 
     def close(self):
         if self._loop is not None:
@@ -52,8 +65,8 @@ class NetworkSession:
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result()
 
     @contextmanager
-    def command(self, call_id, directory, roots, deadline, notify, *, grants=()):
-        invocation = _CommandNetwork(self, call_id, directory, roots, deadline, notify, grants)
+    def command(self, call_id, directory, roots, deadline, notify, *, grants=(), report_approval_wait=None):
+        invocation = _CommandNetwork(self, call_id, directory, roots, deadline, notify, grants, report_approval_wait)
         try:
             yield invocation
         finally:
@@ -61,18 +74,23 @@ class NetworkSession:
 
 
 class _CommandNetwork:
-    def __init__(self, session, call_id, directory, roots, deadline, notify, grants):
+    def __init__(self, session, call_id, directory, roots, deadline, notify, grants, report_approval_wait):
         self.session = session
         self.call_id = call_id
         self.directory = directory
-        self.scope = (directory, roots)
+        self.scope = roots
         self.deadline = deadline
+        self.clock = InvocationClock()
+        self.report_approval_wait = report_approval_wait
         self.notify = notify
         self.events = SimpleQueue()
         self.remember = set()
         self.explicit = tuple(grants)
         self.context = None
         self.password = None
+
+    def remaining(self):
+        return self.deadline - self.clock.now()
 
     def open(self, listener=None, *, authenticate=False):
         """Accept from the host loopback or an already isolated Linux listener."""
@@ -82,15 +100,23 @@ class _CommandNetwork:
             authorization = b"Basic " + b64encode(f"wippen:{self.password}".encode("ascii"))
 
         async def start():
-            grants = self.explicit + tuple(
+            grants = list(self.explicit)
+            for destination in self.session.preapproved:
+                try:
+                    private_addresses = frozenset({ip_address(destination.host)})
+                except ValueError:
+                    private_addresses = frozenset()
+                grants.append(EndpointGrant(destination, self.deadline, private_addresses))
+            grants.extend(
                 EndpointGrant(destination, self.deadline)
                 for scope, destination in self.session._remembered if scope == self.scope
+                if destination not in self.session.preapproved
             )
             broker = OutboundBroker(audit=self.events.put)
             context = broker.invocation(
                 self.call_id, deadline=self.deadline, grants=grants,
                 approve=self._ask if self.session.choose is not None else None,
-                listener=listener, authorization=authorization,
+                listener=listener, authorization=authorization, clock=self.clock,
             )
             endpoint = await context.__aenter__()
             self.context = context
@@ -123,10 +149,16 @@ class _CommandNetwork:
                     self.session.record(item)
                 continue
             destination, response = item
-            if closing or response.done() or monotonic() >= self.deadline:
+            if closing or response.done() or self.remaining() <= 0:
                 continue
-            choice = self.session.choose(NetworkRequest(self.call_id, self.directory, destination))
-            if response.cancelled() or monotonic() >= self.deadline:
+            self.session._run(self.clock.pause())
+            try:
+                choice = self.session.choose(NetworkRequest(self.call_id, self.directory, destination))
+            finally:
+                waited = self.session._run(self.clock.resume())
+                if self.report_approval_wait is not None:
+                    self.report_approval_wait(waited)
+            if response.cancelled() or self.remaining() <= 0:
                 if choice != "deny":
                     self.notify("The connection was approved too late. The command was not rerun.")
                 continue

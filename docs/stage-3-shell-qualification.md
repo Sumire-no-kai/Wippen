@@ -1,12 +1,12 @@
 # Offline shell qualification
 
-The starting point was master `3adad61`. The config switch is `offline_shell` in the user config. In slice 2 it defaulted to false. Slice 3 introduces the default-on rollout after managed HTTP(S) qualification. File edit grants still use the canonical path. Other tool grants include the canonical arguments. An unavailable resource retains its existing paired tool error and produces no approval record.
+The starting point was master `3adad61`. The config switch is `shell_sandbox` in user configuration. The slice 2 name `offline_shell` remains a deprecated alias and initially defaulted to false. Slice 3 introduces the default-on rollout after managed HTTP(S) qualification. File edit grants still use the canonical path. Other tool grants include the canonical arguments. An unavailable resource retains its existing paired tool error and produces no approval record.
 
 ## Managed HTTP(S) rollout
 
 The slice 3 integration passed the native [macOS hosted job](https://github.com/Sumire-no-kai/Wippen/actions/runs/47474826959/job/145531681196) and [Linux hosted job](https://github.com/Sumire-no-kai/Wippen/actions/runs/47474826959/job/145531681438) on 2026-12-05, on integration commit `deacb88`. Each ran the production launcher with local positive proxy and negative direct connection fixtures, a late approval, an invocation-credential check, and Git and pip against a disposable HTTPS origin. The pip fixture verifies TLS using its supplied CA without reading the system keychain. The credential-store tests use synthetic entries. Run the managed fixtures with `WIPPEN_TEST_SANDBOX=1 python -m unittest discover -s tests -p test_managed_shell.py -v`.
 
-This qualifies the hosted Linux bubblewrap and macOS Seatbelt backends used by CI. Native Windows has no backend, and WSL has not been qualified separately. Managed outbound approvals are available for an interactive confined shell. One-shot confined shell commands remain offline.
+This qualifies the hosted Linux bubblewrap and macOS Seatbelt backends used by CI. Native Windows has no backend, and WSL has not been qualified separately. Managed outbound approvals are available for an interactive confined shell. One-shot confined shell commands use only preapproved destinations.
 
 ## macOS
 

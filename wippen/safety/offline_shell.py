@@ -3,11 +3,34 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
 from ..core.tool_registry import ToolError
 from ..tools.workspace import ENV_TEMPLATES, ReadError, ShellScope, Workspace
+
+
+def sandbox_problem() -> str | None:
+    """Exercise the platform launch boundary once with a fixed, harmless command."""
+    if sys.platform == "darwin":
+        backend = "/usr/bin/sandbox-exec"
+        argv = [backend, "-p", "(version 1) (deny default) (allow process-exec file-read*)", "/usr/bin/true"]
+        failure = "Seatbelt could not start a confined process"
+    elif sys.platform == "linux":
+        backend = "/usr/bin/bwrap"
+        argv = [backend, "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
+                "--cap-drop", "ALL", "--ro-bind", "/", "/", "--", "/bin/true"]
+        failure = "bubblewrap could not start with the required user namespaces"
+    else:
+        return "this platform has no supported shell sandbox"
+    if not os.access(backend, os.X_OK):
+        return f"{backend} is missing or not executable"
+    try:
+        probe = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=3, env={})
+    except (OSError, subprocess.TimeoutExpired):
+        return failure
+    return failure if probe.returncode else None
 
 
 def _seatbelt(scope: ShellScope, temp: Path, command: str, port: int | None = None) -> list[str]:
@@ -67,6 +90,8 @@ def _seatbelt(scope: ShellScope, temp: Path, command: str, port: int | None = No
     ])
     if port is not None:
         rules.append(f'(allow network-outbound (remote tcp "localhost:{port}"))')
+        # System clients such as curl may need the trust evaluator for TLS.
+        rules.append('(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))')
     return ["/usr/bin/sandbox-exec", *params, "-p", "\n".join(rules), "/bin/sh", "-c", command]
 
 

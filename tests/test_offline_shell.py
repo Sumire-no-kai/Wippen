@@ -18,9 +18,11 @@ import unittest
 from unittest.mock import patch
 
 from wippen.config import ConfigError, load_config
-from wippen.core.tool_registry import ToolError, ToolInterrupted
+from wippen.core.messages import ToolCall
+from wippen.core.tool_registry import ToolDefinition, ToolError, ToolInterrupted
 from wippen.safety.git_entries import new_git_entries
-from wippen.tools.shell_tool import run_command
+from wippen.safety.offline_shell import sandbox_problem
+from wippen.tools.shell_tool import ShellTool, run_command
 from wippen.safety.linux_shell import linux_launch
 from wippen.tools.workspace import ReadError, Workspace
 
@@ -30,16 +32,38 @@ class OfflineConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
             root = Path(tmp) / "work"
             root.mkdir()
-            self.assertTrue(load_config(root, {}).offline_shell)
+            self.assertTrue(load_config(root, {}).shell_sandbox)
             user = Path(tmp) / "wippen"
             user.mkdir()
             (user / "config.json").write_text('{"offline_shell":false}')
-            self.assertFalse(load_config(root, {}).offline_shell)
+            self.assertFalse(load_config(root, {}).shell_sandbox)
+            (user / "config.json").write_text('{"offline_shell":false,"shell_sandbox":true}')
+            self.assertTrue(load_config(root, {}).shell_sandbox)
             project = root / ".wippen"
             project.mkdir()
             (project / "config.json").write_text('{"offline_shell":false}')
             with self.assertRaises(ConfigError):
                 load_config(root, {})
+
+    def test_startup_distinguishes_missing_backend_from_namespace_failure(self):
+        with patch("wippen.safety.offline_shell.sys.platform", "linux"), \
+             patch("wippen.safety.offline_shell.os.access", return_value=False), \
+             patch("wippen.safety.offline_shell.subprocess.run") as run:
+            self.assertIn("/usr/bin/bwrap is missing", sandbox_problem())
+            run.assert_not_called()
+        with patch("wippen.safety.offline_shell.sys.platform", "linux"), \
+             patch("wippen.safety.offline_shell.os.access", return_value=True), \
+             patch("wippen.safety.offline_shell.subprocess.run", return_value=subprocess.CompletedProcess([], 1)) as run:
+            self.assertIn("user namespaces", sandbox_problem())
+            run.assert_called_once()
+
+    def test_unavailable_backend_returns_a_short_error_without_launching(self):
+        definition = ToolDefinition("run_command", "Fixture", {"type": "object"}, read_only=False)
+        tool = ShellTool(definition, Workspace(Path.cwd()), True, backend_problem="missing backend")
+        with patch("wippen.tools.shell_tool.run_command") as launch:
+            with self.assertRaisesRegex(ToolError, "Shell sandbox unavailable"):
+                tool.invoke(ToolCall("test", "run_command", {"command": "true"}), None)
+            launch.assert_not_called()
 
     def test_empty_git_common_pointer_is_not_a_usable_mount_target(self):
         with tempfile.TemporaryDirectory() as tmp:
