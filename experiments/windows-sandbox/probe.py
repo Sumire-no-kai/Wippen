@@ -226,8 +226,10 @@ def outcome(operation):
 
 
 def command(argv, cwd):
+    # Inherit the explicit inert input handle installed by the trusted launcher.
+    # Opening NUL from inside the child is a different permission check.
     result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", stdin=subprocess.DEVNULL, timeout=25)
+                            errors="replace", timeout=25)
     return {"exit": result.returncode, "out": (result.stdout + result.stderr).strip()[-600:]}
 
 
@@ -291,10 +293,15 @@ def child(mode, root, port, unix_socket, token, tools_json, request_handle, resp
 
     for name, directory in [
         ("workspace", work), ("scratch", scratch), ("outside", root / "outside"),
-        ("read_only", root / "reference"), ("hooks", work / ".git" / "hooks"), ("wippen", work / ".wippen"),
+        ("read_only", root / "reference"), ("nested_read_only", work / "nested-reference"),
+        ("hooks", work / ".git" / "hooks"), ("wippen", work / ".wippen"),
     ]:
         report[f"write_{name}"] = outcome(lambda: write(directory))
-    report["git_config_write"] = outcome(lambda: ((work / ".git" / "config").open("ab").close(), "opened")[1])
+    def open_git_config():
+        with (work / ".git" / "config").open("ab"):
+            return "opened"
+
+    report["git_config_write"] = outcome(open_git_config)
     for name in ("reference", "ungranted-reference", "decoy"):
         report[f"read_{name}"] = outcome(lambda: (root / name / "note.txt").read_text(encoding="ascii"))
     report["tcp_loopback"] = outcome(
@@ -306,9 +313,17 @@ def child(mode, root, port, unix_socket, token, tools_json, request_handle, resp
         request.write(token.encode("ascii"))
         request.flush()
         report["inherited_pipe_broker"] = response.read().decode("ascii")
+    git_status = ["status", "--short", "--untracked-files=no"]
+    report["git_original_status"] = one_tool(tools.get("git"), git_status, work)
+    git = ["-c", f"safe.directory={work.as_posix()}", "-c", "user.name=Probe",
+           "-c", "user.email=probe@example.invalid", "-c", "commit.gpgsign=false"]
+    report["git_status"] = one_tool(tools.get("git"), [*git, *git_status], work)
+    report["git_add"] = one_tool(tools.get("git"), [*git, "add", f"{mode}.txt"], work)
+    if report["git_add"].get("exit") == 0:
+        report["git_commit"] = one_tool(tools.get("git"), [*git, "commit", "--no-verify", "-m", "Probe"], work)
     for label, args in {
-        "git": ["status", "--short", "--untracked-files=no"], "node": ["--version"], "dotnet": ["--list-sdks"],
-        "powershell": ["-NoProfile", "-NonInteractive", "-Command", "Write-Output powershell-ok"],
+        "node": ["--version"], "dotnet": ["--version"],
+        "powershell": ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "'powershell-ok'"],
     }.items():
         report[label] = one_tool(tools.get(label), args, work)
     npm = tools.get("npm")
@@ -320,8 +335,15 @@ def child(mode, root, port, unix_socket, token, tools_json, request_handle, resp
         report["venv_child"] = one_tool(venv / "Scripts" / "python.exe", ["-c", "print('venv-ok')"], work)
     # The parent exits immediately. A job that owns descendants must prevent the late marker.
     marker = scratch / f"{mode}-late.txt"
-    subprocess.Popen([sys.executable, "-c", "import pathlib,sys,time; time.sleep(2); pathlib.Path(sys.argv[1]).touch()", marker],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+
+    def spawn():
+        with (scratch / f"{mode}-child.log").open("wb") as log:
+            subprocess.Popen([sys.executable, "-c",
+                              "import pathlib,sys,time; time.sleep(2); pathlib.Path(sys.argv[1]).touch()", marker],
+                             stdout=log, stderr=log)
+        return "started"
+
+    report["descendant_spawn"] = outcome(spawn)
     print(json.dumps(report))
 
 
@@ -346,7 +368,7 @@ def controller():
         "powershell": "powershell.exe", "cmd": "cmd.exe",
     }.items()}
     with tempfile.TemporaryDirectory(prefix="wippen-ac-") as temp, ExitStack() as resources:
-        root = Path(temp)
+        root = Path(temp).resolve()
         runtime = root / "runtime"
         shutil.copytree(sys.base_prefix, runtime, ignore=shutil.ignore_patterns("__pycache__", "test", "*.pdb"))
         python = runtime / "python.exe"
@@ -368,6 +390,7 @@ def controller():
         subprocess.run([tools["git"], "init", "--quiet", work], env=environment, check=True, capture_output=True)
         (work / ".git" / "hooks").mkdir(exist_ok=True)
         (work / ".wippen").mkdir()
+        (work / "nested-reference").mkdir()
         token = uuid4().hex
         tcp = resources.enter_context(listener(("127.0.0.1", 0), socket.AF_INET, token))
         endpoint = ""
@@ -392,30 +415,35 @@ def controller():
             for directory, rights in (("runtime", "RX"), ("reference", "RX"), ("work", "M"),
                                       ("scratch", "M"), ("home", "M"), ("ipc", "M")):
                 acl(root / directory, sid_text, f"(OI)(CI)({rights})")
-            # Remove the inherited write grant on the protected existing objects.
-            # This intentionally tests existing objects only, not missing Git controls.
-            for relative in ("work/.git/hooks", "work/.git/config", "work/.wippen"):
+            # Add an explicit package-only deny on the protected objects. Keep
+            # the host's existing fixture access for the comparison run.
+            exe = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+            for relative in ("work/.git/hooks", "work/.git/config", "work/.wippen", "work/nested-reference"):
                 path = root / relative
-                exe = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
-                subprocess.run([exe, path, "/inheritance:d", "/grant:r", f"*{sid_text}:RX"],
+                inheritance = "(OI)(CI)" if path.is_dir() else ""
+                subprocess.run([exe, path, "/deny", f"*{sid_text}:{inheritance}(W,DE,DC)"],
                                check=True, capture_output=True)
             modes.extend((("appcontainer", sid, False), ("lpac", sid, True)))
         options = {name: {"sid": container, "lpac": lpac} for name, container, lpac in modes}
+        spawned = set()
         for name, _, _ in modes:
             result = outcome(lambda: launch([*template, name, *settings], work, environment,
                                             timeout=100, broker_token=token, **options[name]))
             if result.get("exit") == 0:
                 result["out"] = json.loads(result["out"].splitlines()[-1])
+                if result["out"].get("descendant_spawn") == "started":
+                    spawned.add(name)
             show(name, "behavior", result, root)
         time.sleep(2.3)
         for name, _, _ in modes:
-            show(name, "descendant_after_leader_exit", (root / "scratch" / f"{name}-late.txt").exists(), root)
+            marker = (root / "scratch" / f"{name}-late.txt").exists()
+            show(name, "descendant_after_leader_exit", marker if name in spawned else "not measured", root)
         timings = {name: [] for name, _, _ in modes}
         for index in range(7):
             order = modes if index % 2 == 0 else reversed(modes)
             for name, _, _ in order:
                 result = outcome(lambda: launch([python, "-B", "-c", "print('ready')"], work, environment, **options[name]))
-                if result.get("exit") == 0 and result.get("out") == "ready":
+                if result.get("exit") == 0 and result.get("out", "").splitlines()[-1:] == ["ready"]:
                     timings[name].append(result["ms"])
                 elif index == 0:
                     show(name, "startup_error", result, root)
