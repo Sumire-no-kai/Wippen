@@ -10,6 +10,8 @@ import sys
 from threading import Thread
 from time import monotonic
 
+from .powershell_output import plain_text
+
 
 _kernel = C.WinDLL("kernel32", use_last_error=True)
 
@@ -40,11 +42,18 @@ _set_job = _bind("SetInformationJobObject", W.BOOL, W.HANDLE, C.c_int, W.LPVOID,
 _close = _bind("CloseHandle", W.BOOL, W.HANDLE)
 _system_dir = _bind("GetSystemDirectoryW", W.UINT, W.LPWSTR, W.UINT)
 
-# Windows PowerShell writes text to a pipe in the console's code page, which is not UTF-8 on most systems (code page
-# 936 on Chinese Windows, 437 on US English). Wippen decodes command output as UTF-8, so switch PowerShell's output,
-# and what it pipes to native programs, to UTF-8 before the approved command runs.
-_UTF8_OUTPUT = ("try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-                "$OutputEncoding = [Console]::OutputEncoding } catch { }\n")
+# Prepared before the approved command:
+# - Windows PowerShell writes text to a pipe in the console's code page, which is not UTF-8 on most systems (code page
+#   936 on Chinese Windows, 437 on US English). Wippen decodes command output as UTF-8, so switch PowerShell's output,
+#   and what it pipes to native programs, to UTF-8.
+# - With redirected output, progress records, such as "Preparing modules for first use" when a cmdlet's module loads,
+#   reach stderr as serialized #< CLIXML. A command's result never needs them.
+_PRELUDE = ("$ProgressPreference = 'SilentlyContinue'\n"
+            "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            "$OutputEncoding = [Console]::OutputEncoding } catch { }\n")
+
+# Error output is kept whole until the command ends, so bound it separately.
+_ERROR_LIMIT = 1024 * 1024
 
 # Start a trusted supervisor which cannot spawn the shell until the parent has
 # assigned it to the job. Closing the gate without a byte means launch failed.
@@ -93,7 +102,11 @@ def _powershell() -> Path:
 
 
 def execute(command, directory, environment, timeout, cancelled, add_output) -> int:
-    """Bound waits and drain merged stdout and stderr without selecting a Windows pipe."""
+    """Bound waits and drain stdout and stderr without selecting a Windows pipe.
+
+    Standard output streams through as it arrives. Standard error is kept apart and added after it, because Windows
+    PowerShell serializes its error records there as CLIXML, which powershell_output turns back into plain text.
+    """
     deadline = monotonic() + timeout
     if cancelled is not None and cancelled():
         raise KeyboardInterrupt
@@ -103,7 +116,7 @@ def execute(command, directory, environment, timeout, cancelled, add_output) -> 
         environment["SystemRoot"] = str(powershell.parents[3])
     # PowerShell 5.1 joins -Command arguments. Use its Unicode command format
     # to carry the approved text verbatim with all original quotes and spaces.
-    encoded = b64encode((_UTF8_OUTPUT + command).encode("utf-16-le")).decode("ascii")
+    encoded = b64encode((_PRELUDE + command).encode("utf-16-le")).decode("ascii")
     # The virtual environment's python.exe can spawn another interpreter
     # before assignment. Start the base interpreter directly so the process
     # waiting on stdin is itself the process admitted to the job.
@@ -111,25 +124,36 @@ def execute(command, directory, environment, timeout, cancelled, add_output) -> 
     argv = [str(supervisor), "-I", "-c", _SUPERVISOR, str(powershell),
             "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
     process = None
-    reader = None
+    readers = []
     errors = []
+    error_output = bytearray()
+    error_omitted = 0
+
+    def keep_error(chunk: bytes) -> None:
+        nonlocal error_omitted
+        room = max(0, _ERROR_LIMIT - len(error_output))
+        error_output.extend(chunk[:room])
+        error_omitted += len(chunk) - min(len(chunk), room)
+
     try:
         with _job() as job:
             process = subprocess.Popen(argv, cwd=directory, env=environment, stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        creationflags=subprocess.CREATE_NO_WINDOW)
 
-            def drain():
+            def drain(stream, sink):
                 try:
-                    with process.stdout as pipe:
+                    with stream as pipe:
                         while chunk := pipe.read1(8192):
-                            add_output(chunk)
+                            sink(chunk)
                 except OSError as exc:
                     errors.append(exc)
 
             _admit(job, process.pid)
-            reader = Thread(target=drain, name="wippen-command-output", daemon=True)
-            reader.start()
+            for stream, sink, name in ((process.stdout, add_output, "output"), (process.stderr, keep_error, "errors")):
+                reader = Thread(target=drain, args=(stream, sink), name=f"wippen-command-{name}", daemon=True)
+                reader.start()
+                readers.append(reader)
             process.stdin.write(b"1")
             process.stdin.close()
             while process.poll() is None:
@@ -148,12 +172,17 @@ def execute(command, directory, environment, timeout, cancelled, add_output) -> 
         if process is not None:
             process.stdin.close()
             process.wait(timeout=5)
-            if reader is None:
+            if not readers:
                 process.stdout.close()
-            else:
+                process.stderr.close()
+            for reader in readers:
                 reader.join(5)
                 if reader.is_alive():
                     raise OSError("The native shell output pipe did not close.")
     if errors:
         raise errors[0]
+    if error_output:
+        add_output(plain_text(bytes(error_output)))
+    if error_omitted:
+        add_output(f"\n[Omitted {error_omitted} error output bytes.]".encode())
     return process.returncode
