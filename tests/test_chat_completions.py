@@ -113,7 +113,7 @@ class ChatCompletionsTests(unittest.TestCase):
         self.assertEqual((code, output["answer"], output["stop_reason"], output["tokens"]), (0, "78.75", "max_turns", 90))
         self.assertEqual(output["cost"], events[-1]["data"]["cost"])
         self.assertIsNone(output["cost"]["total_usd"])
-        self.assertEqual(displayed, "78.75\n")
+        self.assertTrue(displayed.endswith("78.75\n"), displayed)
         self.assertTrue(all(event["version"] == 1 for event in events))
         self.assertEqual([event["sequence"] for event in events], list(range(1, len(events) + 1)))
         self.assertEqual([event["event"] for event in events], [

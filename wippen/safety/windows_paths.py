@@ -62,6 +62,7 @@ _set_file_info = _bind(_kernel, "SetFileInformationByHandle", W.BOOL, W.HANDLE, 
 _final_name = _bind(_kernel, "GetFinalPathNameByHandleW", W.DWORD, W.HANDLE, W.LPWSTR, W.DWORD, W.DWORD)
 _nt_create = _bind(_native, "NtCreateFile", W.LONG, C.POINTER(W.HANDLE), W.ULONG, C.POINTER(_ObjectAttributes),
                    C.POINTER(_IoStatus), W.LPVOID, W.ULONG, W.ULONG, W.ULONG, W.ULONG, W.LPVOID, W.ULONG)
+_nt_set_file = _bind(_native, "NtSetInformationFile", W.LONG, W.HANDLE, C.POINTER(_IoStatus), W.LPVOID, W.ULONG, C.c_int)
 _dos_error = _bind(_native, "RtlNtStatusToDosError", W.ULONG, W.LONG)
 
 
@@ -196,8 +197,11 @@ class Directory:
                 rename.RootDirectory = self.handle
                 rename.FileNameLength = len(encoded)
                 C.memmove(C.addressof(buffer) + _Rename.FileName.offset, encoded, len(encoded))
-                if not _set_file_info(handle, 3, buffer, size):
-                    raise C.WinError(C.get_last_error())
+                # Use the native information class so the target is resolved
+                # by the kernel from RootDirectory, even for a relative name.
+                status = _nt_set_file(handle, C.byref(_IoStatus()), buffer, size, 10)
+                if status < 0:
+                    raise C.WinError(_dos_error(status))
                 published = True
 
             try:
