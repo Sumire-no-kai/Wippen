@@ -147,8 +147,9 @@ class Repl:
             self.add_command(command)
         self.completion_sources: list[CompletionSource] = [SlashCommands(self.commands)]
         self.todos: TodoSource = lambda: ()
-        # Called after a session opens, with the restored session or None for a new one.
-        self.session_hooks: list[Callable[["Repl", RestoredSession | None], None]] = []
+        # Apply workspace state before discovery. The returned callback still
+        # reports it in the normal display order once the session is open.
+        self.prepare_session_state: Callable[[RestoredSession | None], Callable[[], None]] | None = None
         self._allowed: set[tuple[str, str]] = set()
         self._pending: list[Message] = []
         self.attachment_workspace: Workspace | None = None
@@ -643,6 +644,7 @@ class Repl:
         A restored session appends to its own log. Raises LogUnavailable when
         another process holds that log or it changed after it was read.
         """
+        finish_state = self.prepare_session_state(restored) if self.prepare_session_state is not None else None
         registry, fields = self.settings.registry, self.settings.started
         model = self.settings.new_session
         if self.settings.prepare_session is not None:
@@ -692,8 +694,8 @@ class Repl:
                 self.add_message(instructions_message(current))
         if self.settings.current_log is not None:
             self.settings.current_log.attach(self._log)
-        for hook in self.session_hooks:
-            hook(self, restored)
+        if finish_state is not None:
+            finish_state()
 
     def _restore_at_start(self, resume: str) -> RestoredSession | None:
         """Find and rebuild the session to continue, or explain why a new one starts."""

@@ -4,7 +4,7 @@
 elsewhere; this module only plugs them into `wippen.repl.session`.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from ..tools.builtins import SessionTodos
@@ -95,30 +95,39 @@ def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, c
 
         repl.add_command(Command(name, "custom command", run_custom))
 
-    def on_session(session: Repl, restored: RestoredSession | None) -> None:
-        """Bring the todo list and added directories in line with the session that just opened."""
-        todos.restore(list(restored.todos) if restored else [])
+    def prepare_session_state(restored: RestoredSession | None) -> Callable[[], None]:
+        """Apply the roots before discovery and report them after the session opens."""
+        notices: list[tuple[Callable[[str], None], str]] = []
         if restored is None:
             workspace.reset_additional_roots(fixed)
-            return
-        records = restored.started.get("workspace_roots")
-        roots = {root.path: root for root in fixed} if records is None else {}
-        for record in (*(records or ()), *restored.added_roots):
-            path = Path(record["path"])
-            if path == workspace.primary or path in roots:
-                continue
-            try:
-                root = WorkspaceRoot.from_path(
-                    path, load_config=record["load_config"], read_only=record["read_only"] or path not in writable,
-                )
-                if root.path != path:
-                    raise ReadError("The saved directory now resolves elsewhere.")
-            except ReadError:
-                session.display.error(f"{path} from the earlier session is no longer available; it was not added.")
-                continue
-            roots[path] = root
-            access = "read-only" if root.read_only else "writable"
-            session.display.notice(f"restored workspace directory {path} ({access})")
-        workspace.reset_additional_roots(roots.values())
+        else:
+            records = restored.started.get("workspace_roots")
+            roots = {root.path: root for root in fixed} if records is None else {}
+            for record in (*(records or ()), *restored.added_roots):
+                path = Path(record["path"])
+                if path == workspace.primary or path in roots:
+                    continue
+                try:
+                    root = WorkspaceRoot.from_path(
+                        path, load_config=record["load_config"], read_only=record["read_only"] or path not in writable,
+                    )
+                    if root.path != path:
+                        raise ReadError("The saved directory now resolves elsewhere.")
+                except ReadError:
+                    notices.append((
+                        repl.display.error, f"{path} from the earlier session is no longer available; it was not added.",
+                    ))
+                    continue
+                roots[path] = root
+                access = "read-only" if root.read_only else "writable"
+                notices.append((repl.display.notice, f"restored workspace directory {path} ({access})"))
+            workspace.reset_additional_roots(roots.values())
 
-    repl.session_hooks.append(on_session)
+        def opened() -> None:
+            todos.restore(list(restored.todos) if restored else [])
+            for display, message in notices:
+                display(message)
+
+        return opened
+
+    repl.prepare_session_state = prepare_session_state
