@@ -74,7 +74,7 @@ def workspace_read_tools(workspace: Workspace, *, bound_paths: bool = False) -> 
 def builtin_registry(
     workspace: Workspace, log: EventLog | CurrentLog, *, extra_tools: Iterable[Capability] = (),
     policy: PermissionPolicy = PermissionPolicy(), offline_shell: bool = False,
-    network=None, shell_notice=None,
+    network=None, shell_notice=None, backend_problem=None,
     resolve_skill: Callable[[str], Resource] | None = None,
     wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
@@ -125,7 +125,7 @@ def builtin_registry(
         search_tool,
         Tool(edit, files.edit),
         Tool(write, files.write),
-        ShellTool(shell, workspace, offline_shell, network, shell_notice),
+        ShellTool(shell, workspace, offline_shell, network, shell_notice, backend_problem=backend_problem),
         Tool(todo, todos.update, parallel_safe=False),
         *extra_tools,
     ), policy, resolve_skill=resolve_skill if any(tool.definition.name == "use_skill" for tool in readers) else None), todos

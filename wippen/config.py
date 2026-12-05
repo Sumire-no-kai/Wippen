@@ -71,7 +71,7 @@ class RuntimeConfig:
     workspace_dirs: tuple[tuple[Path, Source], ...] = ()
     policy: PermissionPolicy = PermissionPolicy()
     private_paths: tuple[Path, ...] = ()
-    offline_shell: bool = False
+    shell_sandbox: bool = True
     network_allow: tuple[Destination, ...] = ()
     project_network_allow: tuple[tuple[Path, tuple[Destination, ...]], ...] = ()
 
@@ -87,7 +87,7 @@ class RuntimeConfig:
         allowed = {server.name for server in self.allowed_mcp_servers(allowed_project)}
         return {
             "sources": self.sources,
-            "offline_shell": self.offline_shell,
+            "shell_sandbox": self.shell_sandbox,
             "endpoint_origin": endpoint_origin(endpoint),
             "skill_dirs": [str(directory) for directory in self.skill_dirs],
             "command_dirs": [str(directory) for directory in self.command_dirs],
@@ -264,7 +264,7 @@ def load_config(
     attached_dirs: dict[str, list[Path]] = {key: [] for key in _EXTENSION_FOLDERS}
     user_base_url = None
     workspace_dirs: list[tuple[Path, Source]] = []
-    offline_shell = False
+    shell_sandbox = True
     mode = "default"
     rules: list[Rule] = []
     private_paths: list[Path] = []
@@ -286,7 +286,7 @@ def load_config(
     layers.append(("cli", workdir, overrides))
     for source, directory, layer in layers:
         extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {
-            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "offline_shell", "network_allow",
+            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "shell_sandbox", "offline_shell", "network_allow",
         }
         if extra:
             raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
@@ -299,10 +299,11 @@ def load_config(
             if key in _RUN_DEFAULTS:
                 options[key] = parse_cost_limit(value) if key == "max_cost" else value
                 sources[key] = source
-            elif key == "offline_shell":
+            elif key in {"shell_sandbox", "offline_shell"}:
                 if source != "user" or type(value) is not bool:
-                    raise ConfigError("Set offline_shell to true or false in the user configuration.")
-                offline_shell = value
+                    raise ConfigError("Set shell_sandbox to true or false in the user configuration.")
+                if key == "shell_sandbox" or "shell_sandbox" not in layer:
+                    shell_sandbox = value
             elif key == "network_allow":
                 try:
                     destinations = tuple(dict.fromkeys(
@@ -381,7 +382,7 @@ def load_config(
 
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
-        extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths), offline_shell,
+        extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths), shell_sandbox,
         network_allow, tuple(project_network_allow),
     )
 

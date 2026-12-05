@@ -537,7 +537,15 @@ def _run_provider(
         current_log.append("mcp.server", **event)
         report_mcp(event)
 
-    if config.offline_shell:
+    backend_problem = None
+    if config.shell_sandbox:
+        from .safety.offline_shell import sandbox_problem
+
+        backend_problem = sandbox_problem()
+    if backend_problem is not None:
+        print(f'wippen: {backend_problem}. Set "shell_sandbox": false in user configuration to use the host shell.',
+              file=sys.stderr)
+    if config.shell_sandbox and backend_problem is None:
         from .safety.managed_network import NetworkSession
         from .safety.network_consents import approved_destinations
 
@@ -573,7 +581,7 @@ def _run_provider(
                     tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
-                resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.offline_shell,
+                resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.shell_sandbox, backend_problem=backend_problem,
                 network=network, shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
             )
@@ -668,7 +676,7 @@ def _run_provider(
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
                     registry=registry, approve_all=approve_yes, current_log=current_log,
-                    close_extensions=close_extensions, offline_shell=config.offline_shell, network=network,
+                    close_extensions=close_extensions, offline_shell=config.shell_sandbox, network=network,
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
                     prepare_session=prepare_session if scoped_remote is not None else None,

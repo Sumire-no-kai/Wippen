@@ -1,6 +1,7 @@
 """Qualify managed HTTP through the production shell backends."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -176,6 +177,44 @@ else:
             self.assertEqual(requests, ["/allowed"])
             self.assertEqual(rejected, [])
 
+    def test_two_confined_commands_cannot_borrow_each_others_grants(self):
+        with TemporaryDirectory() as tmp, origin() as (port_a, seen_a), origin() as (port_b, seen_b):
+            root = Path(tmp).resolve()
+
+            def command(port, other_port):
+                work = root / str(port)
+                work.mkdir()
+                network = NetworkSession()
+                address = ip_address("127.0.0.1")
+                allowed = EndpointGrant(Destination(str(address), port), monotonic() + 10, frozenset({address}))
+                code = """from urllib.error import HTTPError
+from urllib.request import urlopen
+import sys
+
+own, other = sys.argv[1:]
+assert urlopen(f"http://127.0.0.1:{own}/allowed", timeout=2).read() == b"managed response"
+try:
+    urlopen(f"http://127.0.0.1:{other}/refused", timeout=2)
+except HTTPError as err:
+    assert err.code == 403
+else:
+    raise AssertionError("ungranted endpoint was exposed")
+"""
+                try:
+                    return run_command(Workspace(work), {
+                        "command": shlex.join([sys.executable, "-c", code, str(port), str(other_port)]),
+                    }, offline=True, network=network, network_grants=(allowed,))
+                finally:
+                    network.close()
+
+            with ThreadPoolExecutor(2) as pool:
+                runs = (pool.submit(command, port_a, port_b), pool.submit(command, port_b, port_a))
+                for run in runs:
+                    result = run.result()
+                    self.assertTrue(result.startswith("Exit code: 0\n"), result)
+            self.assertEqual(seen_a, ["/allowed"])
+            self.assertEqual(seen_b, ["/allowed"])
+
     def test_https_git_refs_and_package_install(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -306,6 +345,27 @@ except (TimeoutError, URLError):
             self.assertNotIn("use an HTTPS URL", run())
             network.new_session()
             self.assertIn("use an HTTPS URL", run())
+
+    def test_cancel_pending_approval_stops_the_invocation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            prompts = []
+
+            def choose(request):
+                prompts.append(request)
+                raise KeyboardInterrupt
+
+            network = NetworkSession(choose=choose)
+            self.addCleanup(network.close)
+            # Use a cooperative HTTP client but no upstream server. The broker
+            # waits for the user before resolving this synthetic destination.
+            code = "import urllib.request; urllib.request.urlopen('http://cancel.test/', timeout=3)"
+            command = "echo ran >> execution-count; " + shlex.join([sys.executable, "-c", code])
+            with self.assertRaises(KeyboardInterrupt):
+                run_command(Workspace(root), {"command": command}, offline=True, network=network)
+            self.assertEqual((root / "execution-count").read_text(), "ran\n")
+            self.assertEqual([prompt.destination for prompt in prompts], [Destination("cancel.test", 80)])
+            self.assertFalse(network._remembered)
 
     def test_processing_a_late_answer_does_not_remember_or_rerun(self):
         with TemporaryDirectory() as tmp:

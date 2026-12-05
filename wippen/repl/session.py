@@ -821,7 +821,7 @@ def _approval_text(call: ToolCall, *, offline: bool = False) -> tuple[str, str, 
     arguments = call.arguments if isinstance(call.arguments, dict) else {}
     if call.name == "run_command" and isinstance(arguments.get("command"), str):
         where = f" in {arguments['cwd']}" if isinstance(arguments.get("cwd"), str) else ""
-        scope = "in the offline sandbox" if offline else "with your permissions; there is no sandbox yet"
+        scope = "in the sandbox, with separate approval for outbound HTTP(S)" if offline else "with your account's permissions outside the sandbox"
         return "Run a shell command?", arguments["command"], f"runs{where} {scope}"
     if call.name == "edit_file" and isinstance(arguments.get("path"), str):
         old, new = (len(str(arguments.get(key, "")).splitlines()) for key in ("old_text", "new_text"))
