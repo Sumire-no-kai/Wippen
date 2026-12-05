@@ -18,6 +18,8 @@ from .workspace import (
 
 # A CRLF is one newline, even when searching for an overlapping second match.
 _NEWLINE = re.compile(r"\r\n|\r(?!\n)|(?<!\r)\n")
+# An exact replacement keeps the whole decoded file and its edited copy alive.
+_EDIT_BYTE_LIMIT = 16 * 1024 * 1024
 
 
 def _edit_text(content: str, old: str, new: str) -> str:
@@ -125,11 +127,26 @@ def _line_range(path: Path, start: int, end: int | None) -> str:
     offset = 0
     size = 0
     with open_text(path, newline="") as stream:
-        for number, line in enumerate(stream, 1):
-            if number < start:
-                offset += len(line)
-                continue
-            if end is not None and number > end:
+        for _ in range(1, start):
+            while piece := stream.readline(TEXT_LIMIT):
+                offset += len(piece)
+                if piece.endswith("\n"):
+                    break
+                if piece.endswith("\r"):
+                    if len(piece) == TEXT_LIMIT:
+                        # readline(size) can split CRLF at the chunk boundary.
+                        position = stream.tell()
+                        if stream.read(1) == "\n":
+                            offset += 1
+                        else:
+                            stream.seek(position)
+                    break
+            else:
+                return ""
+        number = start
+        while end is None or number <= end:
+            line = stream.readline(TEXT_LIMIT - size + 1)
+            if not line:
                 break
             if size + len(line) > TEXT_LIMIT:
                 if output:
@@ -139,6 +156,7 @@ def _line_range(path: Path, start: int, end: int | None) -> str:
                 )
             output.append(line)
             size += len(line)
+            number += 1
     return "".join(output)
 
 
@@ -182,8 +200,14 @@ class FileTools:
                 raise ToolError("Path must name a regular file.")
             with open_text(target, newline="") as stream:
                 version = os.fstat(stream.fileno())
-                content = stream.read()
-            current = sha256(content.encode("utf-8")).hexdigest() if tracking is not None else None
+                if version.st_size > _EDIT_BYTE_LIMIT:
+                    raise ToolError("This file exceeds the edit_file size limit. Use a targeted shell edit.")
+                raw = stream.buffer.read(_EDIT_BYTE_LIMIT + 1)
+                if len(raw) > _EDIT_BYTE_LIMIT:
+                    raise ToolError("This file exceeds the edit_file size limit. Use a targeted shell edit.")
+            content = raw.decode("utf-8")
+            current = sha256(raw).hexdigest() if tracking is not None else None
+            del raw
             key = observation_path(target) if tracking is not None else target
             observed = _previous_version(tracking, key) if tracking is not None else None
             _require_version(observed, current)

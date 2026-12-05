@@ -78,7 +78,7 @@ An explicit ID restores its saved directory, provider, preset and model unless y
 |---|---|---|
 | `read_file` | Reads a file in pages of 10,000 characters, or a range of lines | No |
 | `search_files` | Finds paths by glob or lines by regular expression, skipping ignored files and `.git` | No |
-| `edit_file` | Replaces one match while treating line endings as equivalent and preserving the file's BOM | Yes |
+| `edit_file` | Replaces one match in a UTF-8 file up to 16 MiB while treating line endings as equivalent and preserving the BOM | Yes |
 | `write_file` | Creates or replaces a whole file | Yes |
 | `run_command` | Runs a shell command, with a 30 s timeout by default and at most 120 s | Yes |
 | `update_todos` | Keeps the session's task list | No |

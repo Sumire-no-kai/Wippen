@@ -60,6 +60,28 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertFalse(result.is_error)
         self.assertEqual(path.read_bytes(), b"before\r\ndone\r\nafter\r\n")
 
+    def test_line_range_preserves_line_boundaries_and_continuation_offsets(self):
+        path = self.project / "long.txt"
+        for separator in ("\r\n", "\r", "\n"):
+            with self.subTest(separator=separator):
+                skipped = "é" * (TEXT_LIMIT - 1) + separator
+                line = "x" * (TEXT_LIMIT + 2)
+                path.write_bytes((skipped + line + "\r\nlast").encode())
+                result = self.call("read_file", {"path": "long.txt", "start_line": 2, "end_line": 2})
+                self.assertTrue(result.text.startswith("x" * TEXT_LIMIT + "\n"), result.text[:20])
+                self.assertIn(f"offset={len(skipped) + TEXT_LIMIT}", result.text)
+                self.assertEqual(self.call("read_file", {"path": "long.txt", "start_line": 3}).text, "last")
+
+    def test_edit_refuses_a_file_above_its_byte_budget_before_replacing_it(self):
+        path = self.project / "sample.txt"
+        original = "old ééé".encode()
+        path.write_bytes(original)
+        with patch("wippen.tools.file_tools._EDIT_BYTE_LIMIT", len(original) - 1, create=True):
+            result = self.call("edit_file", {"path": "sample.txt", "old_text": "old", "new_text": "new"})
+        self.assertTrue(result.is_error)
+        self.assertIn("size limit", result.text)
+        self.assertEqual(path.read_bytes(), original)
+
     def test_edit_validates_the_open_file_before_reading(self):
         path = self.project / "sample.txt"
         path.write_text("before")
