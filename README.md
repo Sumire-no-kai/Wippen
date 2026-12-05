@@ -38,10 +38,12 @@ A wippen is the lever assembly in a piano action that passes the motion of a key
 In a Python 3.13 or newer virtual environment on macOS or Linux, install the beta and open Wippen:
 
 ```bash
-python -m pip install wippen==0.1.0b1
+python -m pip install wippen
 wippen --version
 wippen
 ```
+
+Wippen has only beta releases so far, so pip installs the newest beta. After the first stable release, `python -m pip install --pre wippen` selects a beta. To install one exact release, name its version, for example `wippen==0.1.0b1`.
 
 On first launch, Wippen opens a separate API settings screen. Choose the company that
 issued your key, paste the key into the hidden field, and save with the suggested model
