@@ -182,7 +182,9 @@ class Workspace:
         protected = set(self.protected_write) | {root.path / ".wippen" for root in self.roots}
         protected.update(folder / "config.json" for folder in tuple(protected))
         self_pointers = set()
-        for root, marker, admin, common in self._checkout_layouts():
+        scan_roots = tuple(root for root in self.roots if root.path in writable)
+        git_roots = scan_roots if expand_names else self.roots
+        for root, marker, admin, common in self._checkout_layouts(git_roots):
             protected.update(self._checkout_controls(marker, admin, common, self_pointers))
             # A gitfile is repository content. Only a reciprocal registration in
             # the common directory can authorize writes outside the working tree.
@@ -200,18 +202,29 @@ class Workspace:
                 protected.update(path for path in admin.parent.iterdir() if path != admin)
         private = set(self.private_paths)
         if expand_names:
-            self._expand_shell_names(protected, private, self_pointers)
+            self._expand_shell_names(scan_roots, read_only, protected, private, self_pointers)
         return ShellScope(tuple(sorted(writable)), tuple(sorted(read_only)), _physical_paths(protected),
                           _physical_paths(private), frozenset(self_pointers))
 
-    def _expand_shell_names(self, protected, private, self_pointers):
-        # Bind mounts describe names visible at launch. Discover existing nested
-        # repository controls and environment files without traversing Git objects.
-        for root in self.roots:
-            for base, directories, files in os.walk(root.path, onerror=_raise_walk_error):
+    def _expand_shell_names(self, roots, read_only, protected, private, self_pointers):
+        # Bind mounts describe names visible at launch. Scan writable grants
+        # and prune any read-only directories before visiting their contents.
+        def handle_scan_error(error):
+            if not isinstance(error, PermissionError):
+                raise error
+            directory = Path(error.filename)
+            # A command runs as the host user. It can chmod a directory it
+            # owns, so mask the unreadable contents as a unit before launch.
+            if directory.stat().st_uid == os.getuid():
+                private.add(directory)
+
+        for root in roots:
+            for base, directories, files in os.walk(root.path, onerror=handle_scan_error):
                 parent = Path(base)
                 for name in (*directories, *files):
                     path = parent / name
+                    if path in read_only:
+                        continue
                     if is_environment_path(path):
                         private.update((path, path.resolve()))
                     elif name.casefold() == ".wippen":
@@ -225,8 +238,11 @@ class Workspace:
                         common = self._git_pointer(pointer) if pointer.is_file() else admin
                         for control in self._checkout_controls(path, admin, common, self_pointers):
                             protected.update((control, control.resolve()))
-                directories[:] = [name for name in directories if name != ".git"
-                                  and parent / name not in protected and parent / name not in private]
+                directories[:] = [
+                    name for name in directories
+                    if name != ".git" and parent / name not in read_only
+                    and parent / name not in protected and parent / name not in private
+                ]
 
     def check_private(self, target: Path) -> None:
         """Apply global file-content restrictions even to separately granted skill bundles."""
@@ -246,11 +262,11 @@ class Workspace:
 
     def _git_controls(self):
         """Include common Git directories and physical hook targets of each workspace checkout."""
-        for _, marker, admin, common in self._checkout_layouts():
+        for _, marker, admin, common in self._checkout_layouts(self.roots):
             yield from self._checkout_controls(marker, admin, common)
 
-    def _checkout_layouts(self):
-        for root in self.roots:
+    def _checkout_layouts(self, roots):
+        for root in roots:
             for directory in (root.path, *root.path.parents):
                 marker = directory / ".git"
                 if marker.is_dir():
@@ -278,6 +294,9 @@ class Workspace:
         # A submodule name can have multiple path components. Identify real
         # admin roots, then skip their refs/logs and descend only into modules.
         modules = common / "modules"
+        # Git can reuse this directory when it initializes a submodule.
+        # Protect the entire namespace, including names that do not exist yet.
+        yield modules
         if modules.is_dir():
             for base, children, files in os.walk(modules, onerror=_raise_walk_error):
                 if "HEAD" in files and "objects" in children:

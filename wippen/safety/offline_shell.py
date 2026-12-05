@@ -52,13 +52,14 @@ def _seatbelt(scope: ShellScope, temp: Path, command: str) -> list[str]:
     templates = "|".join(spelling(name) for name in ENV_TEMPLATES)
     params.extend(["-D", f"SCRATCH={temp}"])
     # Refs and reflogs can legitimately contain components named config or
-    # hooks. Physical control paths come from Workspace; this rule also covers
-    # a regular repository created below a writable checkout during the call.
+    # hooks. Workspace supplies physical control paths. The regex also reaches
+    # Git control names in existing nested repositories.
     rules.extend([
         '(deny file-write* (regex #"/[.][wW][iI][pP][pP][eE][nN](/|$)"))',
         '(deny file-write* (require-all (require-not (subpath (param "SCRATCH"))) '
         '(require-any (regex #"/[.][gG][iI][tT]$") '
-        '(regex #"/[.][gG][iI][tT]/(worktrees/[^/]+/)?(hooks|config|config[.]worktree|commondir|gitdir)(/|$)"))))',
+        '(regex #"/[.][gG][iI][tT]/(worktrees/[^/]+/)?'
+        f'(hooks|config|config[.]worktree|commondir|gitdir|{spelling("modules")})(/|$)"))))',
         '(deny file-read-data file-map-executable file-write* (regex #"/[.][eE][nN][vV]([.][^/]*)?/"))',
         '(deny file-read-data file-map-executable file-write* (require-all '
         '(regex #"/[.][eE][nN][vV]([.][^/]*)?$") '

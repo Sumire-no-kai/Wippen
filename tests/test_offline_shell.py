@@ -1,6 +1,7 @@
 """Offline shell qualification uses disposable repositories and synthetic credentials."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import shlex
@@ -16,7 +17,8 @@ from unittest.mock import patch
 from wippen.config import ConfigError, load_config
 from wippen.core.tool_registry import ToolError
 from wippen.tools.shell_tool import run_command
-from wippen.tools.workspace import Workspace
+from wippen.safety.linux_shell import linux_launch
+from wippen.tools.workspace import ReadError, Workspace
 
 
 class OfflineConfigTests(unittest.TestCase):
@@ -63,6 +65,101 @@ class OfflineConfigTests(unittest.TestCase):
             (admin / "gitdir").write_text(str(base / "another" / ".git"))
             (work / ".git").write_text(f"gitdir: {admin}")
             self.assertEqual(Workspace(work).shell_scope().writable, (work,))
+
+    def test_scan_prunes_read_only_trees_and_keeps_global_paths_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            work, reference = parent / "work", parent / "reference"
+            nested_reference = work / "reference"
+            for path in (work, reference, nested_reference):
+                path.mkdir()
+            (work / ".env").touch()
+            (reference / ".env").touch()
+            (nested_reference / ".env").touch()
+            credential = reference / "credential"
+            credential.touch()
+            workspace = Workspace(work, [parent, reference, nested_reference])
+            workspace.private_paths = (credential,)
+            scandir = os.scandir
+
+            def scan(path):
+                self.assertEqual(Path(path), work)
+                return scandir(path)
+
+            with patch("wippen.tools.workspace.os.scandir", side_effect=scan):
+                scope = workspace.shell_scope(expand_names=True)
+            self.assertEqual(set(scope.private), {credential, work / ".env"})
+            with self.assertRaises(ReadError):
+                workspace.resolve(str(reference / ".env"))
+
+    def test_scan_handles_unlistable_directories_by_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            unreadable = work / "unreadable"
+            unreadable.mkdir()
+            workspace = Workspace(work)
+            scandir = os.scandir
+
+            def scan(path):
+                if Path(path) == unreadable:
+                    raise PermissionError(13, "fixture", str(path))
+                return scandir(path)
+
+            with patch("wippen.tools.workspace.os.scandir", side_effect=scan):
+                self.assertIn(unreadable, workspace.shell_scope(expand_names=True).private)
+                with patch("wippen.tools.workspace.os.getuid", return_value=unreadable.stat().st_uid + 1):
+                    self.assertNotIn(unreadable, workspace.shell_scope(expand_names=True).private)
+
+    @contextmanager
+    def linux_mount_arguments(self, workspace, temp):
+        runtime = temp / "leases"
+        runtime.mkdir(exist_ok=True)
+        scratch = temp / "scratch"
+        scratch.mkdir(exist_ok=True)
+        with (patch("wippen.safety.linux_shell.runtime_directory", return_value=runtime),
+              patch("wippen.safety.linux_shell._socket_filter"),
+              linux_launch(workspace.shell_scope(expand_names=True), scratch, workspace.primary, "true") as (argv, _)):
+            yield argv
+
+    def test_linux_hook_alias_below_read_only_mount_protects_its_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lab = Path(tmp).resolve()
+            work = lab / "repo"
+            subprocess.run(["git", "init", "-q", work], check=True)
+            script = work / "scripts" / "pre-commit"
+            script.parent.mkdir()
+            script.write_text("fixture")
+            (work / ".git" / "hooks" / "pre-commit").symlink_to("../../scripts/pre-commit")
+            with self.linux_mount_arguments(Workspace(work), lab) as argv:
+                self.assertIn(("--ro-bind", str(script), str(script)), tuple(zip(argv, argv[1:], argv[2:])))
+
+    def test_linux_still_refuses_a_mutable_write_protected_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lab = Path(tmp).resolve()
+            work = lab / "repo"
+            work.mkdir()
+            target = work / "target"
+            target.mkdir()
+            alias = work / ".wippen"
+            alias.symlink_to(target)
+            with self.assertRaises(ToolError) as rejected:
+                with self.linux_mount_arguments(Workspace(work), lab):
+                    self.fail("A mutable protected alias reached the launcher.")
+            self.assertIn(str(alias), str(rejected.exception))
+
+    def test_linux_env_symlink_masks_its_physical_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lab = Path(tmp).resolve()
+            work = lab / "linked"
+            work.mkdir()
+            main = lab / "main"
+            main.mkdir()
+            secret = main / ".env"
+            secret.write_text("fixture")
+            (work / ".env").symlink_to("../main/.env")
+            with self.linux_mount_arguments(Workspace(work), lab) as argv:
+                self.assertTrue(any(option == "--ro-bind-data" and dest == str(secret)
+                                    for option, dest in zip(argv, argv[2:])))
 
     def test_unavailable_backend_never_starts_the_host_shell(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -127,6 +224,63 @@ class OfflineShellTests(unittest.TestCase):
                 pass
             self.command(sys.executable, "-c", f"import socket;socket.create_connection(('127.0.0.1',{port}),1)", success=False)
 
+    def test_submodule_administration_rejects_new_directories(self):
+        subprocess.run(["git", "init", "-q", self.work], check=True)
+        modules = self.work / ".git" / "modules"
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                if existing:
+                    modules.mkdir()
+                destination = modules / "fixture"
+                self.command("true")
+                self.command("mkdir", "-p", destination, success=False)
+                self.assertFalse(destination.exists())
+                self.assertEqual(modules.exists(), existing)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Seatbelt")
+    def test_seatbelt_protects_modules_in_an_existing_nested_repository(self):
+        nested = self.work / "nested"
+        subprocess.run(["git", "init", "-q", nested], check=True)
+        modules = nested / ".git" / "modules"
+        self.command("mkdir", "-p", modules / "fixture", success=False)
+        if (nested / ".GIT").is_dir():
+            self.command("mkdir", "-p", modules.with_name("MODULES") / "fixture", success=False)
+        self.assertFalse(modules.exists())
+
+    def test_nested_git_initialization_matches_platform_policy(self):
+        nested = self.work / "nested"
+        self.command("git", "init", "-q", nested, success=sys.platform == "linux")
+        self.assertEqual((nested / ".git" / "config").exists(), sys.platform == "linux")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
+    def test_linux_keeps_safe_aliases_and_masks_private_resources(self):
+        subprocess.run(["git", "init", "-q", self.work], check=True)
+        script = self.work / "scripts" / "pre-commit"
+        script.parent.mkdir()
+        script.write_text("fixture")
+        (self.work / ".git" / "hooks" / "pre-commit").symlink_to("../../scripts/pre-commit")
+
+        secret = self.lab / "shared.env"
+        secret.write_text("private fixture")
+        (self.work / ".env").symlink_to(secret)
+        reference = self.lab / "reference"
+        reference.mkdir()
+        (reference / ".env").write_text("read-only reference fixture")
+        unreadable = self.work / "unreadable"
+        unreadable.mkdir()
+        self.addCleanup(unreadable.chmod, 0o700)
+        unreadable.chmod(0)
+        workspace = Workspace(self.work, [reference])
+
+        self.command("true", workspace=workspace)
+        self.command("touch", "-m", script, success=False, workspace=workspace)
+        for path in (self.work / ".env", secret):
+            self.command("cat", path, success=False, workspace=workspace)
+        self.command("chmod", "700", unreadable, success=False, workspace=workspace)
+        self.assertIn("read-only reference fixture", self.command("cat", reference / ".env", workspace=workspace))
+        with self.assertRaises(ReadError):
+            workspace.resolve(str(reference / ".env"))
+
     def test_regular_and_linked_git_commits_and_protected_controls(self):
         self._git_operations()
 
@@ -136,7 +290,7 @@ class OfflineShellTests(unittest.TestCase):
         self.assertEqual((self.work / ".git" / "commondir").read_text(), ".\n")
 
     @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
-    def test_host_git_during_regular_and_submodule_pointer_leases(self):
+    def test_host_git_during_regular_pointer_lease_with_initialized_submodule(self):
         def git(repo, *args):
             return subprocess.check_output(
                 ["git", "-C", repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", *args],
@@ -175,8 +329,8 @@ class OfflineShellTests(unittest.TestCase):
                         self.fail("The sandbox did not reach its ready marker.")
                     time.sleep(0.02)
 
-                for pointer in pointers:
-                    self.assertEqual(pointer.read_bytes(), b".")
+                self.assertEqual(pointers[0].read_bytes(), b".")
+                self.assertFalse(pointers[1].exists())
                 self.assertEqual((linked_pointer.stat().st_ino, linked_pointer.read_bytes()), linked_before)
                 self.assertEqual(git(self.work, "status", "--porcelain"), "")
                 self.assertEqual(git(self.work / "deps/lib", "status", "--porcelain"), "")
@@ -193,6 +347,7 @@ class OfflineShellTests(unittest.TestCase):
             run.result(timeout=8)
         for pointer in pointers:
             self.assertFalse(pointer.exists())
+        self.command("touch", admin / "modules" / "deps" / "lib" / "config", success=False)
         self.assertEqual((linked_pointer.stat().st_ino, linked_pointer.read_bytes()), linked_before)
         self.assertEqual(git(self.work, "rev-parse", "--git-common-dir"), ".git")
         self.assertEqual(git(self.work, "status", "--porcelain"), "")

@@ -45,6 +45,33 @@ def _first_target(path):
     return path
 
 
+def _check_write_alias(path, writable_parent):
+    """Check each symlink entry, including any hops in its target path."""
+    parent = Path(path.anchor)
+    remaining = list(reversed(path.parts[1:]))
+    hops = 0
+    while remaining:
+        part = remaining.pop()
+        if part == "..":
+            parent = parent.parent
+            continue
+        entry = parent / part
+        if not entry.is_symlink():
+            parent = entry
+            continue
+        if writable_parent(parent):
+            raise ToolError(f"A protected path crosses a writable symbolic link at {entry}.")
+        target = entry.readlink()
+        if target.is_absolute():
+            parent = Path(target.anchor)
+            remaining.extend(reversed(target.parts[1:]))
+        else:
+            remaining.extend(reversed(target.parts))
+        hops += 1
+        if hops > 40:
+            raise ToolError(f"Too many symbolic links in protected path {path}.")
+
+
 @contextmanager
 def linux_launch(scope: ShellScope, temp: Path, directory: Path, command: str):
     runtime = runtime_directory()
@@ -68,18 +95,23 @@ def linux_launch(scope: ShellScope, temp: Path, directory: Path, command: str):
     # need anchors even when that directory contains no other protected names.
     pins = {parent: "--bind" for root in scope.read_only for parent in root.parents
             if writable(parent) and parent not in roots}
+
+    def mutable_parent(parent):
+        return writable(parent) and not any(p in masks for p in (parent, *parent.parents))
+
     with ExitStack() as stack:
         # The same file can be reached from several rules. A privacy mask wins
         # over a read-only bind, and an already masked parent covers its children.
         for original in sorted(protected | private, key=lambda p: (len(p.parts), p)):
-            path = _first_target(original.resolve())
+            resolved = original.resolve()
+            path = _first_target(resolved)
             secret = original in private
             if path == Path("/") or (secret and any(root.is_relative_to(path) for root in (temp, directory))):
                 raise ToolError("A private location overlaps the shell's working or temporary directory.")
-            if writable(original) and original != original.resolve():
-                # The target alone cannot pin a writable symlink directory entry.
-                # Refuse a scope whose mutable alias could change after launch.
-                raise ToolError("A protected path crosses a writable symbolic link.")
+            if not secret and original != resolved:
+                # A read-only ancestor can pin a link such as an individual
+                # hook. Private masks need only cover the physical resource.
+                _check_write_alias(original, mutable_parent)
             if any(p in masks and (masks[p] or not secret) for p in path.parents):
                 continue
             if not path.exists() and not writable(path):
@@ -87,7 +119,7 @@ def linux_launch(scope: ShellScope, temp: Path, directory: Path, command: str):
             if writable(path):
                 # Git ignores empty directories. A file standing in for
                 # .wippen would otherwise be staged by an ordinary git add -A.
-                directory_target = path.name in (".wippen", "hooks")
+                directory_target = path.name in (".wippen", "hooks", "modules")
                 if path.name == "commondir" and path not in scope.git_self_pointers:
                     # The read-only bind below must use the registered worktree
                     # pointer. Guessing its destination could redirect host Git.
