@@ -589,12 +589,19 @@ def _run_provider(
 
     # The primary shell can opt out, but a child shell always needs confinement.
     backend_problem = sandbox_problem()
-    if backend_problem is not None:
+    native_windows = sys.platform == "win32"
+    primary_shell_offline = config.shell_sandbox and not native_windows
+    if native_windows:
+        notice = "wippen: Native Windows runs approved PowerShell commands with your account's permissions. Child agents have no shell tool."
+        if config.shell_sandbox:
+            notice += ' The "shell_sandbox" setting applies only on macOS, Linux and WSL.'
+        print(notice, file=sys.stderr)
+    elif backend_problem is not None:
         notice = f"wippen: {backend_problem}. Child agents have no shell tool."
         if config.shell_sandbox:
             notice += ' Set "shell_sandbox": false in user configuration to use the host shell for the primary agent.'
         print(notice, file=sys.stderr)
-    if config.shell_sandbox and backend_problem is None:
+    if primary_shell_offline and backend_problem is None:
         from .safety.managed_network import NetworkSession
         from .safety.network_consents import approved_destinations
 
@@ -630,7 +637,7 @@ def _run_provider(
                     tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(*child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
-                resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.shell_sandbox,
+                resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=primary_shell_offline,
                 network=network, tree=tree, backend_problem=backend_problem,
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
@@ -715,7 +722,7 @@ def _run_provider(
                     policy=ContextPolicy(args.compact_after_turn, args.compact_at), model=model,
                     protocol=args.preset or args.provider, instructions=instructions,
                     registry=initial_registry, approve_all=approve_yes, current_log=current_log,
-                    close_extensions=close_extensions, offline_shell=config.shell_sandbox, network=network,
+                    close_extensions=close_extensions, offline_shell=primary_shell_offline, network=network,
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
                     prepare_session=prepare_session if scoped_remote is not None else None,
