@@ -39,6 +39,14 @@ class ReadError(Exception):
     """A workspace operation failed in a way the model can act on."""
 
 
+class ReadOnlyPath(ReadError):
+    """A known canonical destination inside a read-only grant."""
+
+    def __init__(self, path: Path):
+        super().__init__("Path is in a read-only workspace directory.")
+        self.path = path
+
+
 class MissingPathError(ReadError):
     """The requested path does not exist. This is a tool error, not a permission decision."""
 
@@ -182,7 +190,7 @@ class Workspace:
                 raise ReadError("Git hooks and configuration are protected.")
         if write:
             if self._read_only_at(target):
-                raise ReadError("Path is in a read-only workspace directory.")
+                raise ReadOnlyPath(target)
         return target
 
     def _read_only_at(self, target: Path) -> bool:

@@ -12,9 +12,9 @@ from .file_tools import FileTools, VersionedFileTool, read_file_tool
 from .search import search
 from .child_limits import ChildTree, WorkspaceWrite
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, ShellTool
-from ..core.tool_registry import Capability, ResourceUnavailable, Tool, ToolDefinition, ToolError, ToolRegistry
+from ..core.tool_registry import Capability, ReadOnlyResource, ResourceUnavailable, Tool, ToolDefinition, ToolError, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS, PermissionPolicy, Resource
-from .workspace import MissingPathError, ReadError, Workspace
+from .workspace import MissingPathError, ReadOnlyPath, ReadError, Workspace
 
 
 @dataclass(frozen=True)
@@ -168,6 +168,8 @@ def workspace_registry(
             else:
                 return None
             return Resource.capture(key, target, str(target))
+        except ReadOnlyPath as exc:
+            raise ReadOnlyResource(str(exc), str(exc.path)) from exc
         except MissingPathError as exc:
             raise ResourceUnavailable(str(exc)) from exc
         except ReadError as exc:

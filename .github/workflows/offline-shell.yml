@@ -33,6 +33,7 @@ jobs:
             printf fixture-password | gnome-keyring-daemon --unlock --components=secrets
             python -m unittest discover -s tests -p test_offline_shell.py -v
             python -m unittest discover -s tests -p test_managed_shell.py -v
+            python -m unittest discover -s tests -p test_security_decisions.py -v
             python -m unittest discover -s tests -p test_child_execution.py -k test_native -v
           '
 
@@ -61,4 +62,5 @@ jobs:
           security default-keychain -d user -s "$chain"
           python -m unittest discover -s tests -p test_offline_shell.py -v
           python -m unittest discover -s tests -p test_managed_shell.py -v
+          python -m unittest discover -s tests -p test_security_decisions.py -v
           python -m unittest discover -s tests -p test_child_execution.py -k test_native -v

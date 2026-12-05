@@ -22,7 +22,7 @@ from wippen.core.context import ContextLimits, ContextPolicy
 from wippen.core.events import EventLog
 from wippen.tools.attachments import read_attachment
 from wippen.tools.extensions import CommandCatalog
-from wippen.core.messages import FINAL_TURN
+from wippen.core.messages import FINAL_TURN, AssistantMessage, ToolCall, message_record
 from wippen.tools.references import expand_references
 from wippen.repl.session import CurrentLog, Repl, ReplSettings
 from wippen.repl.features import ReferenceSource, connect_features
@@ -108,6 +108,45 @@ class FeatureRepl(unittest.TestCase):
 
     def logs(self):
         return sorted((self.root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
+
+    def test_audit_reads_a_log_written_before_the_audit_fields_after_resume(self):
+        seed, *_ = self.run_repl("/exit\r")
+        write = ToolCall("legacy-write", "write_file", {"path": "notes.txt", "text": "hi\n"})
+        shell = ToolCall("legacy-shell", "run_command", {"command": "curl https://example.test"})
+        # Every record has the shape written before the audit fields existed:
+        # approvals without a tool name or decision source, results without a
+        # failure category and connections without an actor.
+        with EventLog(self.root / "logs") as old:
+            old.append("session.started", **(seed.settings.started | {"task": None, "interactive": True}))
+            old.append("user.message", turn=1, text="Write notes and fetch the page.")
+            old.append("turn.started", turn=1, allow_tools=True)
+            old.append("model.finished", turn=1, stop_reason="tool_use", tokens=25,
+                       message=message_record(AssistantMessage("", (write, shell))))
+            old.append("tool.started", turn=1, call_id=write.id, name=write.name, arguments=write.arguments)
+            old.append("tool.approval", turn=1, call_id=write.id, approved=False, by="user", reason="synthetic private text")
+            old.append("tool.finished", turn=1, status="completed", elapsed_ns=1, call_id=write.id, is_error=True,
+                       text="Tool was not approved and was not executed. Reason: synthetic private text")
+            old.append("tool.started", turn=1, call_id=shell.id, name=shell.name, arguments=shell.arguments)
+            old.append("tool.approval", turn=1, call_id=shell.id, approved=True, by="user", scope="once")
+            old.append("network.connection", call_id=shell.id, host="example.test", port=443, outcome="address_denied")
+            old.append("tool.finished", turn=1, status="completed", elapsed_ns=1, call_id=shell.id, is_error=False,
+                       text="Exit code: 6\n")
+            old.append("turn.finished", turn=1)
+            old.append("turn.started", turn=2, allow_tools=True)
+            old.append("model.finished", turn=2, stop_reason="end_turn", tokens=25,
+                       message=message_record(AssistantMessage("Not written.")))
+            old.append("turn.finished", turn=2)
+            old.append("reply.finished", answer="Not written.", stop_reason="end_turn", tokens=50)
+            old.append("session.finished", answer="Not written.", stop_reason="exit", tokens=50)
+        _, _, requests, shown = self.run_repl("/audit\r/exit\r", resume=old.session_id)
+        self.assertEqual(requests, [])
+        self.assertIn("resumed session", shown)
+        self.assertIn("Previous approvals do not grant access", shown)
+        self.assertIn("#6 legacy-write · write_file · denied by user (legacy)", shown)
+        self.assertIn("#9 legacy-shell · run_command · allowed by user (legacy)", shown)
+        self.assertIn("#10 legacy-shell · example.test:443 · address_denied by unknown actor", shown)
+        self.assertNotIn("synthetic private text", shown)
+        self.assertNotIn("Exit code", shown)
 
     def test_bracketed_paste_and_dropped_paths_attach_to_the_next_message(self):
         root = self.root / "work"

@@ -580,7 +580,8 @@ def _run_provider(
 
     def record_network(event):
         current_log.append("network.connection", call_id=event.scope, host=event.destination.host,
-                           port=event.destination.port, outcome=event.outcome)
+                           port=event.destination.port, outcome=event.outcome, by=event.by,
+                           **({"scope": event.grant_scope} if event.grant_scope else {}))
 
     def record_mcp(event: dict) -> None:
         current_log.append("mcp.server", **event)
