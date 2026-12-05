@@ -74,6 +74,15 @@ def _file_digest(path: Path, expected: os.stat_result) -> str:
     return digest.hexdigest()
 
 
+def record_read_version(path: Path, initial: os.stat_result, tracking: FileTracking | None) -> None:
+    """Record the complete file identity even when only one page was returned."""
+    digest = _file_digest(path, initial) if tracking is not None else None
+    if _version(path.stat()) != _version(initial):
+        raise ToolError("The file changed while reading it. Read it again.")
+    if digest is not None:
+        tracking.report(FileVersion(str(path), digest))
+
+
 def _require_version(tracking: FileTracking | None, target: Path, current: str | None) -> None:
     expected = tracking.last_seen.get(str(target)) if tracking is not None else None
     if expected is not None and expected != current:
@@ -135,11 +144,7 @@ class FileTools:
                 text = _line_range(target, start or 1, end)
             else:
                 text = read_text(self._workspace, str(target), offset, preserve_newlines=True, expected=target)
-            digest = _file_digest(target, initial) if tracking is not None else None
-            if _version(target.stat()) != _version(initial):
-                raise ToolError("The file changed while reading it. Read it again.")
-            if tracking is not None:
-                tracking.report(FileVersion(str(target), digest))
+            record_read_version(target, initial, tracking)
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
         except UnicodeError as exc:
