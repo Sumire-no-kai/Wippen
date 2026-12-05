@@ -24,3 +24,10 @@ jobs:
       - name: Measure disposable AppContainer fixtures
         shell: pwsh
         run: python -u experiments/windows-sandbox/probe.py
+      - name: Probe Microsoft MXC availability without requesting host preparation
+        if: always()
+        shell: pwsh
+        env:
+          DOTNET_ROLL_FORWARD: Major
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: dotnet run --project experiments/windows-sandbox/mxc/Probe.csproj
