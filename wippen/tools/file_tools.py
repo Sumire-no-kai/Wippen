@@ -10,6 +10,7 @@ from secrets import token_hex
 
 from ..core.file_versions import FileTracking, FileVersion
 from ..core.tool_registry import ResourceUnavailable, Tool, ToolDefinition, ToolError
+from .file_observations import observation_path
 from .workspace import (
     READ_FILE_DESCRIPTION, READ_FILE_NAME, READ_FILE_PARAMETERS, ReadError, TEXT_LIMIT, Workspace, open_parent, open_text, read_text,
 )
@@ -80,13 +81,30 @@ def record_read_version(path: Path, initial: os.stat_result, tracking: FileTrack
     if _version(path.stat()) != _version(initial):
         raise ToolError("The file changed while reading it. Read it again.")
     if digest is not None:
-        tracking.report(FileVersion(str(path), digest))
+        tracking.report(FileVersion(str(observation_path(path)), digest))
 
 
-def _require_version(tracking: FileTracking | None, target: Path, current: str | None) -> None:
-    if tracking is None or str(target) not in tracking.last_seen:
-        return
-    if tracking.last_seen[str(target)] != current:
+def _previous_version(tracking: FileTracking, key: Path) -> FileVersion | None:
+    name = str(key)
+    if name in tracking.last_seen:
+        return FileVersion(name, tracking.last_seen[name])
+    # Logs written before spelling normalization can contain the requested
+    # alias. Resolve those keys on demand without rewriting the saved events.
+    for recorded, digest in reversed(tracking.last_seen.items()):
+        candidate = Path(recorded)
+        if candidate.parent != key.parent:
+            try:
+                if not candidate.parent.samefile(key.parent):
+                    continue
+            except OSError:
+                continue
+        if observation_path(key.parent / candidate.name) == key:
+            return FileVersion(name, digest)
+    return None
+
+
+def _require_version(previous: FileVersion | None, current: str | None) -> None:
+    if previous is not None and previous.sha256 != current:
         if current is None:
             raise ToolError("The file was deleted since you last read or wrote it. Read it again before writing.")
         raise ToolError("The file changed since you last read or wrote it. Read it again before editing.")
@@ -166,20 +184,22 @@ class FileTools:
                 version = os.fstat(stream.fileno())
                 content = stream.read()
             current = sha256(content.encode("utf-8")).hexdigest() if tracking is not None else None
-            _require_version(tracking, target, current)
+            key = observation_path(target) if tracking is not None else target
+            observed = _previous_version(tracking, key) if tracking is not None else None
+            _require_version(observed, current)
             updated = _edit_text(content, args["old_text"], args["new_text"])
             if updated == content:
                 if _version(target.stat()) != _version(version):
                     raise ToolError("The file changed before writing. Read it again.")
                 if tracking is not None:
-                    tracking.report(FileVersion(str(target), current))
+                    tracking.report(FileVersion(str(key), current))
                 if args["old_text"] != args["new_text"]:
                     return ("No changes were made: edit_file keeps the file's line endings and byte order mark. "
                             "Use write_file to change them.")
                 return "No changes were needed."
             _replace_file(self._workspace, target, updated, version)
             if tracking is not None:
-                tracking.report(FileVersion(str(target), sha256(updated.encode("utf-8")).hexdigest()))
+                tracking.report(FileVersion(str(observation_path(target)), sha256(updated.encode("utf-8")).hexdigest()))
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
         except UnicodeError as exc:
@@ -197,13 +217,15 @@ class FileTools:
                 previous = target.stat()
             except FileNotFoundError:
                 previous = None
-            if tracking is not None and str(target) in tracking.last_seen:
-                current = _file_digest(target, previous) if previous is not None else None
-                _require_version(tracking, target, current)
+            if tracking is not None:
+                observed = _previous_version(tracking, observation_path(target))
+                if observed is not None:
+                    current = _file_digest(target, previous) if previous is not None else None
+                    _require_version(observed, current)
             text = args["text"]
             _replace_file(self._workspace, target, text, previous)
             if tracking is not None:
-                tracking.report(FileVersion(str(target), sha256(text.encode("utf-8")).hexdigest()))
+                tracking.report(FileVersion(str(observation_path(target)), sha256(text.encode("utf-8")).hexdigest()))
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
         except UnicodeError as exc:
@@ -224,7 +246,7 @@ class FileTools:
             return target, target.stat()
         except FileNotFoundError as exc:
             raise ResourceUnavailable(
-                "File does not exist. Check the relative path.", absence=FileVersion(str(target), None),
+                "File does not exist. Check the relative path.", absence=FileVersion(str(observation_path(target)), None),
             ) from exc
 
     def write_target(self, path: str, *, allow_missing: bool = False) -> Path:
