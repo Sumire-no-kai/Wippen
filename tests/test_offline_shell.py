@@ -237,6 +237,23 @@ class OfflineShellTests(unittest.TestCase):
                 self.assertFalse(destination.exists())
                 self.assertEqual(modules.exists(), existing)
 
+    def test_unsearchable_submodule_admin_does_not_block_unrelated_commands(self):
+        subprocess.run(["git", "init", "-q", self.work], check=True)
+        directory = self.work / ".git" / "modules" / "fixture"
+        directory.mkdir(parents=True)
+        self.addCleanup(directory.chmod, 0o700)
+        directory.chmod(0)
+
+        self.command("true")
+        self.command("chmod", "700", directory, success=False)
+        self.assertEqual(directory.stat().st_mode & 0o777, 0)
+
+        # Search-only permissions can still expose a known hook name. Keep
+        # alias verification fail-closed when its target cannot be enumerated.
+        directory.chmod(0o100)
+        with self.assertRaisesRegex(ToolError, "Git control paths could not be verified"):
+            self.command("true")
+
     @unittest.skipUnless(sys.platform == "darwin", "requires Seatbelt")
     def test_seatbelt_protects_modules_in_an_existing_nested_repository(self):
         nested = self.work / "nested"

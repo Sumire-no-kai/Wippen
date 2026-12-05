@@ -298,7 +298,7 @@ class Workspace:
         # Protect the entire namespace, including names that do not exist yet.
         yield modules
         if modules.is_dir():
-            for base, children, files in os.walk(modules, onerror=_raise_walk_error):
+            for base, children, files in os.walk(modules, onerror=_check_module_scan_error):
                 if "HEAD" in files and "objects" in children:
                     locations.add(Path(base))
                     if self_pointers is not None and standard_common:
@@ -337,7 +337,13 @@ class Workspace:
         return False
 
 
-def _raise_walk_error(error):
+def _check_module_scan_error(error: OSError) -> None:
+    # The whole modules tree is protected from writes. A directory the user
+    # cannot search cannot supply a hook, and confined commands cannot chmod
+    # it to gain access. A searchable directory can still supply a known hook
+    # name, so failure to enumerate its aliases must stop the launch.
+    if isinstance(error, PermissionError) and error.filename and not os.access(error.filename, os.X_OK):
+        return
     raise error
 
 
