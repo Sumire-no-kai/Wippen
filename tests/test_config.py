@@ -332,4 +332,9 @@ class ConfigTests(unittest.TestCase):
         client.assert_called_once_with(base_url="http://localhost:8080/v1", max_retries=0, timeout=60)
         self.assertEqual(started["configuration"]["endpoint_origin"], "http://localhost:8080")
         self.assertEqual(started["configuration"]["sources"]["base_url"], "cli")
-        self.assertEqual(stderr, "")
+        expected_notice = (
+            "wippen: Native Windows runs approved PowerShell commands with your account's permissions. "
+            "Child agents have no shell tool. "
+            'The "shell_sandbox" setting applies only on macOS, Linux and WSL.\n'
+        ) if os.name == "nt" else ""
+        self.assertEqual(stderr, expected_notice)
