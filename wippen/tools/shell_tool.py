@@ -154,7 +154,9 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
             argv, env, descriptors, lifetime = resources.enter_context(launch)
         except (OSError, ToolError) as exc:
             if offline:
-                raise SandboxLaunchError("Could not prepare the sandbox. Check the backend and work directory.") from exc
+                raise SandboxLaunchError(_launch_message(
+                    exc, "Could not prepare the sandbox ({}). Check the backend and work directory.",
+                )) from exc
             raise
         error = None
         try:
@@ -193,6 +195,15 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
         return "\n".join([result, *notices])
 
 
+def _launch_message(error: OSError | ToolError, generic: str) -> str:
+    """Keep a backend's own explanation, which says what to fix.
+
+    An OSError message can name private paths, so only its type is kept, as
+    the registry does for other unexpected exceptions.
+    """
+    return str(error) if isinstance(error, ToolError) else generic.format(type(error).__name__)
+
+
 def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple,
              lifetime=None, managed=None, transfer=None, deadline, cancelled=None, startup=None):
     def remaining():
@@ -220,7 +231,9 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                     try:
                         transfer.attach(managed, deadline)
                     except (OSError, ToolError) as exc:
-                        raise SandboxLaunchError("Could not connect the confined shell to its broker.") from exc
+                        raise SandboxLaunchError(_launch_message(
+                            exc, "Could not connect the confined shell to its broker ({}).",
+                        )) from exc
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
                     while selector.get_map():

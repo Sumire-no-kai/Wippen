@@ -12,7 +12,7 @@ from unittest.mock import patch
 from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
 from wippen.core.tool_batches import execute_tool_batch
-from wippen.core.tool_registry import ToolApproval
+from wippen.core.tool_registry import ToolApproval, ToolError
 from wippen.safety.policy import PermissionPolicy, Rule
 from wippen.tools.builtins import builtin_registry
 from wippen.tools.workspace import Workspace
@@ -82,6 +82,26 @@ class SecurityDecisionTests(unittest.TestCase):
         timed = self.batch(deadline, approve=approve)["tool.finished"]
         self.assertEqual(timed["failure"], "command_timeout")
         self.assertIn("timed out", timed["text"])
+
+    @unittest.skipIf(sys.platform == "win32", "uses the POSIX launcher")
+    def test_backend_launch_messages_reach_the_model(self):
+        call = ToolCall("shell", "run_command", {"command": "true"})
+        for error, expected in (
+            (ToolError("A protected path crosses a writable symbolic link at /fixture/link."),
+             "A protected path crosses a writable symbolic link at /fixture/link."),
+            # An OSError can name private paths, so only its type is kept.
+            (PermissionError("/private/fixture"),
+             "Could not prepare the sandbox (PermissionError). Check the backend and work directory."),
+        ):
+            @contextmanager
+            def failing_launcher(*args, **kwargs):
+                raise error
+                yield
+
+            with self.subTest(error=type(error).__name__), patch("wippen.tools.shell_tool.offline_launch", failing_launcher):
+                finished = self.batch(call, offline=True, approve=lambda _: ToolApproval(True, "--yes"))["tool.finished"]
+                self.assertEqual((finished["text"], finished["is_error"]), (expected, True))
+                self.assertEqual(finished["failure"], "sandbox_startup_failed")
 
     @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1" and sys.platform in {"darwin", "linux"},
                          "requires native shell sandbox")
