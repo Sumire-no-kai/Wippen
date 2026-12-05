@@ -6,7 +6,10 @@ from dataclasses import replace
 import io
 import json
 import os
+import shutil
+import ssl
 from ipaddress import ip_address
+from queue import Queue
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -16,6 +19,7 @@ from pathlib import Path
 
 from catalog_fixture import cli_main
 from test_mcp_tools import http_fixture
+from test_managed_shell import tls_fixture
 from wippen import cli
 from wippen.config import MCPServerConfig
 from wippen.core.messages import ToolCall
@@ -155,6 +159,100 @@ class RemoteAdmissionTests(unittest.TestCase):
                          ["starting", "ready", "exited", "starting", "ready", "exited"])
         self.assertEqual([packet["method"] for packet in packets],
                          ["server/discover", "tools/list", "server/discover", "tools/list", "tools/call"])
+
+    def test_connections_reuse_an_upstream_socket_until_the_server_scope_changes(self):
+        packets, connections, events = [], [], []
+        closed = Queue()
+        with http_fixture(packets, connections=connections, closed=closed) as url:
+            server = MCPServerConfig("remote", "user", "streamable-http", url=url)
+            scopes = ["primary", "reference"]
+            origin = RemoteOrigin.from_url(url)
+            scoped = ScopedRemoteMCP((server,), Path.cwd(), events.append, frozenset({origin}), lambda: tuple(scopes))
+            try:
+                registry = ToolRegistry(scoped.tools())
+                call = ToolCall("echo", "mcp__remote__echo", {"text": "fixture"})
+                approval = lambda _: ToolApproval(True, "user")
+                self.assertEqual(registry.execute(call, approve=approval).text, "fixture")
+                self.assertEqual(len(connections), 1)
+
+                scoped.new_session()
+                self.assertEqual(closed.get(timeout=2), connections[0])
+                registry = ToolRegistry(scoped.tools())
+                self.assertEqual(registry.execute(call, approve=approval).text, "fixture")
+                self.assertEqual(len(connections), 2)
+
+                scopes.pop()
+                self.assertEqual(registry.execute(call, approve=approval).text, "fixture")
+                self.assertEqual(len(connections), 3)
+                self.assertEqual(closed.get(timeout=2), connections[1])
+            finally:
+                scoped.close()
+            self.assertEqual(closed.get(timeout=2), connections[2])
+        self.assertEqual([event["status"] for event in events],
+                         ["starting", "ready", "exited"] * 3)
+
+    def test_get_event_stream_outlives_the_old_request_deadline(self):
+        async def receive_stream():
+            release = asyncio.Event()
+            done = asyncio.Event()
+            first, second = b"data: first\n\n", b"data: second\n\n"
+
+            async def origin_handler(reader, writer):
+                try:
+                    await reader.readuntil(b"\r\n\r\n")
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n"
+                        + f"Content-Length: {len(first + second)}\r\n\r\n".encode() + first
+                    )
+                    await writer.drain()
+                    await release.wait()
+                    writer.write(second)
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                    done.set()
+
+            async with await asyncio.start_server(origin_handler, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                url = f"http://127.0.0.1:{port}/mcp"
+                timeout = .2
+                try:
+                    async with httpx2.AsyncClient(
+                        transport=ApprovedRemoteTransport(RemoteOrigin.from_url(url), timeout),
+                        timeout=timeout, trust_env=False, follow_redirects=False,
+                    ) as client:
+                        async with client.stream("GET", url) as response:
+                            stream = response.aiter_raw()
+                            self.assertEqual(await anext(stream), first)
+                            await asyncio.sleep(2 * timeout)
+                            release.set()
+                            self.assertEqual(await anext(stream), second)
+                finally:
+                    release.set()
+                    await asyncio.wait_for(done.wait(), timeout=2)
+
+        asyncio.run(receive_stream())
+
+    @unittest.skipUnless(shutil.which("openssl") and shutil.which("git"), "requires the local TLS fixture tools")
+    def test_https_route_still_verifies_the_original_origin_certificate(self):
+        async def fetch(url):
+            async with httpx2.AsyncClient(
+                transport=ApprovedRemoteTransport(RemoteOrigin.from_url(url), 2),
+                trust_env=False, follow_redirects=False,
+            ) as client:
+                return await client.get(url)
+
+        with TemporaryDirectory() as tmp, tls_fixture(Path(tmp)) as (port, cert, wheel, requests):
+            url = f"https://127.0.0.1:{port}/{wheel}"
+            with self.assertRaises(httpx2.TransportError):
+                asyncio.run(fetch(url))
+            trusted = ssl.create_default_context(cafile=str(cert))
+            with patch("httpx2.create_ssl_context", return_value=trusted):
+                self.assertEqual(asyncio.run(fetch(url)).status_code, 200)
+                with self.assertRaises(httpx2.TransportError):
+                    asyncio.run(fetch(url.replace("127.0.0.1", "localhost")))
+            self.assertEqual(requests, [f"/{wheel}"])
 
     def test_transport_refuses_a_second_origin_before_opening_its_route(self):
         packets = []

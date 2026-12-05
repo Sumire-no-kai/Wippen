@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import math
 import socket
 
+from anyio import fail_after
+
 from .invocation_clock import InvocationClock
 from .outbound_http import ProxyAuthorizationRequired, ProxyRequest, parse_request
 from .outbound_policy import Address, Destination, EndpointGrant, decide_destination, numeric_address
@@ -73,6 +75,14 @@ async def _resolve(destination: Destination) -> tuple[Address, ...]:
         destination.host, destination.port, type=socket.SOCK_STREAM,
     )
     return tuple(numeric_address(record[4][0]) for record in records)
+
+
+async def _destination_addresses(destination: Destination, resolve: Resolver) -> tuple[Address, ...]:
+    try:
+        address = numeric_address(destination.host)
+    except ValueError:
+        return await resolve(destination)
+    return (address,)
 
 
 async def _dial(addresses: tuple[Address, ...], port: int):
@@ -251,13 +261,8 @@ class _Invocation:
         deadline = min(self.deadline, grant.expires_at)
         if client.lost.is_set() or self.closed:
             raise _Rejected("abandoned")
-        try:
-            address = numeric_address(destination.host)
-        except ValueError:
-            async with self.clock.until(deadline):
-                resolved = await self.resolve(destination)
-        else:
-            resolved = (address,)
+        async with self.clock.until(deadline):
+            resolved = await _destination_addresses(destination, self.resolve)
         decision = decide_destination(destination, grant, resolved, now=self.clock.now())
         if decision.effect != "allow":
             raise _Rejected("address_denied")
@@ -353,6 +358,33 @@ class OutboundBroker:
     async def __aexit__(self, *_):
         self._closed = True
         await asyncio.gather(*(invocation.close() for invocation in tuple(self._invocations)))
+
+    @asynccontextmanager
+    async def connection_route(self, renew: Callable[[float], EndpointGrant]):
+        """Give one trusted client a private resolver scoped to its connection.
+
+        A fresh grant bounds each dial. The owning client closes its connection
+        pool before releasing this scope, so idle streams need no dial timer.
+        """
+        active = True
+        now = asyncio.get_running_loop().time
+
+        async def addresses(destination: Destination, deadline: float) -> tuple[Address, ...]:
+            if not active or self._closed:
+                return ()
+            grant = renew(deadline)
+            if decide_destination(destination, grant, None, now=now()).effect != "allow":
+                return ()
+            with fail_after(max(0, deadline - now())):
+                resolved = await _destination_addresses(destination, self._resolve)
+            if not active or self._closed:
+                return ()
+            return decide_destination(destination, grant, resolved, now=now()).addresses
+
+        try:
+            yield addresses
+        finally:
+            active = False
 
     @asynccontextmanager
     async def invocation(

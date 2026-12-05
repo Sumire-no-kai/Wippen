@@ -13,6 +13,7 @@ license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "anthropic==1.15.0", "openai==3.60.0", "prompt_toolkit==3.0.53", "python-dotenv==1.2.4",
     "Pillow==12.3.0; python_version < '3.11'", "Pillow==13.0.0; python_version >= '3.11'",
+    "httpcore2==2.12.0; python_version < '3.11'", "httpcore2==2.16.2; python_version >= '3.11'",
     "httpx2==2.12.0; python_version < '3.11'", "httpx2==2.16.2; python_version >= '3.11'",
     "jsonschema==4.26.0", "referencing==0.37.0", "pathspec==0.12.1", "mcp==2.3.0", "PyYAML==6.0.3",
     "keyring==25.7.0",
