@@ -99,13 +99,18 @@ class EventDocumentationTests(unittest.TestCase):
     def appended_events(self) -> set[str]:
         events = set()
         for path in python_modules("wippen"):
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            # A log class such as EventLog writes its own events through self.append(...).
+            inside_log_class = {id(node) for cls in ast.walk(tree) if isinstance(cls, ast.ClassDef) and cls.name.endswith("Log")
+                                for node in ast.walk(cls)}
+            for node in ast.walk(tree):
                 if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                         and node.func.attr == "append" and node.args):
                     continue
                 receiver = ast.unparse(node.func.value).rsplit(".", 1)[-1]
+                writes_log = receiver.endswith("log") or receiver == "self" and id(node) in inside_log_class
                 event = node.args[0]
-                if (receiver.endswith("log") and isinstance(event, ast.Constant) and isinstance(event.value, str)
+                if (writes_log and isinstance(event, ast.Constant) and isinstance(event.value, str)
                         and re.fullmatch(r"[a-z_]+\.[a-z_]+", event.value)):
                     events.add(event.value)
         return events

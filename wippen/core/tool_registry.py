@@ -13,6 +13,13 @@ from .file_versions import FileTracking, FileVersion
 from .messages import ToolCall, ToolResult
 
 
+@dataclass(frozen=True)
+class MandatoryApproval(ToolCall):
+    """An approval-only view of a call. The provider and handler keep the original."""
+
+    explanation: str
+
+
 class ToolError(Exception):
     """An actionable tool failure whose message is safe to show to the model."""
 
@@ -52,6 +59,11 @@ class ResourceUnavailable(ToolError):
         self.absence = absence
 
 
+# Every MCP tool name starts with this namespace. Resume relies on it to
+# recognize MCP results in logs written before the provenance marker.
+MCP_TOOL_PREFIX = "mcp__"
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     """Provider-neutral declaration and execution policy for a capability."""
@@ -79,6 +91,8 @@ class ToolContext:
     child_calls: int = 1
     file_tracking: FileTracking | None = None
     report_execution_failure: Callable[[ExecutionFailure], None] | None = None
+    untrusted: bool = False
+    report_untrusted: Callable[[str], None] | None = None
     report_hook: Callable[[HookDecision], None] | None = None
 
 
@@ -120,6 +134,7 @@ class Tool:
     definition: ToolDefinition
     handler: Callable[[dict], str | tuple[ContentBlock, ...]]
     parallel_safe: bool = True
+    external: bool = False
 
     def invoke(self, call: ToolCall, context: ToolContext | None) -> str | tuple[ContentBlock, ...]:
         """Run a capability whose handler only needs validated arguments."""
@@ -149,7 +164,7 @@ class ToolApproval:
     error: str | None = None
     admission: Decision | None = field(default=None, compare=False)
     resource: str | None = field(default=None, compare=False)
-    source_override: str | None = field(default=None, compare=False)
+    source: str | None = field(default=None, compare=False)
 
 
 class ToolRegistry:
@@ -275,6 +290,10 @@ class ToolRegistry:
                 denied_path = exc.path
         if binding is not None:
             call = replace(call, arguments={**call.arguments, binding.key: binding.argument})
+        marked_outbound = context is not None and context.untrusted and getattr(tool, "external", False)
+        explanation = "Untrusted context requires approval for each outbound invocation." if marked_outbound else None
+        if explanation is not None:
+            needs_human = True
         admission = self._policy.decide(
             call.name, read_only=self._definitions[call.name].read_only, resource=binding.path if binding else None,
             boundary=boundary, needs_human=needs_human,
@@ -282,7 +301,8 @@ class ToolRegistry:
         def record(decision: ToolApproval) -> None:
             if on_approval is not None:
                 path = str(binding.path) if binding is not None else denied_path
-                on_approval(replace(decision, admission=admission, resource=path))
+                source = decision.source or ("untrusted_context" if marked_outbound and admission.effect == "human" else None)
+                on_approval(replace(decision, admission=admission, resource=path, source=source))
 
         if admission.effect == "deny":
             record(ToolApproval(False, "policy", admission.reason))
@@ -290,7 +310,7 @@ class ToolRegistry:
         if self._pre_tool is not None:
             rejection = self._pre_tool(deepcopy(call), binding, context)
             if rejection is not None:
-                record(ToolApproval(False, "hook", rejection, source_override="hook"))
+                record(ToolApproval(False, "hook", rejection, source="hook"))
                 return ToolResult(call.id, rejection, True)
             # An external process ran between binding and dispatch. Preserve
             # the same resource and scope invariant as the approval prompt.
@@ -305,10 +325,14 @@ class ToolRegistry:
                 record(ToolApproval(False, "policy", reason))
                 return ToolResult(call.id, reason, True)
         if admission.effect in ("ask", "human"):
-            decision = ToolApproval(False, "policy")
+            decision = ToolApproval(False, "policy", explanation)
             if approve is not None:
                 try:
-                    proposed = approve(deepcopy(call))
+                    request = (
+                        MandatoryApproval(call.id, call.name, call.arguments, explanation)
+                        if explanation is not None else call
+                    )
+                    proposed = approve(deepcopy(request))
                 except Exception as exc:
                     # An unavailable approval interface must fail closed. As for
                     # handler failures below, keep only the exception type.
@@ -326,7 +350,7 @@ class ToolRegistry:
                         )
             if decision.approved:
                 if admission.effect == "human" and (decision.by != "user" or decision.scope != "once"):
-                    decision = ToolApproval(False, "policy", admission.reason)
+                    decision = ToolApproval(False, "policy", explanation or admission.reason)
                 else:
                     try:
                         current = self._bind_resource(original) if self._bind_resource else None
@@ -363,6 +387,9 @@ class ToolRegistry:
             # Arbitrary handler messages can include credentials or data that
             # a library included in a failed request. Keep only its type.
             return ToolResult(call.id, f"Tool {call.name} failed ({type(exc).__name__}).", True)
+        finally:
+            if self._definitions[call.name].source == "mcp" and context is not None and context.report_untrusted is not None:
+                context.report_untrusted("mcp")
         return ToolResult(call.id, text)
 
     @staticmethod

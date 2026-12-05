@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import socket
 
@@ -136,13 +136,18 @@ async def _tunnel(reader, writer, remote_reader, remote_writer):
 
 
 class _Invocation:
-    def __init__(self, scope, deadline, grants, approve, resolve, audit, authorization, clock):
+    def __init__(self, scope, deadline, grants, approve, resolve, audit, authorization, clock, require_human):
         self.scope = scope
         self.deadline = deadline
         self.clock = clock
         self.grants = {grant.destination: grant for grant in grants}
         self.approvals: dict[Destination, tuple[asyncio.Task[EndpointGrant], set[_Client]]] = {}
+        # A marked context keeps its answers apart from the grants above. They
+        # last until close_connections() ends the current tool invocation.
+        self.human_grants: dict[Destination, EndpointGrant] = {}
+        self.human_approvals: dict[Destination, tuple[asyncio.Task[EndpointGrant], set[_Client]]] = {}
         self.approve = approve
+        self.require_human = require_human
         self.resolve = resolve
         self.audit = audit
         self.authorization = authorization
@@ -180,12 +185,24 @@ class _Invocation:
     async def close(self):
         self.closed = True
         self.server.close()
+        await self.close_connections()
+        await self.server.wait_closed()
+
+    async def close_connections(self):
+        """End every open relay and the answers given for one tool invocation.
+
+        The listener stays open for a long-lived client, such as an MCP
+        server, but its next connection is decided as if it were the first.
+        """
         clients = tuple(self.clients.items())
         for task, writer in clients:
             writer.transport.abort()
             task.cancel()
         await asyncio.gather(*(task for task, _ in clients), return_exceptions=True)
-        await self.server.wait_closed()
+        for approval, _ in self.human_approvals.values():
+            approval.cancel()
+        self.human_approvals.clear()
+        self.human_grants.clear()
 
     def record(self, destination, outcome, grant=None):
         if self.audit is not None:
@@ -193,44 +210,53 @@ class _Invocation:
                 by, scope = grant.by, grant.scope
             else:
                 by = ("user" if outcome == "refused" else
-                      "policy" if outcome in {"ungranted", "address_denied", "invalid_or_expired_grant"} else "broker")
+                      "policy" if outcome in {"ungranted", "address_denied", "invalid_or_expired_grant", "human_required"} else "broker")
                 scope = None
             self.audit(BrokerEvent(self.scope, destination, outcome, by, scope))
 
-    async def request_grant(self, destination, clients):
+    async def request_grant(self, destination, clients, pending, *, forced, existing):
         try:
             grant = await self.approve(destination)
         except Exception:
             raise _Rejected("approval_failed", b"503 Service Unavailable") from None
         now = self.clock.now()
         if self.closed or not any(not client.lost.is_set() for client in clients):
-            current = self.approvals.get(destination)
+            current = pending.get(destination)
             if current is not None and current[1] is clients:
-                del self.approvals[destination]
+                del pending[destination]
             raise _Rejected("abandoned")
         if now >= self.deadline:
             raise _Rejected("expired", b"408 Request Timeout")
         if grant is None:
             raise _Rejected("refused")
+        if forced and (grant.by != "user" or grant.scope != "once"):
+            raise _Rejected("human_required")
+        if forced and existing is not None:
+            # The prompt cannot expand an existing private-address ceiling.
+            grant = replace(grant, private_addresses=existing.private_addresses,
+                            loopback_only=existing.loopback_only, expires_at=existing.expires_at)
         if decide_destination(destination, grant, None, now=now).effect != "allow":
             raise _Rejected("invalid_or_expired_grant")
         # Approval belongs to the invocation, even when DNS or a dial fails.
-        self.grants[destination] = grant
+        (self.human_grants if forced else self.grants)[destination] = grant
         return grant
 
-    async def wait_for_approval(self, destination, client: _Client):
+    async def wait_for_approval(self, destination, client: _Client, *, forced=False, existing=None):
         if self.approve is None:
-            raise _Rejected("ungranted")
+            raise _Rejected("human_required" if forced else "ungranted")
         client.waiting = True
         client.check_pending_buffer()
         disconnected = asyncio.create_task(client.lost.wait())
 
-        shared = self.approvals.get(destination)
+        pending = self.human_approvals if forced else self.approvals
+        shared = pending.get(destination)
         if shared is None:
             clients = {client}
-            approval = asyncio.create_task(self.request_grant(destination, clients))
+            approval = asyncio.create_task(
+                self.request_grant(destination, clients, pending, forced=forced, existing=existing),
+            )
             approval.add_done_callback(_consume_approval)
-            self.approvals[destination] = approval, clients
+            pending[destination] = approval, clients
         else:
             approval, clients = shared
             clients.add(client)
@@ -252,7 +278,8 @@ class _Invocation:
             if not clients and not approval.done():
                 # Only the last departing client can abandon the shared
                 # question. A completed refusal stays cached for this run.
-                del self.approvals[destination]
+                if pending.get(destination, (None,))[0] is approval:
+                    del pending[destination]
                 approval.cancel()
 
     async def endpoint(self, request: ProxyRequest, client: _Client):
@@ -263,7 +290,12 @@ class _Invocation:
         effect = decide_destination(destination, grant, None, now=self.clock.now()).effect
         if effect == "deny":
             raise _Rejected("address_denied")
-        if effect == "ask":
+        if self.require_human():
+            # A marked context asks a person once per tool invocation and
+            # destination. No earlier grant can stand in for that answer.
+            grant = (self.human_grants.get(destination)
+                     or await self.wait_for_approval(destination, client, forced=True, existing=grant))
+        elif effect == "ask":
             grant = await self.wait_for_approval(destination, client)
         assert grant is not None
         deadline = self.deadline if grant.expires_at is None else min(self.deadline, grant.expires_at)
@@ -367,6 +399,9 @@ class OutboundBroker:
         self._closed = True
         await asyncio.gather(*(invocation.close() for invocation in tuple(self._invocations)))
 
+    async def close_connections(self):
+        await asyncio.gather(*(invocation.close_connections() for invocation in tuple(self._invocations)))
+
     @asynccontextmanager
     async def connection_route(self, renew: Callable[[float], EndpointGrant]):
         """Give one trusted client a private resolver scoped to its connection.
@@ -398,7 +433,7 @@ class OutboundBroker:
     async def invocation(
         self, scope: str, *, deadline: float | None, grants: Iterable[EndpointGrant] = (), approve: Approval | None = None,
         listener: socket.socket | None = None, authorization: bytes | None = None,
-        clock: InvocationClock | None = None,
+        clock: InvocationClock | None = None, require_human: Callable[[], bool] = lambda: False,
     ):
         """Expose a loopback address. The launcher must restrict who can reach it."""
         if self._closed:
@@ -406,7 +441,7 @@ class OutboundBroker:
         clock = clock if clock is not None else InvocationClock()
         if deadline is not None and (not math.isfinite(deadline) or clock.now() >= deadline):
             raise ValueError("An invocation deadline must be finite and in the future.")
-        invocation = _Invocation(scope, math.inf if deadline is None else deadline, grants, approve, self._resolve, self._audit, authorization, clock)
+        invocation = _Invocation(scope, math.inf if deadline is None else deadline, grants, approve, self._resolve, self._audit, authorization, clock, require_human)
         endpoint = await invocation.start(listener)
         self._invocations.add(invocation)
         try:

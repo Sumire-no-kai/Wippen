@@ -566,6 +566,15 @@ def _run_provider(
     network = None
     repl = None
     shell_notice = None
+    opening_marked = False
+
+    def context_marked():
+        return current_log.log.untrusted if current_log.log is not None else opening_marked
+
+    def revoke_prior_connections(event, data):
+        # MCP servers keep running. Only relays opened before the marker close.
+        if event == "security.context_marked" and network is not None:
+            network.close_connections()
 
     def confirm_project_network(project, destinations):
         from .repl.provider_dialog import confirm
@@ -637,7 +646,7 @@ def _run_provider(
         if interactive or destinations:
             network = NetworkSession(
                 choose=(lambda request: repl.approve_network(request)) if interactive else None,
-                record=record_network, preapproved=destinations,
+                record=record_network, preapproved=destinations, require_human=context_marked,
             )
 
     if stdio_servers and not primary_shell_offline:
@@ -658,7 +667,7 @@ def _run_provider(
 
                 scoped_remote = ScopedRemoteMCP(
                     scoped_servers, workdir, record_mcp, remote_origins, lambda: workspace.roots,
-                    workspace=workspace if primary_shell_offline else None, network=network,
+                    workspace=workspace if primary_shell_offline else None, network=network, require_human=context_marked,
                     backend_problem=backend_problem, notice=lambda message: (
                         shell_notice(message) if shell_notice is not None else print(f"wippen: {message}", file=sys.stderr)
                     ),
@@ -720,15 +729,20 @@ def _run_provider(
 
                 def approve_remote(server, origin):
                     try:
+                        marked = context_marked()
+                        details = f"{server.name} ({server.source} configuration)\n{origin}"
+                        if marked:
+                            details += "\nUntrusted context requires approval for this connection."
                         return confirm(
-                            "Allow remote MCP discovery?",
-                            f"{server.name} ({server.source} configuration)\n{origin}",
-                            "Allow for this session", "Deny",
+                            "Allow remote MCP discovery?", details,
+                            "Allow once" if marked else "Allow for this session", "Deny",
                         )
                     except (EOFError, KeyboardInterrupt):
                         return False
 
                 def prepare_session(restored):
+                    nonlocal opening_marked
+                    opening_marked = restored is not None and restored.untrusted
                     scoped_remote.new_session()
                     updated = registry.with_tools(scoped_remote.tools())
                     if restored is not None:
@@ -805,7 +819,7 @@ def _run_provider(
                 # their shutdown events and the CLI writes session.finished.
                 opening = resources.enter_context(open_session(
                     directory, registry, lambda definitions: nullcontext(model_for(client, definitions)),
-                    price=price_call,
+                    price=price_call, listeners=(revoke_prior_connections,),
                 ))
                 log = opening.log
                 try:

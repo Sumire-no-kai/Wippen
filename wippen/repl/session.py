@@ -51,7 +51,7 @@ from ..core.messages import (
 from ..core.old_images import ImagePosition, old_images
 from ..core.session_open import CurrentLog, open_session
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
-from ..core.tool_registry import ToolApproval, ToolRegistry
+from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS
 from ..tools.attachments import read_attachment, resize_new_images
 from ..tools.workspace import Workspace
@@ -331,7 +331,7 @@ class Repl:
                 first_turn=self.turn + 1, input_sequence=input_sequence, context_limits=self.settings.limits,
                 max_turns=self.settings.max_turns, token_budget=self.settings.token_budget,
                 on_text=self.display.text, context_policy=self.settings.policy,
-                registry=self._registry, approve_tool=self.settings.approve_all or self._approve_tool,
+                registry=self._registry, approve_tool=self._approve_or_ask,
                 final_turn_prompt=self._final_turn_prompt,
                 context_meter=self._context_meter, context_prefix=self._context_prefix,
                 max_cost=self.settings.max_cost,
@@ -549,13 +549,13 @@ class Repl:
         self.display.notice(f"new session · log {_home(self._log.path)}")
         self.display.line()
 
-    def approve(self, request: ApprovalRequest) -> Approval:
+    def approve(self, request: ApprovalRequest, *, human_only=False) -> Approval:
         """Ask before a tool with side effects runs. Raises KeyboardInterrupt to stop the turn."""
         key = (request.tool, request.grant_key or request.subject)
-        if key in self._allowed:
+        if not human_only and key in self._allowed:
             return Approval(ApprovalChoice.ALLOW_SESSION, remembered=True)
         self.display.approval(request)
-        choice = self._choose()
+        choice = self._choose(human_only=True) if human_only else self._choose()
         if choice == "stop":
             self.display.notice("stopped before the call")
             raise KeyboardInterrupt
@@ -584,12 +584,19 @@ class Repl:
         host = f"[{destination.host}]" if ":" in destination.host else destination.host
         self.display.approval(ApprovalRequest(
             request.call_id, request.tool, "Allow outbound HTTP(S)?",
-            f"{host}:{destination.port}", f"{request.tool} · {request.directory}",
+            f"{host}:{destination.port}", f"{request.tool} · {request.directory}" + (
+                " · Untrusted context requires approval for this destination in each invocation." if request.human_only else ""
+            ),
         ))
-        choice = self._choose(network=True)
+        choice = self._choose(network=True, human_only=True) if request.human_only else self._choose(network=True)
         if choice == "stop":
             raise KeyboardInterrupt
         return {"y": "once", "s": "remember", "n": "deny"}[choice]
+
+    def _approve_or_ask(self, call: ToolCall) -> ToolApproval:
+        if isinstance(call, MandatoryApproval) or self.settings.approve_all is None:
+            return self._approve_tool(call)
+        return self.settings.approve_all(call)
 
     def _approve_tool(self, call: ToolCall) -> ToolApproval:
         """Ask about a side effect and carry the user's denial reason into the tool result."""
@@ -601,24 +608,30 @@ class Repl:
             grant_key = call.arguments["path"]
         else:
             grant_key = json.dumps(call.arguments, sort_keys=True, separators=(",", ":"))
-        approval = self.approve(ApprovalRequest(call.id, call.name, title, subject, effect, grant_key))
+        if isinstance(call, MandatoryApproval):
+            request = ApprovalRequest(call.id, call.name, title, subject, f"{effect} · {call.explanation}", grant_key)
+            approval = self.approve(request, human_only=True)
+        else:
+            approval = self.approve(ApprovalRequest(call.id, call.name, title, subject, effect, grant_key))
         if approval.choice is ApprovalChoice.DENY:
             return ToolApproval(False, "user", approval.reason)
         if approval.choice is ApprovalChoice.ALLOW_ONCE:
             return ToolApproval(True, "user", scope="once")
         return ToolApproval(True, "user", scope="remembered_session" if approval.remembered else "session")
 
-    def _choose(self, *, network=False) -> str:
+    def _choose(self, *, network=False, human_only=False) -> str:
         """Read one key: y, s, n, or esc and ctrl+c to stop the turn."""
         bindings = KeyBindings()
-        for key in ("y", "s", "n"):
+        for key in ("y", "n") if human_only else ("y", "s", "n"):
             bindings.add(key)(lambda event, key=key: event.app.exit(result=key))
         bindings.add("escape", eager=True)(lambda event: event.app.exit(result="stop"))
         bindings.add("c-c")(lambda event: event.app.exit(result="stop"))
         choices = FormattedText([
             ("class:dim", "      Text typed before this prompt was discarded.\n"),
             ("", "      "), ("class:bold", "y"), ("", " allow for this invocation · " if network else " allow once · "),
-            ("class:bold", "s"), ("", " remember for this session and scope · " if network else " allow for this session · "), ("class:bold", "n"), ("", " deny · "),
+            *([] if human_only else [("class:bold", "s"),
+                                     ("", " remember for this session and scope · " if network else " allow for this session · ")]),
+            ("class:bold", "n"), ("", " deny · "),
             ("class:bold", "esc"), ("", " stop the turn"),
         ])
         first_render = True
@@ -783,6 +796,10 @@ class Repl:
             self._timing.add(data)
         elif name == "context.checked" and isinstance(data.get("input_tokens"), int):
             self.context = (data["input_tokens"], data["context_window_tokens"])
+        if name == "security.context_marked" and self.settings.network is not None:
+            # MCP servers keep running. Their open relays close, and the
+            # broker decides each new connection under the marker.
+            self.settings.network.close_connections()
         if is_request_refusal(name, data):
             self._refused_turn = data["turn"]
         self.display.event(name, data)
@@ -813,6 +830,8 @@ class Repl:
         """One line under the input: model, context, tokens, the last reply's timings, todos."""
         columns = self._columns()
         parts = [self.settings.model]
+        if self._log is not None and self._log.untrusted:
+            parts.append("untrusted context")
         if self.context is not None:
             used, window = self.context
             share = used * 100 // window

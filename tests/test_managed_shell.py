@@ -284,6 +284,27 @@ else:
             self.assertEqual([(event.scope, event.destination, event.outcome) for event in events],
                              [("shell-test", endpoint, "allowed")])
 
+    def test_shell_connection_marks_session_and_blocks_next_unattended_request(self):
+        from wippen.tools.builtins import builtin_registry
+
+        with TemporaryDirectory() as tmp, origin() as (port, seen):
+            root = Path(tmp).resolve()
+            with EventLog(root / "logs") as log:
+                endpoint = Destination("127.0.0.1", port)
+                network = NetworkSession(preapproved=(endpoint,), require_human=lambda: log.untrusted)
+                self.addCleanup(network.close)
+                registry, _ = builtin_registry(Workspace(root), log, offline_shell=True, network=network)
+                script = "from urllib.request import urlopen; print(urlopen(" + repr(f"http://{endpoint}/test") + ").read())"
+                args = {"command": shlex.join([sys.executable, "-c", script])}
+                first = execute_tool_batch((ToolCall("first", "run_command", args),), registry, log, 1,
+                                           approve=lambda _: ToolApproval(True, "--yes"))
+                self.assertIn("managed response", first.results[0].text)
+                self.assertTrue(log.untrusted)
+                last = execute_tool_batch((ToolCall("last", "run_command", args),), registry, log, 2,
+                                          approve=lambda _: ToolApproval(True, "--yes"))
+                self.assertIn("requires interactive approval", last.results[0].text)
+                self.assertEqual(seen, ["/test"])
+
     def test_one_shot_proxy_admits_only_its_explicit_endpoint(self):
         with TemporaryDirectory() as tmp, origin() as (port, requests), origin() as (other, rejected):
             workspace = Workspace(Path(tmp).resolve())

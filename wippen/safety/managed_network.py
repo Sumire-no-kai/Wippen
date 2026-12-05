@@ -22,16 +22,19 @@ class NetworkRequest:
     directory: Path
     destination: Destination
     tool: str = "run_command"
+    human_only: bool = False
 
 
 class NetworkSession:
     """Own the broker and remembered destinations for one live session."""
 
-    def __init__(self, *, choose=None, record=None, preapproved=()):
+    def __init__(self, *, choose=None, record=None, preapproved=(), require_human=lambda: False):
         self.choose = choose
         self.record = record
+        self.require_human = require_human
         self.preapproved = frozenset(preapproved)
         self._remembered = set()
+        self._routes = set()
         self._loop = None
         self._thread = None
         self._hinted = False
@@ -65,19 +68,31 @@ class NetworkSession:
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result()
 
     @contextmanager
-    def command(self, call_id, directory, roots, deadline, notify, *, grants=(), report_approval_wait=None, tool="run_command"):
-        invocation = _CommandNetwork(self, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool)
+    def command(self, call_id, directory, roots, deadline, notify, *, grants=(), report_approval_wait=None, tool="run_command", on_connected=None):
+        invocation = _CommandNetwork(self, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool, on_connected)
+        self._routes.add(invocation)
         try:
             yield invocation
         finally:
+            self._routes.discard(invocation)
             invocation.close()
+
+    def close_connections(self):
+        """Close every open relay when the context becomes marked.
+
+        An MCP server keeps its route and process. Data it sends after this
+        needs a new connection, which the broker decides under the marker.
+        """
+        for route in tuple(self._routes):
+            route.close_connections()
 
 
 class _CommandNetwork:
-    def __init__(self, session, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool):
+    def __init__(self, session, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool, on_connected):
         self.session = session
         self.call_id = call_id
         self.tool = tool
+        self.on_connected = on_connected
         self.directory = directory
         self.scope = roots
         self.deadline = deadline
@@ -88,6 +103,7 @@ class _CommandNetwork:
         self.remember = set()
         self.explicit = tuple(grants)
         self.context = None
+        self.broker = None
         self.password = None
 
     def remaining(self):
@@ -115,11 +131,11 @@ class _CommandNetwork:
                 for scope, destination in self.session._remembered if scope == self.scope
                 if destination not in self.session.preapproved
             )
-            broker = OutboundBroker(audit=self.events.put)
+            broker = self.broker = OutboundBroker(audit=self.events.put)
             context = broker.invocation(
                 self.call_id, deadline=self.deadline, grants=grants,
                 approve=self._ask if self.session.choose is not None else None,
-                listener=listener, authorization=authorization, clock=self.clock,
+                listener=listener, authorization=authorization, clock=self.clock, require_human=self.session.require_human,
             )
             endpoint = await context.__aenter__()
             self.context = context
@@ -145,6 +161,10 @@ class _CommandNetwork:
             except Empty:
                 return
             if isinstance(item, BrokerEvent):
+                if item.outcome == "allowed" and self.on_connected is not None:
+                    self.on_connected()
+                if item.outcome == "human_required":
+                    self.notify("Untrusted context requires interactive approval for outbound connections in each invocation.")
                 if item.outcome == "allowed" and item.destination in self.remember:
                     self.session._remembered.add((self.scope, item.destination))
                     self.remember.discard(item.destination)
@@ -153,10 +173,16 @@ class _CommandNetwork:
                 continue
             destination, response = item
             if closing or response.done() or self.remaining() <= 0:
+                # Refuse rather than leave the connection waiting for a
+                # question nobody will be asked.
+                response.cancel()
                 continue
             self.session._run(self.clock.pause())
             try:
-                choice = self.session.choose(NetworkRequest(self.call_id, self.directory, destination, self.tool))
+                human_only = self.session.require_human()
+                choice = self.session.choose(NetworkRequest(self.call_id, self.directory, destination, self.tool, human_only))
+                if human_only and choice != "once":
+                    choice = "deny"
             finally:
                 waited = self.session._run(self.clock.resume())
                 if self.report_approval_wait is not None:
@@ -175,6 +201,12 @@ class _CommandNetwork:
                 self.remember.add(destination)
             scope = {"once": "once", "remember": "session"}.get(choice)
             response.set_result(EndpointGrant(destination, self.deadline, by="user", scope=scope) if scope else None)
+
+    def close_connections(self):
+        """End this route's relays and its answers for one tool invocation."""
+        if self.broker is not None:
+            self.session._run(self.broker.close_connections())
+        self.pump(closing=True)
 
     def close(self):
         if self.context is not None:

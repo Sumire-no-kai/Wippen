@@ -68,6 +68,8 @@ def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | No
                 failure = data.get("failure")
                 if isinstance(failure, str) and failure not in COMMAND_OUTCOMES:
                     entries.append(f"{prefix} · {name} · {_text(failure)}")
+            elif event == "security.context_marked":
+                entries.append(f"{prefix} · context marked untrusted ({_text(data.get('source'))})")
             elif event == "hook.finished":
                 failure = f" ({_text(data['failure'])})" if isinstance(data.get("failure"), str) else ""
                 entries.append(f"{prefix} · hook {_text(data.get('name'))} · {_text(data.get('outcome'))}{failure}")

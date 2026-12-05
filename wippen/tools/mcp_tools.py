@@ -27,7 +27,7 @@ from mcp.types import CONNECTION_CLOSED, PARSE_ERROR, REQUEST_TIMEOUT, CallToolR
 from ..config import MCPServerConfig
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock, text_projection
 from ..core.messages import ModelError
-from ..core.tool_registry import Tool, ToolDefinition, ToolError, ToolRegistry
+from ..core.tool_registry import MCP_TOOL_PREFIX, Tool, ToolDefinition, ToolError, ToolRegistry
 from ..safety.remote_endpoint import (
     ApprovedRemoteTransport, POLICY_DENIALS, RESPONSE_ENCODING_ERROR, RESPONSE_LIMIT_ERROR,
     RemoteDestinationDenied, RemoteOrigin,
@@ -42,7 +42,7 @@ MCPEvent = dict[str, str | int]
 
 def _tool_name(server: str, name: str) -> str:
     """Use a stable server namespace without overflowing provider name limits."""
-    original = f"mcp__{server}__{name}"
+    original = f"{MCP_TOOL_PREFIX}{server}__{name}"
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", original)
     if safe != original or len(safe) > _TOOL_NAME_LIMIT:
         digest = sha256(original.encode()).hexdigest()[:12]
@@ -271,9 +271,11 @@ def _open_client(portal, manager, pump):
 
 def _tool(
     portal: BlockingPortal, client: Client, spec, server: MCPServerConfig,
-    emit: Callable[[MCPEvent], None], timeout: float, pump=None,
+    emit: Callable[[MCPEvent], None], timeout: float, route=None, *, external=True,
+    require_human: Callable[[], bool] = lambda: False,
 ) -> Tool:
     name = _tool_name(server.name, spec.name)
+    pump = route.pump if route is not None else None
 
     def invoke(arguments: dict) -> str | tuple[ContentBlock, ...]:
         running = portal.start_task_soon(_invoke, client, spec.name, arguments, timeout)
@@ -292,12 +294,17 @@ def _tool(
             if reason == "response_too_large":
                 raise ToolError(f"MCP server {server.name} returned too much data. Try a narrower request.") from exc
             raise ToolError(f"MCP server {server.name} could not complete the request ({reason}).") from exc
+        finally:
+            if route is not None and require_human():
+                # A marked context approves connections for one call. Close
+                # them so a pooled client cannot reuse one for the next call.
+                route.close_connections()
         return _result_content(result)
 
     # Read-only server annotations are hints. Every external call uses the
     # same execution approval path as other side-effect tools.
     definition = ToolDefinition(name, spec.description or "MCP tool.", spec.input_schema, source="mcp", read_only=False)
-    return Tool(definition, invoke)
+    return Tool(definition, invoke, external=external)
 
 
 @contextmanager
@@ -306,6 +313,7 @@ def open_mcp_tools(
     *, timeout: float = _SERVER_TIMEOUT, remote_origins: frozenset[RemoteOrigin] = frozenset(),
     approve_remote: Callable[[MCPServerConfig, RemoteOrigin], bool] | None = None,
     workspace=None, network=None, backend_problem=None, notice=None,
+    require_human: Callable[[], bool] = lambda: False,
 ) -> Iterator[tuple[Tool, ...]]:
     """Discover eligible servers, keep tools fixed, and isolate lifecycle failures."""
     if not servers:
@@ -330,14 +338,15 @@ def open_mcp_tools(
                 except ValueError:
                     emit({**scope, "status": "failed", "reason": "invalid_destination"})
                     continue
-                if origin not in remote_origins and (approve_remote is None or not approve_remote(server, origin)):
+                requires_approval = require_human() or origin not in remote_origins
+                if requires_approval and (approve_remote is None or not approve_remote(server, origin)):
                     emit({**scope, "status": "failed", "reason": "destination_not_approved"})
                     continue
             emit({**scope, "status": "starting"})
             disconnected = Event()
             try:
                 with ExitStack() as pending:
-                    launch, pump = None, None
+                    launch, route = None, None
                     if server.transport == "stdio" and workspace is not None:
                         if backend_problem is not None:
                             emit({**scope, "status": "failed", "reason": "sandbox_unavailable"})
@@ -349,13 +358,16 @@ def open_mcp_tools(
                             f"mcp:{server.name}", workdir, ("mcp", server.name, *workspace.roots),
                             None, notify, tool=f"MCP {server.name}",
                         )) if network is not None else None
-                        pump = route.pump if route is not None else None
                         launch = confined_stdio(server, workspace, route, timeout, notify)
+                    pump = route.pump if route is not None else None
                     client = pending.enter_context(_open_client(
                         portal, _connect(server, workdir, timeout, disconnected, origin, launch), pump,
                     ))
                     specs = _wait_for_server(portal.start_task_soon(_discover, client, timeout), pump)
-                    tools = [_tool(portal, client, spec, server, emit, timeout, pump) for spec in specs]
+                    if route is not None and require_human():
+                        route.close_connections()
+                    tools = [_tool(portal, client, spec, server, emit, timeout, route, external=launch is None,
+                                   require_human=require_human) for spec in specs]
                     ToolRegistry(tools)
                     if any(tool.definition.name in active for tool in tools):
                         raise ToolError("MCP tool names collide across configured servers.")
@@ -390,7 +402,7 @@ class ScopedRemoteMCP:
     """
 
     def __init__(self, servers, workdir, emit, origins, scope, *, approve_remote=None, workspace=None,
-                 network=None, backend_problem=None, notice=None):
+                 network=None, backend_problem=None, notice=None, require_human=lambda: False):
         self.servers = servers
         self.workdir = workdir
         self.emit = emit
@@ -402,26 +414,37 @@ class ScopedRemoteMCP:
         self.network = network
         self.backend_problem = backend_problem
         self.notice = notice
+        self.require_human = require_human
         self.active_scope = None
         self.resources = ExitStack()
         self.current = {}
+        # Servers whose discovery the user declined during the last refresh.
+        self.declined = set()
 
     def new_session(self):
         self.close()
         self.prompt_decisions.clear()
 
     def _approve(self, server, origin):
-        if origin not in self.prompt_decisions:
-            self.prompt_decisions[origin] = self.approve_remote is not None and self.approve_remote(server, origin)
-        return self.prompt_decisions[origin]
+        if self.require_human():
+            approved = self.approve_remote is not None and self.approve_remote(server, origin)
+        else:
+            if origin not in self.prompt_decisions:
+                self.prompt_decisions[origin] = self.approve_remote is not None and self.approve_remote(server, origin)
+            approved = self.prompt_decisions[origin]
+        if not approved:
+            self.declined.add(server.name)
+        return approved
 
     def refresh(self):
         scope = self.scope()
         if scope != self.active_scope:
             self.close()
+            self.declined.clear()
             tools = self.resources.enter_context(open_mcp_tools(
                 self.servers, self.workdir, self.emit, remote_origins=self.origins, approve_remote=self._approve,
                 workspace=self.workspace, network=self.network, backend_problem=self.backend_problem, notice=self.notice,
+                require_human=self.require_human,
             ))
             self.current = {tool.definition.name: tool for tool in tools}
             self.active_scope = scope
@@ -433,13 +456,16 @@ class ScopedRemoteMCP:
 
     def tools(self):
         self.refresh()
-        return tuple(Tool(tool.definition, self._dispatch(tool.definition), parallel_safe=False)
+        return tuple(Tool(tool.definition, self._dispatch(tool.definition), parallel_safe=False, external=tool.external)
                      for tool in self.current.values())
 
     def _dispatch(self, definition):
         def dispatch(arguments):
             self.refresh()
             tool = self.current.get(definition.name)
+            if tool is None and self.declined:
+                names = ", ".join(sorted(self.declined))
+                raise ToolError(f"Connecting to MCP server {names} again was not approved, so the tool did not run.")
             if tool is None or tool.definition != definition:
                 raise ToolError("The remote MCP tool changed after reopening under the current scope. Restart Wippen to reload it.")
             return tool.handler(arguments)

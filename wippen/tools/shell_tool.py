@@ -50,6 +50,11 @@ class ShellTool:
     parallel_safe: bool = False
     backend_problem: str | None = None
 
+    @property
+    def external(self) -> bool:
+        """Host shell could connect directly, including on native Windows."""
+        return not self.offline
+
     def invoke(self, call, context):
         report = context.report_execution_failure if context is not None else None
         try:
@@ -60,6 +65,8 @@ class ShellTool:
                 network=self.network, notice=self.notice, call_id=call.id,
                 report_approval_wait=context.report_approval_wait if context is not None else None,
                 cancelled=context.cancelled if context is not None else None,
+                report_connected=(lambda: context.report_untrusted("shell_network"))
+                if context is not None and context.report_untrusted is not None else None,
             )
         except SandboxLaunchError:
             if report is not None:
@@ -82,7 +89,7 @@ class ShellTool:
 
 def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
                 network=None, notice=None, call_id="shell", network_grants=(), report_approval_wait=None,
-                cancelled=None) -> str:
+                cancelled=None, report_connected=None) -> str:
     """Launch a command only after the registry has approved this tool call."""
     try:
         directory = workspace.resolve(args.get("cwd") or ".", write=True)
@@ -134,7 +141,7 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
                 if network is not None:
                     managed = resources.enter_context(network.command(
                         call_id, directory, workspace.roots, deadline, report, grants=network_grants,
-                        report_approval_wait=report_approval_wait,
+                        report_approval_wait=report_approval_wait, on_connected=report_connected,
                     ))
                 argv, env, descriptors, lifetime, transfer = resources.enter_context(
                     managed_launch(workspace, directory, command, managed),

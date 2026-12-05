@@ -101,6 +101,7 @@ class _Invocation:
     decision: ToolApproval | None = None
     file_version: FileVersion | None = None
     failure: ExecutionFailure | None = None
+    untrusted_source: str | None = None
     hooks: list[HookDecision] = field(default_factory=list)
     # Time inside this invocation spent waiting for the user's approval.
     approval_ns: int = 0
@@ -120,6 +121,9 @@ class _Invocation:
     def record_decision(self, log: EventLog, turn: int, decision: ToolApproval) -> None:
         self.decision = decision
         _record_approval(log, turn, self.call, decision)
+
+    def report_untrusted(self, source: str) -> None:
+        self.untrusted_source = source
 
     def report_execution_failure(self, failure: ExecutionFailure) -> None:
         self.failure = failure
@@ -187,6 +191,7 @@ def execute_tool_batch(
                                   report_approval_wait=invocation.report_approval_wait, child_calls=child_calls,
                                   file_tracking=FileTracking(log.file_versions, invocation.report_file_version),
                                   report_execution_failure=invocation.report_execution_failure,
+                                  untrusted=log.untrusted, report_untrusted=invocation.report_untrusted,
                                   report_hook=invocation.hooks.append)
             try:
                 intercepted = resolve(call) if resolve is not None else None
@@ -206,7 +211,7 @@ def execute_tool_batch(
         else:
             invocations, cancelled = _run_read_group(
                 [calls[index] for index in group], registry, log.session_id, turn, budget, resolve, cost_allowance,
-                approve, should_cancel, child_calls, file_versions=log.file_versions.copy(),
+                approve, should_cancel, child_calls, file_versions=log.file_versions.copy(), untrusted=log.untrusted,
             )
             # Workers can only perform eligible reads and never write the log.
             for invocation in sorted(invocations, key=lambda item: item.started_ns or 0):
@@ -240,7 +245,7 @@ def _run_read_group(
     should_cancel: Callable[[], bool] | None,
     child_calls: int,
     *,
-    file_versions: dict[str, str | None],
+    file_versions: dict[str, str | None], untrusted: bool,
 ) -> tuple[list[_Invocation], bool]:
     """Collect read outcomes and freeze the exact started set when interrupted."""
     stop = Event()
@@ -294,6 +299,7 @@ def _run_read_group(
                                   child_calls=child_calls,
                                   file_tracking=FileTracking(file_versions, invocation.report_file_version),
                                   report_execution_failure=invocation.report_execution_failure,
+                                  untrusted=untrusted, report_untrusted=invocation.report_untrusted,
                                   report_hook=report_hook)
             intercepted = resolve(invocation.call) if resolve is not None else None
             decisions = []
@@ -368,7 +374,7 @@ def _record_approval(log: EventLog, turn: int, call: ToolCall, decision: ToolApp
     admission = decision.admission
     fields = {}
     if admission is not None:
-        fields["source"] = decision.source_override or admission.source
+        fields["source"] = decision.source or admission.source
         if (rule := admission.rule) is not None:
             fields["rule"] = {"action": rule.action, "effect": rule.effect}
             if rule.resource is not None:
@@ -436,6 +442,8 @@ def _finished(
         if hook.failure is None:
             del record_hook["failure"]
         log.append("hook.finished", turn=turn, call_id=invocation.call.id, **record_hook)
+    if status == "completed" and invocation.untrusted_source is not None:
+        log.mark_untrusted(invocation.call.id, invocation.untrusted_source)
     failure = invocation.failure or _approval_failure(invocation.decision)
     log.append(
         "tool.finished", turn=turn, status=status,
