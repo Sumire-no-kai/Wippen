@@ -70,10 +70,12 @@ class SubagentTool:
         depth: int = 1,
         select_access: bool = False,
         write_tools: Callable[[], ToolRegistry] | None = None,
+        allow_commands: bool = False,
     ):
         """Keep local budgets and share execution capacity with the entire tree."""
         self.definition = CHILD_EXECUTION if select_access else CHILD_TOOL
         self._write_tools = write_tools if select_access else None
+        self._write_names = WRITE_TOOL_NAMES | ({"run_command"} if allow_commands else set())
         self._tree = tree if tree is not None else ChildTree(max_depth=1, max_concurrent=max_concurrent)
         self._depth = depth
         self._session_factory = session_factory
@@ -150,7 +152,7 @@ class SubagentTool:
         names = {
             item.name for item in registry.definitions
             if (item.source == "builtin" and ((item.read_only and item.name in CHILD_TOOL_NAMES)
-                                               or (writable and item.name in WRITE_TOOL_NAMES)))
+                                               or (writable and item.name in self._write_names)))
             or (self.definition is CHILD_EXECUTION and self._depth < self._tree.max_depth
                 and item.source == "subagent" and item.name in SPAWN_TOOL_NAMES)
         }

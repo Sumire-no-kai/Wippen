@@ -82,7 +82,7 @@ An explicit ID restores its saved directory, provider, preset and model unless y
 | `write_file` | Creates or replaces a whole file | Yes |
 | `run_command` | Runs a shell command, with a 30 s timeout by default and at most 120 s | Yes |
 | `update_todos` | Keeps the session's task list | No |
-| `run_subagent` | Delegates with requested read or write access. Write-capable children may request file edits through the primary session | Approval applies to each child edit |
+| `run_subagent` | Delegates with requested read or write access. Write-capable children may request file edits and confined offline commands through the primary session | Approval applies to each child edit |
 | `use_skill` | Loads a skill's instructions; present only when skills exist | No |
 | `mcp__<server>__<tool>` | Calls a tool of an MCP server | Yes |
 
