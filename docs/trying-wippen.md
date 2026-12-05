@@ -247,6 +247,9 @@ A custom command is a Markdown file such as `commands/review.md`. `/review src/a
 Servers from the user file and from `--mcp-server NAME=JSON` start without a flag. Project servers need `--allow-project-mcp NAME`. Wippen connects before the first request. In the REPL, servers stay connected across session switches. Their shutdown events appear in the last active session’s log when you leave Wippen. A server that fails is reported on stderr, and the other tools still work. Every MCP call asks first, and a one-shot run needs `--yes` for it. MCP text and images can travel together. Wippen resizes eligible new images before recording the tool result. An unsupported or oversized image becomes paired tool error text when it cannot fit. An attributed first-send rejection replaces only the offending result part without rerunning the tool. On some models and endpoints, the model first sees a catalog of MCP tools and calls `load_tool` to get a tool's schema.
 
 
+Use /audit to show the last 25 security decisions in the current session, including after resume or compaction. Use /audit 50 for a longer view (maximum 100). An entry identifies the call, tool or endpoint, decision source and outcome when those fields are recorded. The view omits command text, input and output bodies, and free-form denial reasons. Earlier logs show the fields that were available when they were written.
+
+
 ### Pre-tool hooks
 
 Add `hooks` to your user configuration or to the primary workspace's `.wippen/config.json`.
@@ -255,15 +258,15 @@ Add `hooks` to your user configuration or to the primary workspace's `.wippen/co
 {
   "hooks": {
     "pre_tool": [
-      {"tool": "write_file", "argv": ["/bin/sh", ".wippen/check-write.sh"]}
+      {"name": "check-write", "tool": "write_file", "argv": ["/bin/sh", ".wippen/check-write.sh"]}
     ]
   }
 }
 ```
 
-Each entry matches one exact tool name or `*`. Commands run in list order, starting with user hooks, from the selected workspace. Use the argument vector to pass literal arguments. Keep project scripts in the protected `.wippen` directory and review them along with their commands. The interactive startup dialog shows the primary project's commands and asks whether to trust them for this launch. Skipping, running a one-shot task, and adding a reference directory do not activate that project's hooks. Restart after editing the configuration to review the new list.
+The optional name is shown in /audit. Each entry matches one exact tool name or `*`. Commands run in list order, starting with user hooks, from the selected workspace. Use the argument vector to pass literal arguments. Keep project scripts in the protected `.wippen` directory and review them along with their commands. The interactive startup dialog shows the primary project's commands and asks whether to trust them for this launch. Skipping, running a one-shot task, and adding a reference directory do not activate that project's hooks. Restart after editing the configuration to review the new list.
 
-A hook receives one JSON object on stdin with `event` (`PreToolUse`), `tool`, `call_id`, and `resource` when the tool has a canonical path or working directory. Raw tool arguments and process output stay outside this interface. Exit zero to continue through normal permission checks. Any other exit or sandbox failure declines the call. Each hook has five seconds and runs offline in the shell sandbox, with private temporary space and read-only workspace access. The hook cannot rewrite the call or grant permission. This applies even if you opted out of confinement for the primary shell. A matching hook on a platform without the shell sandbox declines the call.
+A hook receives one JSON object on stdin with `event` (`PreToolUse`), `tool`, `call_id`, and `resource` when the tool has a canonical path or working directory. The object also carries the workspace path as workdir and, in a live tool batch, session_id. Raw tool arguments and process output stay outside this interface. Exit zero to continue through normal permission checks. Any other exit or sandbox failure declines the call. Each hook has five seconds and runs offline in the shell sandbox, with private temporary space and read-only workspace access. The hook cannot rewrite the call or grant permission. This applies even if you opted out of confinement for the primary shell. A matching hook on a platform without the shell sandbox declines the call.
 
 ## Logs
 

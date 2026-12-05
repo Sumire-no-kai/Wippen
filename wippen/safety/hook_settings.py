@@ -10,6 +10,7 @@ class PreToolHook:
 
     tool: str
     argv: tuple[str, ...]
+    name: str | None = None
 
 
 def choose_hooks(

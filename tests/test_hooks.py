@@ -58,7 +58,8 @@ class HookTests(unittest.TestCase):
         asked.assert_called_once_with(self.call)
         self.handler.assert_not_called()
         payload = json.loads(hook_process.call_args.args[2])
-        self.assertEqual(payload, {"event": "PreToolUse", "tool": "write_file", "call_id": "fixture-call"})
+        self.assertEqual(payload, {"event": "PreToolUse", "tool": "write_file", "call_id": "fixture-call",
+                                   "workdir": str(self.workspace.primary)})
 
     @patch("wippen.tools.hooks.run_pre_tool_hook", return_value=2)
     def test_veto_prevents_prompt_and_handler_even_if_user_would_allow(self, hook_process):
@@ -86,3 +87,23 @@ class HookTests(unittest.TestCase):
         self.assertEqual(record.call_args.args[0].by, "hook")
         hook_process.assert_not_called()
         self.handler.assert_not_called()
+
+    @patch("wippen.tools.hooks.run_pre_tool_hook", return_value=2)
+    def test_hook_audit_has_safe_fields_and_original_call_identity(self, hook_process):
+        from wippen.core.events import EventLog
+        from wippen.core.tool_batches import execute_tool_batch
+        from wippen.repl.audit import audit_rows
+
+        with EventLog(self.path / "logs") as log:
+            check = pre_tool_check(self.workspace, (self.hook,), None)
+            registry = ToolRegistry((self.tool,), pre_tool=check)
+            execute_tool_batch((self.call,), registry, log, 1)
+        rows = [json.loads(line) for line in log.path.read_text().splitlines()]
+        decision = next(row["data"] for row in rows if row["event"] == "tool.approval")
+        hook = next(row["data"] for row in rows if row["event"] == "hook.finished")
+        self.assertEqual((decision["by"], decision["source"]), ("hook", "hook"))
+        self.assertEqual(hook["call_id"], "fixture-call")
+        self.assertEqual(hook["failure"], "veto")
+        self.assertGreaterEqual(hook["elapsed_ns"], 0)
+        self.assertIn("hook pre_tool_1 · denied (veto)", "\n".join(audit_rows(log.path, 10)))
+        self.assertNotIn("private tool input", json.dumps(hook))

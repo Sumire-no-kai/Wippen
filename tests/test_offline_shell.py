@@ -310,6 +310,14 @@ class OfflineShellTests(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertFalse((workspace.primary / "hook-workspace-output").exists())
 
+
+    def test_pre_tool_hook_timeout_has_a_distinct_outcome(self):
+        from wippen.tools.shell_tool import CommandTimedOut, run_pre_tool_hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(CommandTimedOut):
+                run_pre_tool_hook(Workspace(Path(tmp)), ("/bin/sh", "-c", "sleep 10"), b"{}")
+
     def test_workspace_private_temp_home_tool_and_outside_write(self):
         script = self.home / "bin-tool"
         script.write_text('#!/bin/sh\nprintf ready')

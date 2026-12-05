@@ -11,7 +11,7 @@ from .cost import SessionCost, SharedCostAllowance
 from .events import EventLog
 from .file_versions import FileTracking, FileVersion
 from .messages import ToolCall, ToolResult, result_record
-from .tool_registry import ToolApproval, ToolBudget, ToolContext, ToolRegistry, ToolInterrupted
+from .tool_registry import ExecutionFailure, HookDecision, ToolApproval, ToolBudget, ToolContext, ToolRegistry, ToolInterrupted
 
 MAX_READ_WORKERS = 8
 ToolSchedule = tuple[tuple[int, ...], ...]
@@ -100,6 +100,8 @@ class _Invocation:
     child_cost: SessionCost | None = None
     decision: ToolApproval | None = None
     file_version: FileVersion | None = None
+    failure: ExecutionFailure | None = None
+    hooks: list[HookDecision] = field(default_factory=list)
     # Time inside this invocation spent waiting for the user's approval.
     approval_ns: int = 0
 
@@ -114,6 +116,13 @@ class _Invocation:
 
     def report_child_cost(self, cost: SessionCost) -> None:
         self.child_cost = cost
+
+    def record_decision(self, log: EventLog, turn: int, decision: ToolApproval) -> None:
+        self.decision = decision
+        _record_approval(log, turn, self.call, decision)
+
+    def report_execution_failure(self, failure: ExecutionFailure) -> None:
+        self.failure = failure
 
     def report_file_version(self, version: FileVersion) -> None:
         self.file_version = version
@@ -176,12 +185,14 @@ def execute_tool_batch(
                                   report_child_cost=invocation.report_child_cost, cost_allowance=cost_allowance,
                                   approve_child=timed_approve if approve is not None else None,
                                   report_approval_wait=invocation.report_approval_wait, child_calls=child_calls,
-                                  file_tracking=FileTracking(log.file_versions, invocation.report_file_version))
+                                  file_tracking=FileTracking(log.file_versions, invocation.report_file_version),
+                                  report_execution_failure=invocation.report_execution_failure,
+                                  report_hook=invocation.hooks.append)
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
                     call, approve=timed_approve if approve is not None else None,
-                    on_approval=lambda decision: _record_approval(log, turn, call, decision),
+                    on_approval=lambda decision: invocation.record_decision(log, turn, decision),
                     context=context,
                 )
             except KeyboardInterrupt as exc:
@@ -262,6 +273,11 @@ def _run_read_group(
                     return False
                 return invocation.report_child(child_id, tokens)
 
+        def report_hook(decision: HookDecision) -> None:
+            with lock:
+                if not stop.is_set():
+                    invocation.hooks.append(decision)
+
         def report_child_cost(cost: SessionCost) -> None:
             with lock:
                 if not stop.is_set():
@@ -276,7 +292,9 @@ def _run_read_group(
                                   report_child_cost=report_child_cost, cost_allowance=cost_allowance,
                                   approve_child=(lambda call: prompt(call, invocation)) if approve is not None else None,
                                   child_calls=child_calls,
-                                  file_tracking=FileTracking(file_versions, invocation.report_file_version))
+                                  file_tracking=FileTracking(file_versions, invocation.report_file_version),
+                                  report_execution_failure=invocation.report_execution_failure,
+                                  report_hook=report_hook)
             intercepted = resolve(invocation.call) if resolve is not None else None
             decisions = []
             result = intercepted if intercepted is not None else registry.execute(
@@ -337,10 +355,29 @@ def _run_read_group(
     return invocations, False
 
 
+def _approval_failure(decision: ToolApproval | None) -> str | None:
+    if decision is None or decision.approved:
+        return None
+    if decision.error:
+        return "approval_unavailable"
+    return {"user": "user_denied", "hook": "hook_denied"}.get(decision.by, "policy_denied")
+
+
 def _record_approval(log: EventLog, turn: int, call: ToolCall, decision: ToolApproval) -> None:
     """Only the session writer publishes decisions, including boundary denials from read workers."""
+    admission = decision.admission
+    fields = {}
+    if admission is not None:
+        fields["source"] = decision.source_override or admission.source
+        if (rule := admission.rule) is not None:
+            fields["rule"] = {"action": rule.action, "effect": rule.effect}
+            if rule.resource is not None:
+                fields["rule"]["resource"] = str(rule.resource)
+    if decision.resource is not None:
+        fields["resource"] = decision.resource
     log.append(
-        "tool.approval", turn=turn, call_id=call.id, approved=decision.approved, by=decision.by,
+        "tool.approval", turn=turn, call_id=call.id, name=call.name, approved=decision.approved, by=decision.by,
+        **fields,
         **({"scope": decision.scope} if decision.scope is not None else {}),
         **({"reason": decision.reason} if not decision.approved and decision.reason else {}),
         **({"error": decision.error} if decision.error else {}),
@@ -394,10 +431,18 @@ def _finished(
     # Interrupted calls and errors with a content digest do not advance it.
     if status != "completed" or (result.is_error and observed is not None and observed.sha256 is not None):
         observed = None
+    for hook in invocation.hooks:
+        record_hook = asdict(hook)
+        if hook.failure is None:
+            del record_hook["failure"]
+        log.append("hook.finished", turn=turn, call_id=invocation.call.id, **record_hook)
+    failure = invocation.failure or _approval_failure(invocation.decision)
     log.append(
         "tool.finished", turn=turn, status=status,
         elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **record,
         **({"file_version": asdict(observed)} if observed is not None else {}),
+        **({"name": invocation.call.name, "failure": failure}
+           if status == "completed" and failure else {}),
     )
     if observed is not None:
         log.file_versions[observed.path] = observed.sha256

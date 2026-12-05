@@ -222,6 +222,8 @@ Each child reserves from its parent's token and cost budgets using the number of
 | 5–6 · Evaluation and extension | The evaluator starts `wippen` as a separate process, reads the JSON and scores it independently. Tapedeck records, replays and injects faults through the base URL, and the plan covers all supported protocols. Browser tools, and then desktop tools, plug in through the same registration and execution boundaries | 20 tasks, 5 runs each. One comparison report uses either Haiku 5.5 or Sonnet 5.5 throughout. Record pass@1, pass^5, tokens, cost and behavior under faults, and keep separate fault configurations and random seeds |
 
 
+Tool approval events preserve the policy decision source and the final actor. A matched rule contributes its action, effect and optional canonical resource. Shell audit failures distinguish startup, timeout and command failure. A startup handshake identifies when the shell started under confinement. The audit fields stay local and grant no permissions on replay.
+
 The tool registry can run a [pre-tool hook](../wippen/tools/hooks.py) after validation and policy admission and before an approval prompt or dispatch. A hook receives the call identity and admitted path, if any. The offline shell launcher gives it an ordinary read scope and private temporary space with no workspace write grants and no broker endpoint. A zero exit lets the original call proceed to its own approval and resource recheck. A nonzero exit or launcher failure leaves one paired tool result and records the veto. The CLI supplies the same trusted definitions to parent and child registries. Log restoration never trusts project hooks.
 
 ### Multiple working directories

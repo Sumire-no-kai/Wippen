@@ -24,6 +24,8 @@ class BrokerEvent:
     scope: str
     destination: Destination
     outcome: str
+    by: str
+    grant_scope: str | None = None
 
 
 class _Rejected(Exception):
@@ -185,9 +187,15 @@ class _Invocation:
         await asyncio.gather(*(task for task, _ in clients), return_exceptions=True)
         await self.server.wait_closed()
 
-    def record(self, destination, outcome):
+    def record(self, destination, outcome, grant=None):
         if self.audit is not None:
-            self.audit(BrokerEvent(self.scope, destination, outcome))
+            if grant is not None:
+                by, scope = grant.by, grant.scope
+            else:
+                by = ("user" if outcome == "refused" else
+                      "policy" if outcome in {"ungranted", "address_denied", "invalid_or_expired_grant"} else "broker")
+                scope = None
+            self.audit(BrokerEvent(self.scope, destination, outcome, by, scope))
 
     async def request_grant(self, destination, clients):
         try:
@@ -273,7 +281,7 @@ class _Invocation:
         if client.lost.is_set() or self.closed or self.clock.now() >= deadline:
             upstream[1].close()
             raise _Rejected("abandoned" if client.lost.is_set() or self.closed else "expired")
-        return upstream[0], upstream[1], deadline
+        return upstream[0], upstream[1], deadline, grant
 
     async def serve(self, reader, writer):
         request = None
@@ -292,8 +300,8 @@ class _Invocation:
                 return
             except (ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
                 raise _Rejected("invalid_request", b"400 Bad Request") from None
-            remote_reader, remote_writer, deadline = await self.endpoint(request, client)
-            self.record(request.destination, "allowed")
+            remote_reader, remote_writer, deadline, grant = await self.endpoint(request, client)
+            self.record(request.destination, "allowed", grant)
             started = True
             async with self.clock.until(deadline):
                 await self.forward(request, reader, writer, remote_reader, remote_writer)

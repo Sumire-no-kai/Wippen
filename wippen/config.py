@@ -255,7 +255,7 @@ def _pre_tool_hooks(value: object) -> tuple[PreToolHook, ...]:
         raise ConfigError("hooks must contain a pre_tool list.")
     hooks = []
     for item in value["pre_tool"]:
-        if not isinstance(item, dict) or set(item) != {"tool", "argv"}:
+        if not isinstance(item, dict) or set(item) - {"name", "tool", "argv"} or not {"tool", "argv"} <= item.keys():
             raise ConfigError("Each pre-tool hook needs a tool and an argv list.")
         tool, argv = item["tool"], item["argv"]
         if not isinstance(tool, str) or (tool != "*" and not _NAME.fullmatch(tool)):
@@ -264,7 +264,10 @@ def _pre_tool_hooks(value: object) -> tuple[PreToolHook, ...]:
                 or not all(isinstance(part, str) and "\0" not in part for part in argv)
                 or not argv[0].strip() or argv[0].startswith("-")):
             raise ConfigError("Each hook argv needs an executable followed by string arguments.")
-        hooks.append(PreToolHook(tool, tuple(argv)))
+        name = item.get("name")
+        if name is not None and (not isinstance(name, str) or len(name) > 64 or not _NAME.fullmatch(name)):
+            raise ConfigError("A hook name must be 1–64 letters, digits, underscores or hyphens.")
+        hooks.append(PreToolHook(tool, tuple(argv), name))
     return tuple(hooks)
 
 

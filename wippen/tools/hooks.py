@@ -2,12 +2,13 @@
 
 import json
 from collections.abc import Iterable
+from time import monotonic_ns
 
 from ..core.messages import ToolCall
-from ..core.tool_registry import ToolContext, ToolError
+from ..core.tool_registry import HookDecision, ToolContext, ToolError
 from ..safety.hook_settings import PreToolHook
 from ..safety.policy import Resource
-from .shell_tool import run_pre_tool_hook
+from .shell_tool import CommandTimedOut, run_pre_tool_hook
 from .workspace import Workspace
 
 
@@ -18,25 +19,44 @@ def pre_tool_check(workspace: Workspace, hooks: Iterable[PreToolHook], backend_p
         return None
 
     def check(call: ToolCall, resource: Resource | None, context: ToolContext | None) -> str | None:
-        for hook in definitions:
+        for index, hook in enumerate(definitions, 1):
             if hook.tool not in ("*", call.name):
                 continue
+            name = hook.name or f"pre_tool_{index}"
+            started = monotonic_ns()
+            failure = None
             if backend_problem is not None:
-                return "Pre-tool hook could not run because the shell sandbox is unavailable."
-            # Raw arguments can contain file bodies or credentials. Only the
-            # admitted path and event metadata cross into the hook process.
-            payload = {"event": "PreToolUse", "tool": call.name, "call_id": call.id}
-            if resource is not None:
-                payload["resource"] = str(resource.path)
-            try:
-                code = run_pre_tool_hook(
-                    workspace, hook.argv, (json.dumps(payload) + "\n").encode("utf-8"),
-                    cancelled=context.cancelled if context is not None else None,
-                )
-            except ToolError:
-                return "Pre-tool hook could not complete in the shell sandbox."
-            if code != 0:
-                return "Pre-tool hook denied the tool call."
+                failure = "sandbox_unavailable"
+            else:
+                # Raw arguments can contain file bodies or credentials. Only
+                # the admitted path and metadata enter the hook process.
+                payload = {"event": "PreToolUse", "tool": call.name, "call_id": call.id,
+                           "workdir": str(workspace.primary)}
+                if context is not None:
+                    payload["session_id"] = context.session_id
+                if resource is not None:
+                    payload["resource"] = str(resource.path)
+                try:
+                    code = run_pre_tool_hook(
+                        workspace, hook.argv, (json.dumps(payload) + "\n").encode("utf-8"),
+                        cancelled=context.cancelled if context is not None else None,
+                    )
+                except CommandTimedOut:
+                    failure = "timeout"
+                except ToolError:
+                    failure = "process_failed"
+                else:
+                    if code != 0:
+                        failure = "process_failed" if code < 0 or code in (126, 127) else "veto"
+            if context is not None and context.report_hook is not None:
+                context.report_hook(HookDecision(name, "denied" if failure else "allowed", monotonic_ns() - started, failure))
+            if failure:
+                return {
+                    "sandbox_unavailable": "Pre-tool hook could not run because the shell sandbox is unavailable.",
+                    "process_failed": "Pre-tool hook could not complete in the shell sandbox.",
+                    "timeout": "Pre-tool hook timed out.",
+                    "veto": "Pre-tool hook denied the tool call.",
+                }[failure]
         return None
 
     return check

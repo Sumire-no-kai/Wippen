@@ -2,12 +2,12 @@
 
 from collections.abc import Callable, Iterable
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import Literal, Protocol
 
 from .attachments import ContentBlock
-from ..safety.policy import PermissionPolicy, Resource
+from ..safety.policy import Decision, PermissionPolicy, Resource
 from .cost import SessionCost, SharedCostAllowance
 from .file_versions import FileTracking, FileVersion
 from .messages import ToolCall, ToolResult
@@ -21,8 +21,27 @@ class ToolError(Exception):
         self.content_blocks = content_blocks
 
 
+@dataclass(frozen=True)
+class HookDecision:
+    name: str
+    outcome: Literal["allowed", "denied"]
+    elapsed_ns: int
+    failure: str | None = None
+
+
+ExecutionFailure = Literal["sandbox_startup_failed", "command_timeout", "command_failed"]
+
+
 class ToolInterrupted(KeyboardInterrupt):
     """An interrupted tool with cleanup information for the paired result."""
+
+
+class ReadOnlyResource(ToolError):
+    """Decline a write and expose the canonical path within a visible root."""
+
+    def __init__(self, message: str, path: str):
+        super().__init__(message)
+        self.path = path
 
 
 class ResourceUnavailable(ToolError):
@@ -59,6 +78,8 @@ class ToolContext:
     report_approval_wait: Callable[[int], None] | None = None
     child_calls: int = 1
     file_tracking: FileTracking | None = None
+    report_execution_failure: Callable[[ExecutionFailure], None] | None = None
+    report_hook: Callable[[HookDecision], None] | None = None
 
 
 class ToolBudget:
@@ -126,6 +147,9 @@ class ToolApproval:
     # Why the approval interface itself failed, so a crash is not mistaken
     # for an ordinary policy denial.
     error: str | None = None
+    admission: Decision | None = field(default=None, compare=False)
+    resource: str | None = field(default=None, compare=False)
+    source_override: str | None = field(default=None, compare=False)
 
 
 class ToolRegistry:
@@ -237,6 +261,7 @@ class ToolRegistry:
         original = call
         scope = self._scope_snapshot()
         boundary = None
+        denied_path = None
         try:
             binding = self._bind_resource(call) if self._bind_resource else None
         except ResourceUnavailable as exc:
@@ -246,21 +271,26 @@ class ToolRegistry:
         except ToolError as exc:
             binding = None
             boundary = str(exc)
+            if isinstance(exc, ReadOnlyResource):
+                denied_path = exc.path
         if binding is not None:
             call = replace(call, arguments={**call.arguments, binding.key: binding.argument})
         admission = self._policy.decide(
             call.name, read_only=self._definitions[call.name].read_only, resource=binding.path if binding else None,
             boundary=boundary, needs_human=needs_human,
         )
-        if admission.effect == "deny":
+        def record(decision: ToolApproval) -> None:
             if on_approval is not None:
-                on_approval(ToolApproval(False, "policy", admission.reason))
+                path = str(binding.path) if binding is not None else denied_path
+                on_approval(replace(decision, admission=admission, resource=path))
+
+        if admission.effect == "deny":
+            record(ToolApproval(False, "policy", admission.reason))
             return ToolResult(call.id, admission.reason, True)
         if self._pre_tool is not None:
             rejection = self._pre_tool(deepcopy(call), binding, context)
             if rejection is not None:
-                if on_approval is not None:
-                    on_approval(ToolApproval(False, "hook", rejection))
+                record(ToolApproval(False, "hook", rejection, source_override="hook"))
                 return ToolResult(call.id, rejection, True)
             # An external process ran between binding and dispatch. Preserve
             # the same resource and scope invariant as the approval prompt.
@@ -306,8 +336,7 @@ class ToolRegistry:
                     else:
                         if binding != current or scope != self._scope_snapshot():
                             decision = ToolApproval(False, "policy", "The permission scope or destination changed during approval.")
-            if on_approval is not None:
-                on_approval(decision)
+            record(decision)
             if decision.approved is not True:
                 message = "Tool was not approved and was not executed."
                 if decision.reason:
@@ -316,8 +345,8 @@ class ToolRegistry:
                     message += f" {decision.error}"
                 return ToolResult(call.id, message, True)
 
-        elif not self._definitions[call.name].read_only and on_approval is not None:
-            on_approval(ToolApproval(True, "policy"))
+        elif not self._definitions[call.name].read_only or admission.rule is not None:
+            record(ToolApproval(True, "policy"))
 
         try:
             text = tool.invoke(deepcopy(call), context)

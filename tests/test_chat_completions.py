@@ -252,6 +252,7 @@ class ChatCompletionsTests(unittest.TestCase):
                 self.assertLess(approval["sequence"], finished["sequence"])
                 self.assertEqual(approval["data"], {
                     "turn": 1, "call_id": "read-1", "approved": granted, "by": "--yes" if granted else "policy",
+                    "name": "write_fixture", "source": "mode_default",
                 })
                 self.assertEqual(finished["data"]["is_error"], not granted)
                 self.assertEqual(requests[1]["messages"][-2]["tool_call_id"], "read-1")
