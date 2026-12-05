@@ -269,7 +269,7 @@ class ChildExecutionTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1"
                          and sys.platform in {"darwin", "linux"}, "requires a native sandbox")
-    def test_native_offline_siblings_cannot_reuse_parent_network_grant(self):
+    def test_native_sibling_cannot_reuse_another_childs_network_grant(self):
         from shlex import join
         from test_managed_shell import origin
         from wippen.safety.managed_network import NetworkSession
@@ -283,22 +283,32 @@ class ChildExecutionTests(unittest.TestCase):
             broker = NetworkSession(preapproved={Destination("127.0.0.1", port)})
             self.addCleanup(broker.close)
             parent_tools, _ = builtin_registry(workspace, log, tree=tree, offline_shell=True, network=broker)
-            child_tools, _ = builtin_registry(workspace.snapshot(), log, tree=tree, offline_shell=True, child_shell=True)
+            # The production children stay offline. Inject two explicit
+            # broker scopes here to qualify an approved sibling and a narrower
+            # sibling through real child execution.
+            narrower = NetworkSession()
+            self.addCleanup(narrower.close)
+            child_registries = iter(
+                builtin_registry(workspace.snapshot(), log, tree=tree, offline_shell=True,
+                                 child_shell=True, network=network)[0]
+                for network in (broker, narrower)
+            )
+            names = iter(("child-a", "child-b"))
             code = """
 import sys
 from urllib.request import urlopen
 from urllib.error import URLError
 
 mode, allowed, other = sys.argv[1:]
-if mode == 'parent':
-    assert urlopen(f'http://127.0.0.1:{allowed}/approved', timeout=2).read() == b'managed response'
+if mode in ("parent", "child-a"):
+    assert urlopen(f'http://127.0.0.1:{allowed}/approved-{mode}', timeout=2).read() == b'managed response'
 else:
     try:
         urlopen(f'http://127.0.0.1:{allowed}/{mode}', timeout=2).close()
     except URLError:
         pass
     else:
-        raise AssertionError('parent grant was inherited')
+        raise AssertionError("another invocation grant was exposed")
 try:
     urlopen(f'http://127.0.0.1:{other}/{mode}', timeout=2).close()
 except URLError:
@@ -312,12 +322,12 @@ else:
 
             @contextmanager
             def factory(_):
-                yield Session(reply(calls=(tool_call("child"),)), reply("Completed fixture."))
+                yield Session(reply(calls=(tool_call(next(names)),)), reply("Completed fixture."))
 
             child = SubagentTool(
-                factory, lambda: child_tools, workdir=root, log_dir=root / "logs", model="fixture",
+                factory, lambda: next(child_registries), workdir=root, log_dir=root / "logs", model="fixture",
                 provider="fixture", system="Fixture", context_limits=ContextLimits(100), tree=tree,
-                select_access=True, write_tools=lambda: child_tools, allow_commands=True,
+                select_access=True, write_tools=lambda: next(child_registries), allow_commands=True,
             )
             approve = lambda _: ToolApproval(True, "user")
             registry = parent_tools.with_tools((child,))
@@ -333,7 +343,7 @@ else:
             replies = [row["data"]["text"] for path in (root / "logs").glob("*.jsonl") if path != log.path
                        for row in entries(path) if row["event"] == "tool.finished"]
             self.assertEqual(replies, ["Exit code: 0\n", "Exit code: 0\n"])
-            self.assertEqual(requests, ["/approved"])
+            self.assertEqual(requests, ["/approved-parent", "/approved-child-a"])
             self.assertEqual(rejected, [])
 
     @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1"
