@@ -39,6 +39,9 @@ def audit_rows(path: Path, limit: int) -> tuple[str, ...]:
                 name = _text(data.get("name"), active.pop(call, "tool"))
                 if isinstance(data.get("failure"), str):
                     entries.append(f"{prefix} · {name} · {_text(data['failure'])}")
+            elif event == "hook.finished":
+                failure = f" ({_text(data['failure'])})" if isinstance(data.get("failure"), str) else ""
+                entries.append(f"{prefix} · hook {_text(data.get('name'))} · {_text(data.get('outcome'))}{failure}")
             elif event == "network.connection":
                 try:
                     endpoint = str(Destination(data["host"], data["port"]))

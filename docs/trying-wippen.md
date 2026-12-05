@@ -177,7 +177,7 @@ Wippen reads two JSON files:
 
 From lowest to highest precedence: built-in defaults, the user file, added directories (only with `--load-dir-config`, in `--add-dir` order), the project file, command-line flags.
 
-The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, and `mcp_servers`. An unknown or repeated key stops Wippen with an error.
+The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, `hooks`, and `mcp_servers`. An unknown or repeated key stops Wippen with an error.
 
 Choose `default`, `auto-accept-edits`, or `plan` with `permission_mode` in the user file. Auto-accept applies to in-scope `edit_file` and `write_file`. Plan mode refuses side-effecting tools, including the host shell and MCP tools. It still permits the agent's session todo list.
 
@@ -249,6 +249,24 @@ Servers from the user file and from `--mcp-server NAME=JSON` start without a fla
 
 Use /audit to show the last 25 security decisions in the current session, including after resume or compaction. Use /audit 50 for a longer view (maximum 100). An entry identifies the call, tool or endpoint, decision source and outcome when those fields are recorded. The view omits command text, input and output bodies, and free-form denial reasons. Earlier logs show the fields that were available when they were written.
 
+
+### Pre-tool hooks
+
+Add `hooks` to your user configuration or to the primary workspace's `.wippen/config.json`.
+
+```json
+{
+  "hooks": {
+    "pre_tool": [
+      {"name": "check-write", "tool": "write_file", "argv": ["/bin/sh", ".wippen/check-write.sh"]}
+    ]
+  }
+}
+```
+
+The optional name is shown in /audit. Each entry matches one exact tool name or `*`. Commands run in list order, starting with user hooks, from the selected workspace. Use the argument vector to pass literal arguments. Keep project scripts in the protected `.wippen` directory and review them along with their commands. The interactive startup dialog shows the primary project's commands and asks whether to trust them for this launch. Skipping, running a one-shot task, and adding a reference directory do not activate that project's hooks. Restart after editing the configuration to review the new list.
+
+A hook receives one JSON object on stdin with `event` (`PreToolUse`), `tool`, `call_id`, and `resource` when the tool has a canonical path or working directory. The object also carries the workspace path as workdir and, in a live tool batch, session_id. Raw tool arguments and process output stay outside this interface. Exit zero to continue through normal permission checks. Any other exit or sandbox failure declines the call. Each hook has five seconds and runs offline in the shell sandbox, with private temporary space and read-only workspace access. The hook cannot rewrite the call or grant permission. This applies even if you opted out of confinement for the primary shell. A matching hook on a platform without the shell sandbox declines the call.
 
 ## Logs
 

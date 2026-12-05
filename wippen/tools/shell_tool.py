@@ -13,10 +13,11 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from codecs import getincrementaldecoder
 from secrets import token_hex
+from tempfile import TemporaryFile
 from time import monotonic, sleep
 
 from ..core.tool_registry import ToolDefinition, ToolError, ToolInterrupted
-from ..safety.offline_shell import managed_launch
+from ..safety.offline_shell import managed_launch, offline_launch
 from .workspace import ReadError, TEXT_LIMIT, Workspace
 
 if TYPE_CHECKING:
@@ -181,8 +182,29 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
         return "\n".join([result, *notices])
 
 
+def run_pre_tool_hook(workspace: Workspace, argv: tuple[str, ...], payload: bytes, *, cancelled=None) -> int:
+    """Run a hook in the shell backend with bounded lifetime and private stdin."""
+    timeout = 5
+    deadline = monotonic() + timeout
+    # The configured argument vector stays literal even though the platform
+    # backend enters through /bin/sh. Tool metadata is never shell source.
+    command = "exec " + shlex.join(argv)
+    with TemporaryFile() as stdin:
+        stdin.write(payload)
+        stdin.seek(0)
+        with offline_launch(workspace, workspace.primary, command, read_only=True) as launch:
+            launch_argv, environment, descriptors, lifetime = launch
+            result = _execute(
+                launch_argv, workspace.primary, environment, timeout, offline=True,
+                descriptors=descriptors, lifetime=lifetime, deadline=deadline, cancelled=cancelled, stdin=stdin,
+            )
+    # _execute owns the exit header, regardless of the hook's output.
+    return int(result.split("\n", 1)[0].removeprefix("Exit code: "))
+
+
 def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple,
-             lifetime=None, managed=None, transfer=None, deadline, cancelled=None, startup=None):
+             lifetime=None, managed=None, transfer=None, deadline, cancelled=None,
+             stdin=subprocess.DEVNULL, startup=None):
     def remaining():
         return managed.remaining() if managed is not None else deadline - monotonic()
 
@@ -198,7 +220,7 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
     try:
         with subprocess.Popen(
             argv, cwd=directory, env=environment,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True, pass_fds=descriptors,
         ) as process:
             try:
