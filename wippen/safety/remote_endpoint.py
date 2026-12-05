@@ -31,6 +31,11 @@ class RemoteOrigin:
             443 if parsed.scheme == "https" else 80
         )))
 
+    def __str__(self):
+        host = self.destination.host
+        authority = f"[{host}]" if ":" in host else host
+        return f"{self.scheme}://{authority}:{self.destination.port}"
+
     def grant(self, deadline):
         # Only an expressly approved IP literal names a private address. A
         # hostname approval does not carry through to a private DNS answer.
@@ -38,7 +43,18 @@ class RemoteOrigin:
             private_addresses = frozenset({ip_address(self.destination.host)})
         except ValueError:
             private_addresses = frozenset()
-        return EndpointGrant(self.destination, deadline, private_addresses)
+        return EndpointGrant(self.destination, deadline, private_addresses, loopback_only=self.destination.local_name)
+
+
+POLICY_DENIALS = frozenset({"address_denied", "ungranted", "invalid_or_expired_grant", "refused"})
+
+
+class RemoteDestinationDenied(httpx2.ConnectError):
+    """Broker rejection safe to surface in a transport diagnostic."""
+
+    def __init__(self, outcome):
+        super().__init__("The remote destination was denied by network policy.")
+        self.outcome = outcome
 
 
 class _ScopedResponse(httpx2.AsyncByteStream):
@@ -74,8 +90,15 @@ class ApprovedRemoteTransport(httpx2.AsyncBaseTransport):
         deadline = asyncio.get_running_loop().time() + self.timeout
         grant = self.origin.grant(deadline)
 
+        denial = None
+
+        def audit(event):
+            nonlocal denial
+            if event.outcome in POLICY_DENIALS:
+                denial = event.outcome
+
         async with AsyncExitStack() as resources:
-            broker = await resources.enter_async_context(OutboundBroker())
+            broker = await resources.enter_async_context(OutboundBroker(audit=audit))
             host, port = await resources.enter_async_context(broker.invocation("mcp", deadline=deadline, grants=(grant,)))
             transport = await resources.enter_async_context(httpx2.AsyncHTTPTransport(
                 proxy=f"http://{host}:{port}", trust_env=False,
@@ -83,11 +106,15 @@ class ApprovedRemoteTransport(httpx2.AsyncBaseTransport):
             # Cancellation still closes the response, proxy and origin socket.
             try:
                 response = await transport.handle_async_request(request)
-            except BaseException:
+            except BaseException as exc:
                 with CancelScope(shield=True):
                     await resources.aclose()
+                if denial is not None and isinstance(exc, Exception):
+                    raise RemoteDestinationDenied(denial) from None
                 raise
             stream = response.stream
             resources.push_async_callback(stream.aclose)
+            if denial is not None:
+                raise RemoteDestinationDenied(denial)
             response.stream = _ScopedResponse(stream, resources.pop_all())
             return response

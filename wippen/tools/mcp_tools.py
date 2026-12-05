@@ -27,7 +27,7 @@ from ..config import MCPServerConfig
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock, text_projection
 from ..core.messages import ModelError
 from ..core.tool_registry import Tool, ToolDefinition, ToolError, ToolRegistry
-from ..safety.remote_endpoint import ApprovedRemoteTransport, RemoteOrigin
+from ..safety.remote_endpoint import ApprovedRemoteTransport, POLICY_DENIALS, RemoteDestinationDenied, RemoteOrigin
 from .attachments import ATTACHMENT_LIMIT, image_from_bytes
 from .workspace import TEXT_LIMIT
 
@@ -48,6 +48,8 @@ def _tool_name(server: str, name: str) -> str:
 
 def _failure(exc: Exception) -> str:
     """Identify timeouts and disconnects without forwarding transport diagnostics."""
+    if isinstance(exc, RemoteDestinationDenied):
+        return exc.outcome
     if isinstance(exc, (TimeoutError, httpx2.TimeoutException)):
         return "timeout"
     if isinstance(exc, MCPError):
@@ -58,7 +60,7 @@ def _failure(exc: Exception) -> str:
     for failure in getattr(exc, "exceptions", ()):
         if isinstance(failure, Exception):
             reason = _failure(failure)
-            if reason in {"timeout", "connection_closed"}:
+            if reason in {"timeout", "connection_closed"} or reason in POLICY_DENIALS:
                 return reason
     if isinstance(exc, (OSError, ValueError, SchemaError, MCPError, RuntimeError)):
         return type(exc).__name__
@@ -235,6 +237,7 @@ def _tool(
 def open_mcp_tools(
     servers: Sequence[MCPServerConfig], workdir: Path, emit: Callable[[MCPEvent], None],
     *, timeout: float = _SERVER_TIMEOUT, remote_origins: frozenset[RemoteOrigin] = frozenset(),
+    approve_remote: Callable[[MCPServerConfig, RemoteOrigin], bool] | None = None,
 ) -> Iterator[tuple[Tool, ...]]:
     """Discover eligible servers, keep tools fixed, and isolate lifecycle failures."""
     if not servers:
@@ -259,7 +262,7 @@ def open_mcp_tools(
                 except ValueError:
                     emit({**scope, "status": "failed", "reason": "invalid_destination"})
                     continue
-                if origin not in remote_origins:
+                if origin not in remote_origins and (approve_remote is None or not approve_remote(server, origin)):
                     emit({**scope, "status": "failed", "reason": "destination_not_approved"})
                     continue
             emit({**scope, "status": "starting"})
@@ -304,22 +307,33 @@ class ScopedRemoteMCP:
     A replacement server can satisfy them only with the same definitions.
     """
 
-    def __init__(self, servers, workdir, emit, origins, scope):
+    def __init__(self, servers, workdir, emit, origins, scope, *, approve_remote=None):
         self.servers = servers
         self.workdir = workdir
         self.emit = emit
         self.origins = origins
+        self.approve_remote = approve_remote
+        self.prompt_decisions = {}
         self.scope = scope
         self.active_scope = None
         self.resources = ExitStack()
         self.current = {}
+
+    def new_session(self):
+        self.close()
+        self.prompt_decisions.clear()
+
+    def _approve(self, server, origin):
+        if origin not in self.prompt_decisions:
+            self.prompt_decisions[origin] = self.approve_remote is not None and self.approve_remote(server, origin)
+        return self.prompt_decisions[origin]
 
     def refresh(self):
         scope = self.scope()
         if scope != self.active_scope:
             self.close()
             tools = self.resources.enter_context(open_mcp_tools(
-                self.servers, self.workdir, self.emit, remote_origins=self.origins,
+                self.servers, self.workdir, self.emit, remote_origins=self.origins, approve_remote=self._approve,
             ))
             self.current = {tool.definition.name: tool for tool in tools}
             self.active_scope = scope
