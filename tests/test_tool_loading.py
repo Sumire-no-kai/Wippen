@@ -295,6 +295,11 @@ class DeferredLoadingTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            # This test targets deferred loading and runs on workers without
+            # a native sandbox. Native discovery has its own qualification.
+            settings = root / "wippen"
+            settings.mkdir()
+            (settings / "config.json").write_text('{"shell_sandbox":false}', encoding="utf-8")
             fixture = Path(__file__).parent / "fixtures" / "mcp_server.py"
             server = json.dumps({"transport": "stdio", "command": sys.executable, "args": [str(fixture)]})
             client = anthropic.Anthropic(
