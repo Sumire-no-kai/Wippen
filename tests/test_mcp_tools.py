@@ -46,8 +46,10 @@ def stdio(name="local", mode="normal"):
 
 
 @contextmanager
-def http_fixture(requests):
+def http_fixture(requests, *, connections=None, closed=None):
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1" if connections is not None else "HTTP/1.0"
+
         def log_message(self, *args):
             pass
 
@@ -57,6 +59,7 @@ def http_fixture(requests):
             reply = response(packet)
             if reply is None:
                 self.send_response(202)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             body = json.dumps(reply).encode("utf-8")
@@ -66,7 +69,20 @@ def http_fixture(requests):
             self.end_headers()
             self.wfile.write(body)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    class Server(ThreadingHTTPServer):
+        def get_request(self):
+            connection, address = super().get_request()
+            if connections is not None:
+                connections.append(address)
+            return connection, address
+
+        def shutdown_request(self, request):
+            address = request.getpeername() if closed is not None else None
+            super().shutdown_request(request)
+            if closed is not None:
+                closed.put(address)
+
+    with Server(("127.0.0.1", 0), Handler) as server:
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         worker.start()
         try:

@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
-from anyio import CancelScope
+from anyio import CancelScope, fail_after
+import httpcore2
 import httpx2
 
 from .outbound_broker import OutboundBroker
@@ -57,28 +58,78 @@ class RemoteDestinationDenied(httpx2.ConnectError):
         self.outcome = outcome
 
 
-class _ScopedResponse(httpx2.AsyncByteStream):
-    """Keep the operation's route alive only until its response is closed."""
+class _RouteBackend(httpcore2.AnyIOBackend):
+    """Dial only broker-approved numeric addresses and let HTTP Core verify TLS."""
 
-    def __init__(self, stream, resources):
+    def __init__(self, resolve, timeout):
+        self.resolve = resolve
+        self.timeout = timeout
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + (self.timeout if timeout is None else timeout)
+        try:
+            with fail_after(max(0, deadline - loop.time())):
+                addresses = await self.resolve(Destination(host, port), deadline)
+                if not addresses:
+                    raise RemoteDestinationDenied("address_denied")
+                for address in addresses:
+                    try:
+                        return await super().connect_tcp(
+                            str(address), port, deadline - loop.time(), local_address, socket_options,
+                        )
+                    except httpcore2.ConnectError:
+                        # The connection has not carried an HTTP request yet.
+                        continue
+        except TimeoutError as exc:
+            raise httpcore2.ConnectTimeout("The remote destination did not connect in time.") from exc
+        raise httpcore2.ConnectError("The approved remote address did not accept a connection.")
+
+
+class _ResponseStream(httpx2.AsyncByteStream):
+    """Adapt the pool's response stream to the client transport interface."""
+
+    def __init__(self, stream):
         self.stream = stream
-        self.resources = resources
 
     async def __aiter__(self):
-        async for data in self.stream:
-            yield data
+        try:
+            async for data in self.stream:
+                yield data
+        except httpcore2.TimeoutException as exc:
+            raise httpx2.ReadTimeout("Timed out reading the remote MCP response.") from exc
+        except (httpcore2.NetworkError, httpcore2.ProtocolError) as exc:
+            raise httpx2.ReadError("Could not finish reading the remote MCP response.") from exc
 
     async def aclose(self):
-        with CancelScope(shield=True):
-            await self.resources.aclose()
+        await self.stream.aclose()
 
 
 class ApprovedRemoteTransport(httpx2.AsyncBaseTransport):
-    """Forward exchanges through a checked route while preserving origin TLS."""
+    """Keep a private broker route and HTTP pool until the MCP server closes."""
 
     def __init__(self, origin, timeout):
         self.origin = origin
         self.timeout = timeout
+        self._resources = AsyncExitStack()
+        self._pool = None
+
+    async def __aenter__(self):
+        async with AsyncExitStack() as resources:
+            broker = await resources.enter_async_context(OutboundBroker())
+            resolve = await resources.enter_async_context(broker.connection_route(self.origin.grant))
+            self._pool = await resources.enter_async_context(httpcore2.AsyncConnectionPool(
+                ssl_context=httpx2.create_ssl_context(trust_env=False),
+                network_backend=_RouteBackend(resolve, self.timeout),
+                keepalive_expiry=None,
+            ))
+            self._resources = resources.pop_all()
+        return self
+
+    async def aclose(self):
+        self._pool = None
+        with CancelScope(shield=True):
+            await self._resources.aclose()
 
     async def handle_async_request(self, request):
         try:
@@ -87,34 +138,31 @@ class ApprovedRemoteTransport(httpx2.AsyncBaseTransport):
             allowed = False
         if not allowed:
             raise httpx2.ConnectError("The requested origin is outside the remote MCP approval.")
-        deadline = asyncio.get_running_loop().time() + self.timeout
-        grant = self.origin.grant(deadline)
-
-        denial = None
-
-        def audit(event):
-            nonlocal denial
-            if event.outcome in POLICY_DENIALS:
-                denial = event.outcome
-
-        async with AsyncExitStack() as resources:
-            broker = await resources.enter_async_context(OutboundBroker(audit=audit))
-            host, port = await resources.enter_async_context(broker.invocation("mcp", deadline=deadline, grants=(grant,)))
-            transport = await resources.enter_async_context(httpx2.AsyncHTTPTransport(
-                proxy=f"http://{host}:{port}", trust_env=False,
-            ))
-            # Cancellation still closes the response, proxy and origin socket.
-            try:
-                response = await transport.handle_async_request(request)
-            except BaseException as exc:
-                with CancelScope(shield=True):
-                    await resources.aclose()
-                if denial is not None and isinstance(exc, Exception):
-                    raise RemoteDestinationDenied(denial) from None
-                raise
-            stream = response.stream
-            resources.push_async_callback(stream.aclose)
-            if denial is not None:
-                raise RemoteDestinationDenied(denial)
-            response.stream = _ScopedResponse(stream, resources.pop_all())
-            return response
+        pool = self._pool
+        if pool is None:
+            raise httpx2.ConnectError("The approved remote MCP route is closed.")
+        extensions = dict(request.extensions)
+        if request.method == "GET":
+            # The SDK uses GET for the server's event stream. It can sit idle
+            # until the session ends. DNS, connection setup and RPCs stay bounded.
+            extensions["timeout"] = {**extensions.get("timeout", {}), "read": None}
+        req = httpcore2.Request(
+            method=request.method,
+            url=httpcore2.URL(
+                scheme=request.url.raw_scheme, host=request.url.raw_host,
+                port=request.url.port, target=request.url.raw_path,
+            ),
+            headers=request.headers.raw, content=request.stream, extensions=extensions,
+        )
+        try:
+            response = await pool.handle_async_request(req)
+        except RemoteDestinationDenied:
+            raise
+        except httpcore2.TimeoutException as exc:
+            raise httpx2.TimeoutException("The remote MCP request timed out.") from exc
+        except (httpcore2.NetworkError, httpcore2.ProtocolError) as exc:
+            raise httpx2.TransportError("The remote MCP exchange failed.") from exc
+        return httpx2.Response(
+            response.status, headers=response.headers, stream=_ResponseStream(response.stream),
+            extensions=response.extensions,
+        )
