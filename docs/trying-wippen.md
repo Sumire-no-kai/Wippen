@@ -5,8 +5,10 @@ This guide takes you from a fresh checkout to using Wippen every day in your own
 ## What you need
 
 - Python 3.13 or newer. The macOS sandbox uses `os.waitid`, which CPython exposes on macOS from 3.13.
-- macOS or Linux. Session logs use `fcntl` file locks, which Windows does not have. On Windows, install Wippen inside WSL with Python 3.13 or newer; on native Windows, `wippen` prints this and exits.
+- macOS, Linux (including WSL), or native Windows. The published `0.1.0b1` still requires WSL on Windows. In a build with native Windows support, the CLI, file tools, provider settings and session resume work directly. Use WSL for shell commands while the native shell is being added.
 - An API key for one of the supported services: Anthropic, OpenAI, Google Gemini, DeepSeek, Kimi (Moonshot), or another Chat Completions endpoint.
+
+Windows uses `%APPDATA%\wippen` for user configuration and `%LOCALAPPDATA%\wippen` for logs and caches. Saved provider keys use Windows Credential Manager. macOS and Linux retain their XDG locations. An explicit absolute XDG directory or `--log-dir` can override the applicable default.
 
 ## Install
 
@@ -266,4 +268,5 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
 - Chat Completions and Gemini use a same-model handoff for compaction. Their input estimates are approximate, and very large attachments can trigger provider limits that the local estimate cannot predict.
 - File edits and overwrites check whether a previously read or written file has changed. Read the file again to continue after a stale-version error. If it was deleted, a read that reports it missing lets a later write recreate it.
 - For WSL projects on Windows drives such as `/mnt/c`, NTFS mounts are case-insensitive by default. The `case=dir` option uses each directory's setting. File observations use filesystem lookup, so existing aliases exposed by the mount share a version. Native Windows 8.3 short names and trailing dots or spaces are documented separately from DrvFs lookup. These variants were not tested on WSL. [WSL case sensitivity](https://learn.microsoft.com/en-us/windows/wsl/case-sensitivity) · [Windows file naming](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file) (checked 2026-12-05).
+- Native Windows file tools use local drive paths, resolve existing case and 8.3 aliases, and refuse UNC or device namespaces, alternate data streams, reserved device names, trailing dots or spaces, and reparse points such as junctions. Reads and atomic writes use paths anchored to open directory handles. [Windows file naming](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file) · [Rename by handle](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) (checked 2026-12-05).
 - Tool admission, file permissions and shell confinement are active by default. Earlier offline shell qualification is tracked in [#175](https://github.com/Sumire-no-kai/Wippen/issues/175).

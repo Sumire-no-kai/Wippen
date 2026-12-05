@@ -277,6 +277,7 @@ class ChatCompletionsTests(unittest.TestCase):
             ("first", "z"), ("second", "a"),
         ])
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_builtin_search_read_edit_and_test_chain(self):
         def invoke(name, arguments):
             call = {"index": 0, "id": name, "type": "function",

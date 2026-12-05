@@ -1,5 +1,6 @@
 import json
 import os
+import unittest
 from itertools import permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -68,7 +69,7 @@ class PermissionTests(TestCase):
         registry = self.registry(rules=(Rule("write_file", "allow", self.work),))
         for spelling in ("reference/file", "alias/file"):
             result = registry.execute(ToolCall("r", "write_file", {"path": spelling, "text": "x"}), approve=prompt)
-            self.assertIn("read-only", result.text)
+            self.assertRegex(result.text, "read-only|reparse point")
         self.assertFalse((reference / "file").exists())
         prompt.assert_not_called()
 
@@ -81,10 +82,13 @@ class PermissionTests(TestCase):
         for path in (self.root / "outside", reference / "file"):
             result = registry.execute(ToolCall("out", "write_file", {"path": str(path), "text": "fixture"}))
             self.assertIn("read-only", result.text)
+        if os.name == "nt":
+            return
         shell = registry.execute(ToolCall("sh", "run_command", {"command": "true"}),
                                  approve=lambda _: ToolApproval(True, "--yes"))
         self.assertFalse(shell.is_error)
 
+    @unittest.skipIf(os.name == "nt", "Windows refuses reparse paths before approval")
     def test_changing_an_alias_or_scope_during_approval_denies_the_original_call(self):
         first = self.work / "first"
         second = self.work / "second"
@@ -110,6 +114,7 @@ class PermissionTests(TestCase):
             self.assertTrue(result.is_error)
         self.assertEqual([path.read_text() for path in (first, second)], ["before", "before"])
 
+    @unittest.skipIf(os.name == "nt", "Windows holds the directory without delete sharing")
     def test_rename_during_write_keeps_new_contents_and_cleanup_inside_checked_directory(self):
         parent = self.work / "parent"
         parent.mkdir()
@@ -301,6 +306,7 @@ class PermissionTests(TestCase):
         self.assertTrue(result.is_error)
         self.assertIn("read-only", result.text)
 
+    @unittest.skipIf(os.name == "nt", "requires POSIX execute-only directory modes")
     def test_file_tools_need_only_search_permission_on_ancestors(self):
         gate = self.root / "gate"
         inner = gate / "inner"
@@ -316,6 +322,7 @@ class PermissionTests(TestCase):
         self.assertFalse(registry.execute(ToolCall("w", "write_file", {"path": "new", "text": "written"})).is_error)
         self.assertEqual((inner / "new").read_text(), "written")
 
+    @unittest.skipIf(os.name == "nt", "tests POSIX open_parent; Windows has a junction fixture")
     def test_directory_handles_refuse_a_symlinked_component(self):
         real = self.work / "real"
         real.mkdir()

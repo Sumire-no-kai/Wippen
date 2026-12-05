@@ -99,6 +99,7 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertFalse(result.is_error, result.text)
         self.assertEqual(path.read_bytes(), b"new\n")
 
+    @unittest.skipIf(os.name == "nt", "tests the POSIX descriptor open path")
     def test_edit_validates_the_open_file_before_reading(self):
         path = self.project / "sample.txt"
         path.write_text("before")
@@ -166,6 +167,7 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertIn("write_file", result.text)
         self.assertEqual(path.read_bytes(), b"a\r\nb\r\n")
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires a POSIX FIFO")
     def test_edit_rejects_a_fifo_before_opening_it(self):
         path = self.project / "pipe"
         os.mkfifo(path)
@@ -221,6 +223,7 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertEqual(path.read_text(), "complete")
         self.assertEqual(list(self.extra.iterdir()), [path])
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_reports_exit_code_and_does_not_inherit_api_keys(self):
         interpreter = shlex.quote(sys.executable)
         script = shlex.quote("import os; print('key present', bool(os.getenv('WIPPEN_CHAT_API_KEY'))); raise SystemExit(7)")
@@ -234,6 +237,7 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertTrue(timed_out.is_error)
         self.assertIn("timed out", timed_out.text)
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_keeps_the_head_and_final_stderr_at_the_output_limit(self):
         script = shlex.quote(f"import os; os.write(1, b'start\\n' + b'x' * {TEXT_LIMIT}); os.write(2, b'\\nfinal')")
         result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
@@ -243,11 +247,13 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertEqual(head, "start\n" + "x" * (TEXT_LIMIT // 2 - 6))
         self.assertEqual(tail, "x" * (TEXT_LIMIT - TEXT_LIMIT // 2 - 6) + "\nfinal")
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_does_not_split_utf8_in_untruncated_output(self):
         script = shlex.quote(f"print('x' * {TEXT_LIMIT // 2 - 1} + '\u00e9')")
         result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
         self.assertEqual(result.text, "Exit code: 0\n" + "x" * (TEXT_LIMIT // 2 - 1) + "\u00e9\n")
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_counts_partial_utf8_characters_as_omitted_at_both_cuts(self):
         script = shlex.quote(r"import os; os.write(1, b'>' + b'\xe2\x82\xac' * 4000 + b'<')")
         result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
@@ -259,6 +265,7 @@ class BuiltinToolsTests(unittest.TestCase):
             + "\u20ac" * 1666 + "<",
         )
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_keeps_a_binary_tail_made_of_continuation_bytes(self):
         script = shlex.quote(f"import os; os.write(1, b'a' * {TEXT_LIMIT} + bytes([0x80]) * {TEXT_LIMIT})")
         result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})

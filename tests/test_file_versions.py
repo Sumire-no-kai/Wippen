@@ -92,6 +92,7 @@ class StaleWriteTests(unittest.TestCase):
                 self.assertIn("Read it again", execute(registry, log, write).text)
                 self.assertEqual(target.read_text(encoding="utf-8"), "outside creation")
 
+    @unittest.skipIf(os.name == "nt", "Windows resolves names with a filesystem handle")
     def test_portable_lookup_uses_directory_entries_for_case_and_other_aliases(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -120,6 +121,7 @@ class StaleWriteTests(unittest.TestCase):
                     self.assertEqual(observation_path(directory / "Other.TXT"), directory / "other.txt")
                     self.assertEqual(sum(call.args == (directory,) for call in scans.call_args_list), 1)
 
+    @unittest.skipIf(os.name == "nt", "Windows resolves names with a filesystem handle")
     def test_portable_lookup_lists_no_directory_when_case_is_exact(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -306,6 +308,7 @@ class StaleWriteTests(unittest.TestCase):
                 self.assertFalse(execute(opening.registry, opening.log, write, restored.last_turn + 1).is_error)
             self.assertEqual(target.read_text(encoding="utf-8"), "created")
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_agent_can_recreate_a_file_it_removed_with_a_command(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

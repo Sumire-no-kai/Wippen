@@ -1,7 +1,6 @@
 """Resolve user, project, and command-line settings for a session."""
 
 import json
-import os
 import re
 import stat
 from collections.abc import Mapping, Sequence
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from .paths import user_directory
 from .providers.presets import CHAT_PRESETS
 from .safety.outbound_policy import Destination
 from .safety.policy import MODES, PATH_ACTIONS, PermissionPolicy, Rule
@@ -242,11 +242,7 @@ def parse_cost_limit(value: object) -> Decimal:
 
 
 def _user_directory() -> Path:
-    """Use the XDG config path when it is absolute, with a home directory fallback."""
-    xdg = os.getenv("XDG_CONFIG_HOME")
-    root = Path(xdg) if xdg else None
-    directory = root if root is not None and root.is_absolute() else Path.home() / ".config"
-    return directory / "wippen"
+    return user_directory("config")
 
 
 def load_config(

@@ -32,6 +32,13 @@ def _store_errors() -> tuple[type[BaseException], ...]:
     from keyring.errors import KeyringError
 
     errors: tuple[type[BaseException], ...] = (KeyringError, RuntimeError)
+    if sys.platform == "win32":
+        try:
+            from win32ctypes.pywin32.pywintypes import error
+        except ImportError:
+            pass
+        else:
+            errors += (error,)
     if sys.platform.startswith("linux"):
         # keyring's Secret Service backend lets some D-Bus and prompt errors through.
         try:
@@ -53,6 +60,8 @@ def _credential_store():
             from keyring.backends.macOS import Keyring
         elif sys.platform.startswith("linux"):
             from keyring.backends.SecretService import Keyring
+        elif sys.platform == "win32":
+            from keyring.backends.Windows import WinVaultKeyring as Keyring
         else:
             raise CredentialStoreError("No supported OS credential store is available.")
         store = Keyring()

@@ -19,6 +19,7 @@ from .config import (
 from .core.attachments import TextBlock
 from .core.context import MAX_DEFAULT_OUTPUT, UNKNOWN_MODEL_OUTPUT, DEFAULT_OUTPUT_TOKENS, ContextLimits, ContextPolicy
 from .core.events import EventLog
+from .paths import user_directory
 from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .core.loop import run
 from .core.media_submission import UnreadyAttachmentInput, validate_user_media
@@ -849,8 +850,7 @@ def _recorded_tools(native, current, deferred):
 
 
 def _session_directory(override: Path | None) -> Path:
-    state_home = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-    return (override or state_home / "wippen").resolve()
+    return (override or user_directory("state")).resolve()
 
 
 def _resume_overrides(overrides: dict, saved: dict) -> tuple[str, ...]:

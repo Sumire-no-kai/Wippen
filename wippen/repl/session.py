@@ -8,7 +8,7 @@ redrawn. Other features extend the session through `wippen.repl.interaction`.
 import json
 import os
 import select
-import termios
+import sys
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
@@ -615,17 +615,8 @@ class Repl:
                 # Use the input the application resolved: in a real terminal
                 # `self._input` is None and prompt_toolkit opens the default one.
                 app.input.flush_keys()
-                fd = app.input.fileno()
-                if os.isatty(fd):
-                    termios.tcflush(fd, termios.TCIFLUSH)
-                else:
-                    # An injected pipe input has no terminal driver. Drain it
-                    # without waiting for more data or a continuously writing peer.
-                    deadline = monotonic() + 1
-                    while select.select([fd], [], [], 0)[0]:
-                        if monotonic() >= deadline or not os.read(fd, 4096):
-                            raise OSError("Could not drain the approval input")
-            except (OSError, ValueError, NotImplementedError, termios.error):
+                _discard_approval_input(app.input)
+            except (OSError, ValueError, NotImplementedError):
                 self.display.error("Could not discard pending input. Approval stopped.")
                 app.exit(result="stop")
 
@@ -828,6 +819,38 @@ class Repl:
             fragments += [("class:dim", " · ")] if index else []
             fragments.append(("", part))
         return FormattedText([*fragments, ("", " " * gap), ("class:dim", right)])
+
+
+def _discard_approval_input(terminal: Input) -> None:
+    deadline = monotonic() + 1
+    if sys.platform == "win32":
+        from ctypes import WinDLL, WinError, get_last_error, wintypes
+        from prompt_toolkit.input.win32 import Win32Input
+
+        if isinstance(terminal, Win32Input):
+            flush = WinDLL("kernel32", use_last_error=True).FlushConsoleInputBuffer
+            flush.argtypes = (wintypes.HANDLE,)
+            flush.restype = wintypes.BOOL
+            if not flush(terminal.handle):
+                raise WinError(get_last_error())
+            return
+        while terminal.read_keys():
+            if monotonic() >= deadline:
+                raise OSError("Could not drain the approval input")
+        return
+
+    import termios
+
+    fd = terminal.fileno()
+    if os.isatty(fd):
+        try:
+            termios.tcflush(fd, termios.TCIFLUSH)
+        except termios.error as exc:
+            raise OSError("Could not flush the approval terminal") from exc
+    else:
+        while select.select([fd], [], [], 0)[0]:
+            if monotonic() >= deadline or not os.read(fd, 4096):
+                raise OSError("Could not drain the approval input")
 
 
 def _approval_text(call: ToolCall, *, offline: bool = False) -> tuple[str, str, str]:

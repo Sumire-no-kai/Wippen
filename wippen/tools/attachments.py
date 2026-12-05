@@ -3,6 +3,7 @@
 import os
 import stat
 import struct
+import sys
 import warnings
 from dataclasses import replace
 from io import BytesIO
@@ -29,6 +30,9 @@ def _image_media_type(format: str | None) -> str:
 def _open_regular(path: str, flags: int) -> int:
     # Check the opened descriptor. A file replaced by a FIFO or symlink
     # between workspace resolution and open should fail without blocking.
+    if sys.platform == "win32":
+        from ..safety.windows_paths import open_regular
+        return open_regular(Path(path))
     return os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
 
 

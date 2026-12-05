@@ -2,8 +2,7 @@ import asyncio
 import io
 import json
 import os
-import pty
-import termios
+import sys
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
@@ -12,12 +11,17 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+if sys.platform != "win32":
+    import pty
+    import termios
+
 import anthropic
 import httpx2
 from prompt_toolkit.application import Application, create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.input.typeahead import store_typeahead
-from prompt_toolkit.input.vt100 import Vt100Input
+if sys.platform != "win32":
+    from prompt_toolkit.input.vt100 import Vt100Input
 from prompt_toolkit.key_binding import KeyPress
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
@@ -285,6 +289,7 @@ class ApprovalTests(unittest.TestCase):
                 self.assertFalse(repl._allowed)
         self.assertIn("Text typed before this prompt was discarded.", shown.getvalue())
 
+    @unittest.skipIf(sys.platform == "win32", "requires a POSIX pseudoterminal")
     def test_tty_typeahead_cannot_approve_or_leak_into_the_next_prompt(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
@@ -308,6 +313,7 @@ class ApprovalTests(unittest.TestCase):
                 finally:
                     os.close(master)
 
+    @unittest.skipIf(sys.platform == "win32", "requires a POSIX pseudoterminal")
     def test_a_failed_tty_flush_stops_the_approval(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
