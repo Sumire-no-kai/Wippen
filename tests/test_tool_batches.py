@@ -11,7 +11,7 @@ from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession, run
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall
 from wippen.core.tool_batches import _interval_union_ns, execute_tool_batch, plan_tool_groups
-from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
+from wippen.core.tool_registry import ToolInterrupted, Tool, ToolApproval, ToolDefinition, ToolRegistry
 
 
 def tool(name, handler, *, read_only=True, parallel_safe=True):
@@ -156,6 +156,20 @@ class ToolBatchTests(unittest.TestCase):
         self.assertIsNotNone(next(row for row in events if row["event"] == "tool.approval"))
         self.assertEqual(len(read_threads), 2)
         self.assertNotIn(owner, read_threads)
+
+    def test_interrupted_tool_cleanup_notice_survives_in_the_result(self):
+        notice = "Run cancelled during tool execution. Moved a fixture entry."
+
+        def writer(_):
+            raise ToolInterrupted(notice)
+
+        calls = [ToolCall("a", "write", {}), ToolCall("b", "write", {})]
+        result, events = self.run_batch(calls, (tool("write", writer, read_only=False),),
+                                        approve=lambda _: ToolApproval(True, "user"))
+        self.assertTrue(result.cancelled)
+        self.assertEqual(result.results[0].text, notice)
+        outcomes = [row["data"]["status"] for row in events if row["event"] == "tool.finished"]
+        self.assertEqual(outcomes, ["interrupted", "skipped"])
 
     def test_parallel_interrupt_preserves_started_and_skipped_calls(self):
         both_started = Barrier(2)

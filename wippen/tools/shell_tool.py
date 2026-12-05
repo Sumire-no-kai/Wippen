@@ -4,17 +4,20 @@ import os
 import selectors
 import signal
 import subprocess
+import sys
+from contextlib import nullcontext
 from codecs import getincrementaldecoder
-from time import monotonic
+from time import monotonic, sleep
 
-from ..core.tool_registry import ToolError
+from ..core.tool_registry import ToolError, ToolInterrupted
+from ..safety.offline_shell import offline_launch
 from .workspace import ReadError, TEXT_LIMIT, Workspace
 
 DEFAULT_TIMEOUT_SECONDS = 30
 MAX_TIMEOUT_SECONDS = 120
 
 
-def run_command(workspace: Workspace, args: dict) -> str:
+def run_command(workspace: Workspace, args: dict, *, offline: bool = False) -> str:
     """Launch a command only after the registry has approved this tool call."""
     try:
         directory = workspace.resolve(args.get("cwd") or ".", write=True)
@@ -31,6 +34,46 @@ def run_command(workspace: Workspace, args: dict) -> str:
         key: value for key, value in os.environ.items()
         if not key.upper().endswith(("API_KEY", "API_TOKEN"))
     }
+    launch = offline_launch(workspace, directory, command) if offline else nullcontext(
+        (["/bin/sh", "-c", command], environment, (), None)
+    )
+    with launch as (argv, env, descriptors, lifetime):
+        if lifetime is None:
+            return _execute(argv, directory, env, timeout, offline=offline, descriptors=descriptors)
+
+        notices = []
+
+        def report(message):
+            notices.append(message)
+            print(f"wippen: {message}", file=sys.stderr, flush=True)
+
+        error = None
+        try:
+            result = _execute(argv, directory, env, timeout, offline=True, descriptors=descriptors,
+                              lifetime=lifetime)
+        except (ToolError, KeyboardInterrupt) as exc:
+            error = exc
+
+        try:
+            lifetime.reconcile(report)
+        except ToolError as exc:
+            report(str(exc))
+            if error is None:
+                raise ToolError("\n".join([result, *notices])) from exc
+        except KeyboardInterrupt as exc:
+            report("The Git entry check was interrupted. Do not run host Git in the workspace until you have inspected it.")
+            error = exc
+
+        if isinstance(error, KeyboardInterrupt) and notices:
+            raise ToolInterrupted("\n".join(["Run cancelled during tool execution.", *notices])) from error
+        if isinstance(error, ToolError) and notices:
+            raise ToolError("\n".join([str(error), *notices])) from error
+        if error is not None:
+            raise error
+        return "\n".join([result, *notices])
+
+
+def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple, lifetime=None):
     head = bytearray()
     tail = bytearray()
     head_limit = TEXT_LIMIT // 2
@@ -39,17 +82,19 @@ def run_command(workspace: Workspace, args: dict) -> str:
     deadline = monotonic() + timeout
     try:
         with subprocess.Popen(
-            command, shell=True, cwd=directory, env=environment,
+            argv, cwd=directory, env=environment,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            start_new_session=True,
+            start_new_session=True, pass_fds=descriptors,
         ) as process:
             try:
+                if lifetime is not None and not lifetime.arm(deadline):
+                    raise subprocess.TimeoutExpired(argv, timeout)
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
                     while selector.get_map():
                         remaining = deadline - monotonic()
                         if remaining <= 0 or not selector.select(remaining):
-                            raise subprocess.TimeoutExpired(command, timeout)
+                            raise subprocess.TimeoutExpired(argv, timeout)
                         chunk = os.read(process.stdout.fileno(), 8192)
                         if not chunk:
                             selector.unregister(process.stdout)
@@ -61,6 +106,23 @@ def run_command(workspace: Workspace, args: dict) -> str:
                         # retain diagnostics printed at the end of the command.
                         tail.extend(chunk[head_bytes:])
                         del tail[:max(0, len(tail) - tail_limit)]
+                if offline:
+                    # Keep the leader unreaped until group cleanup. Its PID
+                    # then cannot be recycled for an unrelated process group.
+                    while not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+                        if monotonic() >= deadline:
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        sleep(0.01)
+                    # Close background children that redirected their output.
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        # Darwin reports EPERM when the only member is our
+                        # unreaped zombie. Confirm exactly that before ignoring it.
+                        if sys.platform != "darwin" or not _only_group_member(process.pid):
+                            raise
                 process.wait(timeout=max(0, deadline - monotonic()))
             except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError, ValueError):
                 # The group was created by this call; descendants can retain
@@ -71,9 +133,14 @@ def run_command(workspace: Workspace, args: dict) -> str:
                     pass
                 process.wait()
                 raise
+            finally:
+                if lifetime is not None:
+                    lifetime.confirm_stopped()
     except subprocess.TimeoutExpired as exc:
         raise ToolError(f"Command timed out after {timeout} seconds. Exit code: {process.returncode}.") from exc
     except (OSError, ValueError) as exc:
+        if offline:
+            raise ToolError("Could not launch or read the offline sandbox. Check the platform backend.") from exc
         raise ToolError("Could not start or read the shell command.") from exc
     omitted = output_size - len(head) - len(tail)
     if omitted:
@@ -97,3 +164,13 @@ def run_command(workspace: Workspace, args: dict) -> str:
         # Decode together so a UTF-8 sequence at the split stays intact.
         text = (head + tail).decode("utf-8", errors="replace")
     return f"Exit code: {process.returncode}\n{text}"
+
+
+def _only_group_member(leader: int) -> bool:
+    """The child's unreaped PID pins its group while libproc enumerates it."""
+    import ctypes
+
+    members = (ctypes.c_int * 2)()
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    count = libproc.proc_listpgrppids(leader, members, ctypes.sizeof(members))
+    return count == 1 and members[0] == leader
