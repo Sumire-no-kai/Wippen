@@ -169,7 +169,7 @@ Other features plug in through the types in `wippen/repl/interaction.py` and do 
 
 | Interface | Usage |
 |---|---|
-| `repl.add_command(Command(name, summary, run))` | Registers a slash command. `run(repl, args)` gets the session and the text after the command name. A duplicate name raises an error. Built in: `/help`, `/new`, `/usage`, `/todo` |
+| `repl.add_command(Command(name, summary, run))` | Registers a slash command. `run(repl, args)` gets the session and the text after the command name. A duplicate name raises an error. Built in: `/compact`, `/exit`, `/help`, `/new`, `/rename`, `/resume`, `/todo`, `/usage` |
 | `repl.completion_sources.append(source)` | A completion source that implements `suggest(before_cursor) -> Iterable[Suggestion]`. `Suggestion(text, replace, display, meta)` replaces the `replace` characters before the cursor with `text`. `@` file completion plugs in here |
 | `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | Asks before a tool with side effects runs. Returns `ALLOW_ONCE`, `ALLOW_SESSION` (no more asking for the same tool and the same `subject` in this session) or `DENY` (optionally with a reason from the user). When the user presses esc or Ctrl+C, it raises `KeyboardInterrupt`, and the turn is handled as an interruption. Interactive sessions connect it to the approval callback of the tool registry, and `--yes` skips asking. The registry records an optional denial reason in the approval event and includes it in the error result sent to the model |
 | `repl.todos = source` | The todo list source, which returns a list of `TodoItem(text, status)`. The status line shows how many are done, and `/todo` lists them all |

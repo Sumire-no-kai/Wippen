@@ -1,5 +1,7 @@
 """Assemble a model session, its tool registry, and its durable log."""
 
+import os
+import stat
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import asdict, dataclass
@@ -65,6 +67,9 @@ class SessionOpening:
         # The REPL also uses its prepared metadata to select and validate
         # resumable logs. Record the same snapshot at the write boundary.
         data = dict(fields) if "tools" in fields else startup_fields(self.model, fields)
+        if isinstance(data.get("workdir"), str) and (branch := current_branch(Path(data["workdir"]))) is not None:
+            # Each process records its own branch: the checkout can move between runs.
+            data["git_branch"] = branch
         if self._restored is not None:
             # Write the whole recovery as one record before announcing the
             # resume. A process that stops here will not repeat the repair.
@@ -76,6 +81,49 @@ class SessionOpening:
             if message is not None:
                 data.update(content_fields(message, self.log.attachments, key="task_blocks"))
             self.log.append("session.started", task=message.text if message is not None else None, **data)
+
+
+def current_branch(workdir: Path) -> str | None:
+    """The branch checked out in the repository holding `workdir`, or None.
+
+    Only HEAD is read. Running `git` would load the repository's own
+    configuration, which can run commands such as core.fsmonitor. A detached
+    HEAD, a reftable repository (its HEAD file is only a stub) and an
+    unreadable file all give None: the branch only labels a session.
+    """
+    for folder in (workdir, *workdir.parents):
+        marker = folder / ".git"
+        try:
+            if marker.is_dir():
+                git_dir = marker
+            elif marker.exists():
+                # A linked worktree or submodule: `gitdir: <path>`, relative to the folder.
+                pointer = _short_text(marker)
+                if pointer is None or not pointer.startswith("gitdir: "):
+                    return None
+                git_dir = folder / pointer.removeprefix("gitdir: ")
+            else:
+                continue
+            head = _short_text(git_dir / "HEAD")
+        except (OSError, UnicodeDecodeError):
+            return None
+        if head is None or not head.startswith("ref: refs/heads/"):
+            return None
+        branch = head.removeprefix("ref: refs/heads/")
+        # Git refuses control characters in branch names; a file holding them was not written by Git.
+        if not branch or branch == ".invalid" or any(ord(char) < 32 or char == "\x7f" for char in branch):
+            return None
+        return branch
+    return None
+
+
+def _short_text(path: Path) -> str | None:
+    """A small regular file's text. O_NONBLOCK keeps a planted FIFO from stalling startup."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), encoding="utf-8") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return None
+        text = stream.read(4097)
+    return text.strip() if len(text) <= 4096 else None
 
 
 @contextmanager
