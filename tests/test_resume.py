@@ -2,6 +2,7 @@ import io
 import json
 import os
 import unittest
+from datetime import datetime, timedelta, timezone
 from shutil import copytree
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -19,7 +20,8 @@ from wippen.core.context import ContextLimits, ContextPolicy
 from wippen.core.events import EventLog, LogUnavailable
 from wippen.core.loop import run
 from wippen.core.messages import FINAL_TURN, AssistantMessage, Conversation, ToolCall, ToolMessage, ToolResult, message_record
-from wippen.repl.session import Repl
+from wippen.core.session_open import current_branch
+from wippen.repl.session import Repl, _age
 from wippen.core.sessions import ResumeError, find_session, list_sessions, restore
 from wippen.tools.file_tools import read_file_tool
 from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
@@ -382,9 +384,143 @@ class ResumeTests(unittest.TestCase):
             child.append("session.started", task="Look.", parent_session_id="x", **started)
         self.assertEqual([s.path for s in list_sessions(self.root / "logs", started)], [path])
 
+    def test_summaries_read_name_branch_cost_and_interruption_from_the_log(self):
+        charge = {"currency": "USD", "known_usd": "0.25", "priced_calls": 1, "unpriced_calls": 0}
+        with EventLog(self.root / "logs") as named:
+            named.append("session.started", task="Fix the login\nwith details", git_branch="main", **STARTED)
+            named.append("model.finished", cost=charge, message={"role": "assistant", "text": "Done.", "calls": [], "native": None})
+            named.append("session.finished", answer="Done.", stop_reason="exit", tokens=1)
+            named.append("session.renamed", name="Login fix")
+        with EventLog(self.root / "logs") as crashed:
+            crashed.append("session.started", task="Older task", **STARTED)
+            crashed.append("session.resumed", after_sequence=1, git_branch="topic", **STARTED)
+        with EventLog(self.root / "logs") as other:
+            other.append("session.started", task="Other model", **{**STARTED, "model": "other"})
+        with EventLog(self.root / "logs") as elsewhere:
+            elsewhere.append("session.started", task="Elsewhere", **{**STARTED, "workdir": "/other", "model": "other"})
+
+        by_path = {summary.path: summary for summary in list_sessions(self.root / "logs", STARTED, other_routes=True)}
+        self.assertEqual(set(by_path), {named.path, crashed.path, other.path})
+        first, second, third = by_path[named.path], by_path[crashed.path], by_path[other.path]
+        self.assertEqual((first.label, first.git_branch, first.cost.display(), first.interrupted), ("Login fix", "main", "$0.250000", False))
+        # A rename labels the session but does not make it newer.
+        self.assertEqual(first.updated, datetime.fromisoformat(events_of(named.path)[2]["time"]))
+        self.assertEqual((second.label, second.git_branch, second.interrupted), ("Older task", "topic", True))
+        self.assertEqual((third.label, third.git_branch, third.unavailable), ("Other model", None, "started with openai/other"))
+        self.assertIsNone(first.unavailable)
+        # Without other_routes, and for --continue and --resume ID, only matching sessions count.
+        self.assertEqual({s.path for s in list_sessions(self.root / "logs", STARTED)}, {named.path, crashed.path})
+        with self.assertRaisesRegex(ResumeError, "No earlier session"):
+            find_session(self.root / "logs", STARTED, other.session_id)
+        # Older readers replay past the rename.
+        self.assertEqual(restore(named.path, STARTED).answer, "Done.")
+
+    def test_picker_rows_rename_and_branch_from_real_sessions(self):
+        git = self.root / "work" / ".git"
+        git.mkdir()
+        (git / "HEAD").write_text("ref: refs/heads/feature/login\n", encoding="utf-8")
+        mock = MockAnthropic(sse("end_turn", text="Done."))
+        first, shown = self.repl(mock, "Fix the login.\r/rename\r/rename   Login \t fix  \r/rename " + "x" * 101 + "\r/exit\r")
+        self.assertIn("Give the session a name: /rename NAME", shown)
+        self.assertIn("A session name can have at most 100 characters.", shown)
+        self.assertEqual(len(mock.requests), 1)
+        (login,) = self.logs()
+        events = events_of(login)
+        self.assertEqual([e["data"] for e in events if e["event"] == "session.renamed"], [{"name": "Login fix"}])
+        self.assertEqual(events[0]["data"]["git_branch"], "feature/login")
+
+        (git / "HEAD").write_text("0123456789abcdef0123456789abcdef01234567\n", encoding="utf-8")
+        self.repl(MockAnthropic(sse("end_turn", text="Ok.")), "Second task.\r/exit\r")
+        crashed = self.logs()[-1]
+        self.assertNotIn("git_branch", events_of(crashed)[0]["data"])
+        lines = crashed.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.assertIn('"session.finished"', lines[-1])
+        crashed.write_text("".join(lines[:-1]), encoding="utf-8")
+        with EventLog(self.root / "logs") as other:
+            other.append("session.started", task="Other model.", **{**first.settings.started, "model": "other-model"})
+
+        (git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        _, shown = self.repl(MockAnthropic(), "/resume\r2\r/exit\r")
+        rows = [line for line in shown.splitlines() if "Other model." in line or "Second task." in line or "Login fix" in line]
+        self.assertEqual(len(rows), 3, shown)
+        self.assertRegex(rows[0], r"^\s+·  just now\s+Other model\.\s+· started with anthropic/other-model$")
+        self.assertRegex(rows[1], r"^\s+1  just now\s+Second task\.\s+· 1 message · unknown · interrupted$")
+        self.assertRegex(rows[2], r"^\s+2  just now\s+Login fix\s+· 1 message · unknown · feature/login$")
+        resumed = [e["data"] for e in events_of(login) if e["event"] == "session.resumed"]
+        self.assertEqual([data["git_branch"] for data in resumed], ["main"])
+
+    def test_picker_explains_when_no_listed_session_can_continue(self):
+        original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
+        with EventLog(self.root / "logs") as other:
+            other.append("session.started", task="Other model.", **{**original.settings.started, "model": "other-model"})
+        (self.logs()[0]).unlink()
+        _, shown = self.repl(MockAnthropic(), "/resume\r/exit\r")
+        self.assertIn("started with anthropic/other-model", shown)
+        self.assertIn("None of these can continue with the current provider and model.", shown)
+        self.assertNotIn("number to resume", shown)
+
+    def test_resume_dash_toggles_between_the_last_two_sessions(self):
+        mock = MockAnthropic(*(sse("end_turn", text=text) for text in ("A.", "B.", "A2.", "B2.")))
+        _, shown = self.repl(mock, (
+            "/resume -\r/new\r/resume -\rFirst.\r/new\rSecond.\r/resume -\rBack in first.\r"
+            "/resume -\rBack in second.\r/exit\r"
+        ))
+        self.assertIn("There is no previous session to return to.", shown)
+        self.assertIn("The previous session cannot be resumed: it has no messages, or another process has it open.", shown)
+        texts = {
+            tuple(e["data"]["text"] for e in events_of(path) if e["event"] == "user.message") for path in self.logs()
+        }
+        self.assertEqual(texts, {(), ("First.", "Back in first."), ("Second.", "Back in second.")})
+
     def test_nothing_to_continue_starts_a_new_session(self):
         _, shown = self.repl(MockAnthropic(), "/exit\r", resume="latest")
         self.assertIn("There is no earlier session for this directory and model. Starting a new session.", shown)
+
+
+class CurrentBranchTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+
+    def head(self, git_dir, text):
+        git_dir.mkdir(parents=True, exist_ok=True)
+        (git_dir / "HEAD").write_text(text, encoding="utf-8")
+
+    def test_reads_the_branch_from_a_checkout_and_a_linked_worktree(self):
+        self.head(self.root / "repo" / ".git", "ref: refs/heads/main\n")
+        (self.root / "repo" / "src" / "deep").mkdir(parents=True)
+        self.assertEqual(current_branch(self.root / "repo" / "src" / "deep"), "main")
+        self.head(self.root / "repo" / ".git" / "worktrees" / "wt", "ref: refs/heads/feature/x\n")
+        (self.root / "wt").mkdir()
+        (self.root / "wt" / ".git").write_text("gitdir: ../repo/.git/worktrees/wt\n", encoding="utf-8")
+        self.assertEqual(current_branch(self.root / "wt"), "feature/x")
+
+    def test_detached_reftable_malformed_and_special_heads_give_none(self):
+        work = self.root / "repo"
+        for text in ("0123456789abcdef0123456789abcdef01234567\n", "ref: refs/heads/.invalid\n",
+                     "ref: refs/heads/a\x1b[31mb\n", "ref: refs/heads/\n", "ref: refs/tags/v1\n", "x" * 5000):
+            with self.subTest(text=text[:40]):
+                self.head(work / ".git", text)
+                self.assertIsNone(current_branch(work))
+        (work / ".git" / "HEAD").unlink()
+        os.mkfifo(work / ".git" / "HEAD")
+        # A FIFO would block a plain open() until a writer appears.
+        self.assertIsNone(current_branch(work))
+        (self.root / "bad").mkdir()
+        (self.root / "bad" / ".git").write_text("not a pointer\n", encoding="utf-8")
+        self.assertIsNone(current_branch(self.root / "bad"))
+        (self.root / "dangling").mkdir()
+        (self.root / "dangling" / ".git").write_text("gitdir: missing\n", encoding="utf-8")
+        self.assertIsNone(current_branch(self.root / "dangling"))
+
+    def test_age_is_coarse_and_falls_back_to_the_date(self):
+        now = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        cases = [(timedelta(seconds=5), "just now"), (timedelta(minutes=3), "3 min ago"), (timedelta(hours=5), "5 h ago"),
+                 (timedelta(days=2), "2 d ago"), (timedelta(days=30), "2026-11-05"), (timedelta(seconds=-30), "just now")]
+        for delta, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(_age(now - delta, now), expected)
 
 
 class CliTests(unittest.TestCase):

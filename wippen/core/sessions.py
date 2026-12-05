@@ -43,6 +43,21 @@ class SessionSummary:
     title: str
     inputs: int
     workdir: str | None = None
+    name: str | None = None
+    git_branch: str | None = None
+    cost: SessionCost = SessionCost()
+    # The last process wrote no session.finished: it crashed or was killed.
+    interrupted: bool = False
+    # Why this session cannot continue with the current settings, or None.
+    unavailable: str | None = None
+
+    @property
+    def label(self) -> str:
+        """The name the user gave, otherwise the first line of the first message."""
+        if self.name:
+            return self.name
+        lines = self.title.strip().splitlines()
+        return lines[0] if lines else "(empty)"
 
 
 @dataclass(frozen=True)
@@ -83,11 +98,16 @@ class RestoredSession:
         return True
 
 
-def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = None) -> list[SessionSummary]:
+def list_sessions(
+    log_dir: Path, started: dict | None, *, exclude: str | None = None, other_routes: bool = False,
+) -> list[SessionSummary]:
     """Sessions for the same directory, provider and model, newest first.
 
     Child sessions, sessions without any input and sessions that another
-    process holds open are left out.
+    process holds open are left out. With `other_routes`, sessions in the same
+    directory that need another provider, preset or model are included too,
+    with the reason in `unavailable`, so a picker can explain why they cannot
+    be chosen instead of hiding them.
     """
     sessions = []
     for path in log_dir.glob("*.jsonl") if log_dir.is_dir() else ():
@@ -98,8 +118,14 @@ def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = 
         first = records[0]["data"] if records and records[0]["event"] == "session.started" else None
         if first is None or "parent_session_id" in first or records[0]["session_id"] == exclude:
             continue
-        if started is not None and any(first.get(field) != started.get(field) for field in MATCHING_FIELDS):
-            continue
+        unavailable = None
+        if started is not None:
+            differing = [field for field in MATCHING_FIELDS if first.get(field) != started.get(field)]
+            if differing and (not other_routes or "workdir" in differing):
+                continue
+            if differing:
+                route = "/".join(str(first[field]) for field in ("provider", "preset", "model") if first.get(field))
+                unavailable = f"started with {route}"
         withdrawn = {
             record["data"].get("input_sequence") for record in records
             if record["event"] in {"reply.finished", "session.finished"} and record["data"].get("input_disposition") == "withdrawn"
@@ -110,12 +136,36 @@ def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = 
             inputs.insert(0, first["task"])
         if (not inputs and not withdrawn) or log_in_use(path):
             continue
-        updated = records[-1]["time"].astimezone()
-        sessions.append(SessionSummary(
-            path, records[0]["session_id"], updated, inputs[0] if inputs else "[Withdrawn input]",
-            len(inputs), first.get("workdir"),
-        ))
+        sessions.append(_summary(path, records, inputs, unavailable))
     return sorted(sessions, key=lambda session: session.updated, reverse=True)
+
+
+def _summary(path: Path, records: list[dict], inputs: list[str], unavailable: str | None) -> SessionSummary:
+    """Read what a picker row shows from the records alone, without replaying the conversation."""
+    name = branch = None
+    process_open = False
+    costs = CostLedger()
+    updated = records[0]["time"]
+    for record in records:
+        event, data = record["event"], record["data"]
+        if event == "session.renamed":
+            # A rename is metadata. It does not make the session newer in the list.
+            if isinstance(data.get("name"), str) and data["name"]:
+                name = data["name"]
+            continue
+        updated = record["time"]
+        if event in ("session.started", "session.resumed"):
+            process_open = True
+            branch = data.get("git_branch")
+        elif event == "session.finished":
+            process_open = False
+        # Recorded charges only: a listing does not price older calls again.
+        costs, _ = costs.advance(event, data, record["time"])
+    return SessionSummary(
+        path, records[0]["session_id"], updated.astimezone(), inputs[0] if inputs else "[Withdrawn input]",
+        len(inputs), records[0]["data"].get("workdir"), name=name, git_branch=branch if isinstance(branch, str) else None,
+        cost=costs.cost, interrupted=process_open, unavailable=unavailable,
+    )
 
 
 def find_session(

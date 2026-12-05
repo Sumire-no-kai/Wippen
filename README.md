@@ -215,8 +215,10 @@ from your command directories appear as slash commands.
 
 To pick up where you left off, `--continue` opens the latest session for the
 same directory and model, `--resume` lists earlier sessions to choose from, and
-`/resume` switches sessions from inside the REPL. The conversation is rebuilt
-from the session's event log, and new events are appended to the same log.
+`/resume` switches sessions from inside the REPL. `/resume -` goes back to the
+previous session, and `/rename` names a session in the list. The conversation
+is rebuilt from the session's event log, and new events are appended to the
+same log.
 
 ## Layered configuration
 
