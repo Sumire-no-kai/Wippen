@@ -35,6 +35,11 @@ class WindowsShellTests(unittest.TestCase):
             output = run_command(self.workspace, {"command": "[Console]::Write('in the job')"})
         self.assertEqual(output, "Exit code: 0\nin the job")
 
+    def test_non_ascii_output_reaches_wippen_as_utf8(self):
+        # The hosted runners use an English code page, so without UTF-8 output these characters arrive as '?'.
+        output = run_command(self.workspace, {"command": "[Console]::Write('é 中文 '); Write-Output 'café 数据'"})
+        self.assertTrue(output.startswith("Exit code: 0\né 中文 café 数据"), output)
+
     def test_reports_exit_and_truncates_merged_output(self):
         output = run_command(self.workspace, {"command": (
             f"[Console]::Write('head'); [Console]::Write('x' * {TEXT_LIMIT}); "

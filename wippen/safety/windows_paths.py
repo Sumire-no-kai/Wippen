@@ -49,6 +49,10 @@ class _AttributeTag(C.Structure):
     _fields_ = [("Attributes", W.DWORD), ("ReparseTag", W.DWORD)]
 
 
+class _FileId(C.Structure):
+    _fields_ = [("VolumeSerialNumber", C.c_uint64), ("FileId", C.c_ubyte * 16)]
+
+
 class _Rename(C.Structure):
     _fields_ = [("ReplaceIfExists", W.BOOL), ("RootDirectory", W.HANDLE),
                 ("FileNameLength", W.DWORD), ("FileName", W.WCHAR * 1)]
@@ -80,13 +84,29 @@ def same_spelling(left: Path, right: Path) -> bool:
     return left.drive.lower() == right.drive.lower() and left.parts[1:] == right.parts[1:]
 
 
-def _attributes(handle) -> int:
+_REPARSE_POINT = 0x400
+# The reparse tag's name-surrogate bit (IsReparseTagNameSurrogate) marks links, junctions and mount points: entries
+# that stand for another name. Other tags keep the data in place, such as OneDrive placeholders
+# (IO_REPARSE_TAG_CLOUD_*, 0x9000xx1A) and single-file compression (IO_REPARSE_TAG_WOF, 0x80000017). Checked
+# 2026-12-05: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/c8e77b37-3909-4fe6-a4ea-2b9d423b1ee4
+# and https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-isreparsetagnamesurrogate
+_NAME_SURROGATE = 0x20000000
+
+
+def _attributes(handle) -> tuple[int, int]:
     info = _AttributeTag()
     if not _get_file_info(handle, 9, C.byref(info), C.sizeof(info)):
         raise C.WinError(C.get_last_error())
-    if info.Attributes & 0x400:
-        raise OSError("Windows reparse points cannot be opened by workspace file tools.")
-    return info.Attributes
+    if info.Attributes & _REPARSE_POINT and info.ReparseTag & _NAME_SURROGATE:
+        raise OSError("Windows links and junctions cannot be opened by workspace file tools.")
+    return info.Attributes, info.ReparseTag
+
+
+def _identity(handle) -> bytes:
+    info = _FileId()
+    if not _get_file_info(handle, 18, C.byref(info), C.sizeof(info)):  # FileIdInfo
+        raise C.WinError(C.get_last_error())
+    return bytes(info)
 
 
 def _path(handle) -> Path:
@@ -102,22 +122,43 @@ def _path(handle) -> Path:
     return result
 
 
-def _relative(parent, name, access, share, disposition, kind):
-    if len(Path(name).parts) != 1 or ntpath.isreserved(name) or name in (".", "..") or ntpath.splitdrive(name)[0]:
-        raise ValueError("Expected a single ordinary Windows filename.")
+def _open_child(parent, name, access, share, disposition, options):
     text = C.create_unicode_buffer(name)
     length = len(name.encode("utf-16-le"))
     string = _UnicodeString(length, length + 2, C.cast(text, W.LPWSTR))
     attrs = _ObjectAttributes(C.sizeof(_ObjectAttributes), parent, C.pointer(string), 0x40, None, None)
     handle = W.HANDLE()
-    # Open a single component without following a reparse point. Deny delete
-    # sharing on directory handles so an ancestor stays in place until close.
     status = _nt_create(C.byref(handle), access | _ATTRIBUTES | _SYNCHRONIZE, C.byref(attrs), C.byref(_IoStatus()),
-                        None, 0, share, disposition, kind | 0x20 | 0x200000, None, 0)
+                        None, 0, share, disposition, options, None, 0)
     if status < 0:
         raise C.WinError(_dos_error(status))
+    return handle
+
+
+def _relative(parent, name, access, share, disposition, kind):
+    if len(Path(name).parts) != 1 or ntpath.isreserved(name) or name in (".", "..") or ntpath.splitdrive(name)[0]:
+        raise ValueError("Expected a single ordinary Windows filename.")
+    # Open a single component without following a reparse point. Deny delete
+    # sharing on directory handles so an ancestor stays in place until close.
+    handle = _open_child(parent, name, access, share, disposition, kind | 0x20 | 0x200000)
     try:
-        attributes = _attributes(handle)
+        attributes, _ = _attributes(handle)
+        if attributes & _REPARSE_POINT:
+            # A placeholder or compressed file keeps its name. Its filter supplies
+            # the contents only to a handle that does not open the reparse point
+            # itself, so open it again normally and require the very same file.
+            # A link swapped in between the two opens has a different identity.
+            identity = _identity(handle)
+            reopened = _open_child(parent, name, access, share, _OPEN, kind | 0x20)
+            try:
+                attributes, _ = _attributes(reopened)
+                if _identity(reopened) != identity:
+                    raise OSError("The Windows path changed while it was opened.")
+            except BaseException:
+                _close(reopened)
+                raise
+            _close(handle)
+            handle = reopened
     except BaseException:
         _close(handle)
         raise
