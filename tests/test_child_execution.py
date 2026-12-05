@@ -211,6 +211,18 @@ class ChildExecutionTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1"
                          and sys.platform in {"darwin", "linux"}, "requires a native sandbox")
     def test_native_read_only_root_is_enforced_by_file_tools_shell_and_child(self):
+        """Write to the primary root and refuse the read-only root through each entry point.
+
+        The parent's file tools and shell and a write-capable child's file tools
+        and shell each make a control write in the primary root and a write in
+        the read-only root. Only shell processes have a private temporary
+        directory, so the shells also write there before the refused write.
+        That a child with narrower grants keeps them is covered by
+        test_child_write_approval_runs_on_main_thread_and_respects_workspace_scope,
+        test_a_read_only_parent_cannot_grant_write_access and
+        test_native_write_child_runs_only_after_primary_approval: a read child
+        gets neither write tools nor a shell.
+        """
         from wippen.tools.workspace import WorkspaceRoot
 
         with TemporaryDirectory() as tmp:
@@ -227,9 +239,11 @@ class ChildExecutionTests(unittest.TestCase):
             def calls(prefix):
                 def write(label, path):
                     return ToolCall(f"{prefix}-{label}", "write_file", {"path": path, "text": "fixture"})
+                # Each step runs only if the one before it succeeded, so the
+                # output shows that the controls passed before the refusal.
                 shell = (
-                    'printf allowed > ' + prefix + '-shell && touch "$TMPDIR/control" && '
-                    '(printf forbidden > reference/' + prefix + '-shell)'
+                    f'printf allowed > {prefix}-shell && touch "$TMPDIR/control" && echo private temp written && '
+                    f'printf forbidden > reference/{prefix}-shell'
                 )
                 return (
                     write("file", prefix + "-file"),
@@ -252,16 +266,25 @@ class ChildExecutionTests(unittest.TestCase):
                     "delegate", "run_subagent", {"task": "Check writes.", "access": "write"},
                 )), primary.with_tools((child,)), log, 1, approve=approve)
 
+            def assert_refused_after_controls(text, prefix):
+                self.assertFalse(text.startswith("Exit code: 0\n"), text)
+                self.assertIn("private temp written", text)
+                # macOS reports "Operation not permitted" and Linux "Read-only
+                # file system", in both cases naming the read-only path.
+                self.assertIn(f"reference/{prefix}-shell", text)
+                self.assertTrue(any(reason in text for reason in ("Operation not permitted", "Read-only file system")),
+                                text)
+
             self.assertFalse(batch.results[0].is_error)
             self.assertIn("read-only workspace directory", batch.results[1].text)
-            self.assertFalse(batch.results[2].text.startswith("Exit code: 0\n"))
+            assert_refused_after_controls(batch.results[2].text, "parent")
             self.assertFalse(batch.results[-1].is_error)
             child_path = next(path for path in (root / "logs").glob("*.jsonl") if path != log.path)
             results = {event["data"]["call_id"]: event["data"] for event in entries(child_path)
                        if event["event"] == "tool.finished"}
             self.assertFalse(results["child-file"]["is_error"])
             self.assertIn("read-only workspace directory", results["child-reference"]["text"])
-            self.assertFalse(results["child-shell"]["text"].startswith("Exit code: 0\n"))
+            assert_refused_after_controls(results["child-shell"]["text"], "child")
             for prefix in ("parent", "child"):
                 self.assertEqual((root / f"{prefix}-file").read_text(), "fixture")
                 self.assertEqual((root / f"{prefix}-shell").read_text(), "allowed")
@@ -270,6 +293,21 @@ class ChildExecutionTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1"
                          and sys.platform in {"darwin", "linux"}, "requires a native sandbox")
     def test_native_sibling_cannot_reuse_another_childs_network_grant(self):
+        """Check that a child reaches only what its own broker session admits.
+
+        Production child shells are offline, so no production path gives a
+        child a broker yet. This fixture injects them: the first child shares
+        the parent's NetworkSession, whose preapproved entry admits the local
+        origin, and the second gets a separate NetworkSession with no entries,
+        standing in for a narrower scope. Both run through SubagentTool, a
+        child registry and the confined shell, one after the other because
+        write-capable children share the writer lease. The second child cannot
+        reach the origin the first child's session admits, and no invocation
+        reaches an unlisted private service. The fixture does not exercise one
+        session serving siblings with different scopes: remembered interactive
+        grants are keyed by workspace scope, but through the registry a local
+        origin is admitted only by a preapproved entry, which every scope shares.
+        """
         from shlex import join
         from test_managed_shell import origin
         from wippen.safety.managed_network import NetworkSession
@@ -283,9 +321,6 @@ class ChildExecutionTests(unittest.TestCase):
             broker = NetworkSession(preapproved={Destination("127.0.0.1", port)})
             self.addCleanup(broker.close)
             parent_tools, _ = builtin_registry(workspace, log, tree=tree, offline_shell=True, network=broker)
-            # The production children stay offline. Inject two explicit
-            # broker scopes here to qualify an approved sibling and a narrower
-            # sibling through real child execution.
             narrower = NetworkSession()
             self.addCleanup(narrower.close)
             child_registries = iter(
