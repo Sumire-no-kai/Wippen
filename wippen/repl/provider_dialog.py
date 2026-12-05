@@ -294,12 +294,12 @@ def connection_settings(
     ).application().run()
 
 
-def confirm(title: str, question: str, yes: str, no: str) -> bool:
+def confirm(title: str, question: str, yes: str, no: str, *, default_no: bool = False) -> bool:
     """Return True only for the first button. Esc and Ctrl-C answer no."""
+    accept = Button(yes, handler=lambda: get_app().exit(result=True))
+    decline = Button(no, handler=lambda: get_app().exit(result=False))
     dialog = Dialog(
-        title=title, body=Label(question),
-        buttons=[Button(yes, handler=lambda: get_app().exit(result=True)),
-                 Button(no, handler=lambda: get_app().exit(result=False))],
+        title=title, body=Label(question), buttons=[accept, decline],
         with_background=True,
     )
-    return bool(_application(dialog, _keys()).run())
+    return bool(_application(dialog, _keys(), decline if default_no else accept).run())

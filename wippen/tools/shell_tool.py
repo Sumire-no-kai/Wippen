@@ -14,6 +14,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from codecs import getincrementaldecoder
 from secrets import token_hex
+from tempfile import TemporaryFile
 from time import monotonic, sleep
 
 from ..core.tool_registry import ToolDefinition, ToolError, ToolInterrupted
@@ -195,6 +196,34 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
         return "\n".join([result, *notices])
 
 
+def run_pre_tool_hook(workspace: Workspace, argv: tuple[str, ...], payload: bytes, *, cancelled=None) -> int:
+    """Run a hook in the shell backend with bounded lifetime and private stdin."""
+    timeout = 5
+    deadline = monotonic() + timeout
+    # The configured argument vector stays literal even though the platform
+    # backend enters through /bin/sh. Tool metadata is never shell source.
+    # As for a command, the marker shows the shell started inside the
+    # boundary, so a launcher failure is not mistaken for the hook's veto.
+    marker = token_hex(16)
+    command = f"printf '%s\\n' {marker}; exec {shlex.join(argv)}"
+    with TemporaryFile() as stdin, ExitStack() as resources:
+        stdin.write(payload)
+        stdin.seek(0)
+        try:
+            launch_argv, environment, descriptors, lifetime = resources.enter_context(
+                offline_launch(workspace, workspace.primary, command, read_only=True),
+            )
+        except (OSError, ToolError) as exc:
+            raise SandboxLaunchError(_launch_message(exc, "Could not prepare the sandbox ({}).")) from exc
+        result = _execute(
+            launch_argv, workspace.primary, environment, timeout, offline=True,
+            descriptors=descriptors, lifetime=lifetime, deadline=deadline, cancelled=cancelled, stdin=stdin,
+            startup=(marker + "\n").encode("ascii"),
+        )
+    # _execute owns the exit header, regardless of the hook's output.
+    return int(result.split("\n", 1)[0].removeprefix("Exit code: "))
+
+
 def _launch_message(error: OSError | ToolError, generic: str) -> str:
     """Keep a backend's own explanation, which says what to fix.
 
@@ -205,7 +234,8 @@ def _launch_message(error: OSError | ToolError, generic: str) -> str:
 
 
 def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple,
-             lifetime=None, managed=None, transfer=None, deadline, cancelled=None, startup=None):
+             lifetime=None, managed=None, transfer=None, deadline, cancelled=None,
+             stdin=subprocess.DEVNULL, startup=None):
     def remaining():
         return managed.remaining() if managed is not None else deadline - monotonic()
 
@@ -221,7 +251,7 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
     try:
         with subprocess.Popen(
             argv, cwd=directory, env=environment,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True, pass_fds=descriptors,
         ) as process:
             try:

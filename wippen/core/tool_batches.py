@@ -11,7 +11,7 @@ from .cost import SessionCost, SharedCostAllowance
 from .events import EventLog
 from .file_versions import FileTracking, FileVersion
 from .messages import ToolCall, ToolResult, result_record
-from .tool_registry import ExecutionFailure, ToolApproval, ToolBudget, ToolContext, ToolRegistry, ToolInterrupted
+from .tool_registry import ExecutionFailure, HookDecision, ToolApproval, ToolBudget, ToolContext, ToolRegistry, ToolInterrupted
 
 MAX_READ_WORKERS = 8
 ToolSchedule = tuple[tuple[int, ...], ...]
@@ -101,6 +101,7 @@ class _Invocation:
     decision: ToolApproval | None = None
     file_version: FileVersion | None = None
     failure: ExecutionFailure | None = None
+    hooks: list[HookDecision] = field(default_factory=list)
     # Time inside this invocation spent waiting for the user's approval.
     approval_ns: int = 0
 
@@ -185,7 +186,8 @@ def execute_tool_batch(
                                   approve_child=timed_approve if approve is not None else None,
                                   report_approval_wait=invocation.report_approval_wait, child_calls=child_calls,
                                   file_tracking=FileTracking(log.file_versions, invocation.report_file_version),
-                                  report_execution_failure=invocation.report_execution_failure)
+                                  report_execution_failure=invocation.report_execution_failure,
+                                  report_hook=invocation.hooks.append)
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
@@ -271,6 +273,11 @@ def _run_read_group(
                     return False
                 return invocation.report_child(child_id, tokens)
 
+        def report_hook(decision: HookDecision) -> None:
+            with lock:
+                if not stop.is_set():
+                    invocation.hooks.append(decision)
+
         def report_child_cost(cost: SessionCost) -> None:
             with lock:
                 if not stop.is_set():
@@ -286,7 +293,8 @@ def _run_read_group(
                                   approve_child=(lambda call: prompt(call, invocation)) if approve is not None else None,
                                   child_calls=child_calls,
                                   file_tracking=FileTracking(file_versions, invocation.report_file_version),
-                                  report_execution_failure=invocation.report_execution_failure)
+                                  report_execution_failure=invocation.report_execution_failure,
+                                  report_hook=report_hook)
             intercepted = resolve(invocation.call) if resolve is not None else None
             decisions = []
             result = intercepted if intercepted is not None else registry.execute(
@@ -360,7 +368,7 @@ def _record_approval(log: EventLog, turn: int, call: ToolCall, decision: ToolApp
     admission = decision.admission
     fields = {}
     if admission is not None:
-        fields["source"] = admission.source
+        fields["source"] = decision.source_override or admission.source
         if (rule := admission.rule) is not None:
             fields["rule"] = {"action": rule.action, "effect": rule.effect}
             if rule.resource is not None:
@@ -423,6 +431,11 @@ def _finished(
     # Interrupted calls and errors with a content digest do not advance it.
     if status != "completed" or (result.is_error and observed is not None and observed.sha256 is not None):
         observed = None
+    for hook in invocation.hooks:
+        record_hook = asdict(hook)
+        if hook.failure is None:
+            del record_hook["failure"]
+        log.append("hook.finished", turn=turn, call_id=invocation.call.id, **record_hook)
     failure = invocation.failure or _approval_failure(invocation.decision)
     log.append(
         "tool.finished", turn=turn, status=status,
