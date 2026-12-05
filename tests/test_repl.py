@@ -6,8 +6,10 @@ import pty
 import termios
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import anthropic
@@ -32,6 +34,7 @@ from wippen.core.messages import (
     FINAL_TURN, AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult,
     UserMessage,
 )
+from wippen.core.session_open import CurrentLog
 from wippen.repl.session import Repl, ReplSettings, SlashCommands
 from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
 from wippen.tools.file_tools import read_file_tool
@@ -121,6 +124,35 @@ class ReplSessionTests(unittest.TestCase):
             self.assertEqual(repl.run(), 0)
         logs = sorted((root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
         return shown.getvalue(), [events_of(path) for path in logs]
+
+    def test_locked_resume_does_not_discover_tools_or_log_events_for_abandoned_session(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        mock = MockAnthropic()
+        options = settings(mock, root)
+        current_log = CurrentLog()
+        attempts = []
+
+        def prepare(restored):
+            label = "fresh" if restored is None else "resume"
+            attempts.append(label)
+            current_log.append("mcp.server", server=label, status="ready", transport="streamable-http")
+            return mock.session(), options.registry, options.started
+
+        with EventLog(options.log_dir) as locked, create_pipe_input() as keyboard:
+            locked.append("session.started", task="Earlier question.", **options.started)
+            repl = Repl(replace(options, current_log=current_log, prepare_session=prepare),
+                        input=keyboard, output=DummyOutput())
+            # Another writer acquired the log between selecting it and resuming it.
+            with patch("wippen.repl.session.find_session", return_value=SimpleNamespace(path=locked.path)):
+                repl.resume(locked.session_id)
+            try:
+                records = events_of(repl.log.path)
+                self.assertEqual(attempts, ["fresh"])
+                self.assertEqual([item["data"]["server"] for item in records if item["event"] == "mcp.server"],
+                                 ["fresh"])
+            finally:
+                repl._close_session()
 
     def test_two_messages_continue_one_conversation_and_log(self):
         mock = MockAnthropic(

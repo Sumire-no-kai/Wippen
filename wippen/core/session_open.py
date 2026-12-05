@@ -34,6 +34,16 @@ class CurrentLog:
             for event, data in waiting:
                 log.append(event, **data)
 
+    @contextmanager
+    def startup_attempt(self) -> Iterator[None]:
+        """Keep earlier process-owned events when a session fails to start."""
+        boundary = len(self._waiting)
+        try:
+            yield
+        except BaseException:
+            del self._waiting[boundary:]
+            raise
+
 
 def startup_fields(model: ModelSession, fields: dict) -> dict:
     """Use the native tool list for both resume matching and startup records."""
@@ -87,6 +97,7 @@ def open_session(
     listeners: Sequence[Callable[[str, dict], None]] = (),
     restored: RestoredSession | None = None,
     price: PriceCall | None = None,
+    prepare_registry: Callable[[], ToolRegistry] | None = None,
 ) -> Iterator[SessionOpening]:
     """Share session setup while allowing the caller to keep process-owned resources alive.
 
@@ -96,7 +107,6 @@ def open_session(
     # Keep the writer lock until the model client has finished closing. A
     # linked child may be selected for follow-up from another process.
     with ExitStack() as writer, ExitStack() as resources:
-        registry = tools if isinstance(tools, ToolRegistry) else ToolRegistry(tools)
         # Resume claims the original log's lock before opening a replacement
         # model session. Keep the original byte boundary, archive version and cost.
         if restored is None:
@@ -107,5 +117,9 @@ def open_session(
                 listeners, version=restored.version, cost=restored.cost, price=price, file_versions=restored.file_versions,
             )
             writer.enter_context(log)
+        if prepare_registry is not None:
+            registry = prepare_registry()
+        else:
+            registry = tools if isinstance(tools, ToolRegistry) else ToolRegistry(tools)
         model = resources.enter_context(open_model(registry.definitions))
         yield SessionOpening(model, registry, log, writer, restored)

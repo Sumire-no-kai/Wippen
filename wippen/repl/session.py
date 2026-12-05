@@ -644,21 +644,33 @@ class Repl:
         A restored session appends to its own log. Raises LogUnavailable when
         another process holds that log or it changed after it was read.
         """
-        finish_state = self.prepare_session_state(restored) if self.prepare_session_state is not None else None
-        registry, fields = self.settings.registry, self.settings.started
+        finish_state = None
+        fields = self.settings.started
         model = self.settings.new_session
-        if self.settings.prepare_session is not None:
-            prepared, registry, fields = self.settings.prepare_session(restored)
+
+        def prepare_registry() -> ToolRegistry:
+            nonlocal finish_state, fields, model
+            # Restore the roots before discovery, after the writer admits resume.
+            if self.prepare_session_state is not None:
+                finish_state = self.prepare_session_state(restored)
+            if self.settings.prepare_session is not None:
+                prepared, registry, fields = self.settings.prepare_session(restored)
+            elif restored is not None and self.settings.resume_session is not None:
+                prepared, registry, fields = self.settings.resume_session(restored)
+            else:
+                return self.settings.registry
             model = lambda: prepared
-        elif restored is not None and self.settings.resume_session is not None:
-            resumed_model, registry, fields = self.settings.resume_session(restored)
-            model = lambda: resumed_model
+            return registry
+
         with ExitStack() as resources:
-            opening = resources.enter_context(open_session(
-                self.settings.log_dir, registry, lambda _: nullcontext(model()),
-                listeners=(self._on_event,), restored=restored, price=self.settings.price,
-            ))
-            opening.start(fields, interactive=True)
+            current_log = self.settings.current_log
+            with current_log.startup_attempt() if current_log is not None else nullcontext():
+                opening = resources.enter_context(open_session(
+                    self.settings.log_dir, self.settings.registry, lambda _: nullcontext(model()),
+                    listeners=(self._on_event,), restored=restored, price=self.settings.price,
+                    prepare_registry=prepare_registry,
+                ))
+                opening.start(fields, interactive=True)
             self._session_resources = resources.pop_all()
         self._log = opening.log
         self._allowed.clear()
