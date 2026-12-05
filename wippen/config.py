@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from .paths import user_directory
 from .providers.presets import CHAT_PRESETS
+from .safety.hook_settings import PreToolHook
 from .safety.outbound_policy import Destination
 from .safety.policy import MODES, PATH_ACTIONS, PermissionPolicy, Rule
 from .tools.workspace import is_environment_path
@@ -76,6 +77,9 @@ class RuntimeConfig:
     shell_sandbox: bool = True
     network_allow: tuple[Destination, ...] = ()
     project_network_allow: tuple[tuple[Path, tuple[Destination, ...]], ...] = ()
+
+    user_hooks: tuple[PreToolHook, ...] = ()
+    project_hooks: tuple[PreToolHook, ...] = ()
 
     def allowed_mcp_servers(self, allowed_project: Sequence[str]) -> tuple[MCPServerConfig, ...]:
         """Return servers eligible to start. Project definitions require per-run consent."""
@@ -245,6 +249,28 @@ def _user_directory() -> Path:
     return user_directory("config")
 
 
+def _pre_tool_hooks(value: object) -> tuple[PreToolHook, ...]:
+    """Parse a complete hook list without putting its values in diagnostics."""
+    if not isinstance(value, dict) or set(value) != {"pre_tool"} or not isinstance(value["pre_tool"], list):
+        raise ConfigError("hooks must contain a pre_tool list.")
+    hooks = []
+    for item in value["pre_tool"]:
+        if not isinstance(item, dict) or set(item) - {"name", "tool", "argv"} or not {"tool", "argv"} <= item.keys():
+            raise ConfigError("Each pre-tool hook needs a tool and an argv list.")
+        tool, argv = item["tool"], item["argv"]
+        if not isinstance(tool, str) or (tool != "*" and not _NAME.fullmatch(tool)):
+            raise ConfigError("Use an exact tool name or * for each pre-tool hook.")
+        if (not isinstance(argv, list) or not argv
+                or not all(isinstance(part, str) and "\0" not in part for part in argv)
+                or not argv[0].strip() or argv[0].startswith("-")):
+            raise ConfigError("Each hook argv needs an executable followed by string arguments.")
+        name = item.get("name")
+        if name is not None and (not isinstance(name, str) or len(name) > 64 or not _NAME.fullmatch(name)):
+            raise ConfigError("A hook name must be 1–64 letters, digits, underscores or hyphens.")
+        hooks.append(PreToolHook(tool, tuple(argv), name))
+    return tuple(hooks)
+
+
 def load_config(
     workdir: Path,
     overrides: Mapping[str, object],
@@ -270,6 +296,7 @@ def load_config(
     private_paths: list[Path] = []
     network_allow = ()
     project_network_allow = []
+    user_hooks, project_hooks = (), ()
     user_layer = _read_layer(user / "config.json")
     layers: list[tuple[Source, Path, Mapping[str, object]]] = [("user", user, user_layer)]
     attached = dict.fromkeys(_directory(str(root), Path.cwd()) for root in additional_roots)
@@ -286,7 +313,7 @@ def load_config(
     layers.append(("cli", workdir, overrides))
     for source, directory, layer in layers:
         extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {
-            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "shell_sandbox", "offline_shell", "network_allow",
+            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "shell_sandbox", "offline_shell", "network_allow", "hooks",
         }
         if extra:
             raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
@@ -306,6 +333,11 @@ def load_config(
                     raise ConfigError("Set shell_sandbox to true or false in the user configuration.")
                 if key == "shell_sandbox" or "shell_sandbox" not in layer:
                     shell_sandbox = value
+            elif key == "hooks":
+                if source == "user":
+                    user_hooks = _pre_tool_hooks(value)
+                elif source == "project" and directory == project:
+                    project_hooks = _pre_tool_hooks(value)
             elif key == "network_allow":
                 try:
                     destinations = tuple(dict.fromkeys(
@@ -385,7 +417,7 @@ def load_config(
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
         extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths), shell_sandbox,
-        network_allow, tuple(project_network_allow),
+        network_allow, tuple(project_network_allow), user_hooks, project_hooks,
     )
 
 
