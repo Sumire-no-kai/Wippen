@@ -127,6 +127,7 @@ class _Invocation:
         self.scope = scope
         self.deadline = deadline
         self.grants = {grant.destination: grant for grant in grants}
+        self.approvals: dict[Destination, tuple[asyncio.Task[EndpointGrant], set[_Client]]] = {}
         self.approve = approve
         self.resolve = resolve
         self.audit = audit
@@ -176,6 +177,27 @@ class _Invocation:
         if self.audit is not None:
             self.audit(BrokerEvent(self.scope, destination, outcome))
 
+    async def request_grant(self, destination, clients):
+        try:
+            grant = await self.approve(destination)
+        except Exception:
+            raise _Rejected("approval_failed", b"503 Service Unavailable") from None
+        now = self.loop.time()
+        if self.closed or not any(not client.lost.is_set() for client in clients):
+            current = self.approvals.get(destination)
+            if current is not None and current[1] is clients:
+                del self.approvals[destination]
+            raise _Rejected("abandoned")
+        if now >= self.deadline:
+            raise _Rejected("expired", b"408 Request Timeout")
+        if grant is None:
+            raise _Rejected("refused")
+        if decide_destination(destination, grant, None, now=now).effect != "allow":
+            raise _Rejected("invalid_or_expired_grant")
+        # Approval belongs to the invocation, even when DNS or a dial fails.
+        self.grants[destination] = grant
+        return grant
+
     async def wait_for_approval(self, destination, client: _Client):
         if self.approve is None:
             raise _Rejected("ungranted")
@@ -183,11 +205,15 @@ class _Invocation:
         client.check_pending_buffer()
         disconnected = asyncio.create_task(client.lost.wait())
 
-        async def request_grant():
-            return await self.approve(destination)
-
-        approval = asyncio.create_task(request_grant())
-        approval.add_done_callback(_consume_approval)
+        shared = self.approvals.get(destination)
+        if shared is None:
+            clients = {client}
+            approval = asyncio.create_task(self.request_grant(destination, clients))
+            approval.add_done_callback(_consume_approval)
+            self.approvals[destination] = approval, clients
+        else:
+            approval, clients = shared
+            clients.add(client)
         try:
             done, _ = await asyncio.wait(
                 (disconnected, approval), timeout=max(0, self.deadline - self.loop.time()),
@@ -198,25 +224,24 @@ class _Invocation:
             if approval not in done or self.loop.time() >= self.deadline:
                 raise _Rejected("expired", b"408 Request Timeout")
             try:
-                grant = approval.result()
+                return approval.result()
             except asyncio.CancelledError:
                 raise _Rejected("abandoned") from None
-            except Exception:
-                raise _Rejected("approval_failed", b"503 Service Unavailable") from None
-            if grant is None:
-                raise _Rejected("refused")
-            if decide_destination(destination, grant, None, now=self.loop.time()).effect != "allow":
-                raise _Rejected("invalid_or_expired_grant")
-            return grant
         finally:
             client.waiting = False
             disconnected.cancel()
-            if not approval.done():
+            clients.discard(client)
+            if not clients and not approval.done():
+                # Only the last departing client can abandon the shared
+                # question. A completed refusal stays cached for this run.
+                del self.approvals[destination]
                 approval.cancel()
 
     async def endpoint(self, request: ProxyRequest, client: _Client):
         destination = request.destination
         grant = self.grants.get(destination)
+        if grant is not None and self.loop.time() >= grant.expires_at:
+            raise _Rejected("expired", b"408 Request Timeout")
         effect = decide_destination(destination, grant, None, now=self.loop.time()).effect
         if effect == "deny":
             raise _Rejected("address_denied")
@@ -243,7 +268,6 @@ class _Invocation:
         if client.lost.is_set() or self.closed or self.loop.time() >= deadline:
             upstream[1].close()
             raise _Rejected("abandoned" if client.lost.is_set() or self.closed else "expired")
-        self.grants[destination] = grant
         return upstream[0], upstream[1], deadline
 
     async def serve(self, reader, writer):
