@@ -17,7 +17,7 @@ from tempfile import TemporaryFile
 from time import monotonic, sleep
 
 from ..core.tool_registry import ToolDefinition, ToolError, ToolInterrupted
-from ..safety.destructive_commands import destructive_operation
+from ..safety.destructive_commands import DestructiveCommand, destructive_command
 from ..safety.offline_shell import managed_launch, offline_launch
 from .workspace import ReadError, TEXT_LIMIT, Workspace
 
@@ -56,8 +56,8 @@ class ShellTool:
         """Host shell could connect directly, including on native Windows."""
         return not self.offline
 
-    def mandatory_operation(self, call) -> str | None:
-        return destructive_operation(call.arguments["command"], powershell=sys.platform == "win32")
+    def mandatory_operation(self, call) -> DestructiveCommand | None:
+        return destructive_command(call.arguments["command"], powershell=sys.platform == "win32")
 
     def invoke(self, call, context):
         report = context.report_execution_failure if context is not None else None

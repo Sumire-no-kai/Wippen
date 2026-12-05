@@ -287,13 +287,17 @@ class ToolRegistry:
         if binding is not None:
             call = replace(call, arguments={**call.arguments, binding.key: binding.argument})
         marked_outbound = context is not None and context.untrusted and getattr(tool, "external", False)
-        proposed_operation = getattr(tool, "mandatory_operation", None)
-        operation = proposed_operation(call) if proposed_operation is not None and not boundary else None
+        mandatory = getattr(tool, "mandatory_operation", None)
+        match = mandatory(call) if mandatory is not None and not boundary else None
+        operation = match.operation if match is not None else None
         explanation = None
         if operation is not None:
             explanation = f"{operation} requires human approval for this invocation."
         elif marked_outbound:
             explanation = "Untrusted context requires approval for each outbound invocation."
+        # The prompt also quotes the matched segment of a long command. Denial
+        # reasons and the audit record keep only the family, without operands.
+        prompt = f"{explanation} Matched: {match.segment}" if match is not None else explanation
         if explanation is not None:
             needs_human = True
         admission = self._policy.decide(
@@ -337,8 +341,8 @@ class ToolRegistry:
             if approve is not None:
                 try:
                     request = (
-                        MandatoryApproval(call.id, call.name, call.arguments, explanation)
-                        if explanation is not None else call
+                        MandatoryApproval(call.id, call.name, call.arguments, prompt)
+                        if prompt is not None else call
                     )
                     proposed = approve(deepcopy(request))
                 except Exception as exc:
