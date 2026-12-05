@@ -115,16 +115,83 @@ class StaleWriteTests(unittest.TestCase):
                 self.assertFalse(execute(registry, other, write).is_error)
             self.assertEqual(target.read_text(), "approved replacement")
 
-    def test_unread_creation_is_recorded_and_missing_previous_version_cannot_be_recreated(self):
+    def test_reread_of_deleted_file_allows_recreation(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             target = root / "new.txt"
             log = EventLog(root / "logs")
             registry, _ = builtin_registry(Workspace(root), log)
-            write = ToolCall("write", "write_file", {"path": "new.txt", "text": "created"})
+            target.write_text("original", encoding="utf-8")
+            read = ToolCall("read", "read_file", {"path": target.name})
+            write = ToolCall("write", "write_file", {"path": target.name, "text": "created"})
             with log:
+                self.assertFalse(execute(registry, log, read).is_error)
+                target.unlink()
+                blocked = execute(registry, log, write)
+                self.assertIn("deleted since you last read or wrote it", blocked.text)
+                self.assertFalse(target.exists())
+                missing = execute(registry, log, read)
+                self.assertTrue(missing.is_error)
+                self.assertIn("does not exist", missing.text)
+                self.assertIn(str(target), log.file_versions)
+                self.assertIsNone(log.file_versions[str(target)])
                 self.assertFalse(execute(registry, log, write).is_error)
                 self.assertEqual(log.file_versions[str(target)], sha256(b"created").hexdigest())
-                target.unlink()
-                self.assertIn("Read it again", execute(registry, log, write).text)
+            self.assertEqual(target.read_text(encoding="utf-8"), "created")
+
+    def test_missing_observation_is_restored_before_recreation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "notes.txt"
+            target.write_text("original", encoding="utf-8")
+            fields = {"workdir": str(root), "provider": "fixture", "model": "fixture"}
+
+            def external_change(event, data):
+                if event == "turn.started" and data["turn"] == 2:
+                    target.unlink()
+
+            log = EventLog(root / "logs", listeners=(external_change,))
+            registry, _ = builtin_registry(Workspace(root), log)
+            read = ToolCall("read", "read_file", {"path": target.name})
+            write = ToolCall("write", "write_file", {"path": target.name, "text": "created"})
+            missing = ToolCall("missing", "read_file", {"path": target.name})
+            model = Session(reply(calls=(read,)), reply(calls=(write,)), reply(calls=(missing,)), reply("Done."))
+
+            with log:
+                log.append("session.started", task="Update the notes.", **fields)
+                result = run(model, log, root, conversation=Conversation.start("Update the notes."), first_turn=1,
+                             context_limits=ContextLimits(100), max_turns=None, token_budget=None,
+                             on_text=lambda _: None, registry=registry, approve_tool=lambda _: ToolApproval(True, "user"))
+                log.append("session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+            outcomes = [row["data"] for row in entries(log.path) if row["event"] == "tool.finished"]
+            self.assertIn("deleted since you last read or wrote it", outcomes[1]["text"])
+            self.assertTrue(outcomes[2]["is_error"])
+            self.assertEqual(outcomes[2]["file_version"], {"path": str(target), "sha256": None})
+
+            restored = restore(log.path, fields)
+            self.assertIn(str(target), restored.file_versions)
+            self.assertIsNone(restored.file_versions[str(target)])
+            with open_session(root / "logs", registry, lambda _: nullcontext(Session()), restored=restored) as opening:
+                opening.start(fields)
+                self.assertFalse(execute(opening.registry, opening.log, write, restored.last_turn + 1).is_error)
+            self.assertEqual(target.read_text(encoding="utf-8"), "created")
+
+    def test_agent_can_recreate_a_file_it_removed_with_a_command(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "notes.txt"
+            target.write_text("original", encoding="utf-8")
+            log = EventLog(root / "logs")
+            registry, _ = builtin_registry(Workspace(root), log)
+            read = ToolCall("read", "read_file", {"path": target.name})
+            remove = ToolCall("remove", "run_command", {"command": "rm notes.txt"})
+            write = ToolCall("write", "write_file", {"path": target.name, "text": "created"})
+            with log:
+                self.assertFalse(execute(registry, log, read).is_error)
+                removed = execute(registry, log, remove)
+                self.assertFalse(removed.is_error, removed.text)
                 self.assertFalse(target.exists())
+                self.assertTrue(execute(registry, log, write).is_error)
+                self.assertTrue(execute(registry, log, read).is_error)
+                self.assertFalse(execute(registry, log, write).is_error)
+            self.assertEqual(target.read_text(encoding="utf-8"), "created")

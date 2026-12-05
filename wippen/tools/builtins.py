@@ -159,7 +159,7 @@ def workspace_registry(
                     skill = resolve_skill(args[key])
                     workspace.check_private(skill.path)
                     return skill
-                target = workspace.resolve(args[key])
+                target, _ = files.read_target(args[key])
             elif call.name == "run_command":
                 target = workspace.resolve(args.get(key) or ".", write=True)
             else:

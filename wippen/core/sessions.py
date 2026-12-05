@@ -73,7 +73,7 @@ class RestoredSession:
     deferred_tools: tuple[ToolDefinition, ...] | None = None
     context_meter: ContextMeter = field(default_factory=ContextMeter)
     retained_tool_turn: int | None = None
-    file_versions: dict[str, str] = field(default_factory=dict)
+    file_versions: dict[str, str | None] = field(default_factory=dict)
 
     def record_recovery(self, log: EventLog) -> bool:
         """Commit the same interruption decision for startup and an in-process cancel."""
@@ -247,7 +247,7 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None,
     withdrawable = 1 if task is not None else None
     withdrawable_media = bool(first.get("task_blocks"))
     media_sequences: dict[str, int] = {}
-    file_versions: dict[str, str] = {}
+    file_versions: dict[str, str | None] = {}
     recovery = None
     completed_tool_turn = None
     # Historical logs keep the media correction and later finished tools,
@@ -380,12 +380,13 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None,
                     _field(data, "call_id", str), _field(data, "text", str), _field(data, "is_error", bool),
                     data.get("content_blocks", ()),
                 )
-                if "file_version" in data and not result.is_error:
+                if "file_version" in data:
                     try:
                         observed = FileVersion.from_record(data["file_version"])
                     except ValueError as exc:
                         raise ResumeError(str(exc)) from exc
-                    file_versions[observed.path] = observed.sha256
+                    if not result.is_error or observed.sha256 is None:
+                        file_versions[observed.path] = observed.sha256
                 if data.get("content_blocks"):
                     media_sequences[result.call_id] = record["sequence"]
                 results[result.call_id] = result

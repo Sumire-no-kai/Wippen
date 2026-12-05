@@ -9,23 +9,25 @@ import re
 @dataclass(frozen=True)
 class FileVersion:
     path: str
-    sha256: str
+    sha256: str | None
 
     @classmethod
     def from_record(cls, data: object) -> "FileVersion":
         if not isinstance(data, dict):
             raise ValueError("Invalid tool file version.")
         path = data.get("path")
-        digest = data.get("sha256")
+        if "sha256" not in data:
+            raise ValueError("Invalid tool file version.")
+        digest = data["sha256"]
         if (not isinstance(path, str) or "\0" in path or not Path(path).is_absolute()
-                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                or (digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)))):
             raise ValueError("Invalid tool file version.")
         return cls(path, digest)
 
 
 @dataclass(frozen=True)
 class FileTracking:
-    """Give one file operation a read-only view and a place to report success."""
+    """Give one file operation a read-only view and a place to report an observation."""
 
-    last_seen: Mapping[str, str]
+    last_seen: Mapping[str, str | None]
     report: Callable[[FileVersion], None]

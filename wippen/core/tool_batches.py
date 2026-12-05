@@ -229,7 +229,7 @@ def _run_read_group(
     should_cancel: Callable[[], bool] | None,
     child_calls: int,
     *,
-    file_versions: dict[str, str],
+    file_versions: dict[str, str | None],
 ) -> tuple[list[_Invocation], bool]:
     """Collect read outcomes and freeze the exact started set when interrupted."""
     stop = Event()
@@ -389,7 +389,11 @@ def _finished(
         result = ToolResult(invocation.call.id, "Could not archive the tool result's attachment.", True)
         record = result_record(result)
     waited = {"approval_ns": invocation.approval_ns} if invocation.approval_ns else {}
-    observed = invocation.file_version if status == "completed" and not result.is_error else None
+    observed = invocation.file_version
+    # A read can successfully observe absence even though it returns no text.
+    # Interrupted calls and errors with a content digest do not advance it.
+    if status != "completed" or (result.is_error and observed is not None and observed.sha256 is not None):
+        observed = None
     log.append(
         "tool.finished", turn=turn, status=status,
         elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **record,

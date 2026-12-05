@@ -84,8 +84,11 @@ def record_read_version(path: Path, initial: os.stat_result, tracking: FileTrack
 
 
 def _require_version(tracking: FileTracking | None, target: Path, current: str | None) -> None:
-    expected = tracking.last_seen.get(str(target)) if tracking is not None else None
-    if expected is not None and expected != current:
+    if tracking is None or str(target) not in tracking.last_seen:
+        return
+    if tracking.last_seen[str(target)] != current:
+        if current is None:
+            raise ToolError("The file was deleted since you last read or wrote it. Read it again before writing.")
         raise ToolError("The file changed since you last read or wrote it. Read it again before editing.")
 
 
@@ -135,9 +138,7 @@ class FileTools:
         if offset and (start is not None or end is not None):
             raise ToolError("Choose a character offset or a line range.")
         try:
-            target = self._workspace.resolve(args["path"])
-            self._check_bound_path(args["path"], target)
-            initial = target.stat()
+            target, initial = self.read_target(args["path"])
             if not stat.S_ISREG(initial.st_mode):
                 raise ToolError("Path must name a regular file.")
             if start is not None or end is not None:
@@ -214,6 +215,17 @@ class FileTools:
     def _check_bound_path(self, name: str, target: Path) -> None:
         if self._bound_paths and Path(name) != target:
             raise ToolError("The file destination changed after admission.")
+
+    def read_target(self, path: str) -> tuple[Path, os.stat_result]:
+        """Check the read boundary even when no file exists to resolve strictly."""
+        target = self._workspace.resolve(path, allow_missing=True)
+        self._check_bound_path(path, target)
+        try:
+            return target, target.stat()
+        except FileNotFoundError as exc:
+            raise ResourceUnavailable(
+                "File does not exist. Check the relative path.", absence=FileVersion(str(target), None),
+            ) from exc
 
     def write_target(self, path: str, *, allow_missing: bool = False) -> Path:
         """Apply the same write boundary at admission and again inside the handler."""

@@ -76,7 +76,7 @@ class EventLog:
         self.version = LOG_VERSION
         self._costs = CostLedger(price=price)
         self._sequence = 0
-        self.file_versions: dict[str, str] = {}
+        self.file_versions: dict[str, str | None] = {}
         self._file: TextIO | None = None
         self._listeners = tuple(listeners)
         self._read_size: int | None = None
@@ -86,7 +86,7 @@ class EventLog:
         cls, path: Path, session_id: str, sequence: int, read_size: int,
         listeners: Sequence[Callable[[str, dict], None]] = (), *, version: int | None = None,
         cost: SessionCost = SessionCost(), price: PriceCall | None = None,
-        file_versions: dict[str, str] | None = None,
+        file_versions: dict[str, str | None] | None = None,
     ) -> "EventLog":
         """Continue a session's own log after it was read up to `read_size` bytes."""
         log = cls(path.parent, listeners, price=price)
