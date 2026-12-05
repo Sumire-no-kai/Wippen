@@ -59,6 +59,11 @@ class ResourceUnavailable(ToolError):
         self.absence = absence
 
 
+# Every MCP tool name starts with this namespace. Resume relies on it to
+# recognize MCP results in logs written before the provenance marker.
+MCP_TOOL_PREFIX = "mcp__"
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     """Provider-neutral declaration and execution policy for a capability."""

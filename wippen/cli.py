@@ -568,8 +568,9 @@ def _run_provider(
         return current_log.log.untrusted if current_log.log is not None else opening_marked
 
     def revoke_prior_connections(event, data):
-        if event == "security.context_marked" and scoped_remote is not None:
-            scoped_remote.close()
+        # MCP servers keep running. Only relays opened before the marker close.
+        if event == "security.context_marked" and network is not None:
+            network.close_connections()
 
     def confirm_project_network(project, destinations):
         from .repl.provider_dialog import confirm

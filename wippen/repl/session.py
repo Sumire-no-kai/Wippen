@@ -580,7 +580,7 @@ class Repl:
         self.display.approval(ApprovalRequest(
             request.call_id, request.tool, "Allow outbound HTTP(S)?",
             f"{host}:{destination.port}", f"{request.tool} · {request.directory}" + (
-                " · Untrusted context requires approval for each connection." if request.human_only else ""
+                " · Untrusted context requires approval for this destination in each invocation." if request.human_only else ""
             ),
         ))
         choice = self._choose(network=True, human_only=True) if request.human_only else self._choose(network=True)
@@ -791,8 +791,10 @@ class Repl:
             self._timing.add(data)
         elif name == "context.checked" and isinstance(data.get("input_tokens"), int):
             self.context = (data["input_tokens"], data["context_window_tokens"])
-        if name == "security.context_marked" and self.settings.close_session_extensions is not None:
-            self.settings.close_session_extensions()
+        if name == "security.context_marked" and self.settings.network is not None:
+            # MCP servers keep running. Their open relays close, and the
+            # broker decides each new connection under the marker.
+            self.settings.network.close_connections()
         if is_request_refusal(name, data):
             self._refused_turn = data["turn"]
         self.display.event(name, data)

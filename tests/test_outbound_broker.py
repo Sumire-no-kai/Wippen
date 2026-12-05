@@ -132,7 +132,7 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         self.resolve.assert_awaited_once_with(target)
         self.assertEqual([event.outcome for event in self.events], ["allowed", "ungranted"])
 
-    async def test_marked_connections_reprompt_for_a_preapproved_endpoint(self):
+    async def test_marked_connections_ask_once_per_invocation_for_a_preapproved_endpoint(self):
         async def serve(reader, writer):
             await reader.readuntil(b"\r\n\r\n")
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
@@ -149,11 +149,62 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                                               approve=ask, require_human=lambda: True) as proxy:
                 for _ in range(2):
                     self.assertIn(b"200 OK", await self.http_request(proxy, target.host, port))
+                self.assertEqual(ask.await_count, 1)
+                # A long-lived route ends each tool invocation this way.
+                await self.broker.close_connections()
+                self.assertIn(b"200 OK", await self.http_request(proxy, target.host, port))
             self.assertEqual(ask.await_count, 2)
+            async with self.broker.invocation("next", deadline=self.deadline(), grants=[initial],
+                                              approve=ask, require_human=lambda: True) as proxy:
+                self.assertIn(b"200 OK", await self.http_request(proxy, target.host, port))
+            self.assertEqual(ask.await_count, 3)
             async with self.broker.invocation("unattended", deadline=self.deadline(), grants=[initial],
                                               require_human=lambda: True) as proxy:
                 self.assertIn(b"403 Forbidden", await self.http_request(proxy, target.host, port))
-            self.assertEqual([event.outcome for event in self.events], ["allowed", "allowed", "human_required"])
+            self.assertEqual([event.outcome for event in self.events], ["allowed"] * 4 + ["human_required"])
+
+    async def test_closing_connections_ends_an_open_tunnel_without_closing_the_listener(self):
+        received = []
+
+        async def echo(reader, writer):
+            while data := await reader.read(100):
+                received.append(data)
+                writer.write(data)
+                await writer.drain()
+
+        async with self.origin(echo) as port:
+            target = Destination("127.0.0.1", port)
+            grant = EndpointGrant(target, None, frozenset({_LOCAL}), by="preapproved")
+
+            async def approve(destination):
+                return EndpointGrant(destination, None, by="user", scope="once")
+
+            async def tunnel(proxy):
+                reader, writer = await asyncio.open_connection(*proxy)
+                await self.send(writer, target.host, port, connect=True)
+                self.assertIn(b"200 Connection Established", await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2))
+                return reader, writer
+
+            ask = AsyncMock(side_effect=approve)
+            # An MCP route has no deadline and lives as long as its server.
+            async with self.broker.invocation("mcp:fixture", deadline=None, grants=[grant],
+                                              approve=ask, require_human=lambda: True) as proxy:
+                reader, writer = await tunnel(proxy)
+                writer.write(b"first")
+                self.assertEqual(await asyncio.wait_for(reader.read(100), 2), b"first")
+                await self.broker.close_connections()
+                try:
+                    writer.write(b"second")
+                    self.assertEqual(await asyncio.wait_for(reader.read(100), 2), b"")
+                except ConnectionError:
+                    pass
+                writer.close()
+                # The listener still accepts, and the next connection asks again.
+                _, writer = await tunnel(proxy)
+            writer.close()
+            self.assertEqual(ask.await_count, 2)
+        self.assertEqual(received, [b"first"])
+        self.assertEqual([event.outcome for event in self.events], ["allowed", "cancelled", "allowed", "cancelled"])
 
     async def test_private_resolution_requires_explicit_address_grant(self):
         accessed = asyncio.Event()
