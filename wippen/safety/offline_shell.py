@@ -67,6 +67,8 @@ def _seatbelt(scope: ShellScope, temp: Path, command: str, port: int | None = No
     ])
     if port is not None:
         rules.append(f'(allow network-outbound (remote tcp "localhost:{port}"))')
+        # System clients such as curl may need the trust evaluator for TLS.
+        rules.append('(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))')
     return ["/usr/bin/sandbox-exec", *params, "-p", "\n".join(rules), "/bin/sh", "-c", command]
 
 

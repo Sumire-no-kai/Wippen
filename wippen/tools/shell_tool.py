@@ -37,11 +37,12 @@ class ShellTool:
 
     def invoke(self, call, context):
         return run_command(self.workspace, call.arguments, offline=self.offline,
-                           network=self.network, notice=self.notice, call_id=call.id)
+                           network=self.network, notice=self.notice, call_id=call.id,
+                           report_approval_wait=context.report_approval_wait if context is not None else None)
 
 
 def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
-                network=None, notice=None, call_id="shell", network_grants=()) -> str:
+                network=None, notice=None, call_id="shell", network_grants=(), report_approval_wait=None) -> str:
     """Launch a command only after the registry has approved this tool call."""
     try:
         directory = workspace.resolve(args.get("cwd") or ".", write=True)
@@ -73,6 +74,7 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
         if offline and network is not None and sys.platform in ("darwin", "linux"):
             managed = resources.enter_context(network.command(
                 call_id, directory, workspace.roots, deadline, report, grants=network_grants,
+                report_approval_wait=report_approval_wait,
             ))
             if sys.platform == "darwin":
                 _, port = managed.open(authenticate=True)
@@ -121,12 +123,17 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
             encoded = b64encode(f"wippen:{managed.password}".encode("ascii")).decode("ascii")
             result = result.replace(managed.password, "[proxy password]").replace(encoded, "[proxy authorization]")
         if managed is not None and not result.startswith("Exit code: 0\n"):
-            notices.append("Confined network access uses HTTP(S). For Git, use an HTTPS URL instead of SSH or git://.")
+            hint = network.transport_hint()
+            if hint is not None:
+                notices.append(hint)
         return "\n".join([result, *notices])
 
 
 def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple,
              lifetime=None, managed=None, transfer=None, deadline):
+    def remaining():
+        return managed.remaining() if managed is not None else deadline - monotonic()
+
     head = bytearray()
     tail = bytearray()
     head_limit = TEXT_LIMIT // 2
@@ -148,12 +155,12 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                     while selector.get_map():
                         if managed is not None:
                             managed.pump()
-                        remaining = deadline - monotonic()
-                        if remaining <= 0:
+                        time_left = remaining()
+                        if time_left <= 0:
                             raise subprocess.TimeoutExpired(argv, timeout)
                         # Poll while managed so approval requests reach the
                         # terminal even when the client has no output yet.
-                        if not selector.select(min(remaining, .05) if managed is not None else remaining):
+                        if not selector.select(min(time_left, .05) if managed is not None else time_left):
                             continue
                         chunk = os.read(process.stdout.fileno(), 8192)
                         if not chunk:
@@ -170,27 +177,16 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                     # Keep the leader unreaped until group cleanup. Its PID
                     # then cannot be recycled for an unrelated process group.
                     while not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
-                        if monotonic() >= deadline:
+                        if remaining() <= 0:
                             raise subprocess.TimeoutExpired(argv, timeout)
                         sleep(0.01)
                     # Close background children that redirected their output.
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except PermissionError:
-                        # Darwin reports EPERM when the only member is our
-                        # unreaped zombie. Confirm exactly that before ignoring it.
-                        if sys.platform != "darwin" or not _only_group_member(process.pid):
-                            raise
-                process.wait(timeout=max(0, deadline - monotonic()))
+                    _kill_group(process.pid)
+                process.wait(timeout=max(0, remaining()))
             except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError, ValueError, ToolError):
                 # The group was created by this call; descendants can retain
                 # the pipe after the shell itself exits.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _kill_group(process.pid)
                 process.wait()
                 raise
             finally:
@@ -224,6 +220,17 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
         # Decode together so a UTF-8 sequence at the split stays intact.
         text = (head + tail).decode("utf-8", errors="replace")
     return f"Exit code: {process.returncode}\n{text}"
+
+
+def _kill_group(leader: int) -> None:
+    try:
+        os.killpg(leader, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin reports EPERM when only the unreaped leader is left.
+        if sys.platform != "darwin" or not _only_group_member(leader):
+            raise
 
 
 def _only_group_member(leader: int) -> bool:
