@@ -2,16 +2,85 @@
 
 from contextlib import ExitStack, contextmanager
 import errno
+import json
 import os
 from pathlib import Path
 import platform
+import selectors
 import struct
 from tempfile import TemporaryFile
+from time import monotonic
 
 from ..core.tool_registry import ToolError
 from ..tools.workspace import ShellScope
+from .git_entries import quarantine_git_entries
 from .mount_targets import mount_target, runtime_directory
 
+
+
+class LinuxSandboxLifetime:
+    """Keep execution blocked until Wippen holds a handle to the namespace init."""
+
+    def __init__(self, stack: ExitStack, scope: ShellScope, excluded: set[Path]):
+        self.stack = stack
+        self.scope = scope
+        self.excluded = excluded
+        self.info_read, self.info_write = self._pipe()
+        self.gate_read, self.gate_write = self._pipe()
+        self.pidfd = None
+        self.stopped = False
+
+    def _pipe(self):
+        read, write = os.pipe()
+        return tuple(self.stack.enter_context(os.fdopen(fd, mode, buffering=0))
+                     for fd, mode in ((read, "rb"), (write, "wb")))
+
+    @property
+    def descriptors(self) -> tuple[int, int]:
+        return self.info_write.fileno(), self.gate_read.fileno()
+
+    def arm(self, deadline):
+        self.info_write.close()
+        self.gate_read.close()
+        data = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.info_read, selectors.EVENT_READ)
+            while True:
+                if not selector.select(max(0, deadline - monotonic())):
+                    return False
+                chunk = self.info_read.read(4096)
+                if not chunk:
+                    break
+                data.extend(chunk)
+        if data:
+            pid = json.loads(data)["child-pid"]
+            # Bubblewrap keeps its own child blocked until the gate closes.
+            # pidfd pins the process identity even after its numeric PID exits.
+            self.pidfd = os.pidfd_open(pid)
+            self.stack.callback(os.close, self.pidfd)
+            self.gate_write.close()
+        return True
+
+    def confirm_stopped(self):
+        if self.pidfd is None:
+            return
+        # The outer monitor can report status before PID 1 exits. The kernel
+        # signals this fd only once namespace init and its descendants are gone.
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.pidfd, selectors.EVENT_READ)
+            if not selector.select(5):
+                raise ToolError(
+                    "Could not confirm the Linux sandbox exited. "
+                    "Do not run host Git in the workspace until you have inspected it."
+                )
+        self.stopped = True
+
+    def reconcile(self, report):
+        if self.stopped:
+            quarantine_git_entries(self.scope, self.excluded, report)
+        elif self.pidfd is not None:
+            raise ToolError("The Git entry check could not start before the Linux sandbox exited. "
+                            "Do not run host Git in the workspace until you have inspected it.")
 
 def _socket_filter(stream):
     # A network namespace isolates IP and abstract Unix sockets. Filesystem
@@ -156,4 +225,7 @@ def linux_launch(scope: ShellScope, temp: Path, directory: Path, command: str):
         _socket_filter(instructions)
         inherited.append(instructions.fileno())
         argv.extend(("--seccomp", str(instructions.fileno()), "--chdir", str(directory), "--", "/bin/sh", "-c", command))
-        yield argv, tuple(inherited)
+        lifetime = LinuxSandboxLifetime(stack, scope, set(masks) | {temp})
+        info, gate = lifetime.descriptors
+        argv[1:1] = ["--info-fd", str(info), "--block-fd", str(gate)]
+        yield argv, (*inherited, info, gate), lifetime

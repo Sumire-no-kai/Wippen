@@ -78,12 +78,12 @@ def offline_launch(workspace: Workspace, directory: Path, command: str):
             environment = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", os.defpath),
                            "TMPDIR": str(temp), "XDG_CACHE_HOME": str(temp), "LANG": "C"}
             if sys.platform == "darwin":
-                yield _seatbelt(scope, temp, command), environment, ()
+                yield _seatbelt(scope, temp, command), environment, (), None
             elif sys.platform == "linux":
                 from .linux_shell import linux_launch
 
-                with linux_launch(scope, temp, directory, command) as (argv, descriptors):
-                    yield argv, environment, descriptors
+                with linux_launch(scope, temp, directory, command) as (argv, descriptors, lifetime):
+                    yield argv, environment, descriptors, lifetime
             else:
                 raise ToolError("The offline shell backend is unavailable on this platform.")
     except (OSError, ReadError, RuntimeError, ValueError) as exc:

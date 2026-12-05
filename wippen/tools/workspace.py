@@ -73,6 +73,8 @@ class ShellScope:
     protected: tuple[Path, ...]
     private: tuple[Path, ...]
     git_self_pointers: frozenset[Path]
+    scan_roots: tuple[Path, ...]
+    git_entries: frozenset[Path]
 
 
 class Workspace:
@@ -201,12 +203,14 @@ class Workspace:
                 # Other linked checkouts own their own index and configuration.
                 protected.update(path for path in admin.parent.iterdir() if path != admin)
         private = set(self.private_paths)
+        git_entries = set()
         if expand_names:
-            self._expand_shell_names(scan_roots, read_only, protected, private, self_pointers)
+            self._expand_shell_names(scan_roots, read_only, protected, private, self_pointers, git_entries)
         return ShellScope(tuple(sorted(writable)), tuple(sorted(read_only)), _physical_paths(protected),
-                          _physical_paths(private), frozenset(self_pointers))
+                          _physical_paths(private), frozenset(self_pointers),
+                          tuple(root.path for root in scan_roots), frozenset(git_entries))
 
-    def _expand_shell_names(self, roots, read_only, protected, private, self_pointers):
+    def _expand_shell_names(self, roots, read_only, protected, private, self_pointers, git_entries):
         # Bind mounts describe names visible at launch. Scan writable grants
         # and prune any read-only directories before visiting their contents.
         def handle_scan_error(error):
@@ -225,6 +229,8 @@ class Workspace:
                     path = parent / name
                     if path in read_only:
                         continue
+                    if name == ".git":
+                        git_entries.add(path)
                     if is_environment_path(path):
                         private.update((path, path.resolve()))
                     elif name.casefold() == ".wippen":

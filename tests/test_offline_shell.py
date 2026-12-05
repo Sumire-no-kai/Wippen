@@ -1,11 +1,14 @@
 """Offline shell qualification uses disposable repositories and synthetic credentials."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
+from functools import partial
+from io import StringIO
 import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -15,7 +18,8 @@ import unittest
 from unittest.mock import patch
 
 from wippen.config import ConfigError, load_config
-from wippen.core.tool_registry import ToolError
+from wippen.core.tool_registry import ToolError, ToolInterrupted
+from wippen.safety.git_entries import new_git_entries
 from wippen.tools.shell_tool import run_command
 from wippen.safety.linux_shell import linux_launch
 from wippen.tools.workspace import ReadError, Workspace
@@ -110,6 +114,35 @@ class OfflineConfigTests(unittest.TestCase):
                 with patch("wippen.tools.workspace.os.getuid", return_value=unreadable.stat().st_uid + 1):
                     self.assertNotIn(unreadable, workspace.shell_scope(expand_names=True).private)
 
+    def test_git_entry_snapshot_compares_names_and_prunes_exclusions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-q", work], check=True)
+            existing = work / "existing"
+            subprocess.run(["git", "init", "-q", existing], check=True)
+            reference, masked, scratch = (work / name for name in ("reference", "masked", "scratch"))
+            for path in (reference, masked, scratch):
+                path.mkdir()
+            workspace = Workspace(work, [reference])
+            workspace.private_paths = (masked,)
+            scope = workspace.shell_scope(expand_names=True)
+            self.assertEqual(scope.git_entries, {work / ".git", existing / ".git"})
+
+            created = work / "new" / "nested"
+            created.mkdir(parents=True)
+            (created / ".git").mkdir()
+            for path in (reference, masked, scratch, existing / ".git"):
+                (path / ".git").touch()
+            entry = work / "gitfile"
+            entry.mkdir()
+            (entry / ".git").write_text("fixture")
+            alias = work / "link"
+            alias.mkdir()
+            (alias / ".git").symlink_to("nonexistent")
+            new, failures = new_git_entries(scope, {masked, scratch})
+            self.assertEqual(set(new), {created / ".git", entry / ".git", alias / ".git"})
+            self.assertEqual(failures, ())
+
     @contextmanager
     def linux_mount_arguments(self, workspace, temp):
         runtime = temp / "leases"
@@ -118,7 +151,7 @@ class OfflineConfigTests(unittest.TestCase):
         scratch.mkdir(exist_ok=True)
         with (patch("wippen.safety.linux_shell.runtime_directory", return_value=runtime),
               patch("wippen.safety.linux_shell._socket_filter"),
-              linux_launch(workspace.shell_scope(expand_names=True), scratch, workspace.primary, "true") as (argv, _)):
+              linux_launch(workspace.shell_scope(expand_names=True), scratch, workspace.primary, "true") as (argv, _, _lifetime)):
             yield argv
 
     def test_linux_hook_alias_below_read_only_mount_protects_its_target(self):
@@ -266,8 +299,91 @@ class OfflineShellTests(unittest.TestCase):
 
     def test_nested_git_initialization_matches_platform_policy(self):
         nested = self.work / "nested"
-        self.command("git", "init", "-q", nested, success=sys.platform == "linux")
-        self.assertEqual((nested / ".git" / "config").exists(), sys.platform == "linux")
+        subprocess.run(["git", "init", "-q", self.work], check=True)
+        with redirect_stderr(StringIO()) as stderr:
+            result = self.command("git", "init", "-q", nested, success=sys.platform == "linux")
+        self.assertFalse(os.path.lexists(nested / ".git"))
+        if sys.platform == "linux":
+            moved, = nested.glob(".wippen-quarantined-git-*")
+            self.assertTrue((moved / "config").is_file())
+            self.assertIn(str(nested / ".git"), result)
+            self.assertIn(str(moved), result)
+            self.assertIn(str(moved), stderr.getvalue())
+            subprocess.run(["git", "-C", self.work, "status", "--porcelain"], check=True, capture_output=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
+    def test_linux_quarantines_gitfile_and_symlink_after_nonzero_exit(self):
+        target = self.work / "ordinary"
+        target.write_text("fixture")
+        with redirect_stderr(StringIO()):
+            result = self.command("/bin/sh", "-c", 'mkdir -p new/file new/link; '
+                                  'echo fixture >new/file/.git; ln -s ../../ordinary new/link/.git; exit 7',
+                                  success=False)
+        self.assertTrue(result.startswith("Exit code: 7\n"))
+        first, = (self.work / "new/file").glob(".wippen-quarantined-git-*")
+        second, = (self.work / "new/link").glob(".wippen-quarantined-git-*")
+        self.assertFalse(os.path.lexists(first.with_name(".git")))
+        self.assertFalse(os.path.lexists(second.with_name(".git")))
+        self.assertEqual(first.read_text().strip(), "fixture")
+        self.assertTrue(second.is_symlink())
+        self.assertEqual(target.read_text(), "fixture")
+        for entry in (first, second):
+            self.assertIn(str(entry), result)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
+    def test_linux_reports_new_unlistable_directory(self):
+        unlistable = self.work / "unlistable"
+        try:
+            with redirect_stderr(StringIO()) as stderr, self.assertRaises(ToolError) as stopped:
+                self.command("/bin/sh", "-ec", "mkdir unlistable; chmod 000 unlistable")
+        finally:
+            if unlistable.exists():
+                unlistable.chmod(0o700)
+        for message in (str(stopped.exception), stderr.getvalue()):
+            self.assertIn(str(unlistable), message)
+            self.assertIn("Do not run host Git", message)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
+    def test_linux_quarantines_git_entry_after_timeout(self):
+        args = {"command": "mkdir -p nested/.git; sleep 10", "timeout_seconds": 2}
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(ToolError) as stopped:
+            run_command(self.ws, args, offline=True)
+        moved, = (self.work / "nested").glob(".wippen-quarantined-git-*")
+        self.assertIn("timed out", str(stopped.exception))
+        self.assertIn(str(moved), str(stopped.exception))
+        self.assertIn(str(moved), stderr.getvalue())
+        self.assertFalse((self.work / "nested/.git").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
+    def test_linux_quarantines_git_entry_after_cancellation(self):
+        ready = self.work / "ready"
+
+        def interrupt():
+            deadline = time.monotonic() + 5
+            while not ready.exists():
+                if time.monotonic() >= deadline:
+                    self.fail("The command did not reach the cancellation marker.")
+                time.sleep(0.02)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        with ThreadPoolExecutor(1) as pool, redirect_stderr(StringIO()) as stderr:
+            worker = pool.submit(interrupt)
+            with self.assertRaises(ToolInterrupted) as cancelled:
+                run_command(self.ws, {"command": "mkdir -p nested/.git; touch ready; sleep 10"}, offline=True)
+            worker.result(timeout=5)
+        moved, = (self.work / "nested").glob(".wippen-quarantined-git-*")
+        self.assertIn(str(moved), str(cancelled.exception))
+        self.assertIn(str(moved), stderr.getvalue())
+        self.assertFalse((self.work / "nested/.git").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
+    def test_linux_leaves_preexisting_git_and_private_scratch_alone(self):
+        nested = self.work / "existing"
+        subprocess.run(["git", "init", "-q", nested], check=True)
+        with patch("wippen.safety.offline_shell.TemporaryDirectory", partial(tempfile.TemporaryDirectory, dir=self.work)):
+            result = self.command("/bin/sh", "-ec", 'git init -q "$TMPDIR/fixture"; git -C existing status --porcelain')
+        self.assertTrue((nested / ".git" / "HEAD").is_file())
+        self.assertNotIn("Moved new Git entry", result)
 
     @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
     def test_linux_keeps_safe_aliases_and_masks_private_resources(self):

@@ -20,6 +20,10 @@ class ToolError(Exception):
         self.content_blocks = content_blocks
 
 
+class ToolInterrupted(KeyboardInterrupt):
+    """An interrupted tool with cleanup information for the paired result."""
+
+
 class ResourceUnavailable(ToolError):
     """The call names a file or directory that does not exist, so there is nothing to authorize."""
 

@@ -6,11 +6,11 @@ import signal
 import subprocess
 import sys
 from contextlib import nullcontext
-from ..safety.offline_shell import offline_launch
 from codecs import getincrementaldecoder
 from time import monotonic, sleep
 
-from ..core.tool_registry import ToolError
+from ..core.tool_registry import ToolError, ToolInterrupted
+from ..safety.offline_shell import offline_launch
 from .workspace import ReadError, TEXT_LIMIT, Workspace
 
 DEFAULT_TIMEOUT_SECONDS = 30
@@ -34,12 +34,46 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False) -> s
         key: value for key, value in os.environ.items()
         if not key.upper().endswith(("API_KEY", "API_TOKEN"))
     }
-    launch = offline_launch(workspace, directory, command) if offline else nullcontext((["/bin/sh", "-c", command], environment, ()))
-    with launch as (argv, env, descriptors):
-        return _execute(argv, directory, env, timeout, offline=offline, descriptors=descriptors)
+    launch = offline_launch(workspace, directory, command) if offline else nullcontext(
+        (["/bin/sh", "-c", command], environment, (), None)
+    )
+    with launch as (argv, env, descriptors, lifetime):
+        if lifetime is None:
+            return _execute(argv, directory, env, timeout, offline=offline, descriptors=descriptors)
+
+        notices = []
+
+        def report(message):
+            notices.append(message)
+            print(f"wippen: {message}", file=sys.stderr, flush=True)
+
+        error = None
+        try:
+            result = _execute(argv, directory, env, timeout, offline=True, descriptors=descriptors,
+                              lifetime=lifetime)
+        except (ToolError, KeyboardInterrupt) as exc:
+            error = exc
+
+        try:
+            lifetime.reconcile(report)
+        except ToolError as exc:
+            report(str(exc))
+            if error is None:
+                raise ToolError("\n".join(notices)) from exc
+        except KeyboardInterrupt as exc:
+            report("The Git entry check was interrupted. Do not run host Git in the workspace until you have inspected it.")
+            error = exc
+
+        if isinstance(error, KeyboardInterrupt) and notices:
+            raise ToolInterrupted("\n".join(["Run cancelled during tool execution.", *notices])) from error
+        if isinstance(error, ToolError) and notices:
+            raise ToolError("\n".join([str(error), *notices])) from error
+        if error is not None:
+            raise error
+        return "\n".join([result, *notices])
 
 
-def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple):
+def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple, lifetime=None):
     head = bytearray()
     tail = bytearray()
     head_limit = TEXT_LIMIT // 2
@@ -53,6 +87,8 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
             start_new_session=True, pass_fds=descriptors,
         ) as process:
             try:
+                if lifetime is not None and not lifetime.arm(deadline):
+                    raise subprocess.TimeoutExpired(argv, timeout)
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
                     while selector.get_map():
@@ -97,6 +133,9 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
                     pass
                 process.wait()
                 raise
+            finally:
+                if lifetime is not None:
+                    lifetime.confirm_stopped()
     except subprocess.TimeoutExpired as exc:
         raise ToolError(f"Command timed out after {timeout} seconds. Exit code: {process.returncode}.") from exc
     except (OSError, ValueError) as exc:
