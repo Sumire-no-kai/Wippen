@@ -421,7 +421,7 @@ def controller():
             for relative in ("work/.git/hooks", "work/.git/config", "work/.wippen", "work/nested-reference"):
                 path = root / relative
                 inheritance = "(OI)(CI)" if path.is_dir() else ""
-                subprocess.run([exe, path, "/deny", f"*{sid_text}:{inheritance}(W,DE,DC)"],
+                subprocess.run([exe, path, "/deny", f"*{sid_text}:{inheritance}(WD,AD,WEA,WA,DE,DC)"],
                                check=True, capture_output=True)
             modes.extend((("appcontainer", sid, False), ("lpac", sid, True)))
         options = {name: {"sid": container, "lpac": lpac} for name, container, lpac in modes}
