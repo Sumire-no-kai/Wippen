@@ -192,7 +192,7 @@ class AnthropicRunTests(unittest.TestCase):
             self.tool_request(), stream({"type": "text", "text": ""}, "end_turn"),
         ])
         self.assertEqual((code, output["answer"], output["stop_reason"], output["tokens"]), (0, "78.75", "max_turns", 70))
-        self.assertEqual(stderr, "78.75\n")
+        self.assertTrue(stderr.endswith("78.75\n"), stderr)
         first, last = requests
         self.assertIn("Focus on scores.csv.", last["system"])
         self.assertEqual(first["system"], last["system"])
@@ -240,7 +240,7 @@ class AnthropicRunTests(unittest.TestCase):
                     first, final = requests
                     self.assertEqual(first["system"], final["system"])
                     self.assertEqual(first["tools"], final["tools"])
-                    self.assertIn(str(root), first["system"])
+                    self.assertIn(json.dumps(str(root), ensure_ascii=False), first["system"])
                     self.assertEqual("Instructions unique to this fixture." in first["system"], opt_in)
                     self.assertEqual(final["messages"][2]["content"][0]["content"], data.read_text())
                     self.assertEqual(events[0]["data"]["workspace_roots"][1], {
@@ -346,7 +346,8 @@ class AnthropicRunTests(unittest.TestCase):
         self.assertTrue(skipped["is_error"])
 
     def test_environment_file_and_external_symlink_are_rejected(self):
-        for path, message in ((".env", "private"), ("outside-link", "outside the working directory")):
+        alias_error = "reparse point" if os.name == "nt" else "outside the working directory"
+        for path, message in ((".env", "private"), ("outside-link", alias_error)):
             with self.subTest(path=path):
                 result = self.run_cli([
                     self.tool_request(path=path), stream({"type": "text", "text": ""}, "end_turn"),

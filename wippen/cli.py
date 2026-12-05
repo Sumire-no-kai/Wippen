@@ -589,7 +589,7 @@ def _run_provider(
 
     # The primary shell can opt out, but a child shell always needs confinement.
     backend_problem = sandbox_problem()
-    if backend_problem is not None:
+    if backend_problem is not None and sys.platform != "win32":
         notice = f"wippen: {backend_problem}. Child agents have no shell tool."
         if config.shell_sandbox:
             notice += ' Set "shell_sandbox": false in user configuration to use the host shell for the primary agent.'

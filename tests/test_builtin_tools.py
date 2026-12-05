@@ -286,7 +286,7 @@ class BuiltinToolsTests(unittest.TestCase):
         (self.extra / ".ENV").write_text("match hidden")
         glob = self.call("search_files", {"mode": "glob", "pattern": "*.txt"})
         self.assertIn("visible/keep.txt", glob.text)
-        self.assertIn(str(self.extra / "data.txt"), glob.text)
+        self.assertIn(json.dumps(str(self.extra / "data.txt"), ensure_ascii=False), glob.text)
         self.assertNotIn("other.txt", glob.text)
         with patch("wippen.tools.search.SEARCH_LIMIT", 1):
             regex = self.call("search_files", {"mode": "regex", "pattern": "match"})
