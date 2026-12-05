@@ -1,0 +1,19 @@
+name: Repository rules
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      # Runs for every pull request, including documentation-only ones that the
+      # release workflow skips. The rules need only the standard library.
+      - name: Check the AGENTS.md rules that code can enforce
+        run: python -m unittest discover -s tests -p test_repository_rules.py -v
