@@ -65,8 +65,8 @@ class NetworkSession:
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result()
 
     @contextmanager
-    def command(self, call_id, directory, roots, deadline, notify, *, grants=(), report_approval_wait=None):
-        invocation = _CommandNetwork(self, call_id, directory, roots, deadline, notify, grants, report_approval_wait)
+    def command(self, call_id, directory, roots, deadline, notify, *, grants=(), report_approval_wait=None, tool="run_command"):
+        invocation = _CommandNetwork(self, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool)
         try:
             yield invocation
         finally:
@@ -74,9 +74,10 @@ class NetworkSession:
 
 
 class _CommandNetwork:
-    def __init__(self, session, call_id, directory, roots, deadline, notify, grants, report_approval_wait):
+    def __init__(self, session, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool):
         self.session = session
         self.call_id = call_id
+        self.tool = tool
         self.directory = directory
         self.scope = roots
         self.deadline = deadline
@@ -90,7 +91,7 @@ class _CommandNetwork:
         self.password = None
 
     def remaining(self):
-        return self.deadline - self.clock.now()
+        return float("inf") if self.deadline is None else self.deadline - self.clock.now()
 
     def open(self, listener=None, *, authenticate=False):
         """Accept from the host loopback or an already isolated Linux listener."""
@@ -155,7 +156,7 @@ class _CommandNetwork:
                 continue
             self.session._run(self.clock.pause())
             try:
-                choice = self.session.choose(NetworkRequest(self.call_id, self.directory, destination))
+                choice = self.session.choose(NetworkRequest(self.call_id, self.directory, destination, self.tool))
             finally:
                 waited = self.session._run(self.clock.resume())
                 if self.report_approval_wait is not None:

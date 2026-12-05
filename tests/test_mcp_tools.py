@@ -106,6 +106,9 @@ class MCPToolsTests(unittest.TestCase):
     def test_cli_starts_only_authorized_project_servers_and_logs_discovered_tools(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            settings = root / "config" / "wippen"
+            settings.mkdir(parents=True)
+            (settings / "config.json").write_text('{"shell_sandbox":false}', encoding="utf-8")
             config_dir = root / ".wippen"
             config_dir.mkdir()
             (config_dir / "config.json").write_text(json.dumps({
@@ -140,6 +143,8 @@ class MCPToolsTests(unittest.TestCase):
                         code = cli_main(["--workdir", directory, "--log-dir", str(root / "logs"), *options, "task"])
 
                     self.assertEqual(code, 0)
+                    self.assertEqual("Local stdio MCP servers run with your account's permissions." in stderr.getvalue(),
+                                     authorized)
                     log_path = Path(json.loads(stdout.getvalue())["event_log"])
                     events = [json.loads(line) for line in log_path.read_text().splitlines()]
                     self.assertEqual(events[0]["event"], "session.started")

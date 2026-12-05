@@ -398,6 +398,10 @@ class CliWiringTests(unittest.TestCase):
                 directory, root = workspace()
                 self.addCleanup(directory.cleanup)
 
+                settings = root / "wippen"
+                settings.mkdir()
+                (settings / "config.json").write_text('{"shell_sandbox":false}', encoding="utf-8")
+
                 @contextmanager
                 def server(servers, workdir, record):
                     record({"server": "demo", "transport": "stdio", "status": "ready"})
