@@ -12,7 +12,7 @@ from unittest.mock import patch
 from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
 from wippen.core.tool_batches import execute_tool_batch
-from wippen.core.tool_registry import ToolApproval
+from wippen.core.tool_registry import ToolApproval, ToolError
 from wippen.safety.policy import PermissionPolicy, Rule
 from wippen.tools.builtins import builtin_registry
 from wippen.tools.workspace import Workspace
@@ -61,6 +61,17 @@ class SecurityDecisionTests(unittest.TestCase):
         self.assertEqual(rows["tool.approval"]["source"], "hard_boundary")
         self.assertEqual(rows["tool.finished"]["failure"], "policy_denied")
 
+    def test_a_failed_approval_prompt_is_not_recorded_as_a_policy_denial(self):
+        def broken(_):
+            raise RuntimeError("synthetic prompt failure")
+
+        rows = self.batch(ToolCall("write", "write_file", {"path": "value", "text": "fixture"}), approve=broken)
+        decision, finished = rows["tool.approval"], rows["tool.finished"]
+        self.assertEqual((decision["approved"], decision["by"]), (False, "policy"))
+        self.assertEqual(decision["error"], "The approval prompt failed (RuntimeError).")
+        self.assertEqual(finished["failure"], "approval_unavailable")
+        self.assertFalse((self.root / "value").exists())
+
     @unittest.skipIf(sys.platform == "win32", "uses POSIX process fixtures")
     def test_launch_status_timeout_and_command_status_are_distinct(self):
         approve = lambda _: ToolApproval(True, "--yes")
@@ -82,6 +93,26 @@ class SecurityDecisionTests(unittest.TestCase):
         timed = self.batch(deadline, approve=approve)["tool.finished"]
         self.assertEqual(timed["failure"], "command_timeout")
         self.assertIn("timed out", timed["text"])
+
+    @unittest.skipIf(sys.platform == "win32", "uses the POSIX launcher")
+    def test_backend_launch_messages_reach_the_model(self):
+        call = ToolCall("shell", "run_command", {"command": "true"})
+        for error, expected in (
+            (ToolError("A protected path crosses a writable symbolic link at /fixture/link."),
+             "A protected path crosses a writable symbolic link at /fixture/link."),
+            # An OSError can name private paths, so only its type is kept.
+            (PermissionError("/private/fixture"),
+             "Could not prepare the sandbox (PermissionError). Check the backend and work directory."),
+        ):
+            @contextmanager
+            def failing_launcher(*args, **kwargs):
+                raise error
+                yield
+
+            with self.subTest(error=type(error).__name__), patch("wippen.tools.shell_tool.managed_launch", failing_launcher):
+                finished = self.batch(call, offline=True, approve=lambda _: ToolApproval(True, "--yes"))["tool.finished"]
+                self.assertEqual((finished["text"], finished["is_error"]), (expected, True))
+                self.assertEqual(finished["failure"], "sandbox_startup_failed")
 
     @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1" and sys.platform in {"darwin", "linux"},
                          "requires native shell sandbox")
@@ -107,3 +138,61 @@ class SecurityDecisionTests(unittest.TestCase):
         self.assertIn("user_denied", entries[1])
         self.assertIn("example.test:443 · address_denied by unknown actor", entries[2])
         self.assertNotIn("must stay hidden", "\n".join(entries))
+
+    def test_audit_leaves_ordinary_command_failures_out(self):
+        from wippen.repl.audit import audit_rows
+
+        with EventLog(self.root / "logs") as log:
+            log.append("tool.approval", call_id="write", name="write_file", approved=False, by="user", source="ask_rule")
+            log.append("tool.finished", call_id="launch", name="run_command", failure="sandbox_startup_failed")
+            log.append("tool.finished", call_id="slow", name="run_command", failure="command_timeout")
+            for index in range(30):
+                log.append("tool.finished", call_id=f"grep-{index}", name="run_command", failure="command_failed")
+        entries = audit_rows(log.path, 25)
+        self.assertEqual(entries, (
+            "#1 write · write_file · denied by user (ask_rule)",
+            "#2 launch · run_command · sandbox_startup_failed",
+        ))
+
+    def test_audit_includes_linked_child_decisions_once(self):
+        from wippen.repl.audit import audit_rows
+
+        logs = self.root / "logs"
+        refused = dict(turn=1, name="write_file", approved=False, by="policy", source="hard_boundary",
+                       reason="Path is in a read-only workspace directory.")
+        with EventLog(logs) as parent:
+            parent.append("session.started", task="Delegate.")
+            with EventLog(logs) as child:
+                child.append("session.started", task="Write.", parent_session_id=parent.session_id)
+                with EventLog(logs) as grandchild:
+                    grandchild.append("session.started", task="Write.", parent_session_id=child.session_id)
+                    grandchild.append("tool.approval", call_id="nested", **refused)
+                    grandchild.append("session.finished", answer="Refused.", stop_reason="end_turn", tokens=1)
+                child.append("subagent.linked", turn=1, call_id="spawn", child_session_id=grandchild.session_id)
+                child.append("tool.approval", call_id="first", **refused)
+                child.append("session.finished", answer="Refused.", stop_reason="end_turn", tokens=1)
+            parent.append("subagent.linked", turn=1, call_id="delegate", child_session_id=child.session_id)
+            parent.append("tool.approval", turn=2, call_id="own", name="write_file", approved=True, by="user",
+                          source="mode_default")
+            # A follow-up appends a run to the same child log, which the
+            # parent links again. Each link shows only its own run.
+            with EventLog.reopen(child.path, child.session_id, 4, child.path.stat().st_size) as followed:
+                followed.append("session.resumed", after_sequence=4)
+                followed.append("tool.approval", call_id="second", **refused)
+                followed.append("session.finished", answer="Refused.", stop_reason="end_turn", tokens=1)
+            parent.append("subagent.linked", turn=3, call_id="follow-up", child_session_id=child.session_id)
+            # A link never pulls in a log that another parent started.
+            with EventLog(logs) as stranger:
+                stranger.append("session.started", task="Other.")
+                stranger.append("tool.approval", call_id="foreign", **refused)
+            parent.append("subagent.linked", turn=4, call_id="forged", child_session_id=stranger.session_id)
+        short, nested = child.session_id[:8], f"{child.session_id[:8]}/{grandchild.session_id[:8]}"
+        denial = "write_file · denied by policy (hard_boundary) · read-only workspace"
+        self.assertEqual(audit_rows(parent.path, 25), (
+            f"child {nested} #2 nested · {denial}",
+            f"child {short} #3 first · {denial}",
+            "#3 own · write_file · allowed by user (mode_default)",
+            f"child {short} #6 second · {denial}",
+            f"#5 forged · child {stranger.session_id[:8]} · history could not be read",
+        ))
+        self.assertEqual(audit_rows(parent.path, 2)[0], f"child {short} #6 second · {denial}")

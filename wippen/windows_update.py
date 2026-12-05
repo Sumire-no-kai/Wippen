@@ -1,4 +1,4 @@
-"""Wait outside an uv tool environment before replacing its Windows launcher."""
+"""Wait for Wippen to exit before an update replaces its Windows launcher."""
 
 import ctypes as C
 from ctypes import wintypes as W
@@ -59,9 +59,9 @@ for handle in handles:
 try:
     result = subprocess.call(sys.argv[2:])
 except OSError:
-    print('Could not start uv.', file=sys.stderr)
+    print('Could not start the updater.', file=sys.stderr)
     raise SystemExit(1)
-print(f'uv finished with exit code {result}.')
+print(f'The update finished with exit code {result}.')
 raise SystemExit(result)
 """
 
@@ -128,11 +128,19 @@ def _append_launcher_handles(handles: list[int], prefix: Path) -> None:
                 _close(handle)
 
 
-def start_after_exit(command: list[str], environment: dict[str, str], log: Path) -> None:
-    """Pass native process handles so the waiter cannot mistake a recycled PID."""
-    python = Path(sys.base_prefix) / "python.exe"
-    if python.is_relative_to(sys.prefix) or not python.is_file():
-        raise OSError("The base Python outside the uv tool environment is unavailable.")
+def start_after_exit(command: list[str], environment: dict[str, str], log: Path, *, python: Path | None = None) -> None:
+    """Pass native process handles so the waiter cannot mistake a recycled PID.
+
+    By default the waiter runs the base Python outside a uv tool environment,
+    because uv may replace that environment. A pip update leaves the running
+    interpreter in place, so it may pass that interpreter as `python`.
+    """
+    if python is None:
+        python = Path(sys.base_prefix) / "python.exe"
+        if python.is_relative_to(sys.prefix):
+            raise OSError("The base Python outside the uv tool environment is unavailable.")
+    if not python.is_file():
+        raise OSError("The Python that waits for Wippen to exit is unavailable.")
     owner = _open(_PROCESS_ACCESS, False, os.getpid())
     if not owner:
         raise C.WinError(C.get_last_error())

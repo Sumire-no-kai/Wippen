@@ -79,7 +79,7 @@ def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, c
         session.display.notice("Screenshot attached to the next message.")
 
     repl.add_command(Command("screenshot", "attach a macOS screenshot", capture))
-    repl.add_command(Command("audit", "show this session’s security decisions", audit))
+    repl.add_command(Command("audit", "show security decisions from this session and its child sessions", audit))
 
     for name in commands.names:
         if name in repl.commands:

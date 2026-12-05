@@ -22,7 +22,7 @@ from .file_versions import FileVersion
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
 )
-from .tool_registry import ToolDefinition
+from .tool_registry import MCP_TOOL_PREFIX, ToolDefinition
 
 # The request prefix is replayed from the log. Only the session identity
 # has to match the command opening it.
@@ -283,16 +283,33 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     loaded: tuple[ToolDefinition, ...] = ()
     costs = CostLedger(started=first, price=price)
     meter = ContextMeter()
-    untrusted = False
+    untrusted = marked = False
+    # Logs written before security.context_marked existed have no marker.
+    # Infer it from the results that set it today: a completed MCP call that
+    # was not refused, or a call that made an allowed broker connection.
+    external_calls: set[str] = set()
+    refused_calls: set[str] = set()
     for record in records:
         event, data = record["event"], record["data"]
         try:
             costs, _ = costs.advance(event, data, record["time"])
+            call_id = data.get("call_id") if isinstance(data, dict) else None
             if event == "security.context_marked":
                 _field(data, "call_id", str)
-                if untrusted or _field(data, "source", str) not in UNTRUSTED_SOURCES:
+                if marked or _field(data, "source", str) not in UNTRUSTED_SOURCES:
                     raise ResumeError("Invalid security context marker.")
-                untrusted = True
+                untrusted = marked = True
+            elif isinstance(call_id, str):
+                # A field an older writer left out only means nothing is
+                # inferred. Replay validates tool.finished itself below.
+                if event == "tool.started" and str(data.get("name")).startswith(MCP_TOOL_PREFIX):
+                    external_calls.add(call_id)
+                elif event == "network.connection" and data.get("outcome") == "allowed":
+                    external_calls.add(call_id)
+                elif event == "tool.approval" and data.get("approved") is False:
+                    refused_calls.add(call_id)
+                elif event == "tool.finished" and data.get("status") == "completed":
+                    untrusted = untrusted or call_id in external_calls - refused_calls
             if event in {"model.finished", "subagent.linked", "context.compacted"} and data.get("trigger") != "user":
                 reply_tokens += _field(data, "tokens", int, NoneType, default=None) or 0
             if event in {"reply.finished", "session.finished"} and "input_disposition" in data:

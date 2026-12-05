@@ -59,6 +59,11 @@ class ResourceUnavailable(ToolError):
         self.absence = absence
 
 
+# Every MCP tool name starts with this namespace. Resume relies on it to
+# recognize MCP results in logs written before the provenance marker.
+MCP_TOOL_PREFIX = "mcp__"
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     """Provider-neutral declaration and execution policy for a capability."""
@@ -333,8 +338,7 @@ class ToolRegistry:
                 unchanged = binding == current and scope == self._scope_snapshot()
             if not unchanged:
                 reason = "The permission scope or destination changed during the pre-tool hook."
-                if on_approval is not None:
-                    on_approval(ToolApproval(False, "policy", reason))
+                record(ToolApproval(False, "policy", reason))
                 return ToolResult(call.id, reason, True)
         if admission.effect in ("ask", "human"):
             decision = ToolApproval(False, "policy", explanation)

@@ -142,6 +142,10 @@ class _Invocation:
         self.clock = clock
         self.grants = {grant.destination: grant for grant in grants}
         self.approvals: dict[Destination, tuple[asyncio.Task[EndpointGrant], set[_Client]]] = {}
+        # A marked context keeps its answers apart from the grants above. They
+        # last until close_connections() ends the current tool invocation.
+        self.human_grants: dict[Destination, EndpointGrant] = {}
+        self.human_approvals: dict[Destination, tuple[asyncio.Task[EndpointGrant], set[_Client]]] = {}
         self.approve = approve
         self.require_human = require_human
         self.resolve = resolve
@@ -181,12 +185,24 @@ class _Invocation:
     async def close(self):
         self.closed = True
         self.server.close()
+        await self.close_connections()
+        await self.server.wait_closed()
+
+    async def close_connections(self):
+        """End every open relay and the answers given for one tool invocation.
+
+        The listener stays open for a long-lived client, such as an MCP
+        server, but its next connection is decided as if it were the first.
+        """
         clients = tuple(self.clients.items())
         for task, writer in clients:
             writer.transport.abort()
             task.cancel()
         await asyncio.gather(*(task for task, _ in clients), return_exceptions=True)
-        await self.server.wait_closed()
+        for approval, _ in self.human_approvals.values():
+            approval.cancel()
+        self.human_approvals.clear()
+        self.human_grants.clear()
 
     def record(self, destination, outcome, grant=None):
         if self.audit is not None:
@@ -198,16 +214,16 @@ class _Invocation:
                 scope = None
             self.audit(BrokerEvent(self.scope, destination, outcome, by, scope))
 
-    async def request_grant(self, destination, clients, *, forced, existing):
+    async def request_grant(self, destination, clients, pending, *, forced, existing):
         try:
             grant = await self.approve(destination)
         except Exception:
             raise _Rejected("approval_failed", b"503 Service Unavailable") from None
         now = self.clock.now()
         if self.closed or not any(not client.lost.is_set() for client in clients):
-            current = self.approvals.get(destination)
+            current = pending.get(destination)
             if current is not None and current[1] is clients:
-                del self.approvals[destination]
+                del pending[destination]
             raise _Rejected("abandoned")
         if now >= self.deadline:
             raise _Rejected("expired", b"408 Request Timeout")
@@ -222,8 +238,7 @@ class _Invocation:
         if decide_destination(destination, grant, None, now=now).effect != "allow":
             raise _Rejected("invalid_or_expired_grant")
         # Approval belongs to the invocation, even when DNS or a dial fails.
-        if not forced:
-            self.grants[destination] = grant
+        (self.human_grants if forced else self.grants)[destination] = grant
         return grant
 
     async def wait_for_approval(self, destination, client: _Client, *, forced=False, existing=None):
@@ -233,13 +248,15 @@ class _Invocation:
         client.check_pending_buffer()
         disconnected = asyncio.create_task(client.lost.wait())
 
-        shared = None if forced else self.approvals.get(destination)
+        pending = self.human_approvals if forced else self.approvals
+        shared = pending.get(destination)
         if shared is None:
             clients = {client}
-            approval = asyncio.create_task(self.request_grant(destination, clients, forced=forced, existing=existing))
+            approval = asyncio.create_task(
+                self.request_grant(destination, clients, pending, forced=forced, existing=existing),
+            )
             approval.add_done_callback(_consume_approval)
-            if not forced:
-                self.approvals[destination] = approval, clients
+            pending[destination] = approval, clients
         else:
             approval, clients = shared
             clients.add(client)
@@ -261,8 +278,8 @@ class _Invocation:
             if not clients and not approval.done():
                 # Only the last departing client can abandon the shared
                 # question. A completed refusal stays cached for this run.
-                if not forced:
-                    del self.approvals[destination]
+                if pending.get(destination, (None,))[0] is approval:
+                    del pending[destination]
                 approval.cancel()
 
     async def endpoint(self, request: ProxyRequest, client: _Client):
@@ -273,9 +290,11 @@ class _Invocation:
         effect = decide_destination(destination, grant, None, now=self.clock.now()).effect
         if effect == "deny":
             raise _Rejected("address_denied")
-        forced = self.require_human()
-        if forced:
-            grant = await self.wait_for_approval(destination, client, forced=True, existing=grant)
+        if self.require_human():
+            # A marked context asks a person once per tool invocation and
+            # destination. No earlier grant can stand in for that answer.
+            grant = (self.human_grants.get(destination)
+                     or await self.wait_for_approval(destination, client, forced=True, existing=grant))
         elif effect == "ask":
             grant = await self.wait_for_approval(destination, client)
         assert grant is not None
@@ -379,6 +398,9 @@ class OutboundBroker:
     async def __aexit__(self, *_):
         self._closed = True
         await asyncio.gather(*(invocation.close() for invocation in tuple(self._invocations)))
+
+    async def close_connections(self):
+        await asyncio.gather(*(invocation.close_connections() for invocation in tuple(self._invocations)))
 
     @asynccontextmanager
     async def connection_route(self, renew: Callable[[float], EndpointGrant]):

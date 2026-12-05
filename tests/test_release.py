@@ -39,6 +39,7 @@ class ReleaseTests(unittest.TestCase):
             TemporaryDirectory() as directory,
             patch.object(release, "distribution", return_value=package),
             patch.object(sys, "prefix", directory),
+            patch.object(sys, "platform", "linux"),
             patch.object(release.subprocess, "run", return_value=Mock(returncode=0)) as process,
             redirect_stdout(io.StringIO()),
         ):
@@ -49,6 +50,51 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("--pre", command)
         self.assertEqual(command[-1], "wippen>=0.1.0b1")
         self.assertEqual(process.call_args.kwargs["env"]["PIP_CONFIG_FILE"], os.devnull)
+
+    def test_update_upgrades_a_shared_pip_install_in_place(self):
+        for user_site in (False, True):
+            package = Mock(version="0.1.0b2")
+            package.read_text.side_effect = {"direct_url.json": None, "INSTALLER": "pip\n"}.__getitem__
+            with TemporaryDirectory() as directory:
+                package.locate_file.return_value = directory if user_site else str(Path(directory) / "elsewhere")
+                with (
+                    self.subTest(user_site=user_site),
+                    patch.object(release, "distribution", return_value=package),
+                    patch.object(sys, "prefix", sys.base_prefix),
+                    patch.object(sys, "platform", "linux"),
+                    patch.object(release.site, "getusersitepackages", return_value=directory),
+                    patch.object(release.subprocess, "run", return_value=Mock(returncode=0)) as process,
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    self.assertEqual(cli.main(["update"]), 0)
+            command = process.call_args.args[0]
+            self.assertEqual(command[:4], [sys.executable, "-I", "-m", "pip"])
+            self.assertEqual("--user" in command, user_site)
+            self.assertEqual(command[-2:], ["--pre", "wippen>=0.1.0b2"])
+            self.assertIn("shared Python", output.getvalue())
+
+    def test_update_on_windows_waits_for_wippen_to_exit(self):
+        package = Mock(version="0.1.0b2")
+        package.read_text.side_effect = {"direct_url.json": None, "INSTALLER": "pip\n"}.__getitem__
+        handoff = Mock()
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"XDG_STATE_HOME": directory}),
+            patch.dict(sys.modules, {"wippen.windows_update": handoff}),
+            patch.object(release, "distribution", return_value=package),
+            patch.object(sys, "prefix", sys.base_prefix),
+            patch.object(sys, "platform", "win32"),
+            patch.object(release.subprocess, "run") as process,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(cli.main(["update"]), 0)
+        process.assert_not_called()
+        command, _environment, log = handoff.start_after_exit.call_args.args
+        self.assertEqual(command[-1], "wippen>=0.1.0b2")
+        # pip leaves the running interpreter in place, so it can wait for the launcher.
+        self.assertEqual(handoff.start_after_exit.call_args.kwargs, {"python": Path(sys.executable)})
+        self.assertEqual(log.name, "update.log")
+        self.assertIn("after this command exits", output.getvalue())
 
     def test_update_declines_checkout_install(self):
         package = Mock(version="0.1.0b1")
