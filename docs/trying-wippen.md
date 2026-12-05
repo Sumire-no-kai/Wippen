@@ -26,7 +26,7 @@ python3 -m venv .venv
 
 The last command runs the offline smoke test and prints a fixed JSON answer. You can run the same CLI through the interpreter with `.venv/bin/python -m wippen --fake "hello"`. Install with `-e '.[test]'` instead if you also want to run the tests.
 
-Put API keys in a `.env` file at the root of the Wippen checkout (copy `.env.example`), or export them in your shell. A variable already set in the environment wins over `.env`. Wippen reads `.env` only when it runs from an editable checkout like this one. You can instead save a key with `wippen setup`, or with `/settings` inside Wippen. Wippen keeps it in the macOS Keychain or Linux Secret Service and sends it only to the provider's official endpoint. An environment variable wins over a saved key.
+Put API keys in a `.env` file at the root of the Wippen checkout (copy `.env.example`), or export them in your shell. A variable already set in the environment wins over `.env`. Wippen reads `.env` only when it runs from an editable checkout like this one. You can instead save a key with `wippen setup`, or with `/settings` inside Wippen. Wippen saves it in macOS Keychain, Windows Credential Manager, or Linux Secret Service. It sends the saved key only to the provider's official endpoint. An environment variable wins over a saved key.
 
 | Service | Select it with | Key variable |
 |---|---|---|
