@@ -50,7 +50,9 @@ class ToolContext:
     budget: "ToolBudget | None" = None
     report_child_cost: Callable[[SessionCost], None] | None = None
     cost_allowance: SharedCostAllowance | None = None
+    approve_child: Callable[[ToolCall], "ToolApproval"] | None = None
     report_approval_wait: Callable[[int], None] | None = None
+    child_calls: int = 1
 
 
 class ToolBudget:
@@ -180,6 +182,15 @@ class ToolRegistry:
         tool = self._tools.get(name)
         return (tool is not None and self._definitions[name].read_only and tool.parallel_safe
                 and not self._policy.may_need_approval(name))
+
+    def is_child_call(self, name: str) -> bool:
+        definition = self._definitions.get(name)
+        return definition is not None and definition.source == "subagent"
+
+    def worker_limit(self, calls: Iterable[ToolCall], default: int) -> int:
+        """Let explicitly sized child pools grow beyond the ordinary read worker cap."""
+        requested = (getattr(self._tools.get(call.name), "preferred_parallelism", default) for call in calls)
+        return max(default, max(requested, default=default))
 
     def execute(
         self,

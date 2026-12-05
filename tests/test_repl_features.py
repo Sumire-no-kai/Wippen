@@ -319,10 +319,10 @@ class CliWiringTests(unittest.TestCase):
         extra.mkdir()
         (extra / "score.txt").write_text("78.75", encoding="utf-8")
         responses = iter((
-            sse("tool_use", tool=("before", "run_readonly_subagent", {"task": "Inspect the workspace."})),
+            sse("tool_use", tool=("before", "run_subagent", {"task": "Inspect the workspace.", "access": "read"})),
             sse("end_turn", text="First child finished."),
             sse("end_turn", text="Done."),
-            sse("tool_use", tool=("after", "run_readonly_subagent", {"task": "Read the extra score."})),
+            sse("tool_use", tool=("after", "run_subagent", {"task": "Read the extra score.", "access": "read"})),
             sse("tool_use", tool=("read", "read_file", {"path": "../extra/score.txt"})),
             sse("end_turn", text="78.75"),
             sse("end_turn", text="Done."),

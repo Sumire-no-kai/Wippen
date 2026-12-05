@@ -205,7 +205,7 @@ and `--token-budget` apply to each message when set; by default there is no
 limit.
 
 The session has the same tools as a one-shot run: reading, searching,
-editing and writing files, running commands, a todo list, read-only child
+editing and writing files, running commands, a todo list, read and write child
 sessions, skills and allowed MCP servers. Edits, writes and commands ask
 before they run, unless you pass `--yes`. Type `@` to complete a workspace
 path and include that file in the message, `/add-dir PATH` to give the model
