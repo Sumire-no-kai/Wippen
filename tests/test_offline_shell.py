@@ -355,6 +355,41 @@ class OfflineShellTests(unittest.TestCase):
             subprocess.run(["git", "-C", self.work, "status", "--porcelain"], check=True, capture_output=True)
 
     @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
+    def test_linux_quarantine_preserves_gitlink_and_allows_host_status(self):
+        def git(repo, *args):
+            return subprocess.check_output(
+                ["git", "-C", repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", *args],
+                text=True, timeout=15,
+            ).strip()
+
+        source = self.lab / "module-source"
+        source.mkdir()
+        git(source, "init", "-q")
+        git(source, "commit", "--allow-empty", "-qm", "fixture")
+        git(self.work, "init", "-q")
+        git(self.work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), "module")
+        git(self.work, "commit", "-qm", "record fixture submodule")
+        git(self.work, "submodule", "deinit", "-f", "--", "module")
+        gitlink = git(self.work, "ls-files", "--stage", "--", "module")
+        self.assertTrue(gitlink.startswith("160000 "))
+        nested = self.work / "module"
+        self.assertFalse((nested / ".git").exists())
+
+        with redirect_stderr(StringIO()) as stderr:
+            result = self.command("git", "init", "-q", nested)
+        original = nested / ".git"
+        moved, = nested.glob(".wippen-quarantined-git-*")
+        self.assertFalse(os.path.lexists(original))
+        self.assertTrue((moved / "HEAD").is_file())
+        self.assertIn(str(original), result)
+        self.assertIn(str(moved), result)
+        self.assertIn(str(moved), stderr.getvalue())
+
+        git(self.work, "status", "--porcelain")
+        self.assertEqual(git(self.work, "ls-files", "--stage", "--", "module"), gitlink)
+        self.assertEqual(Path(git(nested, "rev-parse", "--show-toplevel")), self.work)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
     def test_linux_quarantines_gitfile_and_symlink_after_nonzero_exit(self):
         target = self.work / "ordinary"
         target.write_text("fixture")
