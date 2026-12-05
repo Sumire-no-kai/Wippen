@@ -210,6 +210,134 @@ class ChildExecutionTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1"
                          and sys.platform in {"darwin", "linux"}, "requires a native sandbox")
+    def test_native_read_only_root_is_enforced_by_file_tools_shell_and_child(self):
+        from wippen.tools.workspace import WorkspaceRoot
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            reference = root / "reference"
+            reference.mkdir()
+            workspace = Workspace(root)
+            workspace.add_root(WorkspaceRoot.from_path(reference))
+            tree = ChildTree(max_depth=2, max_concurrent=6)
+            log = EventLog(root / "logs")
+            primary, _ = builtin_registry(workspace, log, tree=tree, offline_shell=True)
+            child_tools, _ = builtin_registry(workspace.snapshot(), log, tree=tree, offline_shell=True, child_shell=True)
+
+            def calls(prefix):
+                def write(label, path):
+                    return ToolCall(f"{prefix}-{label}", "write_file", {"path": path, "text": "fixture"})
+                shell = (
+                    'printf allowed > ' + prefix + '-shell && touch "$TMPDIR/control" && '
+                    '(printf forbidden > reference/' + prefix + '-shell)'
+                )
+                return (
+                    write("file", prefix + "-file"),
+                    write("reference", "reference/" + prefix + "-file"),
+                    ToolCall(prefix + "-shell", "run_command", {"command": shell}),
+                )
+
+            @contextmanager
+            def factory(_):
+                yield Session(reply(calls=calls("child")), reply("Completed fixture."))
+
+            child = SubagentTool(
+                factory, lambda: child_tools, workdir=root, log_dir=root / "logs", model="fixture",
+                provider="fixture", system="Fixture", context_limits=ContextLimits(100), tree=tree,
+                select_access=True, write_tools=lambda: child_tools, allow_commands=True,
+            )
+            approve = lambda _: ToolApproval(True, "user")
+            with log:
+                batch = execute_tool_batch((*calls("parent"), ToolCall(
+                    "delegate", "run_subagent", {"task": "Check writes.", "access": "write"},
+                )), primary.with_tools((child,)), log, 1, approve=approve)
+
+            self.assertFalse(batch.results[0].is_error)
+            self.assertIn("read-only workspace directory", batch.results[1].text)
+            self.assertFalse(batch.results[2].text.startswith("Exit code: 0\n"))
+            self.assertFalse(batch.results[-1].is_error)
+            child_path = next(path for path in (root / "logs").glob("*.jsonl") if path != log.path)
+            results = {event["data"]["call_id"]: event["data"] for event in entries(child_path)
+                       if event["event"] == "tool.finished"}
+            self.assertFalse(results["child-file"]["is_error"])
+            self.assertIn("read-only workspace directory", results["child-reference"]["text"])
+            self.assertFalse(results["child-shell"]["text"].startswith("Exit code: 0\n"))
+            for prefix in ("parent", "child"):
+                self.assertEqual((root / f"{prefix}-file").read_text(), "fixture")
+                self.assertEqual((root / f"{prefix}-shell").read_text(), "allowed")
+            self.assertEqual(list(reference.iterdir()), [])
+
+    @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1"
+                         and sys.platform in {"darwin", "linux"}, "requires a native sandbox")
+    def test_native_offline_siblings_cannot_reuse_parent_network_grant(self):
+        from shlex import join
+        from test_managed_shell import origin
+        from wippen.safety.managed_network import NetworkSession
+        from wippen.safety.outbound_policy import Destination
+
+        with TemporaryDirectory() as tmp, origin() as (port, requests), origin() as (other, rejected):
+            root = Path(tmp).resolve()
+            workspace = Workspace(root)
+            log = EventLog(root / "logs")
+            tree = ChildTree(max_depth=2, max_concurrent=6)
+            broker = NetworkSession(preapproved={Destination("127.0.0.1", port)})
+            self.addCleanup(broker.close)
+            parent_tools, _ = builtin_registry(workspace, log, tree=tree, offline_shell=True, network=broker)
+            child_tools, _ = builtin_registry(workspace.snapshot(), log, tree=tree, offline_shell=True, child_shell=True)
+            code = """
+import sys
+from urllib.request import urlopen
+from urllib.error import URLError
+
+mode, allowed, other = sys.argv[1:]
+if mode == 'parent':
+    assert urlopen(f'http://127.0.0.1:{allowed}/approved', timeout=2).read() == b'managed response'
+else:
+    try:
+        urlopen(f'http://127.0.0.1:{allowed}/{mode}', timeout=2).close()
+    except URLError:
+        pass
+    else:
+        raise AssertionError('parent grant was inherited')
+try:
+    urlopen(f'http://127.0.0.1:{other}/{mode}', timeout=2).close()
+except URLError:
+    pass
+else:
+    raise AssertionError('unapproved private service was reachable')
+"""
+            def tool_call(mode):
+                command = join([sys.executable, "-c", code, mode, str(port), str(other)])
+                return ToolCall(mode, "run_command", {"command": command})
+
+            @contextmanager
+            def factory(_):
+                yield Session(reply(calls=(tool_call("child"),)), reply("Completed fixture."))
+
+            child = SubagentTool(
+                factory, lambda: child_tools, workdir=root, log_dir=root / "logs", model="fixture",
+                provider="fixture", system="Fixture", context_limits=ContextLimits(100), tree=tree,
+                select_access=True, write_tools=lambda: child_tools, allow_commands=True,
+            )
+            approve = lambda _: ToolApproval(True, "user")
+            registry = parent_tools.with_tools((child,))
+            with log:
+                batch = execute_tool_batch((tool_call("parent"),), registry, log, 1, approve=approve)
+                # Write-capable children share one writer lease. Each sibling
+                # must actually reach its shell for the network check to count.
+                for turn, name in enumerate(("one", "two"), 2):
+                    call = ToolCall(name, "run_subagent", {"task": "Check network.", "access": "write"})
+                    result = execute_tool_batch((call,), registry, log, turn, approve=approve)
+                    self.assertFalse(result.results[0].is_error)
+            self.assertTrue(batch.results[0].text.startswith("Exit code: 0\n"), batch.results[0].text)
+            replies = [row["data"]["text"] for path in (root / "logs").glob("*.jsonl") if path != log.path
+                       for row in entries(path) if row["event"] == "tool.finished"]
+            self.assertEqual(replies, ["Exit code: 0\n", "Exit code: 0\n"])
+            self.assertEqual(requests, ["/approved"])
+            self.assertEqual(rejected, [])
+
+    @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1"
+                         and sys.platform in {"darwin", "linux"}, "requires a native sandbox")
     def test_native_write_child_runs_only_after_primary_approval(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
