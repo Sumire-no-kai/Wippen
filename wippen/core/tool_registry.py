@@ -50,6 +50,7 @@ class ToolContext:
     budget: "ToolBudget | None" = None
     report_child_cost: Callable[[SessionCost], None] | None = None
     cost_allowance: SharedCostAllowance | None = None
+    report_approval_wait: Callable[[int], None] | None = None
 
 
 class ToolBudget:

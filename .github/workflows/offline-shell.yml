@@ -32,6 +32,7 @@ jobs:
           dbus-run-session -- bash -ec '
             printf fixture-password | gnome-keyring-daemon --unlock --components=secrets
             python -m unittest discover -s tests -p test_offline_shell.py -v
+            python -m unittest discover -s tests -p test_managed_shell.py -v
           '
 
   macos:
@@ -58,3 +59,4 @@ jobs:
           security list-keychains -d user -s "$chain"
           security default-keychain -d user -s "$chain"
           python -m unittest discover -s tests -p test_offline_shell.py -v
+          python -m unittest discover -s tests -p test_managed_shell.py -v

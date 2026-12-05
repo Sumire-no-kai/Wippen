@@ -10,7 +10,7 @@ from ..core.tool_registry import ToolError
 from ..tools.workspace import ENV_TEMPLATES, ReadError, ShellScope, Workspace
 
 
-def _seatbelt(scope: ShellScope, temp: Path, command: str) -> list[str]:
+def _seatbelt(scope: ShellScope, temp: Path, command: str, port: int | None = None) -> list[str]:
     # Pass paths as sandbox parameters. Quotes or parentheses in a workspace
     # name must never become part of the profile language.
     params = []
@@ -65,11 +65,15 @@ def _seatbelt(scope: ShellScope, temp: Path, command: str) -> list[str]:
         '(regex #"/[.][eE][nN][vV]([.][^/]*)?$") '
         f'(require-not (regex #"/({templates})$"))))',
     ])
+    if port is not None:
+        rules.append(f'(allow network-outbound (remote tcp "localhost:{port}"))')
+        # System clients such as curl may need the trust evaluator for TLS.
+        rules.append('(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))')
     return ["/usr/bin/sandbox-exec", *params, "-p", "\n".join(rules), "/bin/sh", "-c", command]
 
 
 @contextmanager
-def offline_launch(workspace: Workspace, directory: Path, command: str):
+def offline_launch(workspace: Workspace, directory: Path, command: str, *, port=None, proxy_password=None, transfer=None):
     """Own the private scratch directory until the launcher and its subprocesses finish."""
     try:
         scope = workspace.shell_scope(expand_names=sys.platform == "linux")
@@ -78,11 +82,14 @@ def offline_launch(workspace: Workspace, directory: Path, command: str):
             environment = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", os.defpath),
                            "TMPDIR": str(temp), "XDG_CACHE_HOME": str(temp), "LANG": "C"}
             if sys.platform == "darwin":
-                yield _seatbelt(scope, temp, command), environment, (), None
+                if port is not None:
+                    proxy = f"http://wippen:{proxy_password}@127.0.0.1:{port}"
+                    environment.update(dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"), proxy))
+                yield _seatbelt(scope, temp, command, port), environment, (), None
             elif sys.platform == "linux":
                 from .linux_shell import linux_launch
 
-                with linux_launch(scope, temp, directory, command) as (argv, descriptors, lifetime):
+                with linux_launch(scope, temp, directory, command, transfer=transfer) as (argv, descriptors, lifetime):
                     yield argv, environment, descriptors, lifetime
             else:
                 raise ToolError("The offline shell backend is unavailable on this platform.")

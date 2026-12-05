@@ -7,7 +7,8 @@ from dataclasses import dataclass
 import math
 import socket
 
-from .outbound_http import ProxyRequest, parse_request
+from .invocation_clock import InvocationClock
+from .outbound_http import ProxyAuthorizationRequired, ProxyRequest, parse_request
 from .outbound_policy import Address, Destination, EndpointGrant, decide_destination, numeric_address
 
 _BUFFER_SIZE = 65536
@@ -123,29 +124,34 @@ async def _tunnel(reader, writer, remote_reader, remote_writer):
 
 
 class _Invocation:
-    def __init__(self, scope, deadline, grants, approve, resolve, audit):
+    def __init__(self, scope, deadline, grants, approve, resolve, audit, authorization, clock):
         self.scope = scope
         self.deadline = deadline
+        self.clock = clock
         self.grants = {grant.destination: grant for grant in grants}
         self.approvals: dict[Destination, tuple[asyncio.Task[EndpointGrant], set[_Client]]] = {}
         self.approve = approve
         self.resolve = resolve
         self.audit = audit
+        self.authorization = authorization
         self.clients = {}
         self.server = None
         self.closed = False
         self.loop = asyncio.get_running_loop()
 
-    async def start(self):
+    async def start(self, listener):
         def factory():
             reader = asyncio.StreamReader(limit=_BUFFER_SIZE)
             return _Client(reader, self.connected)
 
-        self.server = await self.loop.create_server(factory, "127.0.0.1", 0)
+        if listener is None:
+            self.server = await self.loop.create_server(factory, "127.0.0.1", 0)
+        else:
+            self.server = await self.loop.create_server(factory, sock=listener)
         return self.server.sockets[0].getsockname()[:2]
 
     def connected(self, reader, writer):
-        if self.closed or self.loop.time() >= self.deadline or len(self.clients) >= _MAX_CLIENTS:
+        if self.closed or self.clock.now() >= self.deadline or len(self.clients) >= _MAX_CLIENTS:
             writer.close()
             return
         task = asyncio.create_task(self.serve(reader, writer))
@@ -178,7 +184,7 @@ class _Invocation:
             grant = await self.approve(destination)
         except Exception:
             raise _Rejected("approval_failed", b"503 Service Unavailable") from None
-        now = self.loop.time()
+        now = self.clock.now()
         if self.closed or not any(not client.lost.is_set() for client in clients):
             current = self.approvals.get(destination)
             if current is not None and current[1] is clients:
@@ -211,13 +217,11 @@ class _Invocation:
             approval, clients = shared
             clients.add(client)
         try:
-            done, _ = await asyncio.wait(
-                (disconnected, approval), timeout=max(0, self.deadline - self.loop.time()),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            async with self.clock.until(self.deadline):
+                done, _ = await asyncio.wait((disconnected, approval), return_when=asyncio.FIRST_COMPLETED)
             if client.lost.is_set() or self.closed:
                 raise _Rejected("abandoned")
-            if approval not in done or self.loop.time() >= self.deadline:
+            if approval not in done or self.clock.now() >= self.deadline:
                 raise _Rejected("expired", b"408 Request Timeout")
             try:
                 return approval.result()
@@ -236,9 +240,9 @@ class _Invocation:
     async def endpoint(self, request: ProxyRequest, client: _Client):
         destination = request.destination
         grant = self.grants.get(destination)
-        if grant is not None and self.loop.time() >= grant.expires_at:
+        if grant is not None and self.clock.now() >= grant.expires_at:
             raise _Rejected("expired", b"408 Request Timeout")
-        effect = decide_destination(destination, grant, None, now=self.loop.time()).effect
+        effect = decide_destination(destination, grant, None, now=self.clock.now()).effect
         if effect == "deny":
             raise _Rejected("address_denied")
         if effect == "ask":
@@ -250,18 +254,18 @@ class _Invocation:
         try:
             address = numeric_address(destination.host)
         except ValueError:
-            resolved = await asyncio.wait_for(self.resolve(destination), max(0, deadline - self.loop.time()))
+            async with self.clock.until(deadline):
+                resolved = await self.resolve(destination)
         else:
             resolved = (address,)
-        decision = decide_destination(destination, grant, resolved, now=self.loop.time())
+        decision = decide_destination(destination, grant, resolved, now=self.clock.now())
         if decision.effect != "allow":
             raise _Rejected("address_denied")
         if client.lost.is_set() or self.closed:
             raise _Rejected("abandoned")
-        upstream = await asyncio.wait_for(
-            _dial(decision.addresses, destination.port), max(0, deadline - self.loop.time()),
-        )
-        if client.lost.is_set() or self.closed or self.loop.time() >= deadline:
+        async with self.clock.until(deadline):
+            upstream = await _dial(decision.addresses, destination.port)
+        if client.lost.is_set() or self.closed or self.clock.now() >= deadline:
             upstream[1].close()
             raise _Rejected("abandoned" if client.lost.is_set() or self.closed else "expired")
         return upstream[0], upstream[1], deadline
@@ -273,17 +277,21 @@ class _Invocation:
         started = False
         try:
             try:
-                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), max(0, self.deadline - self.loop.time()))
-                request = parse_request(head)
+                async with self.clock.until(self.deadline):
+                    head = await reader.readuntil(b"\r\n\r\n")
+                request = parse_request(head, self.authorization)
+            except ProxyAuthorizationRequired:
+                writer.write(b'HTTP/1.1 407 Proxy Authentication Required\r\n'
+                             b'Proxy-Authenticate: Basic realm="Wippen"\r\n'
+                             b'Connection: close\r\nContent-Length: 0\r\n\r\n')
+                return
             except (ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
                 raise _Rejected("invalid_request", b"400 Bad Request") from None
             remote_reader, remote_writer, deadline = await self.endpoint(request, client)
             self.record(request.destination, "allowed")
             started = True
-            await asyncio.wait_for(
-                self.forward(request, reader, writer, remote_reader, remote_writer),
-                max(0, deadline - self.loop.time()),
-            )
+            async with self.clock.until(deadline):
+                await self.forward(request, reader, writer, remote_reader, remote_writer)
         except _Rejected as exc:
             if request is not None:
                 self.record(request.destination, exc.outcome)
@@ -349,14 +357,17 @@ class OutboundBroker:
     @asynccontextmanager
     async def invocation(
         self, scope: str, *, deadline: float, grants: Iterable[EndpointGrant] = (), approve: Approval | None = None,
+        listener: socket.socket | None = None, authorization: bytes | None = None,
+        clock: InvocationClock | None = None,
     ):
         """Expose a loopback address. The launcher must restrict who can reach it."""
         if self._closed:
             raise RuntimeError("The outbound broker is closed.")
-        if not math.isfinite(deadline) or asyncio.get_running_loop().time() >= deadline:
+        clock = clock if clock is not None else InvocationClock()
+        if not math.isfinite(deadline) or clock.now() >= deadline:
             raise ValueError("An invocation deadline must be finite and in the future.")
-        invocation = _Invocation(scope, deadline, grants, approve, self._resolve, self._audit)
-        endpoint = await invocation.start()
+        invocation = _Invocation(scope, deadline, grants, approve, self._resolve, self._audit, authorization, clock)
+        endpoint = await invocation.start(listener)
         self._invocations.add(invocation)
         try:
             if self._closed:

@@ -16,6 +16,7 @@ from decimal import Decimal
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import Application, run_in_terminal
@@ -56,6 +57,10 @@ from ..tools.workspace import Workspace
 from .attachments import attachment_paths, clipboard_image, is_request_refusal
 
 
+if TYPE_CHECKING:
+    from ..safety.managed_network import NetworkRequest, NetworkSession
+
+
 @dataclass(frozen=True)
 class ReplSettings:
     """What the command line has already decided for every session of this process."""
@@ -84,6 +89,7 @@ class ReplSettings:
     price: PriceCall | None = None
     max_cost: Decimal | None = None
     offline_shell: bool = False
+    network: "NetworkSession | None" = None
     resume_session: Callable[[RestoredSession], tuple[ModelSession, ToolRegistry, dict]] | None = None
 
 
@@ -548,6 +554,20 @@ class Repl:
     def forget_tool_approvals(self) -> None:
         """A change to the workspace invalidates grants made under its old scope."""
         self._allowed.clear()
+        if self.settings.network is not None:
+            self.settings.network.forget()
+
+    def approve_network(self, request: "NetworkRequest") -> str:
+        destination = request.destination
+        host = f"[{destination.host}]" if ":" in destination.host else destination.host
+        self.display.approval(ApprovalRequest(
+            request.call_id, request.tool, "Allow outbound HTTP(S)?",
+            f"{host}:{destination.port}", f"{request.tool} · {request.directory}",
+        ))
+        choice = self._choose(network=True)
+        if choice == "stop":
+            raise KeyboardInterrupt
+        return {"y": "once", "s": "remember", "n": "deny"}[choice]
 
     def _approve_tool(self, call: ToolCall) -> ToolApproval:
         """Ask about a side effect and carry the user's denial reason into the tool result."""
@@ -566,7 +586,7 @@ class Repl:
             return ToolApproval(True, "user", scope="once")
         return ToolApproval(True, "user", scope="remembered_session" if approval.remembered else "session")
 
-    def _choose(self) -> str:
+    def _choose(self, *, network=False) -> str:
         """Read one key: y, s, n, or esc and ctrl+c to stop the turn."""
         bindings = KeyBindings()
         for key in ("y", "s", "n"):
@@ -575,8 +595,8 @@ class Repl:
         bindings.add("c-c")(lambda event: event.app.exit(result="stop"))
         choices = FormattedText([
             ("class:dim", "      Text typed before this prompt was discarded.\n"),
-            ("", "      "), ("class:bold", "y"), ("", " allow once · "), ("class:bold", "s"),
-            ("", " allow for this session · "), ("class:bold", "n"), ("", " deny · "),
+            ("", "      "), ("class:bold", "y"), ("", " allow for this invocation · " if network else " allow once · "),
+            ("class:bold", "s"), ("", " remember for this session and scope · " if network else " allow for this session · "), ("class:bold", "n"), ("", " deny · "),
             ("class:bold", "esc"), ("", " stop the turn"),
         ])
         first_render = True
@@ -607,7 +627,7 @@ class Repl:
                 app.exit(result="stop")
 
         application = Application(
-            layout=Layout(Window(FormattedTextControl(choices), height=2)), key_bindings=bindings,
+            layout=Layout(Window(FormattedTextControl(choices), height=None if network else 2)), key_bindings=bindings,
             style=STYLE, include_default_pygments_style=False, input=self._input, output=self._output,
             erase_when_done=True, after_render=discard_pending,
         )
@@ -635,6 +655,8 @@ class Repl:
             self._session_resources = resources.pop_all()
         self._log = opening.log
         self._allowed.clear()
+        if self.settings.network is not None:
+            self.settings.network.new_session()
         self._attachments.clear()
         self.conversation: Conversation | None = restored.conversation if restored else None
         self.turn = restored.last_turn if restored else 0

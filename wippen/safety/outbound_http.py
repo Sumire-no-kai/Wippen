@@ -1,6 +1,7 @@
 """Parse one HTTP/1 proxy request and fix its upstream authority."""
 
 from dataclasses import dataclass
+from hmac import compare_digest
 import re
 from urllib.parse import urlsplit
 
@@ -16,6 +17,10 @@ _HOP_HEADERS = {
 
 class InvalidRequest(ValueError):
     """An ambiguous or unsupported proxy request."""
+
+
+class ProxyAuthorizationRequired(InvalidRequest):
+    """A client must supply the credential for this invocation."""
 
 
 def _authority(value: str, *, default: int | None) -> Destination:
@@ -49,7 +54,7 @@ class ProxyRequest:
     content_length: int
 
 
-def parse_request(head: bytes) -> ProxyRequest:
+def parse_request(head: bytes, authorization: bytes | None = None) -> ProxyRequest:
     lines = head[:-4].split(b"\r\n")
     method, target, version = lines[0].split(b" ")
     if not _TOKEN.fullmatch(method) or version not in (b"HTTP/1.0", b"HTTP/1.1"):
@@ -76,6 +81,10 @@ def parse_request(head: bytes) -> ProxyRequest:
         if any((byte < 32 and byte != 9) or byte == 127 for byte in value):
             raise InvalidRequest
         headers.append((name.lower(), value.strip(b" \t")))
+    if authorization is not None:
+        credentials = [value for name, value in headers if name == b"proxy-authorization"]
+        if len(credentials) != 1 or not compare_digest(credentials[0], authorization):
+            raise ProxyAuthorizationRequired
     host = [value for name, value in headers if name == b"host"]
     default = destination.port if is_tunnel else 80
     if len(host) != 1 or _authority(host[0].decode("ascii"), default=default) != destination:
