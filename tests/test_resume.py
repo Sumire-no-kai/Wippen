@@ -15,10 +15,11 @@ from test_compaction import ScriptedSession as CompactingSession
 from test_repl import MockAnthropic, ScriptedSession, calling, events_of, settings, sse, workspace
 from catalog_fixture import cli_main
 from wippen import cli
+from wippen.core.attachments import PdfBlock
 from wippen.core.context import ContextLimits, ContextPolicy
 from wippen.core.events import EventLog, LogUnavailable
 from wippen.core.loop import run
-from wippen.core.messages import FINAL_TURN, AssistantMessage, Conversation, ToolCall, ToolMessage, ToolResult, message_record
+from wippen.core.messages import FINAL_TURN, AssistantMessage, Conversation, ToolCall, ToolMessage, ToolResult, UserMessage, message_record
 from wippen.repl.session import Repl
 from wippen.core.sessions import ResumeError, find_session, list_sessions, restore
 from wippen.tools.file_tools import read_file_tool
@@ -85,6 +86,27 @@ class ResumeTests(unittest.TestCase):
 
     def logs(self):
         return sorted((self.root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
+
+    def test_streaming_restore_keeps_the_current_window_and_writer_boundary(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Read the report.", **STARTED)
+            attachment = UserMessage.from_blocks((PdfBlock(b"%PDF-1.5\nfixture"),))
+            for message in (attachment, AssistantMessage("Final summary")):
+                log.append("context.compacted", status="ok", window={
+                    "checkpoint": None, "messages": [message_record(message, log.attachments)],
+                })
+            log.append("session.finished", answer="Final summary", tokens=6)
+
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("A session should be read one record at a time.")):
+            self.assertEqual(list_sessions(log.path.parent, STARTED)[0].session_id, log.session_id)
+            resumed = restore(log.path, STARTED, require_finished=True)
+        self.assertEqual(resumed.conversation.messages, (AssistantMessage("Final summary"),))
+        self.assertEqual(resumed.read_size, log.path.stat().st_size)
+        self.assertEqual(resumed.sequence, log.sequence)
+        with EventLog.reopen(log.path, resumed.session_id, resumed.sequence, resumed.read_size,
+                             version=resumed.version) as writer:
+            writer.append("future.audit")
+        self.assertEqual(restore(log.path, STARTED).conversation, resumed.conversation)
 
     def test_continue_rebuilds_the_exact_conversation_and_prefix(self):
         first = MockAnthropic(
