@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from time import monotonic, sleep
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -73,4 +74,60 @@ class InstallScriptTests(unittest.TestCase):
         result = self._run("--help")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("exact version", result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_installer_managed_update_invokes_uv_and_keeps_pins(self):
+        install = self._run("")
+        self.assertEqual(install.returncode, 0, install.stderr)
+        self.calls.unlink()
+        prefix = self.marker.parent / "wippen"
+        prefix.mkdir()
+        (prefix / "uv-receipt.toml").touch()
+        driver = self.root / "update.py"
+        driver.write_text("""
+import sys
+from pathlib import Path
+from time import monotonic, sleep
+from unittest.mock import Mock, patch
+from wippen import release
+prefix, ready, finish = map(Path, sys.argv[1:])
+with patch.object(sys, 'prefix', str(prefix)), patch.object(release, 'distribution', return_value=Mock(version='0.1.0b2')):
+    code = release.update([])
+ready.touch()
+if code == 0 and sys.platform == 'win32':
+    deadline = monotonic() + 15
+    while not finish.exists() and monotonic() < deadline:
+        sleep(.03)
+raise SystemExit(code)
+""", encoding="utf-8")
+        state = self.root / "state"
+        environment = {**self.environment, "PYTHONPATH": str(ROOT), "XDG_STATE_HOME": str(state)}
+        ready, finish = self.root / "ready", self.root / "finish"
+        command = [sys.executable, str(driver), str(prefix), str(ready), str(finish)]
+
+        def wait_for(path):
+            deadline = monotonic() + 15
+            while not path.exists() and monotonic() < deadline:
+                sleep(.03)
+            self.assertTrue(path.exists(), f"Expected {path.name}")
+
+        with subprocess.Popen(command, env=environment, cwd=self.root, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as process:
+            try:
+                wait_for(ready)
+                if os.name == "nt":
+                    self.assertFalse(self.calls.exists(), "uv must wait for the updating process to exit")
+            finally:
+                finish.touch()
+                output, error = process.communicate(timeout=20)
+            self.assertEqual(process.returncode, 0, output + error)
+        wait_for(self.calls)
+        self.assertEqual(json.loads(self.calls.read_text()), [
+            "tool", "upgrade", "--no-config", "--default-index", "https://pypi.org/simple", "--prerelease", "allow", "wippen",
+        ])
+        self.calls.unlink()
+        self.marker.write_text("wippen-installer-v1\nwippen==0.1.0b2\n")
+        result = subprocess.run(command, env=environment, cwd=self.root, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pinned to 0.1.0b2", result.stdout)
         self.assertFalse(self.calls.exists())
