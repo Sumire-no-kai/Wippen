@@ -125,7 +125,7 @@ raise SystemExit(code)
             log = state / "wippen" / "update.log"
             deadline = monotonic() + 15
             while monotonic() < deadline:
-                if log.exists() and "uv finished with exit code 0." in log.read_text(encoding="utf-8"):
+                if log.exists() and "The update finished with exit code 0." in log.read_text(encoding="utf-8"):
                     break
                 sleep(.03)
             else:
