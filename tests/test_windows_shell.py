@@ -39,6 +39,12 @@ class WindowsShellTests(unittest.TestCase):
         # The hosted runners use an English code page, so without UTF-8 output these characters arrive as '?'.
         output = run_command(self.workspace, {"command": "[Console]::Write('é 中文 '); Write-Output 'café 数据'"})
         self.assertTrue(output.startswith("Exit code: 0\né 中文 café 数据"), output)
+        self.assertNotIn("CLIXML", output)
+
+    def test_errors_are_plain_text(self):
+        output = run_command(self.workspace, {"command": "Get-Item -LiteralPath 'missing-wippen-fixture'"})
+        self.assertIn("missing-wippen-fixture", output)
+        self.assertNotIn("CLIXML", output)
 
     def test_reports_exit_and_truncates_merged_output(self):
         output = run_command(self.workspace, {"command": (
