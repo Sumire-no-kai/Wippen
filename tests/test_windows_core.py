@@ -28,24 +28,6 @@ def _hold_log(directory, pipe):
             pipe.recv()
 
 
-def _reparse_tag(path):
-    """The reparse tag seen by a handle that does not follow the reparse point, or None."""
-    import ctypes
-    from wippen.safety import windows_paths
-
-    # FILE_READ_ATTRIBUTES; share all; OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
-    handle = windows_paths._create_file(str(path), 0x80, 7, None, 3, 0x02200000, None)
-    if handle == windows_paths._INVALID:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        info = windows_paths._AttributeTag()
-        if not windows_paths._get_file_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return info.ReparseTag if info.Attributes & 0x400 else None
-    finally:
-        windows_paths._close(handle)
-
-
 @unittest.skipUnless(sys.platform == "win32", "requires native Windows")
 class WindowsCoreTests(unittest.TestCase):
     def setUp(self):
@@ -130,24 +112,17 @@ class WindowsCoreTests(unittest.TestCase):
                 self.assertTrue(self._write(path).is_error)
                 self.assertEqual(path.read_text(), "original")
 
-    def test_compressed_file_is_a_reparse_point_the_tools_still_read_and_replace(self):
-        # Single-file compression is a reparse point that keeps its name, like a OneDrive placeholder. Only links,
-        # junctions and other name surrogates are refused.
-        path = self.root / "compressed.txt"
-        path.write_text("wippen compression fixture\n" * 4000)
-        compact = subprocess.run(["compact.exe", "/c", "/exe:xpress4k", str(path)], capture_output=True, text=True)
-        # os.lstat reopens a non-surrogate reparse point normally, and the compression filter then hides it. Ask the
-        # way the workspace tools open a component: without following the reparse point.
-        tag = _reparse_tag(path)
-        if compact.returncode != 0 or tag is None:
-            self.skipTest(f"no reparse point after compact (exit {compact.returncode})")
-        self.assertEqual(tag, 0x80000017)  # IO_REPARSE_TAG_WOF
-        read = self.registry.execute(ToolCall("read", "read_file", {"path": str(path)}),
-                                     approve=lambda _: ToolApproval(True, "user"))
-        self.assertFalse(read.is_error, read.text)
-        self.assertTrue(read.text.startswith("wippen compression fixture"))
-        self.assertFalse(self._write(path).is_error)
-        self.assertEqual(path.read_text(), "updated")
+    def test_only_name_surrogate_reparse_points_count_as_links(self):
+        # Hosted runners cannot make a OneDrive placeholder, and the compression filter hides its reparse point even
+        # from an open that does not follow it, so check the rule on the documented tag values.
+        from wippen.safety.windows_paths import redirects
+
+        reparse = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+        self.assertTrue(redirects(reparse, 0xA000000C))  # IO_REPARSE_TAG_SYMLINK
+        self.assertTrue(redirects(reparse, 0xA0000003))  # IO_REPARSE_TAG_MOUNT_POINT, a junction
+        self.assertFalse(redirects(reparse, 0x9000601A))  # IO_REPARSE_TAG_CLOUD_6, a OneDrive placeholder
+        self.assertFalse(redirects(reparse, 0x80000017))  # IO_REPARSE_TAG_WOF, single-file compression
+        self.assertFalse(redirects(0x20, 0xA000000C))  # not a reparse point at all
 
     def test_junction_and_post_approval_replacement_are_refused(self):
         source = self.root / "project"
