@@ -94,10 +94,16 @@ def _apply_relaunch(args: argparse.Namespace, relaunch: _Relaunch) -> None:
         args.continue_session, args.resume = False, None
 
 
-def _connection_choices() -> dict[str, tuple[str, str, str]]:
-    choices = {name: ("provider", f"{name.upper()}_API_KEY", DEFAULT_MODELS[name]) for name in DEFAULT_ENDPOINTS}
+def _connection_choices() -> dict[str, tuple[str, str, str, str]]:
+    """Setting name, key variable, suggested model and official endpoint for each provider."""
+    choices = {
+        name: ("provider", f"{name.upper()}_API_KEY", DEFAULT_MODELS[name], endpoint)
+        for name, (_variable, endpoint) in DEFAULT_ENDPOINTS.items()
+    }
     preset_models = {"deepseek": "deepseek-v4-pro", "kimi": "kimi-k3.1-pro"}
-    choices.update({name: ("preset", preset.key_env, preset_models[name]) for name, preset in CHAT_PRESETS.items()})
+    choices.update({
+        name: ("preset", preset.key_env, preset_models[name], preset.base_url) for name, preset in CHAT_PRESETS.items()
+    })
     return choices
 
 
@@ -115,19 +121,10 @@ def _connection_prompt(
         print(f"wippen: {message}", file=sys.stderr)
     change = edit_settings(_connection_choices(), session_keys, preferred=args.preset or args.provider,
                            preferred_model=args.model)
-    while change is None:
-        print("Type /settings to connect a provider or /quit to exit.")
-        try:
-            command = input("Wippen › ").strip()
-        except EOFError:
-            return 0
-        except KeyboardInterrupt:
-            print()
-            return 0
-        if command == "/quit":
-            return 0
-        if command == "/settings":
-            change = edit_settings(_connection_choices(), session_keys)
+    if change is None:
+        # Cancelling the settings is how a first-time user leaves.
+        print("No provider connected. Run wippen again when you have an API key.")
+        return 0
     return _Relaunch(change.option, change.provider, change.model, previous, previous_model)
 
 
@@ -659,17 +656,10 @@ def _run_provider(
                 session.display.error("Use /settings without arguments.")
                 return
             change = edit_settings(_connection_choices(), session_keys, preferred=args.preset or args.provider,
-                                   preferred_model=model)
+                                   preferred_model=model, ask_new_chat=True)
             if change is None:
                 return
-            try:
-                start_new = confirm(
-                    "Apply provider settings", f"Start a new conversation with {change.model}?",
-                    "New chat", "Keep chat",
-                )
-            except (EOFError, KeyboardInterrupt):
-                return
-            if start_new:
+            if change.start_new:
                 relaunch = _Relaunch(change.option, change.provider, change.model, args.preset or args.provider, model,
                                      workdir=workdir, new_chat=True)
                 session.quit()
