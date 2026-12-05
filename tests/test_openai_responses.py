@@ -242,7 +242,7 @@ class OpenAIResponsesTests(unittest.TestCase):
         for cancelled in (False, True):
             with self.subTest(cancelled=cancelled), TemporaryDirectory() as directory:
                 root = Path(directory)
-                root.joinpath("scores.csv").write_text("name,score\na,78.75\n")
+                root.joinpath("scores.csv").write_text("name,score\na,78.75\n", encoding="utf-8", newline="\n")
                 calls = [CALL, second_call] if cancelled else [CALL]
                 _, requests, client = self.create_session(sse(terminal(calls)), sse(terminal([ANSWER])))
                 stdout = io.StringIO()
@@ -283,7 +283,7 @@ class OpenAIResponsesTests(unittest.TestCase):
         )
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            root.joinpath("scores.csv").write_text("name,score\na,78.75\n")
+            root.joinpath("scores.csv").write_text("name,score\na,78.75\n", encoding="utf-8", newline="\n")
             stdout, stderr = io.StringIO(), io.StringIO()
             with (
                 patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=True),
@@ -331,7 +331,7 @@ class OpenAIResponsesTests(unittest.TestCase):
         ):
             with self.subTest(window=window, usage=usage, tier=tier), TemporaryDirectory() as directory:
                 root = Path(directory)
-                (root / "scores.csv").write_text("name,score\na,78.75\n")
+                (root / "scores.csv").write_text("name,score\na,78.75\n", encoding="utf-8", newline="\n")
                 first = terminal([CALL])
                 first["response"]["usage"] = priced
                 _, requests, client = self.create_session(

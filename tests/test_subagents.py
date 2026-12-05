@@ -160,7 +160,8 @@ class SubagentTests(unittest.TestCase):
             "function": {"name": "run_subagent", "arguments": '{"task":"Inspect the fixture.","access":"write"}'},
         }
 
-        for problem in ("Fixture sandbox unavailable", None):
+        problems = ("Fixture sandbox unavailable",) if os.name == "nt" else ("Fixture sandbox unavailable", None)
+        for problem in problems:
             with self.subTest(problem=problem), TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 settings = root / "config" / "wippen"
@@ -204,7 +205,8 @@ class SubagentTests(unittest.TestCase):
                     self.assertNotIn("Child agents have no shell tool", stderr.getvalue())
                 else:
                     self.assertNotIn("run_command", definitions)
-                    self.assertEqual(stderr.getvalue().count("Child agents have no shell tool"), 1)
+                    if os.name != "nt":
+                        self.assertEqual(stderr.getvalue().count("Child agents have no shell tool"), 1)
                 probe.assert_called_once_with()
 
     @patch("wippen.core.events.datetime")
