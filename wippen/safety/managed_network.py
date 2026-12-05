@@ -106,7 +106,9 @@ class _CommandNetwork:
                     private_addresses = frozenset({ip_address(destination.host)})
                 except ValueError:
                     private_addresses = frozenset()
-                grants.append(EndpointGrant(destination, self.deadline, private_addresses))
+                grants.append(EndpointGrant(
+                    destination, self.deadline, private_addresses, loopback_only=destination.local_name,
+                ))
             grants.extend(
                 EndpointGrant(destination, self.deadline)
                 for scope, destination in self.session._remembered if scope == self.scope
