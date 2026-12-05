@@ -544,6 +544,11 @@ class Repl:
         self.display.notice(f"new session · log {_home(self._log.path)}")
         self.display.line()
 
+    def ask_questions(self, questions: list[dict]) -> list[dict] | None:
+        from .questions import question_dialog
+
+        return question_dialog(self.display, self._input, self._output, questions)
+
     def approve(self, request: ApprovalRequest) -> Approval:
         """Ask before a tool with side effects runs. Raises KeyboardInterrupt to stop the turn."""
         key = (request.tool, request.grant_key or request.subject)

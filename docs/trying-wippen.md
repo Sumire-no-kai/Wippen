@@ -89,6 +89,7 @@ An explicit ID restores its saved directory, provider, preset and model unless y
 | `run_subagent` | Delegates with requested read or write access. Write-capable children may request file edits and confined offline commands through the primary session | Approval applies to each child edit |
 | `use_skill` | Loads a skill's instructions; present only when skills exist | No |
 | `mcp__<server>__<tool>` | Calls a tool of an MCP server | Yes |
+| `ask_user` | Asks up to three questions with choices and a free-form answer | No |
 
 The table describes default mode. File tools can write under `--workdir`. Adding a folder with `--add-dir PATH`, `/add-dir PATH` or configuration grants read-only access. Use `--add-write-dir PATH` when you intend to edit a second checkout. Where additional folders overlap, the read-only restriction wins. A read-only folder that contains `--workdir` leaves `--workdir` writable. A resumed session retains its recorded history and requires a current write grant for an additional directory.
 
