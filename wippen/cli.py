@@ -514,7 +514,20 @@ def _run_provider(
 
     current_log = CurrentLog()
     network = None
+    repl = None
     shell_notice = None
+
+    def confirm_project_network(project, destinations):
+        from .repl.provider_dialog import confirm
+
+        entries = "\n".join(str(item) for item in destinations)
+        try:
+            return confirm(
+                "Approve project network destinations?", f"{project}\n{entries}",
+                "Approve this list", "Deny",
+            )
+        except (EOFError, KeyboardInterrupt):
+            return False
 
     def record_network(event):
         current_log.append("network.connection", call_id=event.scope, host=event.destination.host,
@@ -523,6 +536,26 @@ def _run_provider(
     def record_mcp(event: dict) -> None:
         current_log.append("mcp.server", **event)
         report_mcp(event)
+
+    if config.offline_shell:
+        from .safety.managed_network import NetworkSession
+        from .safety.network_consents import approved_destinations
+
+        interactive = args.task is None
+        try:
+            destinations = approved_destinations(
+                config.network_allow, config.project_network_allow, _user_directory(),
+                confirm_project_network if interactive else None,
+            )
+        except OSError:
+            print("wippen: could not read or save project network consent. Using user destinations.", file=sys.stderr)
+            destinations = frozenset(config.network_allow)
+        started["configuration"]["network_allow"] = sorted(str(item) for item in destinations)
+        if interactive or destinations:
+            network = NetworkSession(
+                choose=(lambda request: repl.approve_network(request)) if interactive else None,
+                record=record_network, preapproved=destinations,
+            )
 
     @contextmanager
     def open_parent(resources: ExitStack):
@@ -548,16 +581,12 @@ def _run_provider(
 
     if args.task is None:
         from .repl.session import Repl, ReplSettings
-        from .safety.managed_network import NetworkSession
         from .credentials import edit_settings
         from .repl.features import connect_features
         from .repl.interaction import Command
         from .repl.provider_dialog import confirm
 
         relaunch = None
-        repl = None
-        if config.offline_shell:
-            network = NetworkSession(choose=lambda request: repl.approve_network(request), record=record_network)
 
         def connection_settings(session: Repl, command_args: str) -> None:
             nonlocal relaunch
@@ -695,6 +724,8 @@ def _run_provider(
 
     try:
         with ExitStack() as resources:
+            if network is not None:
+                resources.callback(network.close)
             with open_parent(resources) as (client, registry, todos, _):
                 # The writer remains open until the extensions have emitted
                 # their shutdown events and the CLI writes session.finished.

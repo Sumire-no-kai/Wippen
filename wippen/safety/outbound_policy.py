@@ -37,6 +37,23 @@ class Destination:
                 raise ValueError("Invalid destination hostname.") from None
         object.__setattr__(self, "host", host)
 
+    @classmethod
+    def from_authority(cls, authority: str) -> "Destination":
+        host, separator, port = authority.rpartition(":")
+        if not separator or not port.isascii() or not port.isdecimal() or len(port) > 5:
+            raise ValueError("Use an exact host:port destination.")
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+            if ":" not in host:
+                raise ValueError("Use brackets only for an IPv6 address.")
+        elif ":" in host:
+            raise ValueError("An IPv6 destination needs brackets.")
+        return cls(host, int(port))
+
+    def __str__(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{host}:{self.port}"
+
     @property
     def local_name(self) -> bool:
         return self.host == "localhost" or self.host.endswith(".localhost")

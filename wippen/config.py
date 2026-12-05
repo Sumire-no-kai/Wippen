@@ -12,6 +12,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from .providers.presets import CHAT_PRESETS
+from .safety.outbound_policy import Destination
 from .safety.policy import MODES, PATH_ACTIONS, PermissionPolicy, Rule
 from .tools.workspace import is_environment_path
 
@@ -71,6 +72,8 @@ class RuntimeConfig:
     policy: PermissionPolicy = PermissionPolicy()
     private_paths: tuple[Path, ...] = ()
     offline_shell: bool = False
+    network_allow: tuple[Destination, ...] = ()
+    project_network_allow: tuple[tuple[Path, tuple[Destination, ...]], ...] = ()
 
     def allowed_mcp_servers(self, allowed_project: Sequence[str]) -> tuple[MCPServerConfig, ...]:
         """Return servers eligible to start. Project definitions require per-run consent."""
@@ -265,6 +268,8 @@ def load_config(
     mode = "default"
     rules: list[Rule] = []
     private_paths: list[Path] = []
+    network_allow = ()
+    project_network_allow = []
     user_layer = _read_layer(user / "config.json")
     layers: list[tuple[Source, Path, Mapping[str, object]]] = [("user", user, user_layer)]
     attached = dict.fromkeys(_directory(str(root), Path.cwd()) for root in additional_roots)
@@ -281,7 +286,7 @@ def load_config(
     layers.append(("cli", workdir, overrides))
     for source, directory, layer in layers:
         extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {
-            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "offline_shell",
+            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "offline_shell", "network_allow",
         }
         if extra:
             raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
@@ -298,6 +303,19 @@ def load_config(
                 if source != "user" or type(value) is not bool:
                     raise ConfigError("Set offline_shell to true or false in the user configuration.")
                 offline_shell = value
+            elif key == "network_allow":
+                try:
+                    destinations = tuple(dict.fromkeys(
+                        Destination.from_authority(item) for item in _string_list(value, key)
+                    ))
+                except ValueError as exc:
+                    raise ConfigError("network_allow requires exact host:port entries.") from exc
+                if source == "user":
+                    network_allow = destinations
+                elif source == "project":
+                    project_network_allow.append((directory.parent.resolve(), destinations))
+                else:
+                    raise ConfigError("Set network_allow in user or project configuration.")
             elif key == "private_paths":
                 private_paths.extend(_directory(name, directory) for name in _string_list(value, key))
             elif key == "permission_mode":
@@ -364,6 +382,7 @@ def load_config(
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
         extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths), offline_shell,
+        network_allow, tuple(project_network_allow),
     )
 
 
