@@ -30,11 +30,11 @@ class OfflineConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
             root = Path(tmp) / "work"
             root.mkdir()
-            self.assertFalse(load_config(root, {}).offline_shell)
+            self.assertTrue(load_config(root, {}).offline_shell)
             user = Path(tmp) / "wippen"
             user.mkdir()
-            (user / "config.json").write_text('{"offline_shell":true}')
-            self.assertTrue(load_config(root, {}).offline_shell)
+            (user / "config.json").write_text('{"offline_shell":false}')
+            self.assertFalse(load_config(root, {}).offline_shell)
             project = root / ".wippen"
             project.mkdir()
             (project / "config.json").write_text('{"offline_shell":false}')

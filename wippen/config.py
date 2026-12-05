@@ -70,7 +70,7 @@ class RuntimeConfig:
     workspace_dirs: tuple[tuple[Path, Source], ...] = ()
     policy: PermissionPolicy = PermissionPolicy()
     private_paths: tuple[Path, ...] = ()
-    offline_shell: bool = False
+    offline_shell: bool = True
 
     def allowed_mcp_servers(self, allowed_project: Sequence[str]) -> tuple[MCPServerConfig, ...]:
         """Return servers eligible to start. Project definitions require per-run consent."""
@@ -261,7 +261,7 @@ def load_config(
     attached_dirs: dict[str, list[Path]] = {key: [] for key in _EXTENSION_FOLDERS}
     user_base_url = None
     workspace_dirs: list[tuple[Path, Source]] = []
-    offline_shell = False
+    offline_shell = True
     mode = "default"
     rules: list[Rule] = []
     private_paths: list[Path] = []
