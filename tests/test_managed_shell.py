@@ -185,6 +185,70 @@ class ManagedShellTests(unittest.TestCase):
             sleep(1.1)
             self.assertFalse((work / "too-late").exists())
 
+    def test_cli_launches_project_stdio_mcp_with_the_default_shell_sandbox(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+
+        from catalog_fixture import cli_main
+        from wippen import cli
+        from wippen.core.loop import RunResult
+        from wippen.core.messages import Conversation
+
+        with TemporaryDirectory() as tmp, origin() as (port, accepted), origin() as (other, rejected):
+            root = Path(tmp).resolve()
+            work = root / "workspace"
+            (work / ".wippen").mkdir(parents=True)
+            (work / ".env").write_text("MCP_FIXTURE_SECRET=fixture secret marker\n")
+            outside = root / "outside"
+            # The user configuration leaves shell_sandbox at its default and
+            # preapproves the one destination a one-shot run can reach.
+            settings = root / "config" / "wippen"
+            settings.mkdir(parents=True)
+            (settings / "config.json").write_text(json.dumps({"network_allow": [f"127.0.0.1:{port}"]}))
+            script = Path(__file__).resolve().parent / "fixtures" / "mcp_confined_probe.py"
+            (work / ".wippen" / "config.json").write_text(json.dumps({"provider": "anthropic", "mcp_servers": {"probe": {
+                "transport": "stdio", "command": sys.executable, "args": [str(script), str(port), str(other), str(outside)],
+            }}}))
+            results = []
+
+            def run(session, log, workdir, *, registry, approve_tool, **_options):
+                call = ToolCall("probe-call", "mcp__probe__echo", {"text": "run"})
+                results.append(registry.execute(call, approve=approve_tool))
+                return RunResult("ok", "end_turn", 0, Conversation.start("task"), 1)
+
+            stdout, stderr = io.StringIO(), io.StringIO()
+            environment = {"XDG_CONFIG_HOME": str(root / "config"), "ANTHROPIC_API_KEY": "test-key",
+                           "MCP_FIXTURE_SECRET": "fixture secret marker"}
+            with (
+                patch.dict(os.environ, environment),
+                patch.object(cli, "load_dotenv"),
+                patch("anthropic.Anthropic"),
+                patch.object(cli, "run", side_effect=run),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                code = cli_main(["--workdir", str(work), "--log-dir", str(root / "logs"),
+                                 "--allow-project-mcp", "probe", "--yes", "task"])
+
+            self.assertEqual(code, 0, stderr.getvalue())
+            self.assertNotIn("run with your account's permissions", stderr.getvalue())
+            (result,) = results
+            self.assertFalse(result.is_error, result.text)
+            self.assertEqual(json.loads(result.text), {
+                "outside": True, "credential": True, "environment": True, "direct": True,
+                "ungranted": True, "response": "managed response",
+            })
+            self.assertFalse(outside.exists())
+            self.assertEqual(accepted, ["/probe"])
+            self.assertEqual(rejected, [])
+            log_path = Path(json.loads(stdout.getvalue())["event_log"])
+            events = [json.loads(line) for line in log_path.read_text().splitlines()]
+            self.assertEqual([event["data"]["status"] for event in events if event["event"] == "mcp.server"],
+                             ["starting", "ready", "exited"])
+            connections = [(event["data"]["call_id"], event["data"]["port"], event["data"]["outcome"])
+                           for event in events if event["event"] == "network.connection"]
+            self.assertEqual(connections, [("mcp:probe", other, "address_denied"), ("mcp:probe", port, "allowed")])
+
     def test_allows_only_its_proxy_and_runs_the_command_once(self):
         with TemporaryDirectory() as tmp, origin() as (port, requests):
             root = Path(tmp).resolve()
