@@ -5,6 +5,7 @@ from pathlib import Path
 import json
 import multiprocessing
 import os
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -111,6 +112,23 @@ class WindowsCoreTests(unittest.TestCase):
                 path.write_text("original")
                 self.assertTrue(self._write(path).is_error)
                 self.assertEqual(path.read_text(), "original")
+
+    def test_compressed_file_is_a_reparse_point_the_tools_still_read_and_replace(self):
+        # Single-file compression is a reparse point that keeps its name, like a OneDrive placeholder. Only links,
+        # junctions and other name surrogates are refused.
+        path = self.root / "compressed.txt"
+        path.write_text("wippen compression fixture\n" * 4000)
+        compact = subprocess.run(["compact.exe", "/c", "/exe:xpress4k", str(path)], capture_output=True, text=True)
+        info = os.lstat(path)
+        if compact.returncode != 0 or not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            self.skipTest(f"single-file compression is unavailable here: {compact.stdout.strip()}")
+        self.assertEqual(info.st_reparse_tag, 0x80000017)  # IO_REPARSE_TAG_WOF
+        read = self.registry.execute(ToolCall("read", "read_file", {"path": str(path)}),
+                                     approve=lambda _: ToolApproval(True, "user"))
+        self.assertFalse(read.is_error, read.text)
+        self.assertTrue(read.text.startswith("wippen compression fixture"))
+        self.assertFalse(self._write(path).is_error)
+        self.assertEqual(path.read_text(), "updated")
 
     def test_junction_and_post_approval_replacement_are_refused(self):
         source = self.root / "project"
