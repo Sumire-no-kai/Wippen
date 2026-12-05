@@ -3,7 +3,7 @@ import os
 import shlex
 import sys
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -12,7 +12,7 @@ from wippen.tools.builtins import builtin_registry, workspace_read_tools
 from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
 from wippen.core.tool_registry import ToolApproval, ToolRegistry
-from wippen.tools.workspace import TEXT_LIMIT, Workspace
+from wippen.tools.workspace import TEXT_LIMIT, Workspace, open_text
 
 
 class BuiltinToolsTests(unittest.TestCase):
@@ -59,6 +59,45 @@ class BuiltinToolsTests(unittest.TestCase):
         result = self.call("edit_file", {**args, "old_text": "updated", "new_text": "done"})
         self.assertFalse(result.is_error)
         self.assertEqual(path.read_bytes(), b"before\r\ndone\r\nafter\r\n")
+
+    def test_line_range_preserves_line_boundaries_and_continuation_offsets(self):
+        path = self.project / "long.txt"
+        for separator in ("\r\n", "\r", "\n"):
+            with self.subTest(separator=separator):
+                skipped = "é" * (TEXT_LIMIT - 1) + separator
+                line = "x" * (TEXT_LIMIT + 2)
+                path.write_bytes((skipped + line + "\r\nlast").encode())
+                result = self.call("read_file", {"path": "long.txt", "start_line": 2, "end_line": 2})
+                self.assertTrue(result.text.startswith("x" * TEXT_LIMIT + "\n"), result.text[:20])
+                self.assertIn(f"offset={len(skipped) + TEXT_LIMIT}", result.text)
+                self.assertEqual(self.call("read_file", {"path": "long.txt", "start_line": 3}).text, "last")
+
+    def test_edit_refuses_a_file_above_its_byte_budget_before_replacing_it(self):
+        path = self.project / "sample.txt"
+        original = "old ééé".encode()
+        path.write_bytes(original)
+        with patch("wippen.tools.file_tools._EDIT_BYTE_LIMIT", len(original) - 1, create=True):
+            result = self.call("edit_file", {"path": "sample.txt", "old_text": "old", "new_text": "new"})
+        self.assertTrue(result.is_error)
+        self.assertIn("size limit", result.text)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_edit_sizes_the_read_to_the_open_file(self):
+        path = self.project / "sample.txt"
+        original = b"old\n"
+        path.write_bytes(original)
+
+        @contextmanager
+        def observe_read(*args, **kwargs):
+            with open_text(*args, **kwargs) as stream:
+                with patch.object(stream.buffer, "read", wraps=stream.buffer.read) as read:
+                    yield stream
+                    read.assert_called_once_with(len(original) + 1)
+
+        with patch("wippen.tools.file_tools.open_text", observe_read):
+            result = self.call("edit_file", {"path": path.name, "old_text": "old", "new_text": "new"})
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual(path.read_bytes(), b"new\n")
 
     def test_edit_validates_the_open_file_before_reading(self):
         path = self.project / "sample.txt"

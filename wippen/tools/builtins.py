@@ -86,7 +86,7 @@ def builtin_registry(
     path = {"type": "string", "minLength": 1, "description": "Workspace-relative or approved absolute path"}
     text = {"type": "string"}
     edit = _definition(
-        "edit_file", "Replace one occurrence in a UTF-8 file. Match equivalent line endings and preserve the file's BOM.",
+        "edit_file", "Replace one occurrence in a UTF-8 file up to 16 MiB. Match equivalent line endings and preserve the file's BOM.",
         {"path": path, "old_text": {**text, "minLength": 1}, "new_text": text},
         ["path", "old_text", "new_text"], read_only=False,
     )
