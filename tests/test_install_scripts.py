@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from time import monotonic, sleep
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -74,3 +75,100 @@ class InstallScriptTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("exact version", result.stderr)
         self.assertFalse(self.calls.exists())
+
+    def test_installer_managed_update_invokes_uv_and_keeps_pins(self):
+        install = self._run("")
+        self.assertEqual(install.returncode, 0, install.stderr)
+        self.calls.unlink()
+        prefix = self.marker.parent / "wippen"
+        prefix.mkdir()
+        (prefix / "uv-receipt.toml").touch()
+        driver = self.root / "update.py"
+        driver.write_text("""
+import sys
+from pathlib import Path
+from time import monotonic, sleep
+from unittest.mock import Mock, patch
+from wippen import release
+prefix, ready, finish = map(Path, sys.argv[1:])
+with patch.object(sys, 'prefix', str(prefix)), patch.object(release, 'distribution', return_value=Mock(version='0.1.0b2')):
+    code = release.update([])
+ready.touch()
+if code == 0 and sys.platform == 'win32':
+    deadline = monotonic() + 15
+    while not finish.exists() and monotonic() < deadline:
+        sleep(.03)
+raise SystemExit(code)
+""", encoding="utf-8")
+        state = self.root / "state"
+        environment = {**self.environment, "PYTHONPATH": str(ROOT), "XDG_STATE_HOME": str(state)}
+        ready, finish = self.root / "ready", self.root / "finish"
+        command = [sys.executable, str(driver), str(prefix), str(ready), str(finish)]
+
+        def wait_for(path):
+            deadline = monotonic() + 15
+            while not path.exists() and monotonic() < deadline:
+                sleep(.03)
+            self.assertTrue(path.exists(), f"Expected {path.name}")
+
+        with subprocess.Popen(command, env=environment, cwd=self.root, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as process:
+            try:
+                wait_for(ready)
+                if os.name == "nt":
+                    self.assertFalse(self.calls.exists(), "uv must wait for the updating process to exit")
+            finally:
+                finish.touch()
+                output, error = process.communicate(timeout=20)
+            self.assertEqual(process.returncode, 0, output + error)
+        if os.name == "nt":
+            log = state / "wippen" / "update.log"
+            deadline = monotonic() + 15
+            while monotonic() < deadline:
+                if log.exists() and "uv finished with exit code 0." in log.read_text(encoding="utf-8"):
+                    break
+                sleep(.03)
+            else:
+                self.fail(log.read_text(encoding="utf-8") if log.exists() else "The updater did not create its log")
+        self.assertEqual(json.loads(self.calls.read_text()), [
+            "tool", "upgrade", "--no-config", "--default-index", "https://pypi.org/simple", "--prerelease", "if-necessary", "wippen",
+        ])
+        self.calls.unlink()
+        self.marker.write_text("wippen-installer-v1\nwippen==0.1.0b2\n")
+        result = subprocess.run(command, env=environment, cwd=self.root, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pinned to 0.1.0b2", result.stdout)
+        self.assertFalse(self.calls.exists())
+
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows launchers")
+    def test_waits_for_the_console_launcher_through_a_venv_redirector(self):
+        from venv import EnvBuilder
+
+        from pip._vendor.distlib.scripts import ScriptMaker
+
+        venv = self.root / "venv"
+        EnvBuilder().create(venv)
+        probe = self.root / "update_probe.py"
+        probe.write_text("""
+import json, os, sys
+from pathlib import Path
+from wippen import windows_update as update
+
+def main():
+    handles = [update._open(update._PROCESS_ACCESS, False, os.getpid())]
+    try:
+        update._append_launcher_handles(handles, Path(sys.prefix))
+        print(json.dumps([update._process_image(handle).name.lower() for handle in handles]))
+    finally:
+        for handle in handles:
+            update._close(handle)
+""", encoding="utf-8")
+        script = ScriptMaker(None, str(self.root))
+        script.executable = str(venv / "Scripts" / "python.exe")
+        script.variants = {""}
+        launcher, = script.make("wippen = update_probe:main")
+        result = subprocess.run([launcher], cwd=self.root, capture_output=True, text=True, timeout=30,
+                                env={**self.environment, "PYTHONPATH": os.pathsep.join(map(str, (self.root, ROOT)))})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["python.exe", "python.exe", "wippen.exe"])
