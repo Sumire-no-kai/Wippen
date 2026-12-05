@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..safety.policy import within
+from ..paths import home_directory
 
 if sys.platform == "win32":
     from ..safety import windows_paths
@@ -91,7 +92,7 @@ class Workspace:
     ):
         self._roots = [WorkspaceRoot.from_path(primary, load_config=True, read_only=False)]
         self.protected_write: tuple[Path, ...] = ()
-        home = Path.home()
+        home = home_directory()
         self.private_paths = tuple(home / name for name in (
             ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config/gh/hosts.yml",
             "Library/Keychains", ".local/share/keyrings",
@@ -417,8 +418,9 @@ def open_parent(target: Path):
 def open_text(target: Path, *, newline=None):
     """Open a checked file by its directory handle and inspect the opened object before reading."""
     if sys.platform == "win32":
-        with os.fdopen(windows_paths.open_regular(target), encoding="utf-8", newline=newline) as stream:
-            yield stream
+        with windows_paths.open_directory(target.parent) as parent:
+            with os.fdopen(parent.open_file(target.name), encoding="utf-8", newline=newline) as stream:
+                yield stream
         return
     with open_parent(target) as parent:
         descriptor = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)

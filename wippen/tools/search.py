@@ -90,7 +90,7 @@ def search(workspace: Workspace, args: dict) -> str:
             size += len(value) + 1
 
     for root, path in visible_paths(workspace):
-        label = str(path.relative_to(root)) if root == workspace.primary else str(path)
+        label = path.relative_to(root).as_posix() if root == workspace.primary else str(path)
         quoted_label = json.dumps(label, ensure_ascii=False)
         if expression is None:
             if not fnmatch.fnmatchcase(path.relative_to(root).as_posix(), pattern):

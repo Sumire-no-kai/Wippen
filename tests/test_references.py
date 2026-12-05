@@ -22,7 +22,7 @@ class ReferenceTests(unittest.TestCase):
         self.workspace = Workspace(self.primary, [self.extra])
 
     def test_quoted_paths_and_line_ranges_inline_only_the_requested_text(self):
-        (self.primary / "notes file.txt").write_text("first\nsecond\nthird\n")
+        (self.primary / "notes file.txt").write_text("first\nsecond\nthird\n", newline="\n")
         task = 'Compare @"notes file.txt"#2-2 with @"notes file.txt"#2-2.'
         result = expand_references(self.workspace, task)
         self.assertTrue(result.startswith(task))

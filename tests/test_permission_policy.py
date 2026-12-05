@@ -229,7 +229,7 @@ class PermissionTests(TestCase):
         (dotfiles / "gh").mkdir(parents=True)
         (dotfiles / "gh" / "hosts.yml").write_text("fixture token")
         (home / ".config").symlink_to(dotfiles, target_is_directory=True)
-        with patch.dict(os.environ, {"HOME": str(home)}):
+        with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
             self.context = Workspace(self.work)
         registry = self.registry()
         result = registry.execute(ToolCall("id", "read_file", {"path": "dotfiles/gh/hosts.yml"}))
