@@ -28,6 +28,8 @@ _RUN_DEFAULTS: dict[str, object] = {
     "child_max_turns": None,
     "child_token_budget": None,
     "child_timeout": None,
+    "child_depth": 2,
+    "child_concurrency": 6,
     "max_cost": None,
     "max_output_tokens": None,
     "context_window": None,
@@ -219,6 +221,8 @@ def _validate_run_options(layer: Mapping[str, object]) -> None:
             parse_cost_limit(value)
         elif type(value) is not int:
             raise ConfigError(f"{key} must be an integer.")
+        elif key in {"child_depth", "child_concurrency"} and value < 1:
+            raise ConfigError(f"{key} must be at least 1.")
         elif key == "child_max_turns" and value < 1:
             raise ConfigError("child_max_turns (--child-max-turns) must be at least 1.")
 
@@ -292,6 +296,8 @@ def load_config(
                 user_base_url = base_url
         for key, value in layer.items():
             if key in _RUN_DEFAULTS:
+                if source == "project" and key in {"child_depth", "child_concurrency"}:
+                    raise ConfigError(f"Set {key} in user configuration or on the command line.")
                 options[key] = parse_cost_limit(value) if key == "max_cost" else value
                 sources[key] = source
             elif key == "offline_shell":

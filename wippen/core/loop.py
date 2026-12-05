@@ -433,7 +433,7 @@ def run(
                     message.calls, registry, log, turn, approve=approve_tool, resolve=resolve,
                     normalize_result=normalize,
                     available_tokens=None if token_budget is None else token_budget - tokens,
-                    cost_allowance=allowance,
+                    cost_allowance=allowance, should_cancel=should_cancel,
                 )
                 new_results = batch.media_sequences
                 tool_ns = batch.elapsed_ns

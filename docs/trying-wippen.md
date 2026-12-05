@@ -83,6 +83,7 @@ An explicit ID restores its saved directory, provider, preset and model unless y
 | `run_command` | Runs a shell command, with a 30 s timeout by default and at most 120 s | Yes |
 | `update_todos` | Keeps the session's task list | No |
 | `run_readonly_subagent` | Hands a read-only investigation to a child session that can only read and search | No |
+| `run_subagent` | Delegates with requested read or write access. Write-capable children may request file edits through the primary session | Approval applies to each child edit |
 | `use_skill` | Loads a skill's instructions; present only when skills exist | No |
 | `mcp__<server>__<tool>` | Calls a tool of an MCP server | Yes |
 
@@ -247,6 +248,10 @@ Each session writes one JSONL file, named after its session ID, to `$XDG_STATE_H
 A session that archives media also owns a sibling `<session_id>.attachments/` directory. Delete the two together, and only when no Wippen process has the session open: the JSONL file first, then the directory. [Session format](session-format.md)
 
 A log holds the system prompt with `AGENTS.md`, every message as sent (including the full text of `@` references), tool arguments and results (file contents and command output), and the model's replies, with usage and timings. Wippen does not write API keys to it. Treat a log like the repository it came from. `/usage` prints the current log's path, and a one-shot run returns it as `event_log` in its JSON.
+
+Use `--child-depth` and `--child-concurrency`, or `child_depth` and `child_concurrency` in user configuration, to adjust the trial limits of depth two and six active descendants across the tree. A child can only receive access its parent has. The primary agent and all children share one workspace writer. A busy lease returns a paired tool error, so the model can continue with reads or retry after the writer finishes.
+
+The [slot measurement script](../scripts/measure_child_slots.py) prints its proposed commands by default. Use one fixed read-heavy prompt, workspace, provider and budget for both settings. An approved `--execute` run saves elapsed time, peak process memory, tokens, recorded cost, peak logged descendants and rate-limit retries. Peak logged descendants are computed from each child's start and finish records.
 
 The status line and `/usage` show the estimated session cost in USD, including native compaction and child sessions. The one-shot JSON includes `cost.total_usd`. When a rate or usage is missing, this is `null`, and `cost.known_usd` gives the priced subtotal. The status line shows “cost unknown” or a subtotal followed by “+ unknown”.
 

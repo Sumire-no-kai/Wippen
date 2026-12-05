@@ -1,0 +1,202 @@
+"""Check tree-wide admission and cancellation without paid model requests."""
+
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Thread, get_ident
+import unittest
+
+from test_subagents import Session, entries, make_tool, reply
+from wippen.core.context import ContextLimits
+from wippen.core.events import EventLog
+from wippen.core.messages import ToolCall
+from wippen.core.tool_batches import execute_tool_batch
+from wippen.core.tool_registry import Tool, ToolApproval, ToolContext, ToolDefinition, ToolError, ToolRegistry
+from wippen.tools.builtins import builtin_registry
+from wippen.tools.child_limits import ChildTree, WorkspaceWrite
+from wippen.tools.subagents import SubagentTool
+from wippen.tools.workspace import Workspace, WorkspaceRoot
+
+
+class ChildExecutionTests(unittest.TestCase):
+    def test_child_slots_are_shared_by_depth_and_release_on_exit(self):
+        tree = ChildTree(max_depth=2, max_concurrent=2)
+        with tree.child(1), tree.child(2):
+            with self.assertRaisesRegex(ToolError, "limit is reached"), tree.child(1):
+                self.fail("A third descendant was admitted.")
+        with tree.child(2):
+            with self.assertRaisesRegex(ToolError, "depth limit"), tree.child(3):
+                self.fail("An over-depth descendant was admitted.")
+
+    def test_user_can_configure_above_the_trial_limits(self):
+        tree = ChildTree(max_depth=3, max_concurrent=9)
+        with ExitStack() as active:
+            for _ in range(9):
+                active.enter_context(tree.child(3))
+            with self.assertRaisesRegex(ToolError, "limit is reached"), tree.child(1):
+                self.fail("The configured pool admitted a tenth descendant.")
+
+    def test_child_write_approval_runs_on_main_thread_and_respects_workspace_scope(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work, reference = root / "work", root / "reference"
+            work.mkdir()
+            reference.mkdir()
+            workspace = Workspace(work)
+            workspace.add_root(WorkspaceRoot.from_path(reference))
+            tree = ChildTree(max_depth=2, max_concurrent=6)
+            parent_threads = []
+            log = EventLog(root / "logs")
+            registry, _ = builtin_registry(workspace, log, tree=tree)
+
+            @contextmanager
+            def factory(definitions):
+                if any(tool.name == "write_file" for tool in definitions):
+                    yield Session(reply(calls=(
+                        ToolCall("ok", "write_file", {"path": "allowed.txt", "text": "written"}),
+                        ToolCall("denied", "write_file", {"path": str(reference / "denied.txt"), "text": "blocked"}),
+                    )), reply("Write turn complete."))
+                else:
+                    yield Session(reply("Read turn complete."))
+
+            delegate = SubagentTool(
+                factory, lambda: registry, workdir=work, log_dir=root / "logs", model="fixture",
+                provider="fixture", system="Fixture", context_limits=ContextLimits(100),
+                tree=tree, select_access=True, write_tools=lambda: registry,
+            )
+
+            def approve(call):
+                parent_threads.append((get_ident(), call.id))
+                return ToolApproval(True, "user")
+
+            with log:
+                batch = execute_tool_batch((
+                    ToolCall("writer", "run_subagent", {"task": "Make a fixture file.", "access": "write"}),
+                    ToolCall("reader", "run_subagent", {"task": "Read the fixture.", "access": "read"}),
+                ), ToolRegistry((delegate,)), log, 1, approve=approve)
+            self.assertEqual([result.text for result in batch.results], ["Write turn complete.", "Read turn complete."])
+            self.assertEqual(parent_threads, [(get_ident(), "ok")])
+            self.assertEqual((work / "allowed.txt").read_text(), "written")
+            self.assertFalse((reference / "denied.txt").exists())
+            children = [entries(path) for path in (root / "logs").glob("*.jsonl") if path != log.path]
+            writer, = [rows for rows in children if rows[0]["data"]["child_workspace_write"]]
+            self.assertEqual([(row["data"]["call_id"], row["data"]["approved"]) for row in writer
+                              if row["event"] == "tool.approval"], [("ok", True), ("denied", False)])
+
+    def test_nested_write_returns_to_the_primary_approval_callback(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree = ChildTree(max_depth=2, max_concurrent=6)
+            log = EventLog(root / "logs")
+            config = dict(workdir=root, log_dir=root / "logs", model="fixture", provider="fixture",
+                          system="Fixture", context_limits=ContextLimits(100), tree=tree, select_access=True)
+
+            @contextmanager
+            def grandchild(_):
+                yield Session(reply(calls=(ToolCall("edit", "write_file", {"path": "nested.txt", "text": "nested"}),)),
+                              reply("Nested operation complete."))
+
+            inner_registry, _ = builtin_registry(Workspace(root), log, tree=tree)
+            nested = SubagentTool(grandchild, lambda: inner_registry, write_tools=lambda: inner_registry,
+                                  depth=2, **config)
+            outer_registry, _ = builtin_registry(Workspace(root), log, tree=tree, extra_tools=(nested,))
+
+            @contextmanager
+            def child(_):
+                yield Session(reply(calls=(ToolCall("inner", "run_subagent", {"task": "Write.", "access": "write"}),)),
+                              reply("Child complete."))
+
+            outer = SubagentTool(child, lambda: outer_registry, write_tools=lambda: outer_registry, **config)
+            approved = []
+
+            def approve(call):
+                approved.append((call.id, get_ident()))
+                return ToolApproval(True, "user")
+
+            with log:
+                batch = execute_tool_batch((ToolCall("outer", "run_subagent", {"task": "Delegate.", "access": "write"}),),
+                                           ToolRegistry((outer,)), log, 1, approve=approve)
+            self.assertEqual(batch.results[0].text, "Child complete.")
+            self.assertEqual(approved, [("edit", get_ident())])
+            self.assertEqual((root / "nested.txt").read_text(), "nested")
+            levels = sorted(rows[0]["data"]["child_depth"] for path in (root / "logs").glob("*.jsonl")
+                            if path != log.path and (rows := entries(path)))
+            self.assertEqual(levels, [1, 2])
+
+    def test_a_read_only_parent_cannot_grant_write_access(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            @contextmanager
+            def unused(_):
+                self.fail("The child got a model client with unapproved write access.")
+                yield
+
+            child = SubagentTool(unused, lambda: (), workdir=root, log_dir=root, model="fixture",
+                                 provider="fixture", system="Fixture", context_limits=ContextLimits(100),
+                                 select_access=True, depth=2, tree=ChildTree(max_depth=2, max_concurrent=6))
+            result = ToolRegistry((child,)).execute(
+                ToolCall("run", "run_subagent", {"task": "Write a file.", "access": "write"}),
+                context=ToolContext("parent", 1, lambda: False, lambda *_: True),
+            )
+            self.assertTrue(result.is_error)
+            self.assertIn("cannot grant", result.text)
+
+    def test_child_slot_survives_cancellation_until_client_closes(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            closing, closed, cancel = Event(), Event(), Event()
+            tree = ChildTree(max_depth=2, max_concurrent=1)
+
+            @contextmanager
+            def client(_):
+                try:
+                    yield Session(reply("Done."))
+                finally:
+                    closing.set()
+                    closed.wait(2)
+
+            delegate = make_tool(root, client, tree=tree)
+            context = ToolContext("parent", 1, cancel.is_set, lambda *_: True)
+            call = ToolCall("delegate", delegate.definition.name, {"task": "Read the fixture."})
+            worker_results = []
+            registry = ToolRegistry((delegate,))
+            worker = Thread(target=lambda: worker_results.append(registry.execute(call, context=context)))
+            worker.start()
+            try:
+                self.assertTrue(closing.wait(1))
+                cancel.set()
+                with self.assertRaisesRegex(ToolError, "limit is reached"), tree.child(1):
+                    self.fail("The cancelled child still owns its client.")
+            finally:
+                closed.set()
+                worker.join()
+            self.assertTrue(worker_results[0].is_error)
+            with tree.child(1):
+                pass
+
+    def test_cancelled_writer_keeps_lease_until_handler_exits(self):
+        started, cancelled, finish = Event(), Event(), Event()
+        tree = ChildTree(max_depth=2, max_concurrent=6)
+
+        def handler(_):
+            started.set()
+            finish.wait(2)
+            return "stopped"
+
+        definition = ToolDefinition("write_file", "Write fixture", {"type": "object"}, read_only=False)
+        resource = WorkspaceWrite(Tool(definition, handler), tree)
+        context = ToolContext("child", 1, cancelled.is_set, lambda *_: True)
+        call = ToolCall("child-write", "write_file", {})
+        thread = Thread(target=resource.invoke, args=(call, context))
+        thread.start()
+        try:
+            self.assertTrue(started.wait(1))
+            cancelled.set()
+            with self.assertRaisesRegex(ToolError, "already writing"), tree.write(lambda: False):
+                self.fail("Cancellation released the lease while the handler was still running.")
+        finally:
+            finish.set()
+            thread.join()
+        with tree.write(lambda: False):
+            pass

@@ -12,7 +12,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from .providers import _fake_adapter
-from .tools.builtins import SessionTodos, builtin_registry, workspace_read_tools, workspace_registry
+from .tools.builtins import SessionTodos, builtin_registry
 from .config import (
     PROVIDERS, ConfigError, RuntimeConfig, _user_directory, cli_overrides, endpoint_origin, load_config, parse_cost_limit,
 )
@@ -32,6 +32,7 @@ from .core.sessions import ResumeError, SessionNotFound, find_session, session_s
 from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.attachments import read_attachment, resize_new_images
+from .tools.child_limits import ChildTree
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
 from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructions
@@ -171,9 +172,11 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--token-budget", type=int,
                         help="Stop each message before another call after this many tokens (default: no limit)")
     parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD", help="Set a billed cost limit per message in USD")
-    parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for read-only child sessions")
-    parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a read-only child session")
-    parser.add_argument("--child-timeout", type=int, help="Set a read-only child session deadline in seconds")
+    parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for child sessions")
+    parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a child session")
+    parser.add_argument("--child-timeout", type=int, help="Set a child session deadline in seconds")
+    parser.add_argument("--child-depth", type=int, help="Set the maximum child depth (default: 2)")
+    parser.add_argument("--child-concurrency", type=int, help="Set the maximum active descendants (default: 6)")
     parser.add_argument("--max-output-tokens", type=int,
                         help="Cap output tokens for each response")
     parser.add_argument("--context-window", type=int, help="Set a lower context window or declare one for a custom model")
@@ -420,6 +423,7 @@ def _run_provider(
         },
         "context_window_tokens": limits.window_tokens, "max_input_tokens": limits.max_input_tokens,
         "max_turns": args.max_turns, "token_budget": args.token_budget,
+        "child_limits": {"max_depth": args.child_depth, "max_concurrent": args.child_concurrency},
         "max_cost": str(args.max_cost) if args.max_cost is not None else None,
         "compact_after_turn": args.compact_after_turn, "compact_at": args.compact_at,
         "configuration": config.log_data(endpoint, args.allow_project_mcp),
@@ -467,24 +471,36 @@ def _run_provider(
         with open_client() as child_client:
             yield model_for(child_client, definitions)
 
-    def child_read_registry():
-        child_workspace = workspace.snapshot()
-        return workspace_registry(child_workspace, workspace_read_tools(child_workspace, bound_paths=True), config.policy)
+    # Keep the tree until cancelled workers finish, even if the REPL has
+    # already begun another session in the same workspace.
+    tree = ChildTree(max_depth=args.child_depth, max_concurrent=args.child_concurrency)
 
-    def child_tool() -> SubagentTool:
-        return SubagentTool(
-            child_session, child_read_registry, workdir=workdir, log_dir=directory,
-            model=model, provider=args.provider, system=started["system"], context_limits=limits, price=price_call,
-            max_turns=args.child_max_turns, token_budget=args.child_token_budget, timeout=args.child_timeout,
-            log_configuration=lambda: {
-                key: started[key] for key in (
-                    "request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
-                    "preset",
-                )
-            } | session_options | {
+    def child_capabilities(parent_workspace: Workspace, depth: int, can_write: bool):
+        def child_registry(write: bool):
+            child_workspace = parent_workspace.snapshot()
+            nested = child_capabilities(child_workspace, depth + 1, write)
+            registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
+                                           policy=config.policy, offline_shell=True, tree=tree)
+            return registry
+
+        def log_configuration():
+            keys = ("request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
+                    "preset", "child_limits")
+            return {key: started[key] for key in keys} | session_options | {
                 "configuration": {"endpoint_origin": started["configuration"]["endpoint_origin"]},
-                "workspace_roots": [{**root.record(), "read_only": True} for root in workspace.roots],
-            },
+                "workspace_roots": [root.record() for root in parent_workspace.roots],
+            }
+
+        common = dict(
+            workdir=workdir, log_dir=directory, model=model, provider=args.provider,
+            system=started["system"], context_limits=limits, price=price_call,
+            max_turns=args.child_max_turns, token_budget=args.child_token_budget, timeout=args.child_timeout,
+            log_configuration=log_configuration, tree=tree, depth=depth,
+        )
+        return (
+            SubagentTool(child_session, lambda: child_registry(False), **common),
+            SubagentTool(child_session, lambda: child_registry(False), select_access=True,
+                         write_tools=(lambda: child_registry(True)) if can_write else None, **common),
         )
 
     servers = config.allowed_mcp_servers(args.allow_project_mcp)
@@ -538,9 +554,9 @@ def _run_provider(
                 extensions.callback(scoped_remote.close)
                 tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
-                workspace, current_log, extra_tools=(child_tool(), *tools), wrap_read_tool=skills.wrap_tools,
+                workspace, current_log, extra_tools=(*child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=config.offline_shell,
-                network=network, shell_notice=lambda message: shell_notice(message) if shell_notice is not None
+                network=network, tree=tree, shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
             )
             yield client, registry, todos, extensions.close

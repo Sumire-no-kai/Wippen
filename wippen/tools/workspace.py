@@ -127,7 +127,7 @@ class Workspace:
         self._roots = [self._roots[0], *additional.values()]
 
     def snapshot(self) -> "Workspace":
-        """Give a child read tools whose paths remain fixed if the parent switches."""
+        """Keep a child workspace fixed if the parent switches sessions."""
         workspace = Workspace(self.primary)
         workspace.protected_write = self.protected_write
         workspace.private_paths = self.private_paths

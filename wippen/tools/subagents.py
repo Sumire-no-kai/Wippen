@@ -1,11 +1,10 @@
-"""Run isolated, bounded read-only child conversations."""
+"""Run isolated child conversations under the shared execution ceiling."""
 
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
-from threading import BoundedSemaphore
 from time import monotonic
 
 from ..core.context import ContextLimits
@@ -14,6 +13,7 @@ from ..core.loop import ModelSession, run
 from ..core.messages import Conversation, ToolCall, UserMessage
 from ..core.session_open import open_session
 from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolRegistry
+from .child_limits import ChildTree
 
 CHILD_TOOL = ToolDefinition(
     "run_readonly_subagent",
@@ -26,10 +26,25 @@ CHILD_TOOL = ToolDefinition(
     source="subagent",
 )
 CHILD_TOOL_NAMES = frozenset({"read_file", "search_files"})
+WRITE_TOOL_NAMES = frozenset({"edit_file", "write_file"})
+CHILD_EXECUTION = ToolDefinition(
+    "run_subagent",
+    "Delegate a task to a child. Request write access only when the child needs to edit files.",
+    {
+        "type": "object",
+        "properties": {
+            "task": CHILD_TOOL.parameters["properties"]["task"],
+            "access": {"type": "string", "enum": ["read", "write"]},
+        },
+        "required": ["task", "access"], "additionalProperties": False,
+    },
+    source="subagent",
+)
+SPAWN_TOOL_NAMES = frozenset({CHILD_TOOL.name, CHILD_EXECUTION.name})
 
 
 class SubagentTool:
-    """One parent session's child capability and parallel-slot limit."""
+    """A child capability with the parent registry and shared tree bounds."""
 
     definition = CHILD_TOOL
     parallel_safe = True
@@ -51,10 +66,16 @@ class SubagentTool:
         token_budget: int | None = None,
         max_concurrent: int = 2,
         timeout: float | None = None,
+        tree: ChildTree | None = None,
+        depth: int = 1,
+        select_access: bool = False,
+        write_tools: Callable[[], ToolRegistry] | None = None,
     ):
-        """Keep explicit limits and the concurrency cap for this parent."""
-        if max_concurrent not in (1, 2):
-            raise ValueError("A parent can allow one or two concurrent children.")
+        """Keep local budgets and share execution capacity with the entire tree."""
+        self.definition = CHILD_EXECUTION if select_access else CHILD_TOOL
+        self._write_tools = write_tools if select_access else None
+        self._tree = tree if tree is not None else ChildTree(max_depth=1, max_concurrent=max_concurrent)
+        self._depth = depth
         self._session_factory = session_factory
         self._read_tools = read_tools
         self._workdir = workdir
@@ -69,8 +90,7 @@ class SubagentTool:
         self._log_configuration = log_configuration if callable(log_configuration) else dict(log_configuration or {}).copy
         self._max_turns = max_turns
         self._token_budget = token_budget
-        self._max_concurrent = max_concurrent
-        self._slots = BoundedSemaphore(max_concurrent)
+        self.preferred_parallelism = self._tree.max_concurrent
         self._timeout = timeout
 
     def invoke(self, call: ToolCall, context: ToolContext | None) -> str:
@@ -79,12 +99,15 @@ class SubagentTool:
             raise ToolError("A child session requires a parent session context.")
         if context.cancelled():
             raise KeyboardInterrupt
-        if not self._slots.acquire(blocking=False):
-            raise ToolError("The child-session limit is reached. Retry after the other children finish.")
+        with self._tree.child(self._depth):
+            return self._run_reserved(call, context)
+
+    def _run_reserved(self, call: ToolCall, context: ToolContext) -> str:
         budget = context.budget
-        reserved = budget.reserve(self._token_budget, self._max_concurrent) if budget is not None else self._token_budget
+        slots = self._tree.max_concurrent
+        reserved = budget.reserve(self._token_budget, slots) if budget is not None else self._token_budget
         cost_allowance = context.cost_allowance
-        reserved_cost = cost_allowance.reserve(self._max_concurrent) if cost_allowance is not None else None
+        reserved_cost = cost_allowance.reserve(slots) if cost_allowance is not None else None
         spent = 0
         cost = SessionCost()
 
@@ -113,20 +136,25 @@ class SubagentTool:
                 budget.settle(reserved, spent)
             if cost_allowance is not None and reserved_cost is not None:
                 cost_allowance.settle(reserved_cost, cost)
-            self._slots.release()
 
     def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int | None, max_cost: Decimal | None) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
-        supplied = self._read_tools()
+        writable = call.arguments.get("access") == "write" and self._write_tools is not None
+        if call.arguments.get("access") == "write" and not writable:
+            raise ToolError("This parent cannot grant a child workspace write access. Request read access.")
+        supplied = self._write_tools() if writable else self._read_tools()
         registry = supplied if isinstance(supplied, ToolRegistry) else ToolRegistry(supplied)
         # Restriction retains the inherited policy, canonical resource resolver,
         # and snapshot. Rebuilding from declarations would drop the parent's rules.
-        tools = registry.restrict({
+        names = {
             item.name for item in registry.definitions
-            if item.name in CHILD_TOOL_NAMES and item.source == "builtin" and item.read_only
-        })
-        if not tools.definitions:
+            if (item.source == "builtin" and ((item.read_only and item.name in CHILD_TOOL_NAMES)
+                                               or (writable and item.name in WRITE_TOOL_NAMES)))
+            or (self.definition is CHILD_EXECUTION and item.source == "subagent" and item.name in SPAWN_TOOL_NAMES)
+        }
+        tools = registry.restrict(names)
+        if not (names & CHILD_TOOL_NAMES):
             raise ToolError("No read-only file tools are available to the child.")
         deadline = monotonic() + self._timeout if self._timeout is not None else None
 
@@ -154,18 +182,24 @@ class SubagentTool:
             if not parent.report_child(log.session_id, None):
                 raise ToolError("Child session was cancelled by its parent.")
             message = UserMessage(task)
+            configuration = self._log_configuration().copy()
+            if not writable and "workspace_roots" in configuration:
+                configuration["workspace_roots"] = [
+                    {**root, "read_only": True} for root in configuration["workspace_roots"]
+                ]
             opening.start(dict(
                 workdir=str(self._workdir), provider=self._provider,
                 model=self._model, system=self._system, parent_session_id=parent.session_id,
                 parent_turn=parent.turn, parent_call_id=call.id, max_turns=self._max_turns,
                 token_budget=token_budget, max_cost=str(max_cost) if max_cost is not None else None,
-                session_timeout_seconds=self._timeout, **self._log_configuration(),
+                session_timeout_seconds=self._timeout, child_depth=self._depth,
+                child_workspace_write=writable, **configuration,
             ), message=message)
             result = run(
                 opening.model, log, self._workdir, conversation=Conversation.start(message), first_turn=1,
                 context_limits=self._context_limits,
                 max_turns=self._max_turns, token_budget=token_budget, max_cost=max_cost, on_text=lambda _: None,
-                registry=opening.registry, should_cancel=cancelled,
+                registry=opening.registry, should_cancel=cancelled, approve_tool=parent.approve_child,
                 on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
             )
             log.append(
