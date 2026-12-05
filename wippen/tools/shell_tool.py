@@ -7,17 +7,16 @@ import os
 import selectors
 import shlex
 import signal
-import socket
 import subprocess
 import sys
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass
 from codecs import getincrementaldecoder
 from secrets import token_hex
 from time import monotonic, sleep
 
 from ..core.tool_registry import ToolDefinition, ToolError, ToolInterrupted
-from ..safety.offline_shell import offline_launch
+from ..safety.offline_shell import managed_launch
 from .workspace import ReadError, TEXT_LIMIT, Workspace
 
 if TYPE_CHECKING:
@@ -128,30 +127,19 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
             marker = token_hex(16)
             startup = (marker + "\n").encode("ascii")
             command = f"printf '%s\\n' {marker}; exec /bin/sh -c {shlex.quote(command)}"
-        managed, port, transfer = None, None, None
+        managed, transfer = None, None
         try:
-            if offline and network is not None and sys.platform in ("darwin", "linux"):
-                managed = resources.enter_context(network.command(
-                    call_id, directory, workspace.roots, deadline, report, grants=network_grants,
-                    report_approval_wait=report_approval_wait,
-                ))
-                if sys.platform == "darwin":
-                    _, port = managed.open(authenticate=True)
-                    # Seatbelt's localhost rule includes both IP families. Keep
-                    # ::1 at that port reserved so it cannot name another service.
-                    ipv6 = resources.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_STREAM))
-                    ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                    ipv6.bind(("::1", port))
-                else:
-                    from ..safety.linux_proxy_listener import linux_proxy_listener
-
-                    transfer = resources.enter_context(linux_proxy_listener())
-            launch = offline_launch(workspace, directory, command, port=port,
-                                    proxy_password=managed.password if managed is not None else None,
-                                    transfer=transfer) if offline else nullcontext(
-                (["/bin/sh", "-c", command], environment, (), None)
-            )
-            argv, env, descriptors, lifetime = resources.enter_context(launch)
+            if offline:
+                if network is not None:
+                    managed = resources.enter_context(network.command(
+                        call_id, directory, workspace.roots, deadline, report, grants=network_grants,
+                        report_approval_wait=report_approval_wait,
+                    ))
+                argv, env, descriptors, lifetime, transfer = resources.enter_context(
+                    managed_launch(workspace, directory, command, managed),
+                )
+            else:
+                argv, env, descriptors, lifetime = ["/bin/sh", "-c", command], environment, (), None
         except (OSError, ToolError) as exc:
             if offline:
                 raise SandboxLaunchError("Could not prepare the sandbox. Check the backend and work directory.") from exc

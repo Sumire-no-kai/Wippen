@@ -71,9 +71,9 @@ class SecurityDecisionTests(unittest.TestCase):
 
         @contextmanager
         def broken_launcher(*args, **kwargs):
-            yield ["/bin/sh", "-c", "exit 23"], {}, (), None
+            yield ["/bin/sh", "-c", "exit 23"], {}, (), None, None
 
-        with patch("wippen.tools.shell_tool.offline_launch", broken_launcher):
+        with patch("wippen.tools.shell_tool.managed_launch", broken_launcher):
             startup = self.batch(call, offline=True, approve=approve)["tool.finished"]
         self.assertTrue(startup["is_error"])
         self.assertEqual(startup["failure"], "sandbox_startup_failed")

@@ -258,7 +258,7 @@ class _Invocation:
     async def endpoint(self, request: ProxyRequest, client: _Client):
         destination = request.destination
         grant = self.grants.get(destination)
-        if grant is not None and self.clock.now() >= grant.expires_at:
+        if grant is not None and grant.expires_at is not None and self.clock.now() >= grant.expires_at:
             raise _Rejected("expired", b"408 Request Timeout")
         effect = decide_destination(destination, grant, None, now=self.clock.now()).effect
         if effect == "deny":
@@ -266,7 +266,7 @@ class _Invocation:
         if effect == "ask":
             grant = await self.wait_for_approval(destination, client)
         assert grant is not None
-        deadline = min(self.deadline, grant.expires_at)
+        deadline = self.deadline if grant.expires_at is None else min(self.deadline, grant.expires_at)
         if client.lost.is_set() or self.closed:
             raise _Rejected("abandoned")
         async with self.clock.until(deadline):
@@ -396,7 +396,7 @@ class OutboundBroker:
 
     @asynccontextmanager
     async def invocation(
-        self, scope: str, *, deadline: float, grants: Iterable[EndpointGrant] = (), approve: Approval | None = None,
+        self, scope: str, *, deadline: float | None, grants: Iterable[EndpointGrant] = (), approve: Approval | None = None,
         listener: socket.socket | None = None, authorization: bytes | None = None,
         clock: InvocationClock | None = None,
     ):
@@ -404,9 +404,9 @@ class OutboundBroker:
         if self._closed:
             raise RuntimeError("The outbound broker is closed.")
         clock = clock if clock is not None else InvocationClock()
-        if not math.isfinite(deadline) or clock.now() >= deadline:
+        if deadline is not None and (not math.isfinite(deadline) or clock.now() >= deadline):
             raise ValueError("An invocation deadline must be finite and in the future.")
-        invocation = _Invocation(scope, deadline, grants, approve, self._resolve, self._audit, authorization, clock)
+        invocation = _Invocation(scope, math.inf if deadline is None else deadline, grants, approve, self._resolve, self._audit, authorization, clock)
         endpoint = await invocation.start(listener)
         self._invocations.add(invocation)
         try:

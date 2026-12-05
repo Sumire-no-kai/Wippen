@@ -150,6 +150,41 @@ class ManagedProfileTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1" and sys.platform in {"darwin", "linux"},
                      "requires a native sandbox")
 class ManagedShellTests(unittest.TestCase):
+    def test_confined_stdio_mcp_shares_shell_boundaries_for_its_lifetime(self):
+        from wippen.config import MCPServerConfig
+        from wippen.tools.mcp_tools import open_mcp_tools
+
+        with TemporaryDirectory() as tmp, origin() as (port, accepted), origin() as (other, rejected):
+            root = Path(tmp).resolve()
+            work = root / "workspace"
+            work.mkdir()
+            (work / ".env").write_text("MCP_FIXTURE_SECRET=fixture secret marker\n")
+            outside = root / "outside"
+            events = []
+            network = NetworkSession(preapproved={Destination("127.0.0.1", port)}, record=events.append)
+            self.addCleanup(network.close)
+            script = Path(__file__).resolve().parent / "fixtures" / "mcp_confined_probe.py"
+            server = MCPServerConfig("probe", "user", "stdio", sys.executable,
+                                     (str(script), str(port), str(other), str(outside)))
+            with patch.dict(os.environ, {"MCP_FIXTURE_SECRET": "fixture secret marker"}):
+                with open_mcp_tools((server,), work, lambda _: None, workspace=Workspace(work),
+                                    network=network) as tools:
+                    (tool,) = tools
+                    call = ToolCall("fixture", tool.definition.name, {"text": "run"})
+                    result = ToolRegistry(tools).execute(call, approve=lambda _: ToolApproval(True, "user"))
+                    self.assertFalse(result.is_error, result.text)
+                    self.assertEqual(json.loads(result.text), {
+                        "outside": True, "credential": True, "environment": True, "direct": True,
+                        "ungranted": True, "response": "managed response",
+                    })
+            self.assertEqual((work / "allowed").read_text(), "allowed")
+            self.assertFalse(outside.exists())
+            self.assertEqual(accepted, ["/probe"])
+            self.assertEqual(rejected, [])
+            self.assertTrue(any(event.scope == "mcp:probe" and event.outcome == "allowed" for event in events))
+            sleep(1.1)
+            self.assertFalse((work / "too-late").exists())
+
     def test_allows_only_its_proxy_and_runs_the_command_once(self):
         with TemporaryDirectory() as tmp, origin() as (port, requests):
             root = Path(tmp).resolve()

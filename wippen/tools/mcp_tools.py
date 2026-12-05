@@ -6,13 +6,14 @@ import os
 import re
 from base64 import b64decode
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future, wait
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
 
 import httpx2
-from anyio import EndOfStream, fail_after
+from anyio import EndOfStream, Event as AsyncEvent, fail_after
 from anyio.abc import ObjectReceiveStream
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 from jsonschema import SchemaError
@@ -97,13 +98,21 @@ class _StdioReader(ObjectReceiveStream[SessionMessage | Exception]):
 
 @asynccontextmanager
 async def _connect(server: MCPServerConfig, workdir: Path, timeout: float, disconnected: Event,
-                   origin: RemoteOrigin | None):
+                   origin: RemoteOrigin | None, confined=None):
     """Keep each transport in one async task for the life of its session."""
     # The pinned SDK negotiates current and older versions. In stdio its
     # default child environment is an allowlist and excludes provider keys.
     # Server stderr is private to the transport rather than the CLI log.
     options = {"read_timeout_seconds": timeout, "cache": None}
-    if server.transport == "stdio":
+    if confined is not None:
+        @asynccontextmanager
+        async def transport():
+            async with confined as (read, write):
+                yield _StdioReader(read, disconnected), write
+
+        async with Client(transport(), **options) as client:
+            yield client
+    elif server.transport == "stdio":
         parameters = StdioServerParameters(command=server.command, args=list(server.args), cwd=workdir)
         with open(os.devnull, "w", encoding="utf-8") as errlog:
             @asynccontextmanager
@@ -216,16 +225,60 @@ def _result_content(result: CallToolResult) -> str | tuple[ContentBlock, ...]:
     return mixed if has_image else text
 
 
+
+def _wait_for_server(future, pump):
+    """Resolve portal work on the owner thread, where approvals and logging belong."""
+    if pump is None:
+        return future.result()
+    while not wait((future,), timeout=0.05).done:
+        pump()
+    pump()
+    return future.result()
+
+
+@contextmanager
+def _open_client(portal, manager, pump):
+    if pump is None:
+        with portal.wrap_async_context_manager(manager) as client:
+            yield client
+        return
+    available = Future()
+    closing = portal.call(AsyncEvent)
+
+    async def hold():
+        try:
+            async with manager as client:
+                available.set_result(client)
+                await closing.wait()
+        except BaseException as exc:
+            if not available.done():
+                available.set_exception(exc)
+            raise
+
+    running = portal.start_task_soon(hold)
+    opened = False
+    try:
+        client = _wait_for_server(available, pump)
+        opened = True
+        yield client
+    finally:
+        # Do not release the broker while the transport's task owns the
+        # process and its mounts. Startup is bounded by the MCP timeout.
+        portal.call(closing.set)
+        wait((running,))
+        if opened:
+            running.result()
+
 def _tool(
     portal: BlockingPortal, client: Client, spec, server: MCPServerConfig,
-    emit: Callable[[MCPEvent], None], timeout: float,
+    emit: Callable[[MCPEvent], None], timeout: float, pump=None,
 ) -> Tool:
     name = _tool_name(server.name, spec.name)
 
     def invoke(arguments: dict) -> str | tuple[ContentBlock, ...]:
         running = portal.start_task_soon(_invoke, client, spec.name, arguments, timeout)
         try:
-            result = running.result()
+            result = _wait_for_server(running, pump)
         except KeyboardInterrupt:
             running.cancel()
             raise
@@ -252,6 +305,7 @@ def open_mcp_tools(
     servers: Sequence[MCPServerConfig], workdir: Path, emit: Callable[[MCPEvent], None],
     *, timeout: float = _SERVER_TIMEOUT, remote_origins: frozenset[RemoteOrigin] = frozenset(),
     approve_remote: Callable[[MCPServerConfig, RemoteOrigin], bool] | None = None,
+    workspace=None, network=None, backend_problem=None, notice=None,
 ) -> Iterator[tuple[Tool, ...]]:
     """Discover eligible servers, keep tools fixed, and isolate lifecycle failures."""
     if not servers:
@@ -283,11 +337,25 @@ def open_mcp_tools(
             disconnected = Event()
             try:
                 with ExitStack() as pending:
-                    client = pending.enter_context(portal.wrap_async_context_manager(
-                        _connect(server, workdir, timeout, disconnected, origin),
+                    launch, pump = None, None
+                    if server.transport == "stdio" and workspace is not None:
+                        if backend_problem is not None:
+                            emit({**scope, "status": "failed", "reason": "sandbox_unavailable"})
+                            continue
+                        from .confined_stdio import confined_stdio
+
+                        notify = notice if notice is not None else lambda _: None
+                        route = pending.enter_context(network.command(
+                            f"mcp:{server.name}", workdir, ("mcp", server.name, *workspace.roots),
+                            None, notify, tool=f"MCP {server.name}",
+                        )) if network is not None else None
+                        pump = route.pump if route is not None else None
+                        launch = confined_stdio(server, workspace, route, timeout, notify)
+                    client = pending.enter_context(_open_client(
+                        portal, _connect(server, workdir, timeout, disconnected, origin, launch), pump,
                     ))
-                    specs = portal.call(_discover, client, timeout)
-                    tools = [_tool(portal, client, spec, server, emit, timeout) for spec in specs]
+                    specs = _wait_for_server(portal.start_task_soon(_discover, client, timeout), pump)
+                    tools = [_tool(portal, client, spec, server, emit, timeout, pump) for spec in specs]
                     ToolRegistry(tools)
                     if any(tool.definition.name in active for tool in tools):
                         raise ToolError("MCP tool names collide across configured servers.")
@@ -315,13 +383,14 @@ def open_mcp_tools(
 
 
 class ScopedRemoteMCP:
-    """Replace remote connections when their workspace scope changes.
+    """Replace scoped MCP connections when their workspace scope changes.
 
     Capabilities already advertised to a model keep the original schema.
     A replacement server can satisfy them only with the same definitions.
     """
 
-    def __init__(self, servers, workdir, emit, origins, scope, *, approve_remote=None):
+    def __init__(self, servers, workdir, emit, origins, scope, *, approve_remote=None, workspace=None,
+                 network=None, backend_problem=None, notice=None):
         self.servers = servers
         self.workdir = workdir
         self.emit = emit
@@ -329,6 +398,10 @@ class ScopedRemoteMCP:
         self.approve_remote = approve_remote
         self.prompt_decisions = {}
         self.scope = scope
+        self.workspace = workspace
+        self.network = network
+        self.backend_problem = backend_problem
+        self.notice = notice
         self.active_scope = None
         self.resources = ExitStack()
         self.current = {}
@@ -348,6 +421,7 @@ class ScopedRemoteMCP:
             self.close()
             tools = self.resources.enter_context(open_mcp_tools(
                 self.servers, self.workdir, self.emit, remote_origins=self.origins, approve_remote=self._approve,
+                workspace=self.workspace, network=self.network, backend_problem=self.backend_problem, notice=self.notice,
             ))
             self.current = {tool.definition.name: tool for tool in tools}
             self.active_scope = scope

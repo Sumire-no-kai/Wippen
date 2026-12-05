@@ -1,7 +1,8 @@
 """Prepare one opt-in offline shell launch. All sandbox executables have trusted absolute paths."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -118,3 +119,27 @@ def offline_launch(workspace: Workspace, directory: Path, command: str, *, port=
                 raise ToolError("The offline shell backend is unavailable on this platform.")
     except (OSError, ReadError, RuntimeError, ValueError) as exc:
         raise ToolError("The offline shell boundary could not be established or closed.") from exc
+
+
+@contextmanager
+def managed_launch(workspace: Workspace, directory: Path, command: str, managed):
+    """Start the exact same confined process boundary for shell and stdio MCP."""
+    with ExitStack() as resources:
+        port, transfer = None, None
+        if managed is not None:
+            if sys.platform == "darwin":
+                _, port = managed.open(authenticate=True)
+                # Seatbelt's loopback rule covers both families. Reserve the
+                # IPv6 peer so another host service cannot occupy that port.
+                ipv6 = resources.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_STREAM))
+                ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                ipv6.bind(("::1", port))
+            elif sys.platform == "linux":
+                from .linux_proxy_listener import linux_proxy_listener
+
+                transfer = resources.enter_context(linux_proxy_listener())
+        launch = resources.enter_context(offline_launch(
+            workspace, directory, command, port=port,
+            proxy_password=managed.password if managed is not None else None, transfer=transfer,
+        ))
+        yield (*launch, transfer)

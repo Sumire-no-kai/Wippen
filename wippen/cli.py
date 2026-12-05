@@ -622,17 +622,29 @@ def _run_provider(
                 record=record_network, preapproved=destinations,
             )
 
+    if stdio_servers and not primary_shell_offline:
+        print("wippen: Local stdio MCP servers run with your account's permissions.", file=sys.stderr)
+
     @contextmanager
     def open_parent(resources: ExitStack):
         """Share the parent client, registry and MCP connections across its sessions."""
         nonlocal scoped_remote
         client = resources.enter_context(open_client())
         with ExitStack() as extensions:
-            tools = extensions.enter_context(open_extensions(record_mcp))
-            if remote_servers:
+            # Host-mode servers retain their prior process lifetime. A
+            # confined connection needs a fresh scope after resume or /new.
+            tools = () if primary_shell_offline else extensions.enter_context(open_extensions(record_mcp))
+            scoped_servers = (*remote_servers, *stdio_servers) if primary_shell_offline else remote_servers
+            if scoped_servers:
                 from .tools.mcp_tools import ScopedRemoteMCP
 
-                scoped_remote = ScopedRemoteMCP(remote_servers, workdir, record_mcp, remote_origins, lambda: workspace.roots)
+                scoped_remote = ScopedRemoteMCP(
+                    scoped_servers, workdir, record_mcp, remote_origins, lambda: workspace.roots,
+                    workspace=workspace if primary_shell_offline else None, network=network,
+                    backend_problem=backend_problem, notice=lambda message: (
+                        shell_notice(message) if shell_notice is not None else print(f"wippen: {message}", file=sys.stderr)
+                    ),
+                )
                 extensions.callback(scoped_remote.close)
                 if args.task is not None:
                     tools = (*tools, *scoped_remote.tools())

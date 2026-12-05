@@ -62,14 +62,14 @@ class Destination:
 @dataclass(frozen=True)
 class EndpointGrant:
     destination: Destination
-    expires_at: float
+    expires_at: float | None
     private_addresses: frozenset[Address] = frozenset()
     loopback_only: bool = False
     by: Literal["policy", "user", "preapproved"] = "policy"
     scope: Literal["once", "session", "remembered_session"] | None = None
 
     def __post_init__(self):
-        if not math.isfinite(self.expires_at):
+        if self.expires_at is not None and not math.isfinite(self.expires_at):
             raise ValueError("A grant expiry must be finite.")
         # Capture the exact addresses authorized by the caller, including
         # IPv4-mapped literals supplied by trusted configuration.
@@ -110,7 +110,7 @@ def decide_destination(
             numeric_address(destination.host)
         except ValueError:
             return DestinationDecision("deny")
-    live = grant is not None and grant.destination == destination and now < grant.expires_at
+    live = grant is not None and grant.destination == destination and (grant.expires_at is None or now < grant.expires_at)
     if resolved is None:
         if live:
             return DestinationDecision("allow")
