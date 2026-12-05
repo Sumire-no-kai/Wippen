@@ -5,6 +5,7 @@ from base64 import b64encode
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from secrets import token_urlsafe
@@ -26,9 +27,10 @@ class NetworkRequest:
 class NetworkSession:
     """Own the broker and remembered destinations for one live session."""
 
-    def __init__(self, *, choose=None, record=None):
+    def __init__(self, *, choose=None, record=None, preapproved=()):
         self.choose = choose
         self.record = record
+        self.preapproved = frozenset(preapproved)
         self._remembered = set()
         self._loop = None
         self._thread = None
@@ -98,9 +100,17 @@ class _CommandNetwork:
             authorization = b"Basic " + b64encode(f"wippen:{self.password}".encode("ascii"))
 
         async def start():
-            grants = self.explicit + tuple(
+            grants = list(self.explicit)
+            for destination in self.session.preapproved:
+                try:
+                    private_addresses = frozenset({ip_address(destination.host)})
+                except ValueError:
+                    private_addresses = frozenset()
+                grants.append(EndpointGrant(destination, self.deadline, private_addresses))
+            grants.extend(
                 EndpointGrant(destination, self.deadline)
                 for scope, destination in self.session._remembered if scope == self.scope
+                if destination not in self.session.preapproved
             )
             broker = OutboundBroker(audit=self.events.put)
             context = broker.invocation(

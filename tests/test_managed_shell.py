@@ -151,6 +151,31 @@ else:
             self.assertEqual([(event.scope, event.destination, event.outcome) for event in events],
                              [("shell-test", endpoint, "allowed")])
 
+    def test_one_shot_proxy_admits_only_its_explicit_endpoint(self):
+        with TemporaryDirectory() as tmp, origin() as (port, requests), origin() as (other, rejected):
+            workspace = Workspace(Path(tmp).resolve())
+            network = NetworkSession(preapproved={Destination("127.0.0.1", port)})
+            self.addCleanup(network.close)
+            code = """from urllib.error import HTTPError
+from urllib.request import urlopen
+import sys
+port, other = sys.argv[1:]
+print(urlopen(f"http://127.0.0.1:{port}/allowed", timeout=2).read().decode())
+try:
+    urlopen(f"http://127.0.0.1:{other}/unlisted", timeout=2)
+except HTTPError as exc:
+    assert exc.code == 403
+else:
+    raise AssertionError("the unlisted private address was reachable")
+"""
+            result = run_command(workspace, {
+                "command": shlex.join([sys.executable, "-c", code, str(port), str(other)]),
+            }, offline=True, network=network)
+            self.assertTrue(result.startswith("Exit code: 0\n"), result)
+            self.assertIn("managed response", result)
+            self.assertEqual(requests, ["/allowed"])
+            self.assertEqual(rejected, [])
+
     def test_https_git_refs_and_package_install(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
