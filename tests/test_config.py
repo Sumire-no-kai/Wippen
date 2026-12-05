@@ -58,7 +58,10 @@ class ConfigTests(unittest.TestCase):
         present.mkdir()
         deleted = self.workdir / "deleted"
         self.write_layer(self.project, {"workspace_dirs": ["../allowed", "../deleted"]})
-        _, saved, stderr = self.run_cli("--provider", "anthropic", "--allow-project-folder", os.path.relpath(present))
+        from contextlib import chdir
+
+        with chdir(self.workdir):
+            _, saved, stderr = self.run_cli("--provider", "anthropic", "--allow-project-folder", os.path.relpath(present))
         self.assertIn(str(deleted), stderr)
         self.assertEqual([root["path"] for root in saved["workspace_roots"]], [str(self.workdir), str(present)])
         self.assertEqual([entry["source"] for entry in saved["configuration"]["workspace_dirs"]], ["project", "project"])
