@@ -17,7 +17,6 @@ from .git_entries import quarantine_git_entries
 from .mount_targets import mount_target, runtime_directory
 
 
-
 class LinuxSandboxLifetime:
     """Keep execution blocked until Wippen holds a handle to the namespace init."""
 

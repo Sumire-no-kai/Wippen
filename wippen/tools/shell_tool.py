@@ -59,7 +59,7 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False) -> s
         except ToolError as exc:
             report(str(exc))
             if error is None:
-                raise ToolError("\n".join(notices)) from exc
+                raise ToolError("\n".join([result, *notices])) from exc
         except KeyboardInterrupt as exc:
             report("The Git entry check was interrupted. Do not run host Git in the workspace until you have inspected it.")
             error = exc

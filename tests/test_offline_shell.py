@@ -335,13 +335,30 @@ class OfflineShellTests(unittest.TestCase):
         unlistable = self.work / "unlistable"
         try:
             with redirect_stderr(StringIO()) as stderr, self.assertRaises(ToolError) as stopped:
-                self.command("/bin/sh", "-ec", "mkdir unlistable; chmod 000 unlistable")
+                self.command("/bin/sh", "-ec", "mkdir -p unlistable nested/.git; chmod 000 unlistable; exit 7",
+                             success=False)
         finally:
             if unlistable.exists():
                 unlistable.chmod(0o700)
+        self.assertTrue(str(stopped.exception).startswith("Exit code: 7\n"))
+        moved, = (self.work / "nested").glob(".wippen-quarantined-git-*")
         for message in (str(stopped.exception), stderr.getvalue()):
             self.assertIn(str(unlistable), message)
+            self.assertIn(str(moved), message)
             self.assertIn("Do not run host Git", message)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
+    def test_linux_keeps_existing_quarantine_destination(self):
+        nested = self.work / "nested"
+        nested.mkdir()
+        existing = nested / ".wippen-quarantined-git-occupied"
+        existing.write_text("user data")
+        with (patch("wippen.safety.git_entries.token_hex", side_effect=["occupied", "fresh"]),
+              redirect_stderr(StringIO())):
+            result = self.command("mkdir", "nested/.git")
+        self.assertEqual(existing.read_text(), "user data")
+        self.assertFalse((nested / ".git").exists())
+        self.assertIn(str(nested / ".wippen-quarantined-git-fresh"), result)
 
     @unittest.skipUnless(sys.platform == "linux", "requires live bubblewrap mounts")
     def test_linux_quarantines_git_entry_after_timeout(self):
