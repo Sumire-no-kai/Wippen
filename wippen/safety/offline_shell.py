@@ -1,6 +1,7 @@
 """Prepare one opt-in offline shell launch. All sandbox executables have trusted absolute paths."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 import os
 from pathlib import Path
 import subprocess
@@ -96,10 +97,16 @@ def _seatbelt(scope: ShellScope, temp: Path, command: str, port: int | None = No
 
 
 @contextmanager
-def offline_launch(workspace: Workspace, directory: Path, command: str, *, port=None, proxy_password=None, transfer=None):
+def offline_launch(workspace: Workspace, directory: Path, command: str, *, port=None, proxy_password=None, transfer=None,
+                   read_only: bool = False):
     """Own the private scratch directory until the launcher and its subprocesses finish."""
     try:
         scope = workspace.shell_scope(expand_names=sys.platform == "linux")
+        if read_only:
+            # Reuse the same privacy masks and backend. The hook only needs
+            # its ordinary read access and private scratch, so it gets no
+            # writable workspace roots, Git administration, or broker.
+            scope = replace(scope, writable=(), scan_roots=(), git_entries=frozenset())
         with TemporaryDirectory(prefix="wippen-shell-") as tmp:
             temp = Path(tmp).resolve()
             environment = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", os.defpath),

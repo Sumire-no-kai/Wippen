@@ -36,6 +36,7 @@ from .tools.attachments import read_attachment, resize_new_images
 from .tools.child_limits import ChildTree
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
+from .safety.hook_settings import choose_hooks
 from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructions
 
 DEFAULT_MODEL = "claude-haiku-5-5"
@@ -505,7 +506,7 @@ def _run_provider(
             nested = child_capabilities(child_workspace, depth + 1, write) if depth < tree.max_depth else ()
             registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
                                            policy=config.policy, offline_shell=True, tree=tree,
-                                           child_shell=True, backend_problem=backend_problem)
+                                           child_shell=True, backend_problem=backend_problem, hooks=hooks)
             return registry
 
         def log_configuration():
@@ -577,6 +578,22 @@ def _run_provider(
         except (EOFError, KeyboardInterrupt):
             return False
 
+    def confirm_project_hooks(definitions):
+        from .repl.provider_dialog import confirm
+
+        entries = "\n".join(f"{hook.tool}: {json.dumps(hook.argv)}" for hook in definitions)
+        try:
+            return confirm(
+                "Trust these project hooks?", f"{json.dumps(str(workdir))}\n{entries}",
+                "Trust for this launch", "Skip hooks", default_no=True,
+            )
+        except (EOFError, KeyboardInterrupt):
+            return False
+
+    hooks = choose_hooks(config.user_hooks, config.project_hooks, confirm_project_hooks if args.task is None else None)
+    if config.project_hooks and hooks == config.user_hooks:
+        print("wippen: Project pre-tool hooks were skipped. Review and trust them in an interactive launch.", file=sys.stderr)
+
     def record_network(event):
         current_log.append("network.connection", call_id=event.scope, host=event.destination.host,
                            port=event.destination.port, outcome=event.outcome)
@@ -638,7 +655,7 @@ def _run_provider(
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(*child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=primary_shell_offline,
-                network=network, tree=tree, backend_problem=backend_problem,
+                network=network, tree=tree, backend_problem=backend_problem, hooks=hooks,
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
             )

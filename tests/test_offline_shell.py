@@ -293,6 +293,23 @@ class OfflineShellTests(unittest.TestCase):
         self.assertEqual(result.startswith("Exit code: 0\n"), success, result)
         return result
 
+
+    def test_pre_tool_hook_uses_read_only_offline_boundary(self):
+        from wippen.tools.shell_tool import run_pre_tool_hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Workspace(Path(tmp))
+            script = (
+                'read -r metadata && [ "$metadata" = "fixture metadata" ] && '
+                '[ -z "$HOOK_FIXTURE_TOKEN" ] && '
+                'touch "$TMPDIR/allowed" && '
+                'if (printf blocked > hook-workspace-output) 2>/dev/null; then exit 4; fi'
+            )
+            with patch.dict(os.environ, {"HOOK_FIXTURE_TOKEN": "synthetic token"}):
+                status = run_pre_tool_hook(workspace, ("/bin/sh", "-c", script), b"fixture metadata\n")
+            self.assertEqual(status, 0)
+            self.assertFalse((workspace.primary / "hook-workspace-output").exists())
+
     def test_workspace_private_temp_home_tool_and_outside_write(self):
         script = self.home / "bin-tool"
         script.write_text('#!/bin/sh\nprintf ready')

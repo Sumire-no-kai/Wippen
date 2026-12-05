@@ -11,6 +11,7 @@ from ..core.session_open import CurrentLog
 from .file_tools import FileTools, VersionedFileTool, read_file_tool
 from .search import search
 from .child_limits import ChildTree, WorkspaceWrite
+from .hooks import pre_tool_check
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, ShellTool
 from ..core.tool_registry import Capability, ResourceUnavailable, Tool, ToolDefinition, ToolError, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS, PermissionPolicy, Resource
@@ -77,7 +78,7 @@ def builtin_registry(
     workspace: Workspace, log: EventLog | CurrentLog, *, extra_tools: Iterable[Capability] = (),
     policy: PermissionPolicy = PermissionPolicy(), offline_shell: bool = False,
     network=None, shell_notice=None, tree: ChildTree | None = None, backend_problem=None,
-    child_shell: bool = False,
+    child_shell: bool = False, hooks=(),
     resolve_skill: Callable[[str], Resource] | None = None,
     wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
@@ -139,12 +140,14 @@ def builtin_registry(
         *writes,
         Tool(todo, todos.update, parallel_safe=False),
         *extra_tools,
-    ), policy, resolve_skill=resolve_skill if any(tool.definition.name == "use_skill" for tool in readers) else None), todos
+    ), policy, resolve_skill=resolve_skill if any(tool.definition.name == "use_skill" for tool in readers) else None,
+       pre_tool=pre_tool_check(workspace, hooks, backend_problem)), todos
 
 
 def workspace_registry(
     workspace: Workspace, tools: Iterable[Capability], policy: PermissionPolicy, *,
     resolve_skill: Callable[[str], Resource] | None = None,
+    pre_tool=None,
 ) -> ToolRegistry:
     """Bind parent or child admission to the same workspace used by its handlers."""
     files = FileTools(workspace)
@@ -175,7 +178,8 @@ def workspace_registry(
         except (OSError, RuntimeError, ValueError) as exc:
             raise ToolError("The tool resource could not be verified.") from exc
 
-    return ToolRegistry(tools, policy=policy, bind_resource=bind_resource, scope_snapshot=lambda: workspace.roots)
+    return ToolRegistry(tools, policy=policy, bind_resource=bind_resource, scope_snapshot=lambda: workspace.roots,
+                        pre_tool=pre_tool)
 
 
 def _definition(

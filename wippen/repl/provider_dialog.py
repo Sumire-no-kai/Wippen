@@ -122,13 +122,14 @@ def enter_connection(
                        full_screen=True, mouse_support=True).run()
 
 
-def confirm(title: str, question: str, yes: str, no: str) -> bool:
+def confirm(title: str, question: str, yes: str, no: str, *, default_no: bool = False) -> bool:
     """Return True only for the first button. Esc and Ctrl-C answer no."""
+    accept = Button(yes, handler=lambda: get_app().exit(result=True))
+    decline = Button(no, handler=lambda: get_app().exit(result=False))
     dialog = Dialog(
-        title=title, body=Label(question),
-        buttons=[Button(yes, handler=lambda: get_app().exit(result=True)),
-                 Button(no, handler=lambda: get_app().exit(result=False))],
+        title=title, body=Label(question), buttons=[accept, decline],
         with_background=True,
     )
-    return bool(Application(layout=Layout(dialog), key_bindings=_keys(), style=STYLE,
+    return bool(Application(layout=Layout(dialog, focused_element=decline if default_no else accept),
+                            key_bindings=_keys(), style=STYLE,
                             full_screen=True, mouse_support=True).run())

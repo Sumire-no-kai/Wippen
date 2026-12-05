@@ -1,0 +1,88 @@
+"""Hooks may veto an admitted proposal and never authorize it."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from wippen.config import ConfigError, load_config
+from wippen.core.messages import ToolCall
+from wippen.core.tool_registry import ToolApproval, ToolRegistry, Tool, ToolDefinition
+from wippen.safety.hook_settings import PreToolHook, choose_hooks
+from wippen.safety.policy import PermissionPolicy, Rule
+from wippen.tools.hooks import pre_tool_check
+from wippen.tools.workspace import Workspace
+
+
+class HookTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name).resolve()
+        self.workspace = Workspace(self.path)
+        self.hook = PreToolHook("write_file", ("/bin/true",))
+        self.handler = Mock(return_value="written")
+        self.tool = Tool(ToolDefinition("write_file", "Write", {"type": "object"}, read_only=False), self.handler)
+        self.call = ToolCall("fixture-call", "write_file", {"text": "private tool input"})
+
+    def test_config_only_admits_primary_project_hooks_after_explicit_confirmation(self):
+        primary = self.path / ".wippen"
+        additional = self.path / "reference" / ".wippen"
+        user = self.path / "user"
+        for directory in (primary, additional, user):
+            directory.mkdir(parents=True)
+            declaration = {"hooks": {"pre_tool": [{"tool": "write_file", "argv": [directory.parent.name]}]}}
+            (directory / "config.json").write_text(json.dumps(declaration), encoding="utf-8")
+        with patch("wippen.config._user_directory", return_value=user):
+            config = load_config(self.path, {}, additional_roots=(additional.parent,))
+            (primary / "config.json").write_text('{"hooks":{"pre_tool":[{"tool":"write_file","argv":[]}]}}')
+            with self.assertRaises(ConfigError):
+                load_config(self.path, {})
+
+        self.assertEqual(len(config.user_hooks), 1)
+        self.assertEqual(config.project_hooks, (PreToolHook("write_file", (self.path.name,)),))
+        self.assertEqual(choose_hooks(config.user_hooks, config.project_hooks, None), config.user_hooks)
+        deny = Mock(return_value=False)
+        self.assertEqual(choose_hooks(config.user_hooks, config.project_hooks, deny), config.user_hooks)
+        deny.assert_called_once_with(config.project_hooks)
+        self.assertEqual(choose_hooks(config.user_hooks, config.project_hooks, lambda _: True),
+                         config.user_hooks + config.project_hooks)
+
+    @patch("wippen.tools.hooks.run_pre_tool_hook", return_value=0)
+    def test_allow_keeps_original_arguments_and_user_approval(self, hook_process):
+        gate = pre_tool_check(self.workspace, (self.hook,), None)
+        registry = ToolRegistry((self.tool,), pre_tool=gate).restrict({"write_file"}).with_tools(())
+        asked = Mock(return_value=ToolApproval(False, "user"))
+        self.assertTrue(registry.execute(self.call, approve=asked).is_error)
+        asked.assert_called_once_with(self.call)
+        self.handler.assert_not_called()
+        payload = json.loads(hook_process.call_args.args[2])
+        self.assertEqual(payload, {"event": "PreToolUse", "tool": "write_file", "call_id": "fixture-call"})
+
+    @patch("wippen.tools.hooks.run_pre_tool_hook", return_value=2)
+    def test_veto_prevents_prompt_and_handler_even_if_user_would_allow(self, hook_process):
+        gate = pre_tool_check(self.workspace, (self.hook,), None)
+        registry = ToolRegistry((self.tool,), pre_tool=gate)
+        asked = Mock(return_value=ToolApproval(True, "--yes"))
+        record = Mock()
+        result = registry.execute(self.call, approve=asked, on_approval=record)
+        self.assertTrue(result.is_error)
+        self.assertEqual(result.call_id, self.call.id)
+        self.assertEqual(record.call_args.args[0].by, "hook")
+        asked.assert_not_called()
+        self.handler.assert_not_called()
+        hook_process.assert_called_once()
+
+    @patch("wippen.tools.hooks.run_pre_tool_hook")
+    def test_policy_denies_before_hook_and_unavailable_sandbox_cannot_run_hook(self, hook_process):
+        gate = pre_tool_check(self.workspace, (self.hook,), "sandbox unavailable")
+        registry = ToolRegistry((self.tool,), pre_tool=gate, policy=PermissionPolicy(rules=(Rule("write_file", "deny"),)))
+        record = Mock()
+        self.assertTrue(registry.execute(self.call, on_approval=record).is_error)
+        self.assertEqual(record.call_args.args[0].by, "policy")
+        result = ToolRegistry((self.tool,), pre_tool=gate).execute(self.call, on_approval=record)
+        self.assertIn("shell sandbox is unavailable", result.text)
+        self.assertEqual(record.call_args.args[0].by, "hook")
+        hook_process.assert_not_called()
+        self.handler.assert_not_called()
