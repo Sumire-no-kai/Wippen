@@ -48,6 +48,10 @@ class RemoteOrigin:
 
 
 POLICY_DENIALS = frozenset({"address_denied", "ungranted", "invalid_or_expired_grant", "refused"})
+# Leave room for a supported 20 MB image, its base64 encoding, and the JSON envelope.
+_RESPONSE_LIMIT = 32 * 1024 * 1024
+RESPONSE_LIMIT_ERROR = "The remote MCP response exceeded the response size limit."
+RESPONSE_ENCODING_ERROR = "The remote MCP response did not use identity encoding."
 
 
 class RemoteDestinationDenied(httpx2.ConnectError):
@@ -89,13 +93,26 @@ class _RouteBackend(httpcore2.AnyIOBackend):
 class _ResponseStream(httpx2.AsyncByteStream):
     """Adapt the pool's response stream to the client transport interface."""
 
-    def __init__(self, stream):
+    def __init__(self, stream, *, limit: int | None, encoding: str):
         self.stream = stream
+        self.limit = limit
+        self.encoding = encoding
 
     async def __aiter__(self):
         try:
+            # Reject unexpected compression before HTTPX can expand a chunk.
+            if self.encoding not in ("", "identity"):
+                raise httpx2.StreamError(RESPONSE_ENCODING_ERROR)
+            received = 0
             async for data in self.stream:
+                received += len(data)
+                if self.limit is not None and received > self.limit:
+                    raise httpx2.StreamError(RESPONSE_LIMIT_ERROR)
                 yield data
+        except httpx2.StreamError:
+            with CancelScope(shield=True):
+                await self.aclose()
+            raise
         except httpcore2.TimeoutException as exc:
             raise httpx2.ReadTimeout("Timed out reading the remote MCP response.") from exc
         except (httpcore2.NetworkError, httpcore2.ProtocolError) as exc:
@@ -146,13 +163,15 @@ class ApprovedRemoteTransport(httpx2.AsyncBaseTransport):
             # The SDK uses GET for the server's event stream. It can sit idle
             # until the session ends. DNS, connection setup and RPCs stay bounded.
             extensions["timeout"] = {**extensions.get("timeout", {}), "read": None}
+        headers = request.headers.copy()
+        headers["accept-encoding"] = "identity"
         req = httpcore2.Request(
             method=request.method,
             url=httpcore2.URL(
                 scheme=request.url.raw_scheme, host=request.url.raw_host,
                 port=request.url.port, target=request.url.raw_path,
             ),
-            headers=request.headers.raw, content=request.stream, extensions=extensions,
+            headers=headers.raw, content=request.stream, extensions=extensions,
         )
         try:
             response = await pool.handle_async_request(req)
@@ -162,7 +181,16 @@ class ApprovedRemoteTransport(httpx2.AsyncBaseTransport):
             raise httpx2.TimeoutException("The remote MCP request timed out.") from exc
         except (httpcore2.NetworkError, httpcore2.ProtocolError) as exc:
             raise httpx2.TransportError("The remote MCP exchange failed.") from exc
+        response_headers = httpx2.Headers(response.headers)
+        content_type = response_headers.get("content-type", "").partition(";")[0].strip().lower()
+        # The SDK bounds individual SSE events. Only its successful streaming
+        # responses may remain open without a total body limit.
+        event_stream = (request.method in ("GET", "POST") and 200 <= response.status < 300
+                        and content_type == "text/event-stream")
         return httpx2.Response(
-            response.status, headers=response.headers, stream=_ResponseStream(response.stream),
+            response.status, headers=response_headers, stream=_ResponseStream(
+                response.stream, limit=None if event_stream else _RESPONSE_LIMIT,
+                encoding=response_headers.get("content-encoding", "").strip().lower(),
+            ),
             extensions=response.extensions,
         )

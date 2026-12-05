@@ -34,6 +34,25 @@ from wippen.tools.mcp_tools import ScopedRemoteMCP, open_mcp_tools
 
 
 class RemoteAdmissionTests(unittest.TestCase):
+    def test_rejects_response_over_budget_and_keeps_the_tool_usable(self):
+        packets, events = [], []
+        with http_fixture(packets) as url:
+            server = MCPServerConfig("remote", "user", "streamable-http", url=url)
+            origins = frozenset({RemoteOrigin.from_url(url)})
+            with open_mcp_tools((server,), Path.cwd(), events.append, remote_origins=origins) as tools:
+                registry = ToolRegistry(tools)
+
+                def echo(text):
+                    return registry.execute(ToolCall("echo", "mcp__remote__echo", {"text": text}),
+                                            approve=lambda _: ToolApproval(True, "user"))
+
+                with patch("wippen.safety.remote_endpoint._RESPONSE_LIMIT", 256):
+                    result = echo("sample " * 40)
+                    self.assertTrue(result.is_error)
+                    self.assertIn("Try a narrower request", result.text)
+                    self.assertEqual(events[-1]["reason"], "response_too_large")
+                    self.assertEqual(echo("short").text, "short")
+
     def test_undisclosed_origin_has_no_discovery_requests(self):
         packets, events = [], []
         with http_fixture(packets) as url:
