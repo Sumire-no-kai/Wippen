@@ -226,6 +226,10 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
         try:
             workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config,
                                   writable=args.add_write_dir)
+            # Check before any configuration is read from an added root.
+            workspace.state_directory = _session_directory(args.log_dir)
+            for root in workspace.roots[1:]:
+                workspace.check_root(root)
             if saved is not None and workspace.primary != Path(saved["workdir"]):
                 raise ReadError("The saved directory now resolves elsewhere.")
             if saved is not None and original_start.resolve() != workspace.primary:
@@ -249,9 +253,9 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
             setattr(args, key, value)
         try:
             workspace.private_paths += config.private_paths
-            workspace.protected_write = (_user_directory().resolve(), _session_directory(args.log_dir))
+            state_directory = workspace.state_directory
+            workspace.protected_write = (_user_directory().resolve(), state_directory)
             _add_configured_folders(args, config, workspace)
-            state_directory = _session_directory(args.log_dir)
             if all(not root.path.is_relative_to(state_directory) for root in workspace.roots):
                 workspace.private_paths += (state_directory,)
         except ConfigError as exc:

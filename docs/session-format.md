@@ -349,8 +349,9 @@ file from the command pipe and publishes it before the tool result is logged.
 The store permits at most 2 MiB per output and 64 MiB per session. An
 interrupted staging file or a file published before a crash counts toward
 retention. Wippen enables capture only when the state directory is explicitly
-protected from shell reads and separate from the workspace roots. Native
-host-shell operation still relies on the user's approval.
+protected from shell reads and separate from the workspace roots. It refuses an
+added workspace root inside the state directory, at startup or with `/add-dir`.
+Native host-shell operation still relies on the user's approval.
 
 `read_saved_output` reads only a reference written to the caller's own log,
 with a bounded byte range. It reports a missing or damaged file as a tool
