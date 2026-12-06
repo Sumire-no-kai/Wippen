@@ -23,6 +23,7 @@ from .file_versions import FileVersion
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
 )
+from .output_masking import OutputMask, apply_masks
 from .saved_outputs import SavedOutput
 from .tool_registry import MCP_TOOL_PREFIX, ToolDefinition
 
@@ -240,7 +241,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         deferred_tools = tuple(_definition(item) for item in _field(first, "deferred_tools", list)) if "deferred_tools" in first else None
         for key, types in (
             ("system", (str,)), ("final_turn_prompt", (str,)), ("tools", (list,)),
-            ("request_options", (dict,)), ("clear_old_at", (int, NoneType)), ("prompt_cache", (bool,)),
+            ("request_options", (dict,)), ("clear_old_at", (int, NoneType)), ("prompt_cache", (bool,)), ("protect_clear_tools", (bool,)),
         ):
             if key in first or key in started and key in {"system", "tools", "final_turn_prompt"}:
                 _field(first, key, *types)
@@ -383,6 +384,19 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 last_turn, allow_tools = _field(data, "turn", int), _field(data, "allow_tools", bool)
                 calls, results, loaded = (), {}, ()
                 started_calls.clear()
+            elif event == "context.outputs_masked":
+                if conversation is None:
+                    raise ResumeError("Masked tool output has no preceding input.")
+                try:
+                    masks = tuple(OutputMask(**item) for item in _field(data, "masks", list))
+                    if not masks:
+                        raise ValueError("A masking batch must replace at least one result.")
+                    conversation = apply_masks(conversation, masks)
+                except (TypeError, ValueError) as exc:
+                    raise ResumeError("Invalid saved tool-output masking boundary.") from exc
+                meter.observe(conversation, _field(data, "input_tokens_after", int, NoneType, default=None))
+                if recovery is not None:
+                    recovery = conversation
             elif event == "context.compacted":
                 if _field(data, "status", str) != "ok":
                     # A /compact that failed after billing; replies count their own compaction.

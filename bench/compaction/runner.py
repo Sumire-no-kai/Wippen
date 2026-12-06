@@ -1,6 +1,5 @@
 """Replay recorded windows and exercise production compaction at repeatable cuts."""
 
-import gzip
 import json
 from collections import Counter
 from dataclasses import dataclass
@@ -12,14 +11,19 @@ from wippen.core.context import ContextMeter, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolMessage, UserMessage
+from wippen.core.output_masking import mask_context
+from wippen.core.saved_outputs import OutputStore
 from wippen.core.sessions import restore
+from wippen.tools.saved_output import read_range
+from wippen.core.tool_registry import ToolError
+from wippen.tools.workspace import TEXT_LIMIT
 from wippen.providers.anthropic_messages import AnthropicSession
 from wippen.providers.openai_responses import ResponsesSession
 
 from .fixture_cases import FIXTURES, generate
 from .probes import CATEGORIES, Probe
 
-STRATEGIES = ("current", "handoff", "native", "uncompacted")
+STRATEGIES = ("current", "handoff", "native", "uncompacted", "layer1")
 
 
 @dataclass(frozen=True)
@@ -129,15 +133,31 @@ def cases(log: Path | None, manifest: Path | None, scratch: Path, protocol: str 
     for source in sorted(FIXTURES.glob("*.jsonl.gz")):
         name = source.name.removesuffix(".jsonl.gz")
         target = scratch / f"{name}.jsonl"
-        if protocol is None:
-            target.write_bytes(gzip.decompress(source.read_bytes()))
-            yield target, FIXTURES / f"{name}.json"
-        else:
-            raw, metadata = generate(name, protocol)
-            target.write_bytes(raw)
-            target_manifest = target.with_suffix(".json")
-            target_manifest.write_text(json.dumps(metadata), encoding="utf-8")
-            yield target, target_manifest
+        raw, metadata = generate(name, protocol, scratch / f"{name}.outputs")
+        target.write_bytes(raw)
+        target_manifest = target.with_suffix(".json")
+        target_manifest.write_text(json.dumps(metadata), encoding="utf-8")
+        yield target, target_manifest
+
+
+def recover_visible_outputs(window: Conversation, store: OutputStore) -> str:
+    parts = []
+    for message in window.messages:
+        if not isinstance(message, ToolMessage):
+            continue
+        for result in message.results:
+            output = result.saved_output
+            if output is None or output.id not in result.text:
+                continue
+            try:
+                # Read through the actual range interface, following the offsets
+                # that a model would receive from the tool.
+                for offset in range(0, output.size_bytes, TEXT_LIMIT):
+                    excerpt = read_range(store, {"id": output.id, "offset": offset})
+                    parts.append(excerpt.partition("\n")[2])
+            except ToolError:
+                continue
+    return "\n" + "\n".join(parts)
 
 
 def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: int, *, live=None) -> dict | None:
@@ -157,7 +177,7 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
                 raise ValueError("Live evaluation must use the original protocol for logs containing native state.")
     if strategy == "native" and (native is None or native.compact_window is None):
         return None
-    session = (native or fake) if strategy in {"current", "native"} else fake
+    session = (native or fake) if strategy in {"current", "native", "layer1"} else fake
     if live is not None and (strategy == "handoff" or session is fake):
         session = live.session(system, native=False)
     probe_session = fake if live is None else live.session(system, native=True)
@@ -169,14 +189,21 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
             compaction_calls.append(data)
 
     with EventLog(scratch, (record,)) as log:
-        if strategy == "uncompacted":
-            after = before
+        candidate = before
+        if strategy == "layer1":
+            # The offline adapter exposes the full unified window to exercise
+            # selection. A live adapter supplies only a suffix it can edit.
+            start = 0 if live is None else session.maskable_suffix(candidate)
+            if start is not None:
+                candidate = mask_context(before, log, start=start, turn=state.last_turn, estimate=estimate)
+        if strategy == "uncompacted" or candidate is not before and estimate(candidate) < allowed_input * 9 // 10:
+            after = candidate
             status = "ok"
         else:
             if live is not None:
                 live.admit()
             result = compact_context(
-                session, before, log, turn=state.last_turn, trigger="user", before=estimate(before),
+                session, candidate, log, turn=state.last_turn, trigger="user", before=estimate(candidate),
                 allowed_input=allowed_input, allow_tools=False, budget=None, recount=False, estimate=estimate,
             )
             if live is not None:
@@ -184,6 +211,8 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
             status, after = result.status, result.conversation
     scores = []
     probe_tokens = 0
+    verbatim = text_in(after)
+    recovered = recover_visible_outputs(after, OutputStore(path)) if status == "ok" else ""
     if status == "ok":
         for probe in cut.probes:
             if live is not None:
@@ -196,7 +225,9 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
             scores.append({
                 "category": probe.category,
                 "correct": reply.stop_reason == "end_turn" and probe.matches(reply.message.text),
-                "retention": "verbatim" if probe.available(text_in(after)) else "lost",
+                "retention": ("verbatim" if probe.available(verbatim) else
+                              "recoverable" if probe.category != "constraint" and probe.available(verbatim + recovered)
+                              else "lost"),
             })
     return {
         "fixture": path.stem, "sequence": cut.sequence, "strategy": strategy, "status": status, "probes": scores,
@@ -210,7 +241,7 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
 
 def table(results: list[dict]) -> str:
     columns = ["Strategy", "Recall", "Artifact", "Continuation", "Decision", "Constraint",
-               "Mean window tokens (est.)", "Calls", "Tokens spent", "Earlier messages changed"]
+               "Verbatim / recoverable / lost", "Mean window tokens (est.)", "Calls", "Tokens spent", "Earlier messages changed"]
     lines = ["| " + " | ".join(columns) + " |", "| " + " | ".join("---" for _ in columns) + " |"]
     for strategy in dict.fromkeys(item["strategy"] for item in results):
         rows = [row for row in results if row["strategy"] == strategy]
@@ -219,7 +250,9 @@ def table(results: list[dict]) -> str:
         for category in CATEGORIES:
             selected = [probe for probe in probes if probe["category"] == category]
             scores.append(f"{sum(probe['correct'] for probe in selected)}/{len(selected)}" if selected else "—")
+        retention = Counter(probe["retention"] for probe in probes)
         numbers = (
+            "/".join(str(retention[kind]) for kind in ("verbatim", "recoverable", "lost")),
             round(sum(row["window_tokens_estimated"] for row in rows) / len(rows)),
             sum(row["compaction_calls"] + row["probe_calls"] for row in rows),
             sum(row["compaction_tokens"] + row["probe_tokens"] for row in rows),

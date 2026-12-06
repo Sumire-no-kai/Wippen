@@ -50,7 +50,7 @@ class CompactionBenchmarkTests(TestCase):
                 self.assertEqual(handoff["compaction_calls"], 1)
                 self.assertGreater(handoff["changed_earlier_messages"], 0)
                 self.assertLess(handoff["window_tokens_estimated"], raw["window_tokens_estimated"])
-                self.assertEqual(raw["probes"][-1]["retention"], "lost")
+                self.assertEqual(raw["probes"][-1]["retention"], "recoverable")
                 if native is not None:
                     self.assertEqual(native["status"], "ok")
                     self.assertEqual(native["compaction_calls"], 1)

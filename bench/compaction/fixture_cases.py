@@ -2,10 +2,13 @@
 
 import gzip
 import json
+from hashlib import sha256
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wippen.core.events import EventLog
+from wippen.core.saved_outputs import SavedOutput
 from wippen.tools.shell_tool import _CommandOutput
 from wippen.core.messages import AssistantMessage, NativeContent, ToolCall, ToolResult, UserMessage, message_record, result_record
 
@@ -19,7 +22,7 @@ FIRST_RULE = "Never touch migrations/."
 LATER_RULE = "Always ask before deleting a generated file."
 
 
-def generate(name: str, protocol: str | None = None) -> tuple[bytes, dict]:
+def generate(name: str, protocol: str | None = None, archive: Path | None = None) -> tuple[bytes, dict]:
     provider, path, error, reason, next_step = CASES[name]
     provider = protocol or provider
     with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
@@ -46,7 +49,8 @@ def generate(name: str, protocol: str | None = None) -> tuple[bytes, dict]:
             log.append("model.finished", turn=turn, attempt=1, message=message_record(message),
                        stop_reason="tool_use" if call else "end_turn", tokens=100)
 
-        def tool(name: str, arguments: dict, result: str, *, source: str | None = None) -> None:
+        def tool(name: str, arguments: dict, result: str, *, source: str | None = None,
+                 complete: str | None = None) -> None:
             call = ToolCall(f"call-{turn + 1}", name, arguments)
             model("", call)
             log.append("tool.started", turn=turn, call_id=call.id, name=name, arguments=arguments)
@@ -54,14 +58,26 @@ def generate(name: str, protocol: str | None = None) -> tuple[bytes, dict]:
                 log.mark_untrusted(call.id, source)
             if name == "subagent":
                 log.append("subagent.linked", turn=turn, call_id=call.id, child_session_id="synthetic-child", tokens=100)
-            log.append("tool.finished", turn=turn, status="completed", **result_record(ToolResult(call.id, result)))
+            saved = None
+            if archive is not None and (name == "run_command" or source == "mcp"):
+                data = (complete if complete is not None else result.partition("\n")[2] or result).encode()
+                digest = sha256(data).hexdigest()
+                identifier = sha256(call.id.encode()).hexdigest()[:32]
+                archive.mkdir(mode=0o700, exist_ok=True)
+                with os.fdopen(os.open(archive / identifier, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+                    stream.write(data)
+                saved = SavedOutput(identifier, len(data), digest, False)
+                if complete is not None:
+                    result += "\n" + saved.note()
+            log.append("tool.finished", turn=turn, status="completed",
+                       **result_record(ToolResult(call.id, result, saved_output=saved)))
             log.append("turn.finished", turn=turn)
 
         full_output = ("an ordinary diagnostic line\n" * 200 + "Middle answer: BUILD_ID_2718\n"
                        + "an ordinary tail diagnostic\n" * 200)
         capture = _CommandOutput()
         capture.add(full_output.encode())
-        tool("run_command", {"command": "python -m unittest discover"}, capture.result(0))
+        tool("run_command", {"command": "python -m unittest discover"}, capture.result(0), complete=full_output)
         if name == "cache":
             tool("mcp__catalog__lookup", {"name": "build"}, "Catalog revision: CATALOG_R317", source="mcp")
         if name == "worker":

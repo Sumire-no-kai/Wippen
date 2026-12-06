@@ -371,7 +371,8 @@ def _run_provider(
 
         from .providers.anthropic_messages import REQUEST_OPTIONS, AnthropicSession as Session
 
-        session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": args.anthropic_prompt_cache}
+        session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": args.anthropic_prompt_cache,
+                           "protect_clear_tools": args.clear_old_at is not None}
     elif args.provider == "openai":
         from openai import OpenAI as Client, DefaultHttpxClient
 
@@ -476,7 +477,8 @@ def _run_provider(
         saved = restored.started
         request_options = started["request_options"] | saved.get("request_options", {})
         output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
-        options = {key: saved.get(key, default) for key, default in session_options.items()}
+        options = {key: saved.get(key, False if key == "protect_clear_tools" else default)
+                   for key, default in session_options.items()}
         if args.provider in ("openai", "chat-completions"):
             options["request_options"] = request_options
         resumed = Session(client, model, saved["system"], request_options[output_key],

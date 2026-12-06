@@ -65,6 +65,18 @@ class ResponsesSession(SessionMedia):
         )
         self.tools = tuple(_encode_tool(tool) for tool in self.tool_loading.startup_tools)
 
+    def maskable_suffix(self, conversation: Conversation) -> int | None:
+        if conversation.checkpoint is None:
+            return None
+        # The returned compacted window is opaque. Within the appended
+        # messages, do not edit a prefix a retained reasoning item follows.
+        for index, message in reversed(tuple(enumerate(conversation.messages))):
+            if isinstance(message, AssistantMessage) and message.native and any(
+                item.get("type") == "reasoning" for item in message.native.items
+            ):
+                return index + 1
+        return 0
+
     def prepare_handoff(self, conversation: Conversation):
         return self.prepare(conversation, allow_tools=False, final_turn_note=False)
 

@@ -17,7 +17,8 @@ and never executes it.
 The benchmark reuses the session replay reader and compaction code. The
 `current` strategy uses the recorded protocol's normal compactor. `handoff`
 forces the same-model handoff. `native` is applicable only to the two adapters
-that implement it. `uncompacted` is an evidence control and replays any
+that implement it. `layer1` runs the mask before considering that baseline compactor.
+`uncompacted` is an evidence control and replays any
 compaction that was already in the source log.
 
 Fake handoffs substitute a fixed string. Fake native responses exercise the two
