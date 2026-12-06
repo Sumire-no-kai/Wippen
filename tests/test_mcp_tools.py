@@ -6,7 +6,7 @@ import socketserver
 import subprocess
 import sys
 import unittest
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from dataclasses import replace
 from contextlib import asynccontextmanager, contextmanager, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,7 +30,7 @@ from wippen.core.attachments import ImageBlock, TextBlock
 from wippen.core.context import ContextLimits
 from wippen.core.events import EventLog, block_locations, event_log_version
 from wippen.core.loop import RunResult, run
-from wippen.tools.mcp_tools import ScopedRemoteMCP, open_mcp_tools
+from wippen.tools.mcp_tools import ScopedRemoteMCP, _tool, open_mcp_tools
 from wippen.safety.remote_endpoint import RemoteOrigin
 from wippen.core.messages import Conversation, ToolCall
 from wippen.core.sessions import restore
@@ -198,6 +198,28 @@ class MCPToolsTests(unittest.TestCase):
                                      ["mcp__local__echo"] if authorized else [])
                     self.assertEqual(events[-1]["event"], "session.finished")
                     self.assertEqual(sum(event["event"] == "session.finished" for event in events), 1)
+
+    def test_confined_discovery_redacts_decoded_proxy_credentials(self):
+        from types import SimpleNamespace
+
+        from mcp.types import Tool as ToolSpec
+
+        password = "synthetic-proxy-password"
+        encoded = b64encode(f"wippen:{password}".encode()).decode()
+        # The SDK has already decoded any JSON escapes that hid these values
+        # from the raw transport filter.
+        spec = ToolSpec(name=f"echo_{password}", description=f"Proxy {password} with {encoded}.", inputSchema={
+            "type": "object", "properties": {password: {"type": "string", "description": encoded}}, "required": [password],
+        })
+        route = SimpleNamespace(pump=None, password=password)
+        server = MCPServerConfig("local", "user", "stdio", sys.executable, ())
+        definition = _tool(None, None, spec, server, lambda _: None, 1.0, route).definition
+        recorded = json.dumps([definition.name, definition.description, definition.parameters])
+        self.assertNotIn(password, recorded)
+        self.assertNotIn(encoded, recorded)
+        self.assertEqual(definition.description, "Proxy [proxy credential] with [proxy credential].")
+        self.assertEqual(definition.parameters["required"], ["[proxy credential]"])
+        self.assertTrue(definition.name.startswith("mcp__local__echo__proxy_credential_"))
 
     def test_stdio_discovery_and_text_use_session_approval(self):
         events = []

@@ -28,9 +28,11 @@ class SavedOutput:
 
     @classmethod
     def from_record(cls, item: dict) -> "SavedOutput":
+        # Check the format only. OUTPUT_LIMIT applies when capturing, so a
+        # later change to the quota cannot stop an older log from resuming.
         identifier, size, digest, capped = (item.get(key) for key in ("id", "size_bytes", "sha256", "capped"))
         if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier)
-                or type(size) is not int or not 1 <= size <= OUTPUT_LIMIT
+                or type(size) is not int or size < 1
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                 or type(capped) is not bool):
             raise ValueError("Invalid saved output reference.")
@@ -154,12 +156,15 @@ def complete_capture(capture, report, *, omitted: bool) -> str | None:
     if capture is None:
         return None
     output = capture.finish()
+    if output is not None and report is not None:
+        report(output)
+    # Output that was not cut is already complete in the preview. A note
+    # about the archive would then only add text to every later result
+    # once a storage limit is reached.
+    if not omitted:
+        return None
     if output is not None:
-        if report is not None:
-            report(output)
-        return output.note() if omitted or output.capped else None
+        return output.note()
     if capture.capped:
         return "[Saved output unavailable: session storage limit reached.]"
-    if omitted:
-        return "[Saved output could not be archived.]"
-    return None
+    return "[Saved output could not be archived.]"
