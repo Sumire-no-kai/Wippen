@@ -21,6 +21,22 @@ class UserCompactionContextTests(TestCase):
         self.assertEqual(pins.excluded, ("Oldest.", "é" * 2))
         self.assertEqual(validate_quotes(("Oldest.", "Injected.", "Oldest."), pins.excluded, 30), ("Oldest.",))
 
+    def test_quotes_must_be_whole_lines_or_sentences(self):
+        message = ("Use Python 3.12 and keep setup.py. Never touch migrations/.\n"
+                   "Always ask\nbefore deleting files!\n  Keep   the API stable  \n"
+                   "\u4e0d\u8981\u6539\u6d4b\u8bd5\u3002\u5148\u95ee\u6211\uff1f")
+        accepted = ("Never touch migrations/.", "Use Python 3.12 and keep setup.py.", "Always ask before deleting files!",
+                    "Keep the API stable", "\u4e0d\u8981\u6539\u6d4b\u8bd5\u3002", "\u5148\u95ee\u6211\uff1f")
+        rejected = ("touch migrations/.", "Never touch migrations/", "a", "Use Python 3.", "keep setup.py.",
+                    "ask before deleting files!", "\u4e0d\u8981\u6539")
+        self.assertEqual(validate_quotes(accepted + rejected, (message,), 1_000), accepted)
+        # A clipped message is checked whole, so the cut cannot create a sentence.
+        pins = select_user_pins(("Background. Never touch migrations/.", "Newest."), 5)
+        self.assertEqual((pins.kept, pins.excluded), (("Newest.", "Backgr"), ("ound. Never touch migrations/.",)))
+        self.assertEqual(pins.sources, ("Background. Never touch migrations/.",))
+        self.assertEqual(validate_quotes(("Never touch migrations/.", "ound."), pins.sources, 100),
+                         ("Never touch migrations/.",))
+
     def test_records_use_typed_text_and_exclude_withdrawn_input(self):
         with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
             log.append("session.started", task="Expanded task.", typed="Initial input.")

@@ -1,6 +1,7 @@
 """Keep bounded user input and validate quotations against the session log."""
 
 import json
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import islice
@@ -14,15 +15,23 @@ CONSTRAINT_SOURCE_TOKENS = 2_048
 CONSTRAINT_HEADING = "Constraints and requirements"
 EXTRACTION = (
     "\nAdd a '## Constraints and requirements' section with explicit requirements from the "
-    "separate excerpts of user input below. Put one exact quotation per line, as a Markdown "
-    "bullet containing a JSON string. Leave the section empty when there are no quotations."
+    "separate excerpts of user input below. Put one exact quotation of a whole sentence or line "
+    "per line, as a Markdown bullet containing a JSON string. Leave the section empty when there "
+    "are no quotations."
 )
+
+
+# ASCII . ! ? end a sentence only before whitespace, so "3.12" or "setup.py"
+# stay whole. Full-width forms end one directly, as no space follows them.
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[\u3002\uff0e\uff01\uff1f])")
 
 
 @dataclass(frozen=True)
 class UserPins:
     kept: tuple[str, ...]
     excluded: tuple[str, ...]
+    # Every input that is partly or wholly excluded, in full, for checking quotations.
+    sources: tuple[str, ...] = ()
 
 
 def recorded_events(path: Path, through_sequence: int | None = None) -> Iterator[dict]:
@@ -77,13 +86,13 @@ def select_user_pins(inputs: tuple[str, ...], tokens: int) -> UserPins:
     remaining = tokens * 3
     for index in range(len(inputs) - 1, -1, -1):
         if remaining <= 0:
-            return UserPins(tuple(kept), inputs[:index + 1])
+            return UserPins(tuple(kept), inputs[:index + 1], inputs[:index + 1])
         raw = inputs[index].encode("utf-8")
         excerpt = raw[:remaining].decode("utf-8", errors="ignore")
         if excerpt:
             kept.append(excerpt)
         if len(raw) > remaining:
-            return UserPins(tuple(kept), inputs[:index] + (inputs[index][len(excerpt):],))
+            return UserPins(tuple(kept), inputs[:index] + (inputs[index][len(excerpt):],), inputs[:index + 1])
         remaining -= len(raw) + 2  # Budget for separating the excerpts.
     return UserPins(tuple(kept), ())
 
@@ -113,12 +122,28 @@ def split_constraint_section(summary: str) -> tuple[str, tuple[str, ...]]:
     return "".join(other_lines).strip(), tuple(quotes)
 
 
+def is_whole_statement(quote: str, text: str) -> bool:
+    """Accept a quotation only as a whole line or a whole sentence of the user's text.
+
+    A substring check would let a summary cut "Never touch migrations/." down to
+    "touch migrations/." and carry the reversed meaning as a requirement. Lines
+    and sentences are compared with whitespace runs collapsed, because a summary
+    reflows text and a sentence can be wrapped across lines.
+    """
+    wanted = " ".join(quote.split())
+    if not wanted:
+        return False
+    lines = text.splitlines()
+    units = (*lines, *(part for unit in (*lines, " ".join(text.split())) for part in _SENTENCE_END.split(unit)))
+    return any(" ".join(unit.split()) == wanted for unit in units)
+
+
 def validate_quotes(candidates: tuple[str, ...], inputs: tuple[str, ...], tokens: int) -> tuple[str, ...]:
-    """Only authentically quoted fragments can enter the durable constraint list."""
+    """Only authentically quoted statements can enter the durable constraint list."""
     quotes = []
     for quote in dict.fromkeys(candidates):
         size = _text_tokens(quote) + 2
-        if size <= tokens and any(quote in user_input for user_input in inputs):
+        if size <= tokens and any(is_whole_statement(quote, user_input) for user_input in inputs):
             quotes.append(quote)
             tokens -= size
     return tuple(quotes)

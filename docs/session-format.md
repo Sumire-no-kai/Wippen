@@ -305,7 +305,9 @@ Attachment metadata contains references to the bytes. Native signatures, encrypt
 
 A successful `context.compacted` window can end in a `compaction_resume` note
 that includes verbatim excerpts of prior user inputs and a bounded list of
-validated user quotations. The optional `window.constraints` field carries
+validated user quotations. Each quotation is a whole line or sentence of a
+recorded user input, compared with whitespace collapsed. The optional
+`window.constraints` field carries
 that list into later compactions. The added text is already in
 `window.messages`, so replay sends the recorded bytes even when the old
 reader ignores the list. Historical windows without the field restore an
