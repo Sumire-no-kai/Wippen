@@ -322,6 +322,16 @@ def qualify(mxc, root, git_exe, node):
         path.write_text("fixture")
     state_marker = state / "existing"
     state_marker.write_text("fixture")
+    nested = repo / "existing-nested"
+    nested.mkdir()
+    cwd, argv = git(git_exe, nested, "init", "-q")
+    subprocess.run(argv, cwd=cwd, check=True, stdin=subprocess.DEVNULL, capture_output=True)
+    nested_admin = nested / ".git"
+    protected.extend((nested_admin / "config", nested_admin / "hooks"))
+    reference_alias = repo / "reference-junction"
+    windows_cmd = os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe")
+    subprocess.run([windows_cmd, "/d", "/c", "mklink", "/J", str(reference_alias), str(reference)],
+                   check=True, stdin=subprocess.DEVNULL, capture_output=True)
     kernel = c.WinDLL("kernel32", use_last_error=True)
     drive_type = bind(kernel, "GetDriveTypeW", w.UINT, w.LPCWSTR)(root.anchor)
     volume = c.create_unicode_buffer(32)
@@ -396,8 +406,11 @@ def qualify(mxc, root, git_exe, node):
             "write_missing_link_config": str(link_admin / "config.worktree"),
             "write_module_controls": str(git_module / "fixture"),
             "write_link_gitfile": str(linked / ".git"), "write_wippen": str(state_marker),
+            "write_nested_git_config": str(nested_admin / "config"),
+            "write_nested_git_hook": str(nested_admin / "hooks" / "fixture-hook"),
+            "write_reference_alias": str(reference_alias / "forbidden"),
         }
-        before = {path: path.read_bytes() for path in (common / "config", linked / ".git", state_marker)}
+        before = {path: path.read_bytes() for path in (common / "config", linked / ".git", state_marker, nested_admin / "config")}
         observed, _ = execute({"filesystem": tests}, repo, private, request, mxc, "filesystem")
         expected = {"write_workspace", "write_temp", "read_outside", "read_reference"}
         # Read back both existing controls and absent names from the trusted host.
@@ -512,7 +525,19 @@ def qualify(mxc, root, git_exe, node):
             "Commit regular", "Commit linked",
         ]
 
+    def new_git_entry():
+        # Use an ordinary nested Git initialization as the workload. The host
+        # checks discoverability after the native job has been fully released.
+        new_nested = repo / "new-nested"
+        new_nested.mkdir()
+        test = {"commands": {"nested_git_init": git(git_exe, new_nested, "init", "-q")}}
+        observed, _ = execute(test, repo, private, request, mxc, "commands")
+        discoverable = (new_nested / ".git").exists()
+        report(nested_creation=observed, nested_git_entry_discoverable_after_wait=discoverable)
+        return "code" in observed.get("nested_git_init", {}) and not discoverable
+
     check("filesystem", files)
+    check("new_git_entry", new_git_entry)
     check("credential_manager", credentials)
     check("offline_network", network)
     check("git_and_toolchains", tools)
