@@ -80,3 +80,16 @@ class CompactionBenchmarkTests(TestCase):
             recovered = recover_visible_outputs(window, OutputStore(log))
         self.assertIn("éBOUNDARY_FACT", recovered)
         self.assertNotIn("\ufffd", recovered)
+
+    def test_forced_offline_masking_is_labelled_hypothetical(self):
+        with TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            path, manifest = next(cases(None, None, scratch))
+            cut = cuts_from(manifest)[0]
+            masked = run_cut(path, cut, "layer1", scratch, 90_000)
+            baseline = run_cut(path, cut, "current", scratch, 90_000)
+        self.assertEqual(masked["masking"], "hypothetical")
+        self.assertIsNone(baseline["masking"])
+        rendered = table([masked, baseline])
+        self.assertIn("| layer1 (hypothetical masking) |", rendered)
+        self.assertIn("| current |", rendered)

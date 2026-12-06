@@ -186,11 +186,16 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
         if name == "context.compacted":
             compaction_calls.append(data)
 
+    masking = None
     with EventLog(scratch, (record,)) as log:
         candidate = before
         if strategy in {"layer1", "layer2", "layer3"}:
             # The offline adapter exposes the full unified window to exercise
             # selection. A live adapter supplies only a suffix it can edit.
+            # Offline masking ignores both the adapter's eligibility and the
+            # loop's near-threshold gate. Label it as hypothetical, because
+            # shipped adapters can decline the same selection.
+            masking = "hypothetical" if live is None else "adapter"
             start = 0 if live is None else session.maskable_suffix(candidate)
             if start is not None:
                 candidate = mask_context(before, log, start=start, turn=state.last_turn, estimate=estimate)
@@ -234,6 +239,7 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
             })
     return {
         "fixture": path.stem, "sequence": cut.sequence, "strategy": strategy, "status": status, "probes": scores,
+        "masking": masking,
         "untrusted_source_log": state.untrusted,
         "window_tokens_before_estimated": estimate(before), "window_tokens_estimated": estimate(after),
         "changed_earlier_messages": changed_messages(before, after),
@@ -266,6 +272,10 @@ def table(results: list[dict]) -> str:
             sum(row["compaction_tokens"] + row["probe_tokens"] for row in rows),
             sum(row["changed_earlier_messages"] for row in rows),
         )
-        label = strategy if all(row["status"] == "ok" for row in rows) else f"{strategy} (incomplete)"
+        label = strategy
+        if any(row.get("masking") == "hypothetical" for row in rows):
+            label += " (hypothetical masking)"
+        if not all(row["status"] == "ok" for row in rows):
+            label += " (incomplete)"
         lines.append("| " + " | ".join((label, *scores, *map(str, numbers))) + " |")
     return "\n".join(lines)

@@ -22,6 +22,13 @@ compactor. `layer2` also carries user input and `layer3` adds the artifact note.
 `uncompacted` is an evidence control and replays any
 compaction that was already in the source log.
 
+Offline, the layered strategies mask the whole window on every protocol and
+ignore the loop's rule of masking only near the summary threshold. Shipped
+adapters decline that selection by default, so these rows carry
+`"masking": "hypothetical"` in the JSON and "(hypothetical masking)" in the
+table. A live run masks only the suffix the adapter allows and records
+`"masking": "adapter"`.
+
 Fake handoffs substitute a fixed string. Fake native responses exercise the two
 adapters with scripted responses. The fake probe knows the exact answer and
 returns it only when the manifest's supporting strings occur in readable
