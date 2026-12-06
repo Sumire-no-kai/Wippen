@@ -173,19 +173,38 @@ def _image_content(item: ImageContent) -> ImageBlock:
     return image
 
 
-def _result_content(
-    result: CallToolResult, *, capture=None, report_output=None, proxy_password: str | None = None,
-) -> str | tuple[ContentBlock, ...]:
-    """Preserve text and images in order, leaving endpoint policy to the result normalizer."""
-    secrets = (proxy_password, b64encode(f"wippen:{proxy_password}".encode("ascii")).decode("ascii")) if proxy_password else ()
+def _credential_redactor(password: str | None) -> Callable[[str], str]:
+    """Remove a confined server's proxy password and its Basic authorization.
+
+    A JSON escape can conceal a credential from the raw transport filter, so
+    decoded text is scrubbed again before the model or the log sees it.
+    """
+    secrets = (password, b64encode(f"wippen:{password}".encode("ascii")).decode("ascii")) if password else ()
 
     def redact(text: str) -> str:
-        # A JSON escape can conceal a credential from the raw transport
-        # filter. Scrub the decoded text before previewing or saving it.
         for secret in secrets:
             text = text.replace(secret, "[proxy credential]")
         return text
 
+    return redact
+
+
+def _redact_json(value, redact: Callable[[str], str]):
+    """Apply `redact` to every string in decoded JSON, object keys included."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [_redact_json(item, redact) for item in value]
+    if isinstance(value, dict):
+        return {_redact_json(key, redact): _redact_json(item, redact) for key, item in value.items()}
+    return value
+
+
+def _result_content(
+    result: CallToolResult, *, capture=None, report_output=None, proxy_password: str | None = None,
+) -> str | tuple[ContentBlock, ...]:
+    """Preserve text and images in order, leaving endpoint policy to the result normalizer."""
+    redact = _credential_redactor(proxy_password)
     parts: list[str | ImageBlock] = []
     invalid_image = False
     unsupported = False
@@ -297,7 +316,10 @@ def _tool(
     portal: BlockingPortal, client: Client, spec, server: MCPServerConfig,
     emit: Callable[[MCPEvent], None], timeout: float, route=None, *, external=True,
 ) -> Tool:
-    name = _tool_name(server.name, spec.name)
+    # Discovery metadata enters the tool list, which the log and every
+    # request carry. Calls still use the server's own name, spec.name.
+    redact = _credential_redactor(getattr(route, "password", None))
+    name = _tool_name(server.name, redact(spec.name))
     pump = route.pump if route is not None else None
 
     def invoke(arguments: dict, call_id: str | None = None, context=None) -> str | tuple[ContentBlock, ...]:
@@ -330,7 +352,8 @@ def _tool(
 
     # Read-only server annotations are hints. Every external call uses the
     # same execution approval path as other side-effect tools.
-    definition = ToolDefinition(name, spec.description or "MCP tool.", spec.input_schema, source="mcp", read_only=False)
+    definition = ToolDefinition(name, redact(spec.description or "MCP tool."), _redact_json(spec.input_schema, redact),
+                                source="mcp", read_only=False)
     return _MCPTool(definition, invoke, external=external)
 
 
