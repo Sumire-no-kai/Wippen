@@ -1,6 +1,6 @@
-# Checkpoints, rewind and branching: research and options
+# Checkpoints, rewind and branching: research and decisions
 
-Stage 4 asks for checkpoints and rollback, and for fork and rerun with `/branch` ([plan](plan.md#stages-and-milestones)). Several writing subagents in parallel and teams of agents build on them. This document records what Wippen has today, how other harnesses do it, and the options and decisions for the author. Sources were read on 2026-12-06. **Source** means read in code at the pinned commit, **documented** means stated in official documentation, and **inference** marks our own reasoning. The rest of the stage 4 research (memory, recall, error recovery, subagent messaging and teams) is kept in a separate document.
+Stage 4 asks for checkpoints and rollback, and for fork and rerun with `/branch` ([plan](plan.md#stages-and-milestones)). Several writing subagents in parallel and teams of agents build on them. This document records what Wippen has today, how other harnesses do it, the options, and the decisions the author made on 2026-12-06. Sources were read on 2026-12-06. **Source** means read in code at the pinned commit, **documented** means stated in official documentation, and **inference** marks our own reasoning. The rest of the stage 4 research (memory, recall, error recovery, subagent messaging and teams) is kept in a separate document.
 
 ## Terms
 
@@ -59,20 +59,20 @@ Read at `4336dca`.
 
 **How often the shell changes files is measurable before choosing C.** When the agent reads or edits a file whose hash differs from its last observation, something other than its file tools changed it: a shell command, the user or another program. Counting these in real logs gives a lower bound.
 
-## Decisions for the author
+## Decisions
 
-Each item gives a recommendation. None is decided yet.
+The author accepted every recommendation on 2026-12-06 (decision record in the [plan](plan.md#decision-record)).
 
-1. **What is captured.** Recommended: option A now. Say in `/rewind` and the user guide that files changed only by shell commands are not restored, as Claude Code does. Count shell-made changes in real sessions, and decide on C with that number.
-2. **Where copies live and how long.** Recommended: in the session's blob store, deleted with the log. A file over the edit tool's 16 MiB limit gets no copy, and `/rewind` says so. A per-session size cap, with the default set after measuring. No time-based sweep until Wippen has a retention rule for whole sessions.
-3. **What `/rewind` offers and how it is recorded.** Recommended:
+1. **What is captured.** Option A. `/rewind` and the user guide say that files changed only by shell commands are not restored, as Claude Code does. Shell-made changes are counted in real sessions, and option C is decided with that number.
+2. **Where copies live and how long.** In the session's blob store, deleted with the log. A file over the edit tool's 16 MiB limit gets no copy, and `/rewind` says so. A per-session size cap, with the default set after measuring. No time-based sweep until Wippen has a retention rule for whole sessions.
+3. **What `/rewind` offers and how it is recorded.**
    - List the user inputs. For each, offer files and conversation, conversation only, or files only, as Claude Code and Gemini CLI do.
    - Record a conversation rewind as an appended event that names the input. Replay rebuilds the window as it was at that input, including any compaction or masking before it. The rewound input goes back into the input box.
    - Before overwriting a file, store its current content, so the rewind itself can be undone, as OpenCode's redo does.
    - Leave "summarize from here" to the context management work.
-4. **A file that changed since the agent last wrote it.** Recommended: restore it only when its hash still matches the agent's last write. Otherwise show the difference and ask whether to overwrite or keep it. Never merge silently. Gemini CLI applies a reverse patch here instead, which keeps the user's edit when it applies cleanly.
-5. **Subagent edits.** Recommended: include them. A child stores its own pre-edit copies, and rewinding the parent to input N also restores files changed by children started after N, read from the linked child logs. Claude Code usually does not, and parallel writing subagents later depend on it.
-6. **`/branch`.** Recommended:
+4. **A file that changed since the agent last wrote it.** Restore it only when its hash still matches the agent's last write. Otherwise show the difference and ask whether to overwrite or keep it. Never merge silently. Gemini CLI applies a reverse patch here instead, which keeps the user's edit when it applies cleanly.
+5. **Subagent edits.** Included. A child stores its own pre-edit copies, and rewinding the parent to input N also restores files changed by children started after N, read from the linked child logs. Claude Code usually does not, and parallel writing subagents later depend on it.
+6. **`/branch`.**
    - Copy the log up to the chosen input into a new log, with the blobs it references. `session.started` records `forked_from_session_id` and `forked_from_sequence`, and the session list shows it as a branch of its source.
    - Leave files as they are by default, as all four harnesses do, and offer to restore them to that point with the rewind code.
    - Put the chosen input back in the input box, so rerunning it, edited or not, is one step.
