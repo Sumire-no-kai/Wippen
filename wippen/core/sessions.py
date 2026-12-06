@@ -23,6 +23,7 @@ from .file_versions import FileVersion
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
 )
+from .saved_outputs import SavedOutput
 from .tool_registry import MCP_TOOL_PREFIX, ToolDefinition
 
 # The request prefix is replayed from the log. Only the session identity
@@ -425,7 +426,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 withdrawable = None
                 result = ToolResult(
                     _field(data, "call_id", str), _field(data, "text", str), _field(data, "is_error", bool),
-                    data.get("content_blocks", ()),
+                    data.get("content_blocks", ()), _saved_output(data),
                 )
                 if "file_version" in data:
                     try:
@@ -674,13 +675,22 @@ def _message(record: object) -> Message:
             tuple(
                 ToolResult(
                     _field(item, "call_id", str), _field(item, "text", str), _field(item, "is_error", bool, default=False),
-                    item.get("content_blocks", ()),
+                    item.get("content_blocks", ()), _saved_output(item),
                 )
                 for item in _field(record, "results", list)
             ),
             tuple(_definition(item) for item in _field(record, "loaded_tools", list, default=[])),
         )
     raise ResumeError(f"The log contains a message with an unknown role: {role!r}.")
+
+
+def _saved_output(record: dict) -> SavedOutput | None:
+    if "saved_output" in record:
+        try:
+            return SavedOutput.from_record(_field(record, "saved_output", dict))
+        except ValueError as exc:
+            raise ResumeError(str(exc)) from exc
+    return None
 
 
 def _native(record: dict | None) -> NativeContent | None:

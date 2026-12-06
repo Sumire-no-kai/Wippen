@@ -298,6 +298,36 @@ Omit `name` by default. File intake records a safe basename when available. Clip
 
 Attachment metadata contains references to the bytes. Native signatures, encrypted reasoning and checkpoints are stored verbatim. A Responses checkpoint may retain inline media, so the JSONL itself may contain base64. Resume validates and replays one record at a time, and records the byte position at the end of that read for the writer's consistency check. A compacted window can discard historical attachments in memory while the original blobs remain available on disk. Treat the log and store as one unit of private session data for retention and migration. To delete a closed session, take its exclusive lock, delete its JSONL first, then delete its attachment directory. An interruption can leave an unreferenced directory. Compaction and placeholders do not delete individual blobs.
 
+### Saved text output
+
+A completed shell or MCP result can carry a `saved_output` object in
+`tool.finished` and when the result appears in a compacted window. Its fields
+are `id` (32 lowercase hex digits), `size_bytes`, `sha256` (64 lowercase hex
+digits), and `capped` (whether more output arrived than could be archived).
+Replay preserves the reference in the result. It does not read or validate the
+file on resume, so the bounded result and older logs still work independently.
+The first untrusted-context marker continues to apply to subsequently retrieved
+bytes. Text output never makes a previously marked session trusted.
+
+The saved bytes live at `<session_id>.outputs/<id>`, using the same private
+permissions and anchored paths as attachments. Wippen writes a private staging
+file from the command pipe and publishes it before the tool result is logged.
+The store permits at most 2 MiB per output and 64 MiB per session. An
+interrupted staging file or a file published before a crash counts toward
+retention. Wippen enables capture only when the state directory is explicitly
+protected from shell reads and separate from the workspace roots. Native
+host-shell operation still relies on the user's approval.
+
+`read_saved_output` reads only a reference written to the caller's own log,
+with a bounded byte range. It reports a missing or damaged file as a tool
+error. Partial captures contain the saved prefix. MCP media follows the
+existing attachment rules. Live shell bytes pass through credential redaction
+before Wippen writes them or chooses the preview.
+
+To delete a closed session, take its exclusive lock, delete its JSONL first,
+then delete its attachment and output directories. Archiving retains both
+directories alongside the log.
+
 ### Acceptance criteria for the implementation
 
 - Verify the text-only v1 format, first media at session start or later, continued v2 writes after resume and rejection of mixed-version logs by an old reader. Check missing, size-mismatched and tampered blobs in interrupted inputs and compacted history.

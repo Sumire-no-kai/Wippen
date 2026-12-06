@@ -118,7 +118,7 @@ In a normal continuation, the initial tool definitions and the input items alrea
 1. **Content already sent stays unchanged.**
    - The top-level system prompt, the tool list and earlier messages stay unchanged for the whole conversation. The primary directory's instructions and the tool definitions are built in a fixed order, so the prompt cache keeps hitting.
    - New reminders, permission changes and tool results are all appended at the end.
-   - Large tool outputs are truncated before they are first sent, with a note on which part was omitted and how to read on. Truncation can happen only before sending. Once sent, the output can no longer be changed.
+   - Shell and MCP text can be archived in the session's private state. Wippen keeps a bounded preview and reports a saved output ID when it cuts the preview. The read-back tool only reads its own session's saved outputs. See [saved text output](session-format.md#saved-text-output).
 2. **The full history stays in the event log.**
    - When clearing old results, compacting history, or switching to a model that cannot see old images, context management decides what to keep, and the adapter builds the following requests in the way the protocol's documentation describes for leaving the prefix unchanged.
    - The log records from which step a summary or a placeholder replaces the original text.

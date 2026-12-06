@@ -249,6 +249,9 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
             workspace.private_paths += config.private_paths
             workspace.protected_write = (_user_directory().resolve(), _session_directory(args.log_dir))
             _add_configured_folders(args, config, workspace)
+            state_directory = _session_directory(args.log_dir)
+            if all(not root.path.is_relative_to(state_directory) for root in workspace.roots):
+                workspace.private_paths += (state_directory,)
         except ConfigError as exc:
             parser.error(str(exc))
         except (ReadError, OSError, RuntimeError) as exc:
