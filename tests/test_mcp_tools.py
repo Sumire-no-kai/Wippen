@@ -355,6 +355,7 @@ class MCPToolsTests(unittest.TestCase):
                     connection.close()
         self.assertEqual([event.scope for event in events], ["mcp:fixture", "call-1", "mcp:fixture"])
 
+    @unittest.skipIf(sys.platform == "win32", "confined servers and pipe selectors are POSIX only")
     def test_stderr_tail_is_bounded_redacted_and_printable(self):
         from wippen.tools.confined_stdio import StderrTail, _credential_forms
 
