@@ -81,7 +81,7 @@ class SavedOutputTests(TestCase):
                     for index in range(0, len(raw), chunk_size):
                         output.add(raw[index:index+chunk_size])
                     self.assertEqual(output.result(0).encode(), b"Exit code: 0\n" + expected)
-                    self.assertEqual(store.read_output(refs[0]), expected)
+                self.assertEqual(store.read_output(refs[0]), expected)
 
     def test_mcp_keeps_full_text_and_caps_files_and_session(self):
         with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
