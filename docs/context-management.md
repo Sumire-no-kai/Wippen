@@ -84,9 +84,9 @@ implementation [c56]. Wippen's thresholds are starting values.
 Provider notes, checked on 2026-12-06:
 
 - Anthropic uses the existing opt-in service-side clearing path. Its request
-  keeps tool arguments, excludes protected tools and uses a minimum batch on
-  new sessions. Wippen leaves signed thinking blocks untouched and the
-  provider performs the clearing. [Context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing) · [Preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking)
+  keeps tool arguments, excludes the protected tools it declares and uses a
+  minimum batch on new sessions. Wippen leaves signed thinking blocks
+  untouched and the provider performs the clearing. [Context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing) · [Preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking)
 - On Responses, the native checkpoint stays opaque and intact. Local masking
   considers only the appended unified suffix after the checkpoint and after
   the last retained reasoning item, whose preceding prefix is preserved.

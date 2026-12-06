@@ -70,7 +70,7 @@ The outer fields are `version: 1`, `session_id`, `sequence`, `event`, UTC `time`
 
 A `scores.csv` session that completes normally has two `model.started`, two `model.finished` and one pair of tool records. If the run is cancelled during the model stream, the current turn keeps the text already shown, an empty complete message and `cancelled`, and the turn's unfinished calls are not dispatched. If the run is cancelled during a tool batch, calls already started are written as `interrupted` and the rest as `skipped`.
 
-`protect_clear_tools` is an optional start and resume field for the existing service-side clearing option. Its presence selects a minimum clearing batch and protects named tools and media results. Old start records omit the field and keep the original service-side clearing rules.
+`protect_clear_tools` is an optional start and resume field for the existing service-side clearing option. Its presence selects a minimum clearing batch and protects the named tools and media-producing tools that the request declares. Old start records omit the field and keep the original service-side clearing rules.
 
 `configuration` is an optional field added in v1. The API origin keeps only the scheme, host and port. The commands, arguments and full URLs in MCP definitions stay in the local configuration; `eligible` in the log means the configuration passed the launch approval gate. The effective model, budget and request options still use the existing fields.
 
