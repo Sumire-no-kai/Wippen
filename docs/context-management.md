@@ -115,9 +115,11 @@ Wippen rebuilds an artifact index from its own log. A bounded note carries
 recent files and commands, test results, reported commit IDs and the current
 todo list. The index includes confirmed built-in file operations in the
 current session. It does not inspect linked child logs, infer shell-created
-files or invoke Git. The adapter keeps the initial workspace instructions in
-its request prefix. A later logged update is carried only when it is no
-longer visible in the retained window.
+files or invoke Git. Once the session carries the untrusted marker, the
+note keeps commands, exit codes and commit IDs but no text from tool output,
+because it reaches the model as a user message. The adapter keeps the
+initial workspace instructions in its request prefix. A later logged update
+is carried only when it is no longer visible in the retained window.
 
 The primary session can explicitly opt in to file excerpts with
 `--compact-reread-files`. The feature checks current workspace and file-read
