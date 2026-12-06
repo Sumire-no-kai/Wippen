@@ -10,6 +10,7 @@ import re
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 from types import NoneType
 from typing import BinaryIO
@@ -203,16 +204,22 @@ def restore_child(directory: Path, parent_id: str, child_id: str, started: dict,
 
 
 def restore(path: Path, started: dict, *, price: PriceCall | None = None,
-            require_finished: bool = False) -> RestoredSession:
-    """Rebuild a session's conversation and check that it can continue with `started`."""
+            require_finished: bool = False, through_sequence: int | None = None) -> RestoredSession:
+    """Replay a session or inspect its state at a fixed, inclusive event boundary."""
+    if through_sequence is not None and (type(through_sequence) is not int or through_sequence < 1):
+        raise ValueError("through_sequence must be a positive sequence number.")
     with path.open("rb") as stream:
-        return _restore(path, stream, started, price=price, require_finished=require_finished)
+        result = _restore(path, stream, started, price=price, require_finished=require_finished,
+                          through_sequence=through_sequence)
+    if through_sequence is not None and result.sequence != through_sequence:
+        raise ResumeError(f"The log ends before record {through_sequence}.")
+    return result
 
 
 def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | None,
-             require_finished: bool) -> RestoredSession:
+             require_finished: bool, through_sequence: int | None = None) -> RestoredSession:
     # Replay in order so only data still needed by the conversation stays live.
-    records = _records(stream, AttachmentStore(path))
+    records = _records(islice(stream, through_sequence), AttachmentStore(path))
     record = next(records, None)
     if record is None or record["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
