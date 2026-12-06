@@ -42,19 +42,26 @@ def _clip(text: str, size: int) -> str:
     return text.encode("utf-8")[:max(0, size)].decode("utf-8", errors="ignore")
 
 
-def build_artifact_index(events: Iterable[dict]) -> ArtifactIndex:
-    """Use completed operations from this log, without inspecting the worktree or running Git."""
+def build_artifact_index(events: Iterable[dict], *, untrusted: bool = False) -> ArtifactIndex:
+    """Use completed operations from this log, without inspecting the worktree or running Git.
+
+    `untrusted` is the session's marker when the caller already knows it,
+    for example one inferred from an older log on resume. A marker in the
+    events counts as well.
+    """
     started = {}
     files: dict[str, str] = {}
     changed: dict[str, None] = {}
     commands: deque[str] = deque(maxlen=12)
-    tests: deque[str] = deque(maxlen=5)
-    commits: deque[str] = deque(maxlen=8)
+    tests: deque[tuple[str, str]] = deque(maxlen=5)
+    commits: deque[tuple[str, str]] = deque(maxlen=8)
     todos = ()
     initial = workspace_update = None
     for event in events:
         name, data = event["event"], event["data"]
-        if name == "session.started":
+        if name == "security.context_marked":
+            untrusted = True
+        elif name == "session.started":
             initial = data.get("workspace_instructions")
         elif name == "workspace.instructions_updated":
             workspace_update = data["instructions"]
@@ -76,10 +83,10 @@ def build_artifact_index(events: Iterable[dict]) -> ArtifactIndex:
                 if _TEST_COMMAND.search(command.strip()):
                     result_lines = [line.strip() for line in output.splitlines() if line.strip()
                                     and not line.startswith(("Exit code:", "[", "Command timed out"))]
-                    tests.append(entry + (" · " + _line(result_lines[-1])[:180] if result_lines else ""))
+                    tests.append((entry, _line(result_lines[-1])[:180] if result_lines else ""))
                 if exit_code == "0" and _COMMIT_COMMAND.search(command.strip()):
                     for match in _COMMIT_OUTPUT.finditer(output):
-                        commits.append(f"{match[1]} {_line(match[2])[:160]}")
+                        commits.append((match[1], _line(match[2])[:160]))
             elif tool in _FILE_TOOLS and data.get("status") == "completed" and not data.get("is_error"):
                 version = data.get("file_version") or {}
                 path = version.get("path") or arguments.get("path")
@@ -93,8 +100,19 @@ def build_artifact_index(events: Iterable[dict]) -> ArtifactIndex:
                 if tool != "read_file":
                     changed.pop(path, None)
                     changed[path] = None
+    # The note reaches the model as a user message, which it reads as the
+    # user's own words. Once the session is marked, any recorded output may
+    # carry injected text, so keep only what cannot carry it: the command the
+    # model wrote, the exit code and the hexadecimal commit ID. In an unmarked
+    # session no output came from an MCP server, a child or a command with a
+    # recorded network connection, so the session already trusts it when
+    # admitting tools, and the last test line is the cheapest evidence of
+    # the test status.
+    tests_shown = tuple(entry if untrusted or not excerpt else f"{entry} · {excerpt}"
+                        for entry, excerpt in reversed(tests))
+    commits_shown = tuple(commit if untrusted else f"{commit} {subject}" for commit, subject in reversed(commits))
     return ArtifactIndex(tuple(reversed(files.items())), tuple(reversed(changed)), tuple(reversed(commands)),
-                         tuple(reversed(tests)), tuple(reversed(commits)), todos,
+                         tests_shown, commits_shown, todos,
                          workspace_update if workspace_update != initial else None)
 
 

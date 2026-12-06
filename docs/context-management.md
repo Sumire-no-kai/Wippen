@@ -84,9 +84,9 @@ implementation [c56]. Wippen's thresholds are starting values.
 Provider notes, checked on 2026-12-06:
 
 - Anthropic uses the existing opt-in service-side clearing path. Its request
-  keeps tool arguments, excludes protected tools and uses a minimum batch on
-  new sessions. Wippen leaves signed thinking blocks untouched and the
-  provider performs the clearing. [Context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing) · [Preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking)
+  keeps tool arguments, excludes the protected tools it declares and uses a
+  minimum batch on new sessions. Wippen leaves signed thinking blocks
+  untouched and the provider performs the clearing. [Context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing) · [Preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking)
 - On Responses, the native checkpoint stays opaque and intact. Local masking
   considers only the appended unified suffix after the checkpoint and after
   the last retained reasoning item, whose preceding prefix is preserved.
@@ -115,9 +115,11 @@ Wippen rebuilds an artifact index from its own log. A bounded note carries
 recent files and commands, test results, reported commit IDs and the current
 todo list. The index includes confirmed built-in file operations in the
 current session. It does not inspect linked child logs, infer shell-created
-files or invoke Git. The adapter keeps the initial workspace instructions in
-its request prefix. A later logged update is carried only when it is no
-longer visible in the retained window.
+files or invoke Git. Once the session carries the untrusted marker, the
+note keeps commands, exit codes and commit IDs but no text from tool output,
+because it reaches the model as a user message. The adapter keeps the
+initial workspace instructions in its request prefix. A later logged update
+is carried only when it is no longer visible in the retained window.
 
 The primary session can explicitly opt in to file excerpts with
 `--compact-reread-files`. The feature checks current workspace and file-read

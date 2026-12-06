@@ -219,7 +219,8 @@ def compact_context(
         prepared_for_turn = prepared_for_turn and carried is window
         window = carried
     if carry_artifacts is not False:
-        carried = _carry_artifacts(window, source_log or (log.path,), allowed_input, session, carry_artifacts)
+        carried = _carry_artifacts(window, source_log or (log.path,), allowed_input, session, carry_artifacts,
+                                   log.untrusted)
         prepared_for_turn = prepared_for_turn and carried is window
         window = carried
     if retained_input is not None:
@@ -410,7 +411,7 @@ def _append_compaction_note(window: Conversation, parts: list[str]) -> Conversat
 
 def _carry_artifacts(
     window: Conversation, source: tuple[Path] | tuple[Path, int], allowed_input: int, session: "ModelSession",
-    enabled: bool | None,
+    enabled: bool | None, untrusted: bool,
 ) -> Conversation:
     events = user_context.recorded_events(*source)
     initial = next(events, None)
@@ -419,7 +420,7 @@ def _carry_artifacts(
     read_file = session.compaction_file_reader
     if enabled is None and not initial["data"].get("compaction_artifacts") and read_file is None:
         return window
-    index = artifacts.build_artifact_index(chain((initial,), events))
+    index = artifacts.build_artifact_index(chain((initial,), events), untrusted=untrusted)
     index_note = artifacts.render_artifacts(index, min(artifacts.INDEX_TOKENS, allowed_input // 8))
     parts = [index_note] if index_note else []
     if index.workspace_update is not None:

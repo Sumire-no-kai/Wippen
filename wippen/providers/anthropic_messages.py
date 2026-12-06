@@ -116,15 +116,26 @@ class AnthropicSession(SessionMedia):
                     result.call_id for message in conversation.messages if isinstance(message, ToolMessage)
                     for result in message.results if result.content_blocks
                 }
+                # `exclude_tools` works on names, not calls, so protecting a
+                # media result also keeps every text result of the same tool.
+                # Whether to accept that or let media be cleared is an open
+                # author decision; this keeps the conservative choice.
                 media_tools = {
                     call.name for message in conversation.messages if isinstance(message, AssistantMessage)
                     for call in message.calls if call.id in media_calls
                 }
+                # The context editing guide (checked 2026-12-06) does not say
+                # whether names this request does not declare are accepted, so
+                # list only the startup tools and definitions loaded inline.
+                declared = {tool["name"] for tool in self.tools} | {
+                    definition.name for definition in conversation.loaded_tool_definitions()
+                }
                 edit.update(
                     keep={"type": "tool_uses", "value": max(1, protected_tool_uses(conversation))},
                     clear_at_least={"type": "input_tokens", "value": MIN_MASK_TOKENS},
-                    exclude_tools=sorted(PROTECTED_TOOLS | media_tools),
                 )
+                if excluded := sorted((PROTECTED_TOOLS | media_tools) & declared):
+                    edit["exclude_tools"] = excluded
             request["context_management"] = {"edits": [edit]}
         if betas:
             request["betas"] = betas
