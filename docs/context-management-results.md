@@ -24,31 +24,57 @@ the user's instructions. They do not measure real behavior.
 | Handoff | 0/24 | 0/18 | 6/6 | 3/9 | 3/15 | 12 / 0 / 60 | 247 | 9 + 72 | 383,164 | 329 |
 | Native only | 0/15 | 0/12 | 2/4 | 1/6 | 4/10 | 7 / 0 / 40 | 219 | 6 + 47 | 274,049 | 225 |
 | Uncompacted control | 10/24 | 12/18 | 6/6 | 6/9 | 9/15 | 43 / 6 / 23 | 43,966 | 0 + 72 | 3,036,987 | 0 |
-| Layer 1, masking | 4/24 | 12/18 | 5/6 | 6/9 | 9/15 | 36 / 12 / 24 | 33,473 | 3 + 72 | 2,313,921 | 40 |
-| Layer 2, pinned user input | 4/24 | 12/18 | 5/6 | 6/9 | 15/15 | 42 / 12 / 18 | 33,490 | 3 + 72 | 2,315,238 | 40 |
-| Layer 3, artifact index | 4/24 | 18/18 | 5/6 | 6/9 | 15/15 | 48 / 12 / 12 | 33,673 | 3 + 72 | 2,329,517 | 40 |
+| Layer 1, hypothetical masking | 4/24 | 12/18 | 5/6 | 6/9 | 9/15 | 36 / 12 / 24 | 33,473 | 3 + 72 | 2,313,921 | 40 |
+| Layer 2, hypothetical masking and pinned user input | 4/24 | 12/18 | 5/6 | 6/9 | 15/15 | 42 / 12 / 18 | 33,490 | 3 + 72 | 2,315,238 | 40 |
+| Layer 3, hypothetical masking, pinned input and artifact index | 4/24 | 18/18 | 5/6 | 6/9 | 15/15 | 48 / 12 / 12 | 33,673 | 3 + 72 | 2,329,517 | 40 |
 
 The uncompacted control does not apply a new compaction at the chosen cut.
-It still includes any compaction already present in the log. The layered
-rows use the same source windows as the current row and simulate local
-masking where the fake adapter can isolate its effect. Real adapters apply
-their own masking eligibility rules. The fake summaries omit content, and
-the scorer cannot inspect opaque native checkpoints. Treat summary scores
-as lower bounds on readable retention in this experiment.
+It still includes any compaction already present in the log. The fake
+summaries omit content, and the scorer cannot inspect opaque native
+checkpoints. Treat summary scores as lower bounds on readable retention in
+this experiment.
 
-Layer 1 avoided six summary calls on these cuts and replaced fewer old
-messages. The retained context also made probe input substantially larger
-than the compacted baseline. Layer 2 restored permission constraints at the
-three repeated cuts. Layer 3 restored the edited path and test status at all
-three of those cuts. File rereads stayed off. Input sizing and changed-message
-counts are local estimates and a proxy for cache invalidation. The benchmark
-did not capture provider cache hits or measure downstream coding task success.
+The masking in the layered rows is hypothetical. Offline, the runner masks
+the whole window on every protocol and ignores the loop's rule of masking
+only near the summary threshold. In default configurations Layer 1 is inert
+on all four protocols. Anthropic has no local masking, and its service-side
+clearing is opt-in. Chat Completions and Gemini keep local masking off.
+Responses allows edits only after the last retained reasoning item, and with
+the default reasoning settings that leaves only the newest batch, which
+masking protects. The six cuts before each fixture's own compaction start
+from 64,699–66,869 estimated tokens. That is below the 72,000 tokens at
+which the loop would consider masking and the 81,000-token summary
+threshold, so shipped code would neither mask nor summarise there.
+
+Compare Layer 1 with the uncompacted control, not with the summaries.
+Hypothetical masking reduced the mean estimated window from 43,966 to
+33,473 tokens and changed 40 earlier messages. It moved six recall answers
+from the window to saved outputs that the read-back tool can return, so
+verbatim / recoverable / lost went from 43 / 6 / 23 to 36 / 12 / 24. The
+extra lost probe and the three summary calls come from the cuts after each
+fixture's own compaction, where nothing was eligible and the baseline
+compactor ran. Layer 2 restored permission constraints at those three cuts.
+Layer 3 restored the edited path and test status at all three. File rereads
+stayed off.
+
+Limits of these measurements:
+
+- Input sizes are Wippen's local estimates. The benchmark did not capture
+  provider cache hits or measure downstream coding task success.
+- "Earlier messages changed" counts old messages that differ or are gone. It
+  does not show how much prompt cache survives, because a cache reuses only
+  the unchanged prefix. At the six cuts it masks, hypothetical masking first
+  changes the third message, leaving 155–184 of about 50,000 estimated
+  tokens unchanged.
+- The third condition for calling a strategy better needs a per-task token
+  ceiling stated before the paid run. Setting it is an author decision.
 
 The [criteria for calling a strategy better](context-management.md#expected-position-against-existing-harnesses)
 need a same-model comparison against both current behavior and native
-compaction where available, sustained task success, and acceptable token
-spend per task. This run establishes differences in readable evidence. It
-does not yet establish better overall task performance or cost.
+compaction where available, task success that does not drop, and tokens per
+task within the ceiling the report states. This run establishes differences
+in readable evidence. It does not yet establish better overall task
+performance or cost.
 
 ## Proposed paid run
 
@@ -61,7 +87,10 @@ grants tools that can change files or contact another service.
 - Start with `claude-haiku-5-5` and the DeepSeek Chat Completions preset
   `deepseek-flash`. Use all three synthetic cases and their nine cuts. The
   benchmark prepares the same conversation facts in the chosen protocol's
-  wire format. DeepSeek uses non-thinking mode for these synthetic histories.
+  wire format. The runner turns DeepSeek thinking off with its
+  `thinking: {"type": "disabled"}` switch. Thinking is on by default, and
+  with tools present DeepSeek requires every earlier `reasoning_content`
+  back, which these synthetic histories do not have.
   [DeepSeek thinking mode, checked 2026-12-06](https://api-docs.deepseek.com/guides/thinking_mode/)
 - Run two repetitions. For Haiku, compare `uncompacted`, `native`, `handoff`
   and `layer3`. The native arm is also the current summary baseline for that
@@ -77,15 +106,23 @@ grants tools that can change files or contact another service.
 
 Per repetition, the Haiku matrix has 288 probes and at most 27 compaction
 calls. The DeepSeek matrix has 216 probes and at most 18 compaction calls.
-The commands below run one repetition. Compare like-for-like output files.
+Probes allow 512 output tokens. Compaction requests use Wippen's default
+output limit of 4,096 tokens, so a summary is not cut short. The runner's
+default `--allowed-input` of 90,000 estimated tokens caps the handoff
+transcript at about 180,000 bytes. At the six cuts before each fixture's own
+compaction the transcript is larger, so the Haiku `handoff` arm and both
+DeepSeek compaction arms summarise it with its middle omitted. A session
+using the model's full catalog window would send it whole. Native
+compaction receives the whole window. The commands below run one
+repetition. Compare like-for-like output files.
 
 ```sh
 python -m bench.compaction --provider anthropic --model claude-haiku-5-5 \
-  --max-cost 2.95 --strategy uncompacted --strategy native --strategy handoff \
+  --max-cost 3.00 --strategy uncompacted --strategy native --strategy handoff \
   --strategy layer3 --json /tmp/wippen-haiku-repetition-1.json
 
 python -m bench.compaction --provider deepseek --model deepseek-flash \
-  --max-cost 3.25 --strategy uncompacted --strategy current --strategy layer3 \
+  --max-cost 3.30 --strategy uncompacted --strategy current --strategy layer3 \
   --json /tmp/wippen-deepseek-repetition-1.json
 ```
 
@@ -120,22 +157,30 @@ budget.
 
 Wippen's bundled pricing snapshot is dated **2026-12-02**. The table uses the
 standard, uncached rates selected by [Wippen's pricing code](../wippen/providers/pricing.py).
-The estimate assumes 90,000 input and 512 output tokens per Phase A request
-and 24,000 input and 512 output tokens per Phase B request. These are planning
-allowances. Check the actual metered sizes before repeating an arm.
+The estimate assumes 90,000 input tokens per Phase A request, with 512
+output tokens per probe and 4,096 per compaction request, and 24,000 input
+and 512 output tokens per Phase B request. These are planning allowances.
+Check the actual metered sizes before repeating an arm.
 The Haiku input allowance stays under the 100,000-token price boundary.
 [Claude pricing, checked 2026-12-06](https://platform.claude.com/docs/en/about-claude/pricing)
 
 | Model | Phase A requests | Phase B requests | Input / output USD per million under these assumptions | Estimated USD |
 | --- | ---: | ---: | ---: | ---: |
-| `claude-haiku-5-5` | 630 | 10 | 0.10 / 0.50 | 5.85784 |
-| `deepseek-flash` | 468 | 10 | 0.15 / 0.60 | 6.50084 |
+| `claude-haiku-5-5` | 630 | 10 | 0.10 / 0.50 | 5.95461 |
+| `deepseek-flash` | 468 | 10 | 0.15 / 0.60 | 6.57826 |
 | `gpt-6.2-sol` | 0 | 10 | 2.00 / 10.00 | 0.53120 |
 | `gemini-3.8-flash` | 0 | 10 | 0.75 / 3.75 | 0.19920 |
-| **Total** | **1,098** | **40** | | **13.09** |
+| **Total** | **1,098** | **40** | | **13.26** |
 
-The subtotal is **USD 12.29** for the probe matrix and **USD 0.80** for
-preserved-reasoning qualification. Propose **USD 14** for author approval.
+Per request, a Haiku probe costs USD 0.009256, a Haiku compaction USD
+0.011048 and a Phase B request USD 0.002656. Haiku comes to
+2 × (288 × 0.009256 + 27 × 0.011048) + 10 × 0.002656 = 5.95461. For
+DeepSeek the same terms are USD 0.0138072, 0.0159576 and 0.0039072, so
+2 × (216 × 0.0138072 + 18 × 0.0159576) + 10 × 0.0039072 = 6.57826. One
+repetition costs at most USD 2.96402 for Haiku and USD 3.26959 for DeepSeek,
+under the `--max-cost` values above. The subtotal is **USD 12.47** for the
+probe matrix and **USD 0.80** for preserved-reasoning qualification. Those
+limits and Phase B add up to USD 13.40. Propose **USD 14** for author approval.
 The live runner stops before the next operation when measured spend reaches
 its limit, and fails closed if pricing is missing. An in-flight call can
 overshoot the local limit. Check usage after each repeat and stop if the
