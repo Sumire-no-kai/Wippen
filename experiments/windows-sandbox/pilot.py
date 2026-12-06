@@ -54,6 +54,9 @@ class Mxc:
         self.kill = bind(dll, "mxc_sandbox_kill", integer, pointer)
         self.wait = bind(dll, "mxc_sandbox_wait", integer, pointer, out_int, out_int)
         self.free = bind(dll, "mxc_sandbox_free", None, pointer)
+        self.take_stderr = bind(dll, "mxc_sandbox_take_stderr", pointer, pointer)
+        self.read = bind(dll, "mxc_stream_read", integer, pointer, pointer, c.c_size_t, c.POINTER(c.c_size_t))
+        self.free_stream = bind(dll, "mxc_read_stream_free", None, pointer)
 
     @staticmethod
     def encode(request):
@@ -68,7 +71,7 @@ class Mxc:
             self.free_string(raw)
 
     @contextmanager
-    def spawn(self, request):
+    def spawn(self, request, *, diagnostics=None):
         probe = self.probe(request)
         if not native(probe):
             raise RuntimeError(f"{UNSUPPORTED} Exact request probe: {probe}")
@@ -76,10 +79,30 @@ class Mxc:
         status = self.spawn_request(self.encode(request), 0, c.byref(handle), None)
         if status != 0 or not handle.value:
             raise RuntimeError(f"ProcessContainer launch returned status {status}")
+        reader = None
         try:
+            if diagnostics is not None:
+                stream = self.take_stderr(handle)
+                if stream:
+                    reader = threading.Thread(target=self.drain_stderr, args=(stream, diagnostics), daemon=True)
+                    reader.start()
             yield handle
         finally:
             self.free(handle)
+            if reader is not None:
+                reader.join(5)
+            if diagnostics:
+                # Only the fixed fixture's stderr is collected, capped independently of its exit status.
+                report(fixture_stderr=diagnostics.decode("utf-8", errors="replace"))
+
+    def drain_stderr(self, stream, diagnostics):
+        buffer = c.create_string_buffer(4096)
+        count = c.c_size_t()
+        try:
+            while self.read(stream, buffer, len(buffer), c.byref(count)) == 0 and count.value:
+                diagnostics.extend(buffer.raw[:min(count.value, max(0, 2048 - len(diagnostics)))])
+        finally:
+            self.free_stream(stream)
 
     def finish(self, handle):
         code, timed_out = c.c_int32(), c.c_int32()
@@ -191,7 +214,7 @@ def execute(spec, directory, scratch, request, mxc, mode):
     (scratch / "fixture.json").write_text(json.dumps(spec), encoding="utf-8")
     cmd = [sys.executable, "-I", str(scratch / "workload.py"), str(scratch), mode]
     started = time.perf_counter()
-    with mxc.spawn(request(cmd, directory)) as handle:
+    with mxc.spawn(request(cmd, directory), diagnostics=bytearray()) as handle:
         code, timed_out = mxc.finish(handle)
     elapsed = round(1000 * (time.perf_counter() - started), 1)
     if code or timed_out:
@@ -211,7 +234,8 @@ def check_lifetime(mxc, request, repo, private, mode):
     close = bind(kernel, "CloseHandle", w.BOOL, w.HANDLE)
     # Keep verified handles to the same processes. A recycled PID cannot be mistaken for a survivor.
     with ExitStack() as processes:
-        with mxc.spawn(request(argv, repo, timeout=9000 if mode == "timeout" else 30_000)) as handle:
+        with mxc.spawn(request(argv, repo, timeout=9000 if mode == "timeout" else 30_000),
+                       diagnostics=bytearray()) as handle:
             pids = await_fixture(folder / "leader.json", 6)
             running = []
             for name in ("leader", "child"):
@@ -248,8 +272,13 @@ def main():
     library_ms = round((time.perf_counter() - before_library) * 1000, 1)
     probe = mxc.probe()
     shell = c.WinDLL("shell32")
+    kernel = c.WinDLL("kernel32")
+    package_size = w.UINT()
+    package_state = bind(kernel, "GetCurrentPackageFullName", w.LONG,
+                         c.POINTER(w.UINT), w.LPWSTR)(c.byref(package_size), None)
     report(native_dll_version=mxc.version().decode(), library_load_ms=library_ms, python_arch=platform.machine(),
-           runner_as_admin=bool(shell.IsUserAnAdmin()), windows_build=sys.getwindowsversion().build, probe=probe)
+           runner_as_admin=bool(shell.IsUserAnAdmin()), windows_build=sys.getwindowsversion().build,
+           package_identity_status=package_state, probe=probe)
     if not native(probe):
         report(qualification="refused_before_launch", message=UNSUPPORTED)
         return int(args.expect != "unsupported")
