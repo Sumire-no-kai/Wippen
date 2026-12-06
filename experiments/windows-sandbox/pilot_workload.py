@@ -1,56 +1,11 @@
 """Fixed workloads for the hosted MXC experiment. All file and credential data is synthetic."""
 
-import ctypes as c
-from ctypes import wintypes as w
 import json
 import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import time
-
-
-class Credential(c.Structure):
-    """CREDENTIALW layout from wincred.h."""
-
-    _fields_ = [
-        ("flags", w.DWORD), ("type", w.DWORD), ("target", w.LPWSTR), ("comment", w.LPWSTR),
-        ("last_written", w.FILETIME), ("size", w.DWORD), ("blob", c.POINTER(c.c_ubyte)),
-        ("persist", w.DWORD), ("attribute_count", w.DWORD), ("attributes", w.LPVOID),
-        ("alias", w.LPWSTR), ("user_name", w.LPWSTR),
-    ]
-
-
-def credential_call(name, result, *args):
-    function = getattr(c.WinDLL("advapi32", use_last_error=True), name)
-    function.restype = result
-    function.argtypes = args
-    return function
-
-
-def put_credential(target):
-    marker = (c.c_ubyte * 3)(1, 2, 3)
-    entry = Credential(type=1, target=target, size=len(marker), blob=marker, persist=1, user_name="fixture")
-    write = credential_call("CredWriteW", w.BOOL, c.POINTER(Credential), w.DWORD)
-    if not write(c.byref(entry), 0):
-        raise c.WinError(c.get_last_error())
-
-
-def find_credential(target):
-    read = credential_call("CredReadW", w.BOOL, w.LPCWSTR, w.DWORD, w.DWORD, c.POINTER(w.LPVOID))
-    entry = w.LPVOID()
-    if not read(target, 1, 0, c.byref(entry)):
-        return {"readable": False, "winerror": c.get_last_error()}
-    # Existence is enough for this fixture. Do not copy or print the credential blob.
-    credential_call("CredFree", None, w.LPVOID)(entry)
-    return {"readable": True}
-
-
-def delete_credential(target):
-    delete = credential_call("CredDeleteW", w.BOOL, w.LPCWSTR, w.DWORD, w.DWORD)
-    if not delete(target, 1, 0):
-        raise c.WinError(c.get_last_error())
 
 
 def write_result(path, value):
@@ -76,6 +31,8 @@ def filesystem(spec):
 
 
 def network(endpoints):
+    import socket
+
     result = {}
     for name, (family, socktype, address) in endpoints.items():
         try:
@@ -135,7 +92,7 @@ def main():
     if mode == "lifetime":
         leader(spec[mode], scratch)
         return 0
-    call = {"filesystem": filesystem, "network": network, "credential": find_credential}
+    call = {"filesystem": filesystem, "network": network}
     result = commands(spec[mode], scratch) if mode == "commands" else call[mode](spec[mode])
     write_result(scratch / f"{mode}.json", result)
     return 0

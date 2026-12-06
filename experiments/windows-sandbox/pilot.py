@@ -17,8 +17,7 @@ import tempfile
 import threading
 import time
 from uuid import uuid4
-
-from pilot_workload import delete_credential, find_credential, put_credential
+from zipfile import ZipFile
 
 
 UNSUPPORTED = (
@@ -39,6 +38,48 @@ def bind(dll, name, result, *args):
     return function
 
 
+class Credential(c.Structure):
+    """CREDENTIALW layout from wincred.h."""
+
+    _fields_ = [
+        ("flags", w.DWORD), ("type", w.DWORD), ("target", w.LPWSTR), ("comment", w.LPWSTR),
+        ("last_written", w.FILETIME), ("size", w.DWORD), ("blob", c.POINTER(c.c_ubyte)),
+        ("persist", w.DWORD), ("attribute_count", w.DWORD), ("attributes", w.LPVOID),
+        ("alias", w.LPWSTR), ("user_name", w.LPWSTR),
+    ]
+
+
+def credential_call(name, result, *args):
+    function = getattr(c.WinDLL("advapi32", use_last_error=True), name)
+    function.restype = result
+    function.argtypes = args
+    return function
+
+
+def put_credential(target):
+    marker = (c.c_ubyte * 3)(1, 2, 3)
+    entry = Credential(type=1, target=target, size=len(marker), blob=marker, persist=1, user_name="fixture")
+    write = credential_call("CredWriteW", w.BOOL, c.POINTER(Credential), w.DWORD)
+    if not write(c.byref(entry), 0):
+        raise c.WinError(c.get_last_error())
+
+
+def find_credential(target):
+    read = credential_call("CredReadW", w.BOOL, w.LPCWSTR, w.DWORD, w.DWORD, c.POINTER(w.LPVOID))
+    entry = w.LPVOID()
+    if not read(target, 1, 0, c.byref(entry)):
+        return {"readable": False, "winerror": c.get_last_error()}
+    # Existence is enough for this fixture. Do not copy or print the credential blob.
+    credential_call("CredFree", None, w.LPVOID)(entry)
+    return {"readable": True}
+
+
+def delete_credential(target):
+    delete = credential_call("CredDeleteW", w.BOOL, w.LPCWSTR, w.DWORD, w.DWORD)
+    if not delete(target, 1, 0):
+        raise c.WinError(c.get_last_error())
+
+
 class Mxc:
     """Small, pinned ABI experiment. Each pointer is released by the same DLL that created it."""
 
@@ -46,7 +87,9 @@ class Mxc:
         dll = c.CDLL(str(path))
         integer, pointer = c.c_int32, c.c_void_p
         out_pointer, out_int = c.POINTER(pointer), c.POINTER(integer)
-        self.version = bind(dll, "mxc_version", c.c_char_p)
+        self.version = bind(dll, "mxc_version", c.c_char_p)()
+        if self.version != b"1.1.0":
+            raise RuntimeError("The ctypes fixture requires the pinned MXC 1.1.0 DLL.")
         self.probe_request = bind(dll, "mxc_probe_request_json_with_error", integer,
                                   c.c_char_p, out_pointer, pointer)
         self.free_string = bind(dll, "mxc_string_free", None, pointer)
@@ -265,6 +308,7 @@ def main():
         raise SystemExit("Run only on GitHub-hosted Windows runners.")
     parser = argparse.ArgumentParser()
     parser.add_argument("dll", type=Path)
+    parser.add_argument("helper", type=Path)
     parser.add_argument("--expect", choices=("native", "unsupported"), required=True)
     args = parser.parse_args()
     before_library = time.perf_counter()
@@ -276,7 +320,7 @@ def main():
     package_size = w.UINT()
     package_state = bind(kernel, "GetCurrentPackageFullName", w.LONG,
                          c.POINTER(w.UINT), w.LPWSTR)(c.byref(package_size), None)
-    report(native_dll_version=mxc.version().decode(), library_load_ms=library_ms, python_arch=platform.machine(),
+    report(native_dll_version=mxc.version.decode(), library_load_ms=library_ms, python_arch=platform.machine(),
            runner_as_admin=bool(shell.IsUserAnAdmin()), windows_build=sys.getwindowsversion().build,
            package_identity_status=package_state, probe=probe)
     if not native(probe):
@@ -290,12 +334,12 @@ def main():
         raise SystemExit("Hosted fixture requires git and Node.")
 
     with tempfile.TemporaryDirectory(prefix="wippen-mxc-pilot-") as root:
-        results = qualify(mxc, Path(root).resolve(), git_exe, node)
+        results = qualify(mxc, Path(root).resolve(), args.helper.resolve(strict=True), git_exe, node)
     report(qualification=results, go=all(results.values()))
     return int(not all(results.values()))
 
 
-def qualify(mxc, root, git_exe, node):
+def qualify(mxc, root, helper, git_exe, node):
     repo, linked, private, outside = (root / name for name in ("repo", "linked", "private", "outside"))
     private.mkdir()
     outside.mkdir()
@@ -327,7 +371,8 @@ def qualify(mxc, root, git_exe, node):
     env = {key: os.environ[key] for key in ("SystemRoot", "SystemDrive", "LOCALAPPDATA", "USERPROFILE", "PATH")
            if key in os.environ}
     env.update(TEMP=str(private), TMP=str(private), HOME=str(private),
-               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="NUL", GIT_TERMINAL_PROMPT="0",
+               GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
+               DOTNET_ROLL_FORWARD="Major", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="NUL", GIT_TERMINAL_PROMPT="0",
                PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
     roots = {Path(item).anchor for item in (root, sys.executable, git_exe, node, powershell)}
     filesystem = {
@@ -405,9 +450,24 @@ def qualify(mxc, root, git_exe, node):
         put_credential(target)
         try:
             control = find_credential(target)
-            observed, _ = execute({"credential": target}, repo, private, request, mxc, "credential")
-            report(credential_host_control=control, credential_confined=observed)
-            return control.get("readable") is True and observed.get("readable") is False and observed.get("winerror") in (5, 1168, 1312)
+            baseline = private / "credential-host.json"
+            argv = [str(helper), "--read-fixture-credential", target, str(baseline)]
+            subprocess.run(argv, check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+            same_reader = await_fixture(baseline, 0)
+            result = private / "credential.json"
+            argv[-1] = str(result)
+            with mxc.spawn(request(argv, repo),
+                           diagnostics=bytearray()) as handle:
+                code, timed_out = mxc.finish(handle)
+            if code or timed_out:
+                raise RuntimeError(f"Credential workload exited with code {code}, timed_out={timed_out}")
+            observed = await_fixture(result, 0)
+            report(credential_host_control=control, credential_reader_control=same_reader, credential_confined=observed)
+            return (
+                control.get("readable") is True and same_reader.get("readable") is True
+                and observed.get("readable") is False
+                and observed.get("winerror") in (5, 1168, 1312)
+            )
         finally:
             delete_credential(target)
 
@@ -438,10 +498,20 @@ def qualify(mxc, root, git_exe, node):
             commands[f"git_status_{name}"] = git(git_exe, directory, "status", "--short")
             commands[f"git_add_{name}"] = git(git_exe, directory, "add", "--", "stage.txt")
             commands[f"git_commit_{name}"] = git(git_exe, directory, "commit", "-qm", f"Commit {name}")
+        wheel = private / "wippen_fixture-0.0.0-py3-none-any.whl"
+        metadata = "wippen_fixture-0.0.0.dist-info"
+        with ZipFile(wheel, "w") as archive:
+            archive.writestr("wippen_fixture.py", "VALUE = 'fixture'\n")
+            archive.writestr(f"{metadata}/METADATA", "Metadata-Version: 2.1\nName: wippen-fixture\nVersion: 0.0.0\n")
+            archive.writestr(f"{metadata}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+            archive.writestr(f"{metadata}/RECORD", "")
+        venv_python = "<private>/venv/Scripts/python.exe"
         commands.update(
             powershell=(str(repo), [str(powershell), "-NoProfile", "-NonInteractive", "-Command", "Write-Output fixture"]),
             python_venv=(str(repo), [sys.executable, "-I", "-m", "venv", "<private>/venv"]),
-            offline_pip=(str(repo), ["<private>/venv/Scripts/python.exe", "-I", "-m", "pip", "--disable-pip-version-check", "list"]),
+            offline_pip=(str(repo), [venv_python, "-I", "-m", "pip", "--disable-pip-version-check",
+                                      "install", "--no-index", "--no-deps", str(wheel)]),
+            run_installed=(str(repo), [venv_python, "-I", "-c", "import wippen_fixture as f; assert f.VALUE == 'fixture'"]),
             node=(str(repo), [node, "-e", "process.stdout.write('fixture')"]),
         )
         observed, _ = execute({"commands": commands}, repo, private, request, mxc, "commands")

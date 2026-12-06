@@ -11,6 +11,9 @@ if (!OperatingSystem.IsWindows() ||
     return 1;
 }
 
+if (args.FirstOrDefault() == "--read-fixture-credential")
+    return CredentialProbe.Run(args);
+
 var json = new JsonSerializerOptions { Converters = { new JsonStringEnumConverter() } };
 void Report(object value) => Console.WriteLine(JsonSerializer.Serialize(value, json));
 

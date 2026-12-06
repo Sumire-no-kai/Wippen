@@ -48,7 +48,7 @@ jobs:
           foreach ($layout in @('framework', 'self-contained')) {
             $output = Join-Path $env:RUNNER_TEMP "mxc-$layout"
             $contained = if ($layout -eq 'framework') { 'false' } else { 'true' }
-            dotnet publish $project -c Release -r $env:PILOT_RID --self-contained $contained -o $output -p:NuGetAudit=false
+            dotnet publish $project -c Release -r $env:PILOT_RID --self-contained $contained -o $output
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $files = Get-ChildItem $output -File -Recurse
             $archive = Join-Path $env:RUNNER_TEMP "mxc-$layout.zip"
@@ -78,4 +78,6 @@ jobs:
         shell: pwsh
         env:
           PILOT_EXPECTED: ${{ matrix.expected }}
-        run: python -u experiments/windows-sandbox/pilot.py "$env:MXC_PILOT_DLL" --expect "$env:PILOT_EXPECTED"
+        run: |
+          $helper = Join-Path $env:RUNNER_TEMP "mxc-framework\Probe.exe"
+          python -u experiments/windows-sandbox/pilot.py "$env:MXC_PILOT_DLL" $helper --expect "$env:PILOT_EXPECTED"
