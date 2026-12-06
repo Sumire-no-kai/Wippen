@@ -44,6 +44,8 @@ def network(endpoints):
                     client.sendto(b"synthetic", tuple(address))
                     client.recv(32)
                 result[name] = True
+        except TimeoutError:
+            result[name] = {"timed_out": True}
         except OSError as error:
             result[name] = {"winerror": getattr(error, "winerror", None), "errno": error.errno}
     return result

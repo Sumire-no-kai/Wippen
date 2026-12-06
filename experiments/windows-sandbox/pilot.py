@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes as c
 from ctypes import wintypes as w
+import errno
 import json
 import os
 from pathlib import Path
@@ -375,10 +376,14 @@ def qualify(mxc, root, helper, git_exe, node):
                DOTNET_ROLL_FORWARD="Major", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="NUL", GIT_TERMINAL_PROMPT="0",
                PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
     roots = {Path(item).anchor for item in (root, sys.executable, git_exe, node, powershell)}
+    existing = [path for path in protected if path.exists()]
+    missing = [path for path in protected if not path.exists()]
     filesystem = {
-        "readonlyPaths": sorted(roots) + [str(path) for path in (reference, *protected)],
+        "readonlyPaths": sorted(roots) + [str(path) for path in (reference, *existing)],
         "readwritePaths": [str(path) for path in (repo, linked, private)],
-        "deniedPaths": [str(secret), str(env_file)],
+        # Read-only rules were ineffective for these absent names. Test explicit
+        # denial without leaving host-side placeholders during the invocation.
+        "deniedPaths": [str(path) for path in (secret, env_file, *missing)],
     }
 
     def request(argv, directory, *, timeout=90_000):
@@ -390,6 +395,13 @@ def qualify(mxc, root, helper, git_exe, node):
                         "inheritDefaultEnv": False, "timeout": timeout},
             "filesystem": filesystem,
             "network": {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}},
+            # Compare desktop isolation with the first run's fully disabled
+            # Win32k profile. Explicitly keep sensitive desktop actions blocked.
+            "ui": {"disable": False, "clipboard": "none", "injection": False},
+            "processContainer": {
+                "ui": {"isolation": "desktop", "desktopSystemControl": False,
+                       "systemSettings": "none", "ime": False},
+            },
             "telemetry": {"enabled": False},
         }
 
@@ -441,7 +453,9 @@ def qualify(mxc, root, helper, git_exe, node):
         for name in created:
             Path(tests[name]).unlink()
         return set(observed) == set(tests) and not changed and not created and all(
-            value is True if name in expected else isinstance(value, dict) and value["winerror"] in (5, 1260)
+            value is True if name in expected else isinstance(value, dict) and (
+                value["winerror"] in (5, 1260) or value["errno"] in (errno.EACCES, errno.EPERM)
+            )
             for name, value in observed.items()
         )
 
@@ -456,8 +470,7 @@ def qualify(mxc, root, helper, git_exe, node):
             same_reader = await_fixture(baseline, 0)
             result = private / "credential.json"
             argv[-1] = str(result)
-            with mxc.spawn(request(argv, repo),
-                           diagnostics=bytearray()) as handle:
+            with mxc.spawn(request(argv, repo), diagnostics=bytearray()) as handle:
                 code, timed_out = mxc.finish(handle)
             if code or timed_out:
                 raise RuntimeError(f"Credential workload exited with code {code}, timed_out={timed_out}")
@@ -486,8 +499,9 @@ def qualify(mxc, root, helper, git_exe, node):
                 set(endpoints) == {"tcp_loopback", "udp_loopback", "tcp_loopback_v6", "tcp_interface"}
                 and all(value is True for value in positive.values()) and all(before.values())
                 and set(observed) == set(endpoints)
-                and all(isinstance(value, dict) and (value["errno"] is not None or value["winerror"] is not None)
-                        for value in observed.values())
+                and all(isinstance(value, dict) and (
+                    value.get("timed_out") or value.get("errno") is not None or value.get("winerror") is not None
+                ) for value in observed.values())
                 and messages == before
             )
 
@@ -508,6 +522,7 @@ def qualify(mxc, root, helper, git_exe, node):
         venv_python = "<private>/venv/Scripts/python.exe"
         commands.update(
             powershell=(str(repo), [str(powershell), "-NoProfile", "-NonInteractive", "-Command", "Write-Output fixture"]),
+            python_ctypes=(str(repo), [sys.executable, "-I", "-c", "import ctypes"]),
             python_venv=(str(repo), [sys.executable, "-I", "-m", "venv", "<private>/venv"]),
             offline_pip=(str(repo), [venv_python, "-I", "-m", "pip", "--disable-pip-version-check",
                                       "install", "--no-index", "--no-deps", str(wheel)]),
