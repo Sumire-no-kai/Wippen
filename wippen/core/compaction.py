@@ -157,7 +157,7 @@ def compact_context(
                     prepared.output_tokens, estimate(summary_input), measured=False,
                 ))
             operation = lambda: _summarize(
-                session, prepared, target, kept, plan.reminder, allow_tools, manage_window, pins.excluded, quote_budget,
+                session, prepared, target, kept, plan.reminder, allow_tools, manage_window, pins.sources, quote_budget,
             )
             prepared_for_turn = retained_input is None
 
@@ -329,7 +329,7 @@ def _prepare_summary(
 def _summarize(
     session: "ModelSession", prepared: PreparedTurn[ModelReply], conversation: Conversation,
     kept: tuple[Message, ...], reminder: str | None, allow_tools: bool,
-    manage_window: Callable[[Conversation], Conversation], excluded: tuple[str, ...] = (), quote_budget: int = 0,
+    manage_window: Callable[[Conversation], Conversation], sources: tuple[str, ...] = (), quote_budget: int = 0,
 ) -> CompactedTurn[ModelReply]:
     """Accept a complete, billable summary and leave the actual conversation untouched until commit."""
     output_seen = False
@@ -349,9 +349,11 @@ def _summarize(
             reply.provider_stop_reason, reply.usage, reply.tokens or 0,
             service_tier=reply.service_tier, context_overflow=reply.stop_reason == "context_limit",
         )
-    summary, quotes = (user_context.split_constraint_section(reply.message.text) if excluded
+    summary, quotes = (user_context.split_constraint_section(reply.message.text) if sources
                        else (reply.message.text, ()))
-    constraints = user_context.validate_quotes(quotes, excluded, quote_budget)
+    # Check against whole messages: a message clipped at the pin budget is
+    # excerpted for the model, but a cut must not create a sentence.
+    constraints = user_context.validate_quotes(quotes, sources, quote_budget)
     introduction = UserMessage("Earlier session handoff:\n\n" + summary, kind="compaction_resume")
     messages = (introduction, *kept)
     if reminder:

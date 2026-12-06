@@ -271,7 +271,7 @@ class Repl:
                 self.display.recap(restored.session_id, restored.exchanges)
             while True:
                 try:
-                    draft = self._retry_text
+                    draft, draft_typed = self._retry_text, self._retry_typed
                     text = self._prompt.prompt(
                         self._prompt_message, bottom_toolbar=self._status, default=draft or "",
                         placeholder=FormattedText([("class:placeholder", "Ask Wippen. / opens commands.")]),
@@ -301,7 +301,9 @@ class Repl:
                 if entry.startswith("/"):
                     self.run_command(entry)
                 elif draft is not None and text == draft:
-                    self.send(text, text_only=True)
+                    # The draft is the expanded message. Log what the user typed,
+                    # so referenced content never counts as the user's own words.
+                    self.send(draft_typed or text, expanded=text, text_only=True)
                 else:
                     self.send(entry)
                 if self._exit_status is not None:
@@ -390,6 +392,7 @@ class Repl:
             self.tokens += result.tokens
             self.last_timing = self._timing
             self._retry_text = message.text or None
+            self._retry_typed = typed
             if attributed:
                 self.display.error(f"{result.input_error} The message was not added. Edit the text to send it again.")
             elif self._retry_text:
@@ -730,6 +733,7 @@ class Repl:
         self.last_timing: ReplyTiming | None = None
         self.context: tuple[int, int] | None = None
         self._retry_text = restored.retry_text if restored else None
+        self._retry_typed = restored.retry_typed if restored else None
         self._logged_turn = self.turn
         self._timing = ReplyTiming()
         self._model = opening.model
