@@ -23,7 +23,7 @@ from wippen.providers.openai_responses import ResponsesSession
 from .fixture_cases import FIXTURES, generate
 from .probes import CATEGORIES, Probe
 
-STRATEGIES = ("current", "handoff", "native", "uncompacted", "layer1")
+STRATEGIES = ("current", "handoff", "native", "uncompacted", "layer1", "layer2")
 
 
 @dataclass(frozen=True)
@@ -177,7 +177,7 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
                 raise ValueError("Live evaluation must use the original protocol for logs containing native state.")
     if strategy == "native" and (native is None or native.compact_window is None):
         return None
-    session = (native or fake) if strategy in {"current", "native", "layer1"} else fake
+    session = (native or fake) if strategy in {"current", "native", "layer1", "layer2"} else fake
     if live is not None and (strategy == "handoff" or session is fake):
         session = live.session(system, native=False)
     probe_session = fake if live is None else live.session(system, native=True)
@@ -190,7 +190,7 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
 
     with EventLog(scratch, (record,)) as log:
         candidate = before
-        if strategy == "layer1":
+        if strategy in {"layer1", "layer2"}:
             # The offline adapter exposes the full unified window to exercise
             # selection. A live adapter supplies only a suffix it can edit.
             start = 0 if live is None else session.maskable_suffix(candidate)
@@ -205,6 +205,7 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
             result = compact_context(
                 session, candidate, log, turn=state.last_turn, trigger="user", before=estimate(candidate),
                 allowed_input=allowed_input, allow_tools=False, budget=None, recount=False, estimate=estimate,
+                carry_user=strategy == "layer2", source_log=(path, cut.sequence),
             )
             if live is not None:
                 live.charge_compaction(compaction_calls, native=session.compact_window is not None)

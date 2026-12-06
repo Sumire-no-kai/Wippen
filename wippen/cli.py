@@ -835,7 +835,7 @@ def _run_provider(
                     print(f"wippen: {exc}", file=sys.stderr)
                     print(_one_shot_json(log, todos, "", "input_refused", 0))
                     return 1
-                opening.start(started, message=message)
+                opening.start({**started, "typed": args.task}, message=message)
                 current_log.attach(log)
                 result = run(
                     opening.model, log, workdir, conversation=conversation, first_turn=1, input_sequence=1,

@@ -412,6 +412,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     conversation.task, tuple(_message(item) for item in _field(window, "messages", list)),
                     _native(_field(window, "checkpoint", dict, NoneType)),
                     tuple(_definition(item) for item in _field(window, "restored_tools", list, default=[])),
+                    tuple(_quoted_constraint(item) for item in _field(window, "constraints", list, default=[])),
                 )
                 meter.compacted(conversation, _field(data, "input_tokens_after", int, NoneType, default=None))
                 if recovery is not None:
@@ -696,6 +697,12 @@ def _message(record: object) -> Message:
             tuple(_definition(item) for item in _field(record, "loaded_tools", list, default=[])),
         )
     raise ResumeError(f"The log contains a message with an unknown role: {role!r}.")
+
+
+def _quoted_constraint(item: object) -> str:
+    if not isinstance(item, str) or not item.strip():
+        raise ResumeError("Invalid quoted constraint.")
+    return item
 
 
 def _saved_output(record: dict) -> SavedOutput | None:

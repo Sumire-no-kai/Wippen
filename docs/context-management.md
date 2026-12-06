@@ -97,6 +97,18 @@ Provider notes, checked on 2026-12-06:
   disabled in both adapters pending live checks with retained reasoning.
   [Gemini thought signatures](https://aistudio.google.com/docs/thought-signatures) · [DeepSeek thinking mode](https://api-docs.deepseek.com/guides/thinking_mode/)
 
+## User input after compaction
+
+The handoff notes include up to 4,096 estimated tokens of the newest user input,
+with a smaller allowance on small windows. The newest input goes first and the
+budget edge may cut an excerpt. This follows the pinned Codex selection [c14],
+with Wippen's own starting budget. Tool output and expanded file references are
+excluded. Where Wippen writes the handoff, it can ask for explicit requirements
+from user text outside the budget. It only saves a candidate quote if that
+exact text appears in recorded user input. The durable list can carry up to
+1,024 estimated tokens. Compaction using a provider-written checkpoint can pin
+verbatim input and retain earlier quotes. It makes no additional extraction call.
+
 ## Expected position against existing harnesses
 
 **Inference, to be tested by the benchmark.** Layers 0–2 and the staged shrinking in layer 4 bring Wippen to parity with the practices above: saved outputs, masking, verbatim user messages and incremental checkpoints. Three parts aim further. None of this is a result yet. Masking breaks the prompt cache, re-attached context costs tokens, and a summary still depends on the model that writes it.

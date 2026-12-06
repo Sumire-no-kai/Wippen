@@ -190,6 +190,7 @@ class Conversation:
     # Track the definitions restored from before the current tool batches.
     # The adapter chooses how to transmit them alongside its checkpoint.
     restored_tools: tuple["ToolDefinition", ...] = ()
+    constraints: tuple[str, ...] = ()
 
     def loaded_tool_definitions(self) -> tuple["ToolDefinition", ...]:
         """Collect published schemas to carry into a replacement window when needed."""

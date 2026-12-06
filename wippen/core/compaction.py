@@ -3,12 +3,13 @@
 import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 from time import monotonic_ns
 from typing import TYPE_CHECKING
 
 from .context import CompactedTurn, ContextLimits, InputCount, PreparedTurn
 from .events import EventLog
-from . import manual_compaction, old_images
+from . import compaction_user_context as user_context, manual_compaction, old_images
 from .retries import billing_failure, retry_delay, wait_for_retry
 from .messages import (
     RetryableModelError, AssistantMessage, CompactionError, ContextWindowError, Conversation, Message, ModelError, ModelReply,
@@ -68,6 +69,8 @@ def compact_context(
     estimate: Callable[[Conversation], int] | None = None,
     limits: ContextLimits | None = None,
     active_input: str | None = None,
+    carry_user: bool = True,
+    source_log: tuple[Path, int] | None = None,
 ) -> CompactionResult:
     """Build, charge and record one replacement, while retaining an unsent input verbatim."""
     if budget is not None and budget <= 0:
@@ -88,6 +91,10 @@ def compact_context(
         return CompactionResult(conversation, 0, "unavailable")
     if not target.messages:
         return CompactionResult(conversation, 0, "unavailable")
+
+    inputs = user_context.recorded_user_inputs(*(source_log or (log.path,))) if carry_user else ()
+    pins = user_context.select_user_pins(inputs, min(user_context.PIN_TOKENS, allowed_input // 8))
+    quote_budget = min(user_context.CONSTRAINT_TOKENS, allowed_input // 20)
 
     plan = None
     candidates = ()
@@ -140,14 +147,16 @@ def compact_context(
             cut = len(target.messages) - plan.keep
             retained_positions = {image.position for image in candidates if image.position.message_index >= cut}
             try:
-                prepared, summary_input, kept = _prepare_summary(session, target, plan, allowed_input)
+                prepared, summary_input, kept = _prepare_summary(session, target, plan, allowed_input, pins.excluded)
             except ModelError as exc:
                 return CompactionResult(conversation, 0, "compaction_error", error=str(exc))
             if limits is not None and estimate is not None:
                 prepared = prepared.with_output_limit(limits.fit_output(
                     prepared.output_tokens, estimate(summary_input), measured=False,
                 ))
-            operation = lambda: _summarize(session, prepared, target, kept, plan.reminder, allow_tools, manage_window)
+            operation = lambda: _summarize(
+                session, prepared, target, kept, plan.reminder, allow_tools, manage_window, pins.excluded, quote_budget,
+            )
             prepared_for_turn = retained_input is None
 
     record = {"turn": turn, "trigger": trigger, "input_tokens_before": before}
@@ -202,6 +211,10 @@ def compact_context(
     if continuation is not None:
         window = window.append(continuation)
         prepared_for_turn = False
+    if inputs:
+        carried = _carry_user_context(window, pins, inputs, target.constraints, quote_budget, retained_input)
+        prepared_for_turn = prepared_for_turn and carried is window
+        window = carried
     if retained_input is not None:
         window = window.append(retained_input)
     after = None
@@ -242,6 +255,7 @@ def compact_context(
             "checkpoint": asdict(window.checkpoint) if window.checkpoint else None,
             "messages": [message_record(message, log.attachments) for message in window.messages],
             **({"restored_tools": [asdict(tool) for tool in window.restored_tools]} if window.restored_tools else {}),
+            **({"constraints": window.constraints} if window.constraints else {}),
         },
     )
     status = ("cancelled" if isinstance(count_error, KeyboardInterrupt) else
@@ -271,6 +285,7 @@ def count_with_retries(
 
 def _prepare_summary(
     session: "ModelSession", conversation: Conversation, plan: manual_compaction.ManualCompaction, allowed_input: int,
+    excluded: tuple[str, ...] = (),
 ) -> tuple[PreparedTurn[ModelReply], Conversation, tuple[Message, ...]]:
     """Send a compact text projection, keeping enough room for the handoff itself."""
     cut = len(conversation.messages) - plan.keep
@@ -285,13 +300,19 @@ def _prepare_summary(
                 {"call_id": result.call_id, "text": result.text, "error": result.is_error} for result in message.results
             ]})
     transcript = json.dumps(source, ensure_ascii=False)
-    byte_limit = max(256, allowed_input * 2)
+    prompt = HANDOFF_PROMPT
+    if excluded:
+        excerpts = user_context.select_user_pins(
+            excluded, min(user_context.CONSTRAINT_SOURCE_TOKENS, allowed_input // 8),
+        ).kept
+        prompt += user_context.EXTRACTION + "\n\nUser input excerpts:\n" + json.dumps(excerpts, ensure_ascii=False)
+    byte_limit = max(256, allowed_input * 2 - len(prompt.encode("utf-8")) + len(HANDOFF_PROMPT.encode("utf-8")))
     raw = transcript.encode("utf-8")
     if len(raw) > byte_limit:
         half = byte_limit // 2
         transcript = (raw[:half].decode("utf-8", "ignore") + "\n[Middle of transcript omitted due to request size]\n"
                       + raw[-half:].decode("utf-8", "ignore"))
-    summary = Conversation.start(UserMessage(HANDOFF_PROMPT + "\n\nTranscript data:\n" + transcript))
+    summary = Conversation.start(UserMessage(prompt + "\n\nTranscript data:\n" + transcript))
     prepare = getattr(session, "prepare_handoff", None)
     prepared = prepare(summary) if prepare else session.prepare(summary, allow_tools=False)
     return prepared, summary, conversation.messages[cut:]
@@ -300,7 +321,7 @@ def _prepare_summary(
 def _summarize(
     session: "ModelSession", prepared: PreparedTurn[ModelReply], conversation: Conversation,
     kept: tuple[Message, ...], reminder: str | None, allow_tools: bool,
-    manage_window: Callable[[Conversation], Conversation],
+    manage_window: Callable[[Conversation], Conversation], excluded: tuple[str, ...] = (), quote_budget: int = 0,
 ) -> CompactedTurn[ModelReply]:
     """Accept a complete, billable summary and leave the actual conversation untouched until commit."""
     output_seen = False
@@ -320,11 +341,15 @@ def _summarize(
             reply.provider_stop_reason, reply.usage, reply.tokens or 0,
             service_tier=reply.service_tier, context_overflow=reply.stop_reason == "context_limit",
         )
-    introduction = UserMessage("Earlier session handoff:\n\n" + reply.message.text, kind="compaction_resume")
+    summary, quotes = (user_context.split_constraint_section(reply.message.text) if excluded
+                       else (reply.message.text, ()))
+    constraints = user_context.validate_quotes(quotes, excluded, quote_budget)
+    introduction = UserMessage("Earlier session handoff:\n\n" + summary, kind="compaction_resume")
     messages = (introduction, *kept)
     if reminder:
         messages = (*messages, UserMessage(reminder, kind="compaction_resume"))
-    replacement = Conversation(conversation.task, messages, restored_tools=conversation.loaded_tool_definitions())
+    replacement = Conversation(conversation.task, messages, restored_tools=conversation.loaded_tool_definitions(),
+                               constraints=constraints)
     # Only the fallback owns these messages. Apply the author's selection
     # before preparing them, without changing the archived source window.
     replacement = manage_window(replacement)
@@ -332,3 +357,38 @@ def _summarize(
         session.prepare(replacement, allow_tools=allow_tools), replacement, reply.usage, reply.tokens,
         reply.provider_stop_reason, service_tier=reply.service_tier,
     )
+
+
+
+def _carry_user_context(
+    window: Conversation, pins: user_context.UserPins, inputs: tuple[str, ...], old_quotes: tuple[str, ...],
+    quote_budget: int, retained_input: UserMessage | None,
+) -> Conversation:
+    quotes = user_context.validate_quotes((*old_quotes, *window.constraints), inputs, quote_budget)
+    already_present = {
+        message.text for message in window.messages if isinstance(message, UserMessage) and message.kind == "input"
+    }
+    if retained_input is not None:
+        already_present.add(retained_input.text)
+    tail = window.messages[-1] if window.messages else None
+    continuation_header = "Continue the latest request:\n"
+    if (isinstance(tail, UserMessage) and tail.kind == "compaction_resume"
+            and tail.text.startswith(continuation_header)):
+        already_present.add(tail.text.removeprefix(continuation_header))
+    excerpts = tuple(text for text in pins.kept if not any(existing.startswith(text) for existing in already_present))
+    parts = []
+    if excerpts:
+        parts.append("Prior user inputs, newest first:\n\n" + "\n\n".join(excerpts))
+    if quotes:
+        parts.append(user_context.CONSTRAINT_HEADING + ":\n" + "\n".join(f"- {quote}" for quote in quotes))
+    if not parts:
+        return window
+    messages = window.messages
+    # Keep the continuation note as one user-side message, including when the
+    # provider relies on its position immediately after a retained tool batch.
+    if (isinstance(tail, UserMessage) and tail.kind == "compaction_resume"
+            and not tail.text.startswith("Earlier session handoff:\n\n")):
+        parts.insert(0, tail.text)
+        messages = messages[:-1]
+    note = UserMessage("\n\n".join(parts), kind="compaction_resume")
+    return replace(window, messages=(*messages, note), constraints=quotes)
