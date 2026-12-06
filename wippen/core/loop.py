@@ -227,12 +227,20 @@ def run(
         last_turn = max_turns is not None and logical_turn == max_turns
         log.append("turn.started", turn=turn, allow_tools=not last_turn)
         context_timing = _ContextTiming()
+
+        def adopt(window: Conversation) -> None:
+            # A logged window change holds even if counting the new request
+            # then raises, so media recovery edits the window the log has.
+            nonlocal conversation
+            conversation = window
+
         try:
             prepared, conversation, context_stop, compaction_tokens = _prepare_turn(
                 session, log, turn, conversation, not last_turn, context_limits, context_policy, context_timing,
                 logical_turn=logical_turn, meter=meter, prefix=context_prefix, protected=protected_input,
                 budget=None if token_budget is None else token_budget - tokens,
                 compact_now=logical_turn != overflow_turn, should_cancel=should_cancel, active_input=active_input,
+                adopt=adopt,
             )
         except MediaRejected as exc:
             stop_reason, conversation = recover_rejected_media(
@@ -508,6 +516,7 @@ def _prepare_turn(
     compact_now: bool,
     should_cancel: Callable[[], bool] | None,
     active_input: str | None,
+    adopt: Callable[[Conversation], None],
 ) -> tuple[PreparedTurn[ModelReply] | None, Conversation, str, int]:
     """Estimate first, count only near the limit, and admit the exact next request."""
     started = monotonic_ns()
@@ -533,6 +542,7 @@ def _prepare_turn(
                 masked = mask_context(conversation, log, start=start, turn=turn, estimate=estimate)
                 if masked is not conversation:
                     conversation = masked
+                    adopt(masked)
                     prepared = session.prepare(conversation, allow_tools=allow_tools)
                     input_tokens = estimate(conversation)
                     meter.observe(conversation, input_tokens)

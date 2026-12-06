@@ -5,10 +5,10 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from bench.compaction.fixture_cases import generate
-from wippen.core.context import ContextLimits, PreparedTurn
+from wippen.core.context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession, run
-from wippen.core.messages import AssistantMessage, ModelReply, NativeContent, ToolMessage
+from wippen.core.messages import AssistantMessage, MediaRejected, ModelReply, NativeContent, ToolMessage
 from wippen.core.output_masking import apply_masks, select_masks
 from wippen.core.sessions import restore
 from wippen.core.tool_registry import ToolRegistry
@@ -63,6 +63,49 @@ class MaskingTests(TestCase):
             self.assertEqual(restored.conversation, result.conversation)
             self.assertEqual(restored.version, 5)
             self.assertTrue(restored.untrusted)
+
+    def test_a_rejection_after_masking_keeps_the_logged_window(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "cache.jsonl"
+            data, _ = generate("cache", archive=root / "cache.outputs")
+            rows = [json.loads(line) for line in data.splitlines()]
+            start = rows[0]["data"]
+            cut = max(index for index, row in enumerate(rows) if row["event"] == "turn.finished")
+            path.write_bytes(b"\n".join(data.splitlines()[:cut + 1]) + b"\n")
+            state = restore(path, start)
+
+            class Rejecting(ModelSession):
+                rejected = False
+
+                def maskable_suffix(self, conversation):
+                    return 0
+
+                def prepare(self, conversation, *, allow_tools):
+                    def count():
+                        if not Rejecting.rejected:
+                            # The forced count after the mask refuses an attachment the
+                            # loop cannot attribute, so the reply stops with an error.
+                            Rejecting.rejected = True
+                            raise MediaRejected("Rejected.", message_index=0, block_index=0, call_id=None)
+                        return InputCount(1_000)
+
+                    return PreparedTurn(512, count, lambda *_: ModelReply(
+                        AssistantMessage("Continued"), "end_turn", "end_turn", {}, 1,
+                    ))
+
+            options = dict(context_limits=ContextLimits(64_000), on_text=lambda _: None, max_turns=None,
+                           token_budget=None, registry=ToolRegistry(()), context_policy=ContextPolicy(compact_after_turn=0))
+            with EventLog.reopen(path, state.session_id, state.sequence, state.read_size, version=state.version) as log:
+                stopped = run(Rejecting(), log, root, conversation=state.conversation, first_turn=state.last_turn + 1,
+                              **options)
+                self.assertEqual(stopped.stop_reason, "error")
+                self.assertEqual(restore(path, start).conversation, stopped.conversation)
+                retried = run(Rejecting(), log, root, conversation=stopped.conversation,
+                              first_turn=stopped.last_turn + 1, **options)
+            events = [json.loads(line)["event"] for line in path.read_bytes().splitlines()]
+            self.assertEqual(events.count("context.outputs_masked"), 1)
+            self.assertEqual(restore(path, start).conversation, retried.conversation)
 
     def test_responses_keeps_checkpoint_and_reasoning_prefix(self):
         with TemporaryDirectory() as directory:
