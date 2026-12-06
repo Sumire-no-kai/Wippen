@@ -14,9 +14,6 @@ from wippen.core.messages import AssistantMessage, Conversation, ModelReply, Too
 from wippen.core.output_masking import mask_context
 from wippen.core.saved_outputs import OutputStore
 from wippen.core.sessions import restore
-from wippen.tools.saved_output import read_range
-from wippen.core.tool_registry import ToolError
-from wippen.tools.workspace import TEXT_LIMIT
 from wippen.providers.anthropic_messages import AnthropicSession
 from wippen.providers.openai_responses import ResponsesSession
 
@@ -150,13 +147,14 @@ def recover_visible_outputs(window: Conversation, store: OutputStore) -> str:
             if output is None or output.id not in result.text:
                 continue
             try:
-                # Read through the actual range interface, following the offsets
-                # that a model would receive from the tool.
-                for offset in range(0, output.size_bytes, TEXT_LIMIT):
-                    excerpt = read_range(store, {"id": output.id, "offset": offset})
-                    parts.append(excerpt.partition("\n")[2])
-            except ToolError:
+                # The read-back tool serves contiguous byte ranges of exactly
+                # these bytes after the same checks, and reports their errors
+                # as tool errors. Decode the joined bytes once, so a fact or a
+                # UTF-8 character that crosses a page edge is not split.
+                data = store.read_output(store.lookup(output.id))
+            except (OSError, ValueError):
                 continue
+            parts.append(data.decode("utf-8", errors="replace"))
     return "\n" + "\n".join(parts)
 
 
