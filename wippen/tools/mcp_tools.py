@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import re
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, wait
 from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
@@ -173,8 +173,19 @@ def _image_content(item: ImageContent) -> ImageBlock:
     return image
 
 
-def _result_content(result: CallToolResult, *, capture=None, report_output=None) -> str | tuple[ContentBlock, ...]:
+def _result_content(
+    result: CallToolResult, *, capture=None, report_output=None, proxy_password: str | None = None,
+) -> str | tuple[ContentBlock, ...]:
     """Preserve text and images in order, leaving endpoint policy to the result normalizer."""
+    secrets = (proxy_password, b64encode(f"wippen:{proxy_password}".encode("ascii")).decode("ascii")) if proxy_password else ()
+
+    def redact(text: str) -> str:
+        # A JSON escape can conceal a credential from the raw transport
+        # filter. Scrub the decoded text before previewing or saving it.
+        for secret in secrets:
+            text = text.replace(secret, "[proxy credential]")
+        return text
+
     parts: list[str | ImageBlock] = []
     invalid_image = False
     unsupported = False
@@ -182,7 +193,7 @@ def _result_content(result: CallToolResult, *, capture=None, report_output=None)
     has_text_item = False
     for item in result.content:
         if isinstance(item, TextContent):
-            parts.append(item.text)
+            parts.append(redact(item.text))
             has_text = has_text or has_text_item or bool(item.text)
             has_text_item = True
         elif isinstance(item, ImageContent):
@@ -196,7 +207,7 @@ def _result_content(result: CallToolResult, *, capture=None, report_output=None)
     if not has_text:
         parts = [part for part in parts if part != ""]
         if result.structured_content is not None:
-            parts.insert(0, json.dumps(result.structured_content, ensure_ascii=False, allow_nan=False))
+            parts.insert(0, redact(json.dumps(result.structured_content, ensure_ascii=False, allow_nan=False)))
     if unsupported:
         parts.append("MCP returned content that this version cannot attach.")
 
@@ -314,7 +325,8 @@ def _tool(
             store = context.output_store if context is not None and context.capture_output else None
             capture = begin_capture(resources, store)
             return _result_content(result, capture=capture,
-                                   report_output=context.report_output if context else None)
+                                   report_output=context.report_output if context else None,
+                                   proxy_password=getattr(route, "password", None))
 
     # Read-only server annotations are hints. Every external call uses the
     # same execution approval path as other side-effect tools.
