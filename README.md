@@ -232,9 +232,9 @@ Each message continues the same conversation and event log. Replies, tool
 calls and per-reply timings print into the terminal's scrollback; only the
 input line and the status line below it are redrawn. Press Enter to send,
 Esc then Enter or Ctrl+J for a new line, Ctrl+C to stop the current turn,
-and Ctrl+D or `/exit` to quit. `/help` lists the commands. `--max-turns`
-and `--token-budget` apply to each message when set; by default there is no
-limit.
+and Ctrl+C twice, Ctrl+D or `/exit` (also `/quit` or `/q`) to quit. `/help`
+lists the commands. `--max-turns` and `--token-budget` apply to each message
+when set; by default there is no limit.
 
 The session has the same tools as a one-shot run: reading, searching,
 editing and writing files, running commands, a todo list, read and write child
