@@ -26,7 +26,7 @@ Wippen should keep as much of the original conversation available as it can whil
 | Repeated compaction | Summarizes over the old summary [c22] | Updates the existing checkpoint [c44] | Integrates the previous snapshot [c58] | Not documented |
 | Dropped details | Experimental history and notes tools, off by default [c24][c25] | Messages stay stored; saved output files [c40][c43] | Saved output files | Re-reads files; full transcript as JSONL on disk [d13] |
 
-**Inference.** Every harness trims or saves tool output long before it summarizes. Codex, OpenCode and Gemini CLI keep the user's own recent words verbatim, and Codex, Gemini CLI and Claude Code re-inject project instructions after compaction. Only Claude Code (re-reading files) and Codex (experimental history tools) give the model a way back to dropped details.
+**Inference.** Every harness trims or saves tool output long before it summarizes. Codex, OpenCode and Gemini CLI keep the user's own recent words verbatim, and Codex, Gemini CLI and Claude Code re-inject project instructions after compaction. Claude Code (re-reading files), Codex (experimental history tools) and OpenCode (session search and read tools, off in release builds) give the model a way back to dropped details.
 
 ## Provider features and evidence
 
@@ -76,7 +76,7 @@ Compare the current behaviour, each layer and the provider's native compaction. 
 
 | Intended advantage | Why we expect it | Default in the four harnesses | How the benchmark checks it |
 | --- | --- | --- | --- |
-| Nothing is lost for good | The event log already keeps every turn. Layer 0 adds complete tool output with IDs, and layer 5 lets the model read any of it back. | Codex, OpenCode, Gemini CLI and Claude Code keep transcripts or saved outputs on disk. Only Codex has history-reading tools, and they are experimental and off by default. | Recall probes whose answers sit only in removed or truncated content. |
+| Nothing is lost for good | The event log already keeps every turn. Layer 0 adds complete tool output with IDs, and layer 5 lets the model read any of it back. | Codex, OpenCode, Gemini CLI and Claude Code keep transcripts or saved outputs on disk. Codex's history-reading tools are experimental and off by default. OpenCode's session search and read tools reach history from before compaction but index no tool output, and are off in release builds (checked at `cb94979`: [tools](https://github.com/anomalyco/opencode/blob/cb94979ab56ca075d1cd0968ef3045604eb69065/packages/core/src/tool/plugin/session-search.ts#L11-L88), [flag](https://github.com/anomalyco/opencode/blob/cb94979ab56ca075d1cd0968ef3045604eb69065/packages/schema/src/config/flag.ts#L7-L35)). | Recall probes whose answers sit only in removed or truncated content. |
 | Artifacts survive compaction | Layer 3 builds the list of changed files, commands, tests and commits from the log without a model call. | Artifact probes scored lowest for every method in Factory's evaluation. Gemini CLI asks its summary for an artifact trail. Claude Code re-reads five recent files. | Artifact probes. |
 | The user's constraints survive compaction | Layer 2 keeps user messages verbatim and re-appends a constraint list after every compaction. | Codex keeps up to 20k tokens of user messages. The CONPACT study measured 17% retention of side constraints without re-appending. | Injected constraints, scored by compliance. |
 
