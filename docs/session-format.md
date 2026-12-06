@@ -312,7 +312,9 @@ reader ignores the list. Historical windows without the field restore an
 empty list. One-shot startup records include the original command-line input as `typed`.
 Older startup records lack the original input and their expanded `task` field
 does not supply quotes. Interactive excerpts use `user.message.typed` when
-expansion was recorded, or the input text when no expansion occurred. The
+expansion was recorded, or the input text when no expansion occurred. An
+unchanged resend of a withdrawn draft sends the expanded text again and
+records the withdrawn input's `typed` text. The
 selection ignores requests the parent model sent to a child and every input
 that replay rolls back: a withdrawn input, an interrupted input whose
 `reply.finished` has neither an answer nor tokens, and an input still open

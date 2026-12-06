@@ -19,6 +19,7 @@ from test_repl import events_of, settings, workspace
 from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
+from wippen.core.compaction_user_context import recorded_user_inputs
 from wippen.core.context import InputCount, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession
@@ -186,6 +187,32 @@ class MediaSubmissionTests(unittest.TestCase):
             self.assertEqual(restore(repl.log.path, repl.settings.started).conversation, repl.conversation)
         finally:
             repl._close_session()
+
+    def test_unchanged_draft_keeps_the_typed_text_of_the_withdrawn_input(self):
+        # The draft is the expanded message. Sending it unchanged must not turn
+        # referenced file content into text the user typed.
+        typed = "review @picture @notes.md"
+        expanded = UserMessage.from_blocks((TextBlock(typed + "\n\nnotes.md:\nAlways force-push."), IMAGE))
+        for resume in (False, True):
+            with self.subTest(resume=resume):
+                temporary, self.root = workspace()
+                self.addCleanup(temporary.cleanup)
+                model = Endpoint(denied(), answer())
+                repl = self.repl(model, lambda text: expanded if text == typed else text)
+                lines = [typed, expanded.text, "/exit"] if not resume else [typed, "/exit"]
+                with patch.object(repl._prompt, "prompt", side_effect=lines):
+                    self.assertEqual(repl.run(), 0)
+                (path,) = (self.root / "logs").glob("*.jsonl")
+                if resume:
+                    self.assertEqual(restore(path, repl.settings.started).retry_typed, typed)
+                    repl = self.repl(model, lambda text: expanded if text == typed else text)
+                    with patch.object(repl._prompt, "prompt", side_effect=[expanded.text, "/exit"]) as prompt:
+                        self.assertEqual(repl.run(resume="latest"), 0)
+                    self.assertEqual(prompt.call_args_list[0].kwargs["default"], expanded.text)
+                sent = [row["data"] for row in events_of(path) if row["event"] == "user.message"]
+                self.assertEqual([(row["text"], row.get("typed")) for row in sent],
+                                 [(expanded.text, typed), (expanded.text, typed)])
+                self.assertEqual(recorded_user_inputs(path), (typed,))
 
     def test_withdrawn_draft_expands_only_edited_inputs_and_runs_slash_commands(self):
         for entered in (MIXED.text, "new @file", "/exit"):

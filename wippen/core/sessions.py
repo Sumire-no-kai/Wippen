@@ -73,6 +73,9 @@ class RestoredSession:
     cost: SessionCost = SessionCost()
     version: int = LOG_VERSION
     retry_text: str | None = None
+    # What the user typed for the withdrawn input, so an unchanged resend of
+    # the expanded draft is still logged with the user's own words.
+    retry_typed: str | None = None
     interrupted_batch: tuple[ToolResult, ...] | None = None
     workspace_instructions: str | None = None
     deferred_tools: tuple[ToolDefinition, ...] | None = None
@@ -280,7 +283,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     # but do not advance this boundary for a compaction or a final reply.
     legacy_recovery = None
     reply_tokens = 0
-    retry_text = None
+    retry_text = retry_typed = None
     exchanges: list[list[str]] = [[task, ""]] if task is not None else []
     tokens = 0
     answer = ""
@@ -329,6 +332,9 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                         or withdrawable is None or data.get("input_sequence") != withdrawable or conversation is None):
                     raise ResumeError("Invalid input withdrawal.")
                 retry_text = conversation.messages[-1].text or None
+                # A one-shot exchange shows the expanded task; its typed text is in the start record.
+                typed = first.get("typed") if event == "session.finished" else exchanges[-1][0]
+                retry_typed = typed if isinstance(typed, str) else None
                 conversation, pending = before
                 tokens += _field(data, "tokens", int)
                 exchanges.pop()
@@ -350,7 +356,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 legacy_recovery = None
                 calls, results, loaded = (), {}, ()
             elif event == "user.message":
-                retry_text = None
+                retry_text = retry_typed = None
                 withdrawable = record["sequence"]
                 withdrawable_media = bool(data.get("content_blocks"))
                 reply_tokens, recovery, media_sequences = 0, None, {}
@@ -567,6 +573,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         path, record["session_id"], first, conversation, last_turn, tokens, answer,
         tuple((user, reply) for user, reply in exchanges), record["sequence"], stream.tell(),
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], retry_text=retry_text,
+        retry_typed=retry_typed,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter,
         retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=untrusted,
