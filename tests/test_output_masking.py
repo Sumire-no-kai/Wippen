@@ -8,7 +8,12 @@ from bench.compaction.fixture_cases import generate
 from wippen.core.context import ContextLimits, ContextPolicy, InputCount, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession, run
-from wippen.core.messages import AssistantMessage, MediaRejected, ModelReply, NativeContent, ToolMessage
+from wippen.core.attachments import ImageBlock, TextBlock
+from wippen.core.messages import (
+    FINAL_TURN, AssistantMessage, MediaRejected, ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult,
+    message_record, replace_tool_media, result_record,
+)
+from wippen.core.saved_outputs import SavedOutput
 from wippen.core.output_masking import apply_masks, select_masks
 from wippen.core.sessions import restore
 from wippen.core.tool_registry import ToolRegistry
@@ -106,6 +111,34 @@ class MaskingTests(TestCase):
             events = [json.loads(line)["event"] for line in path.read_bytes().splitlines()]
             self.assertEqual(events.count("context.outputs_masked"), 1)
             self.assertEqual(restore(path, start).conversation, retried.conversation)
+
+    def test_a_crash_after_a_mask_keeps_it_after_a_media_replacement(self):
+        # A media replacement selects the older one-shot recovery boundary.
+        # A later mask must move that boundary too, or a crash drops it.
+        started = {"workdir": "/work", "provider": "openai", "preset": None, "model": "m", "system": "s",
+                   "tools": [], "final_turn_prompt": FINAL_TURN}
+        shot = ToolResult.from_blocks("shot", (TextBlock("screen"), ImageBlock(b"\x89PNG fixture", "image/png")))
+        saved = SavedOutput("0" * 32, 4_000, "0" * 64, False)
+        with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
+            log.append("session.started", task="Check the build.", **started)
+            for turn, call, result in ((1, ToolCall("shot", "screenshot", {}), shot),
+                                       (2, ToolCall("build", "run_command", {"command": "make"}),
+                                        ToolResult("build", "x" * 4_000, saved_output=saved))):
+                log.append("turn.started", turn=turn, allow_tools=True)
+                if turn == 2:
+                    log.append("tool.result_replaced", turn=2, tool_sequence=log.sequence - 2,
+                               result=result_record(replace_tool_media(shot, 1), log.attachments))
+                log.append("model.finished", message=message_record(AssistantMessage("", (call,))), tokens=1)
+                log.append("tool.started", turn=turn, call_id=call.id, name=call.name, arguments=call.arguments)
+                log.append("tool.finished", turn=turn, status="completed", **result_record(result, log.attachments))
+                log.append("turn.finished", turn=turn)
+            log.append("turn.started", turn=3, allow_tools=True)
+            log.append("context.outputs_masked", turn=3, masks=[{
+                "message_index": 4, "result_index": 0, "call_id": "build", "text": "[Older tool output from run_command]",
+            }], messages_changed=1, input_tokens_before=1_400, input_tokens_after=20)
+            restored = restore(log.path, started).conversation
+        self.assertEqual(restored.messages[2].results[0].text, replace_tool_media(shot, 1).text)
+        self.assertEqual(restored.messages[4].results[0].text, "[Older tool output from run_command]")
 
     def test_responses_keeps_checkpoint_and_reasoning_prefix(self):
         with TemporaryDirectory() as directory:

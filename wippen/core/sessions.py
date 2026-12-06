@@ -401,8 +401,12 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 except (TypeError, ValueError) as exc:
                     raise ResumeError("Invalid saved tool-output masking boundary.") from exc
                 meter.observe(conversation, _field(data, "input_tokens_after", int, NoneType, default=None))
+                # Masking is new in v5, so no historical boundary skips it. Move
+                # both recovery points, or a crash after a media replacement drops it.
                 if recovery is not None:
                     recovery = conversation
+                if legacy_recovery is not None:
+                    legacy_recovery = conversation
             elif event == "context.compacted":
                 if _field(data, "status", str) != "ok":
                     # A /compact that failed after billing; replies count their own compaction.
