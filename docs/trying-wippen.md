@@ -142,8 +142,8 @@ On macOS a child started with `posix_spawn` and `setsid=True` can continue runni
 | Esc then Enter, or Ctrl+J | New line |
 | `/` | Shows matching commands as you type; Tab moves through them |
 | `@path` | Completes a workspace path and includes that file in the message |
-| Ctrl+C | Stops the current turn; while typing, clears the line |
-| Ctrl+D on an empty line, or `/exit` | Quit |
+| Ctrl+C | Stops the current turn; at the prompt, clears the line |
+| Ctrl+C twice within a second at the prompt, Ctrl+D on an empty line, or `/exit` (also `/quit` or `/q`) | Quit |
 | `/help` | List commands and keys |
 | `/new` | Start a new session with an empty conversation and a new log |
 | `/resume [ID]` | Switch to an earlier session for this directory and model |
