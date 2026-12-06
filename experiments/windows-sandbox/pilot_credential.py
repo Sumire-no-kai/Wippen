@@ -22,9 +22,9 @@ def credential_call(name, result, *args):
     return function
 
 
-def put_credential(target):
+def put_credential(target, persistence):
     marker = (c.c_ubyte * 3)(1, 2, 3)
-    entry = Credential(type=1, target=target, size=len(marker), blob=marker, persist=1, user_name="fixture")
+    entry = Credential(type=1, target=target, size=len(marker), blob=marker, persist=persistence, user_name="fixture")
     write = credential_call("CredWriteW", w.BOOL, c.POINTER(Credential), w.DWORD)
     if not write(c.byref(entry), 0):
         raise c.WinError(c.get_last_error())

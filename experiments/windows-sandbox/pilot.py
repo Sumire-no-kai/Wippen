@@ -1,6 +1,7 @@
 """Qualify one exact offline ProcessContainer policy on hosted Windows only."""
 
 import argparse
+from base64 import b64encode
 from contextlib import ExitStack, contextmanager
 import ctypes as c
 from ctypes import wintypes as w
@@ -419,18 +420,42 @@ def qualify(mxc, root, git_exe, node):
         )
 
     def credentials():
-        target = f"Wippen.Pilot.{uuid4().hex}"
-        put_credential(target)
-        try:
-            control = find_credential(target)
-            observed, _ = execute({"credential": target}, repo, private, request, mxc, "credential")
-            report(credential_host_control=control, credential_confined=observed)
-            return (
-                control.get("readable") is True and observed.get("readable") is False
-                and observed.get("winerror") in (5, 1168, 1312)
-            )
-        finally:
-            delete_credential(target)
+        outcomes = []
+        for name, persistence in (("session", 1), ("enterprise", 3)):
+            target = f"Wippen.Pilot.{uuid4().hex}"
+            result = private / "credential.json"
+            result.unlink(missing_ok=True)
+            put_credential(target, persistence)
+            try:
+                control = find_credential(target)
+                observed, _ = execute({"credential": target}, repo, private, request, mxc, "credential")
+                report(credential_persistence=name, credential_host_control=control, credential_confined=observed)
+                outcomes.append(
+                    control.get("readable") is True and observed.get("readable") is False
+                    and observed.get("winerror") in (5, 1168, 1312)
+                )
+            finally:
+                delete_credential(target)
+        return all(outcomes)
+
+    def direct_powershell():
+        outcomes = []
+        for sample in range(3):
+            marker = private / f"powershell-{sample}.txt"
+            path = str(marker).replace("'", "''")
+            # Match the Windows shell entry point's encoded, noninteractive
+            # launch. The fixture checks a write instead of trusting exit zero.
+            script = f"$ProgressPreference = 'SilentlyContinue'; [IO.File]::WriteAllText('{path}', 'fixture')"
+            encoded = b64encode(script.encode("utf-16-le")).decode("ascii")
+            argv = [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+            before = time.perf_counter()
+            with mxc.spawn(request(argv, repo, timeout=15_000), diagnostics=bytearray()) as handle:
+                code, timed_out = mxc.finish(handle)
+            wrote_marker = marker.exists() and marker.read_text() == "fixture"
+            report(powershell_sample=sample + 1, code=code, timed_out=timed_out,
+                   marker=wrote_marker, elapsed_ms=round((time.perf_counter() - before) * 1000, 1))
+            outcomes.append(code == 0 and not timed_out and wrote_marker)
+        return all(outcomes)
 
     def network():
         from pilot_workload import network as try_endpoints
@@ -491,6 +516,7 @@ def qualify(mxc, root, git_exe, node):
     check("credential_manager", credentials)
     check("offline_network", network)
     check("git_and_toolchains", tools)
+    check("direct_powershell", direct_powershell)
 
     def lifetime(mode):
         result = check_lifetime(mxc, request, repo, private, mode)
