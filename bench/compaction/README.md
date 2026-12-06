@@ -22,6 +22,13 @@ compactor. `layer2` also carries user input and `layer3` adds the artifact note.
 `uncompacted` is an evidence control and replays any
 compaction that was already in the source log.
 
+Offline, the layered strategies mask the whole window on every protocol and
+ignore the loop's rule of masking only near the summary threshold. Shipped
+adapters decline that selection by default, so these rows carry
+`"masking": "hypothetical"` in the JSON and "(hypothetical masking)" in the
+table. A live run masks only the suffix the adapter allows and records
+`"masking": "adapter"`.
+
 Fake handoffs substitute a fixed string. Fake native responses exercise the two
 adapters with scripted responses. The fake probe knows the exact answer and
 returns it only when the manifest's supporting strings occur in readable
@@ -41,7 +48,18 @@ fixtures. Outputs contain scores and counts, without log text or probe answers.
 A live run requires an explicit `--provider`, `--model` and `--max-cost` with a
 priced model and the official endpoint's environment key. It submits selected
 conversation windows and probes to that provider. Use synthetic fixtures for
-the planned paid experiment. The budget is a measured-spend stop, checked
+the planned paid experiment. Compaction requests use Wippen's default output
+limit of 4,096 tokens and probes use 512. On the synthetic DeepSeek histories
+the runner turns thinking off with DeepSeek's `thinking` switch, because they
+carry no `reasoning_content` to pass back.
+
+`--allowed-input` defaults to 90,000 estimated tokens. It sets the 81,000-token
+threshold below which a masked window needs no summary, and caps the handoff
+transcript at about 180,000 bytes. At the six synthetic cuts before the
+fixture's own compaction the transcript is larger, so the handoff omits its
+middle. A session using a model's full catalog window would send it whole.
+
+The budget is a measured-spend stop, checked
 before the next operation. It can be exceeded by an in-flight operation, and
 an unknown price stops the run. SDK retries are disabled. The compactor retains
 its normal retry policy. No live calls were used to develop this benchmark.

@@ -14,9 +14,6 @@ from wippen.core.messages import AssistantMessage, Conversation, ModelReply, Too
 from wippen.core.output_masking import mask_context
 from wippen.core.saved_outputs import OutputStore
 from wippen.core.sessions import restore
-from wippen.tools.saved_output import read_range
-from wippen.core.tool_registry import ToolError
-from wippen.tools.workspace import TEXT_LIMIT
 from wippen.providers.anthropic_messages import AnthropicSession
 from wippen.providers.openai_responses import ResponsesSession
 
@@ -150,13 +147,14 @@ def recover_visible_outputs(window: Conversation, store: OutputStore) -> str:
             if output is None or output.id not in result.text:
                 continue
             try:
-                # Read through the actual range interface, following the offsets
-                # that a model would receive from the tool.
-                for offset in range(0, output.size_bytes, TEXT_LIMIT):
-                    excerpt = read_range(store, {"id": output.id, "offset": offset})
-                    parts.append(excerpt.partition("\n")[2])
-            except ToolError:
+                # The read-back tool serves contiguous byte ranges of exactly
+                # these bytes after the same checks, and reports their errors
+                # as tool errors. Decode the joined bytes once, so a fact or a
+                # UTF-8 character that crosses a page edge is not split.
+                data = store.read_output(store.lookup(output.id))
+            except (OSError, ValueError):
                 continue
+            parts.append(data.decode("utf-8", errors="replace"))
     return "\n" + "\n".join(parts)
 
 
@@ -180,7 +178,7 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
     session = (native or fake) if strategy in {"current", "native", "layer1", "layer2", "layer3"} else fake
     if live is not None and (strategy == "handoff" or session is fake):
         session = live.session(state, native=False)
-    probe_session = fake if live is None else live.session(state, native=True)
+    probe_session = fake if live is None else live.session(state, native=True, probe=True)
     tools = tuple(started.get("tools", ())) if live is None else tuple(probe_session.tools)
     estimate = lambda window: estimated_tokens(window, system, tools)
     compaction_calls = []
@@ -188,11 +186,16 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
         if name == "context.compacted":
             compaction_calls.append(data)
 
+    masking = None
     with EventLog(scratch, (record,)) as log:
         candidate = before
         if strategy in {"layer1", "layer2", "layer3"}:
             # The offline adapter exposes the full unified window to exercise
             # selection. A live adapter supplies only a suffix it can edit.
+            # Offline masking ignores both the adapter's eligibility and the
+            # loop's near-threshold gate. Label it as hypothetical, because
+            # shipped adapters can decline the same selection.
+            masking = "hypothetical" if live is None else "adapter"
             start = 0 if live is None else session.maskable_suffix(candidate)
             if start is not None:
                 candidate = mask_context(before, log, start=start, turn=state.last_turn, estimate=estimate)
@@ -236,6 +239,7 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
             })
     return {
         "fixture": path.stem, "sequence": cut.sequence, "strategy": strategy, "status": status, "probes": scores,
+        "masking": masking,
         "untrusted_source_log": state.untrusted,
         "window_tokens_before_estimated": estimate(before), "window_tokens_estimated": estimate(after),
         "changed_earlier_messages": changed_messages(before, after),
@@ -268,6 +272,10 @@ def table(results: list[dict]) -> str:
             sum(row["compaction_tokens"] + row["probe_tokens"] for row in rows),
             sum(row["changed_earlier_messages"] for row in rows),
         )
-        label = strategy if all(row["status"] == "ok" for row in rows) else f"{strategy} (incomplete)"
+        label = strategy
+        if any(row.get("masking") == "hypothetical" for row in rows):
+            label += " (hypothetical masking)"
+        if not all(row["status"] == "ok" for row in rows):
+            label += " (incomplete)"
         lines.append("| " + " | ".join((label, *scores, *map(str, numbers))) + " |")
     return "\n".join(lines)
