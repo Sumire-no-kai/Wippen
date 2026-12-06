@@ -156,12 +156,15 @@ def complete_capture(capture, report, *, omitted: bool) -> str | None:
     if capture is None:
         return None
     output = capture.finish()
+    if output is not None and report is not None:
+        report(output)
+    # Output that was not cut is already complete in the preview. A note
+    # about the archive would then only add text to every later result
+    # once a storage limit is reached.
+    if not omitted:
+        return None
     if output is not None:
-        if report is not None:
-            report(output)
-        return output.note() if omitted or output.capped else None
+        return output.note()
     if capture.capped:
         return "[Saved output unavailable: session storage limit reached.]"
-    if omitted:
-        return "[Saved output could not be archived.]"
-    return None
+    return "[Saved output could not be archived.]"

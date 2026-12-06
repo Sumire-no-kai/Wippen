@@ -147,3 +147,26 @@ class SavedOutputTests(TestCase):
                 restored = restore(log.path, started, through_sequence=log.sequence)
                 self.assertEqual(restored.conversation.messages[-1].results[0].saved_output, output)
                 self.assertTrue(read_range(store, {"id": output.id}).endswith("x" * 100))
+
+    def test_storage_limit_notes_appear_only_when_the_preview_was_cut(self):
+        short = b"short output\n"
+        long = b"h" * TEXT_LIMIT + b"middle" + b"t" * TEXT_LIMIT
+        with TemporaryDirectory() as directory, patch("wippen.core.saved_outputs.SESSION_LIMIT", 10):
+            def preview(data, used):
+                # Each session has its own store. `used` bytes of earlier
+                # output leave either a partial archive or none at all.
+                with EventLog(Path(directory)) as log:
+                    store = OutputStore(log.path)
+                    if used:
+                        with store.capture() as capture:
+                            capture.add(b"0" * used)
+                            capture.finish()
+                    with store.capture() as capture:
+                        output = _CommandOutput(capture)
+                        output.add(data)
+                        return output.result(0)
+
+            for used in (0, 10):
+                self.assertEqual(preview(short, used), "Exit code: 0\nshort output\n")
+            self.assertIn("The storage limit was reached.", preview(long, 0))
+            self.assertIn("[Saved output unavailable: session storage limit reached.]", preview(long, 10))
