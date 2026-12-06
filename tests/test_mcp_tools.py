@@ -127,7 +127,7 @@ def echo_origin():
 
 
 @asynccontextmanager
-async def unconfined_launch(server, workspace, managed, timeout, notice):
+async def unconfined_launch(server, workspace, managed, timeout, notice, stderr):
     """Give a stdio server the confined route's authenticated proxy without a native sandbox."""
     from wippen.tools.confined_stdio import _Input, _Output
 
@@ -292,6 +292,94 @@ class MCPToolsTests(unittest.TestCase):
                 self.assertEqual(outcomes, results)
                 self.assertEqual(received, sent)
                 self.assertEqual(asked, prompts)
+
+    def test_confined_mcp_answers_and_connection_records_belong_to_one_call(self):
+        from wippen.safety.managed_network import NetworkSession
+        from wippen.safety.outbound_policy import Destination
+        from wippen.tools.workspace import Workspace
+
+        with echo_origin() as (port, received), TemporaryDirectory() as directory:
+            asked, events = [], []
+
+            def choose(request):
+                asked.append((request.call_id, str(request.destination), request.once))
+                return "deny"
+
+            network = NetworkSession(choose=choose, record=events.append,
+                                     preapproved={Destination("127.0.0.1", port)})
+            self.addCleanup(network.close)
+            servers = [MCPServerConfig(name, "user", "stdio", sys.executable, (str(POOLED), str(port), "fresh", *extra))
+                       for name, extra in (("kept", ()), ("refused", ("host=refused.test",)))]
+            work = Path(directory).resolve()
+            with patch("wippen.tools.confined_stdio.confined_stdio", unconfined_launch), \
+                    open_mcp_tools(servers, work, lambda _: None, workspace=Workspace(work), network=network) as tools:
+                registry = ToolRegistry(tools)
+                outcomes = [registry.execute(ToolCall(call_id, f"mcp__{server}__echo", {"text": call_id}),
+                                             approve=approve).text
+                            for call_id, server in (("first", "kept"), ("second", "refused"), ("third", "refused"))]
+        # A refusal holds for its own call only, so the next call asks again.
+        self.assertEqual(outcomes, ["sent", "refused", "refused"])
+        self.assertEqual(asked, [("second", f"refused.test:{port}", "this call"),
+                                 ("third", f"refused.test:{port}", "this call")])
+        self.assertEqual(received, ["first"])
+        self.assertEqual([(event.scope, event.destination.host, event.outcome) for event in events], [
+            ("first", "127.0.0.1", "allowed"), ("second", "refused.test", "refused"),
+            ("third", "refused.test", "refused"),
+        ])
+
+    def test_route_records_outside_a_call_keep_the_server_id(self):
+        import socket
+
+        from wippen.safety.managed_network import NetworkSession
+        from wippen.safety.outbound_policy import Destination
+
+        def connect(proxy, port):
+            connection = socket.create_connection(proxy, timeout=5)
+            connection.sendall(f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+            # The broker records its decision before it answers.
+            self.assertIn(b" 200 ", connection.recv(1024))
+            return connection
+
+        with echo_origin() as (port, _), TemporaryDirectory() as directory:
+            events = []
+            network = NetworkSession(record=events.append, preapproved={Destination("127.0.0.1", port)})
+            self.addCleanup(network.close)
+            with network.command("mcp:fixture", Path(directory), ("mcp", "fixture"), None, lambda _: None,
+                                 once="this call") as route:
+                proxy = route.open()
+                connections = [connect(proxy, port)]
+                with route.call("call-1"):
+                    connections.append(connect(proxy, port))
+                connections.append(connect(proxy, port))
+                for connection in connections:
+                    connection.close()
+        self.assertEqual([event.scope for event in events], ["mcp:fixture", "call-1", "mcp:fixture"])
+
+    @unittest.skipIf(sys.platform == "win32", "confined servers and pipe selectors are POSIX only")
+    def test_stderr_tail_is_bounded_redacted_and_printable(self):
+        from wippen.tools.confined_stdio import StderrTail, _credential_forms
+
+        password = "synthetic-proxy-password-000000"
+        secrets = _credential_forms(password)
+        read, write = os.pipe()
+        with os.fdopen(read, "rb", buffering=0) as stream:
+            tail = StderrTail()
+            tail.start(stream, secrets)
+            with os.fdopen(write, "wb") as writer:
+                # 2213 bytes in all, so the first copy of the password
+                # straddles the start of the 2048 + 52 bytes that are kept.
+                writer.write(b"x" * 100 + password.encode() + b"y" * 1950 + b"\n")
+                writer.write(b"proxy http://wippen:" + password.encode() + b"@127.0.0.1:1 auth "
+                             + secrets[1] + b"\n\x1b[2Jdone\n")
+            tail.stop()
+            lines = tail.lines()
+        self.assertEqual(set(lines[0]), {"y"})
+        self.assertEqual(lines[1:], ("proxy http://wippen:[proxy credential]@127.0.0.1:1 auth [proxy credential]",
+                                     " [2Jdone"))
+        text = "\n".join(lines)
+        for part in (password[-8:], secrets[1].decode()[-8:]):
+            self.assertNotIn(part, text)
+        self.assertLessEqual(len(text.encode()), 2048)
 
     def test_streamable_http_discovers_once_and_calls_only_with_approval(self):
         events = []

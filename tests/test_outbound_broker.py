@@ -204,7 +204,8 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             writer.close()
             self.assertEqual(ask.await_count, 2)
         self.assertEqual(received, [b"first"])
-        self.assertEqual([event.outcome for event in self.events], ["allowed", "cancelled", "allowed", "cancelled"])
+        # Closing an allowed tunnel ends it without a second record.
+        self.assertEqual([event.outcome for event in self.events], ["allowed", "allowed"])
 
     async def test_private_resolution_requires_explicit_address_grant(self):
         accessed = asyncio.Event()
@@ -295,6 +296,71 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                 for _ in range(2):
                     self.assertIn(b"502 Bad Gateway", await self.http_request(proxy, destination.host, destination.port))
         approve.assert_awaited_once_with(destination)
+        self.assertEqual([event.outcome for event in self.events], ["upstream_failed"] * 2)
+
+    async def test_failure_after_an_allowed_connection_adds_no_record(self):
+        async def hold(reader, writer):
+            await reader.read()
+
+        async with self.origin(hold) as port:
+            target = Destination("127.0.0.1", port)
+            # A reset after the tunnel is established only ends that relay.
+            with patch("wippen.safety.outbound_broker._tunnel", AsyncMock(side_effect=ConnectionResetError)):
+                async with self.broker.invocation("scope", deadline=self.deadline(), grants=[self.grant(target)]) as proxy:
+                    async with self.client(proxy) as (reader, writer):
+                        await self.send(writer, target.host, port, connect=True)
+                        self.assertIn(b"200 Connection Established", await self.response(reader))
+        self.assertEqual([event.outcome for event in self.events], ["allowed"])
+
+    async def test_ending_a_call_ends_its_once_answers_and_their_relays(self):
+        async def echo(reader, writer):
+            while data := await reader.read(100):
+                writer.write(data)
+                await writer.drain()
+
+        async def approve(destination):
+            if destination.host == "refused.test":
+                return None
+            return EndpointGrant(destination, None, frozenset({_LOCAL}), by="user", scope="once")
+
+        async def tunnel(proxy, host, port):
+            reader, writer = await asyncio.open_connection(*proxy)
+            await self.send(writer, host, port, connect=True)
+            self.assertIn(b"200 Connection Established", await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2))
+            return reader, writer
+
+        async def echoed(reader, writer, data):
+            writer.write(data)
+            await writer.drain()
+            try:
+                return await asyncio.wait_for(reader.read(100), 2)
+            except ConnectionError:
+                return b""
+
+        ask = AsyncMock(side_effect=approve)
+        async with self.origin(echo) as port:
+            preapproved = EndpointGrant(Destination("127.0.0.1", port), None, frozenset({_LOCAL}), by="preapproved")
+            # An MCP route lives as long as its server and serves many calls.
+            async with self.broker.invocation("mcp:fixture", deadline=None, grants=[preapproved],
+                                              approve=ask) as proxy:
+                kept = await tunnel(proxy, "127.0.0.1", port)
+                once = await tunnel(proxy, "packages.test", port)
+                for _ in range(2):
+                    self.assertIn(b"403 Forbidden", await self.http_request(proxy, "refused.test", port))
+                self.assertEqual(ask.await_count, 2)  # A refusal holds for the rest of the call.
+                await self.broker.end_call()
+                self.assertEqual(await echoed(*kept, b"kept"), b"kept")
+                self.assertEqual(await echoed(*once, b"once"), b"")
+                # The next call asks again about both destinations.
+                again = await tunnel(proxy, "packages.test", port)
+                self.assertIn(b"403 Forbidden", await self.http_request(proxy, "refused.test", port))
+                self.assertEqual(ask.await_count, 4)
+                for _, writer in (kept, once, again):
+                    writer.close()
+        self.assertEqual([(event.destination.host, event.outcome) for event in self.events], [
+            ("127.0.0.1", "allowed"), ("packages.test", "allowed"), ("refused.test", "refused"),
+            ("refused.test", "refused"), ("packages.test", "allowed"), ("refused.test", "refused"),
+        ])
 
     async def test_ambiguous_numeric_hosts_never_reach_the_prompt(self):
         approve = AsyncMock(return_value=None)

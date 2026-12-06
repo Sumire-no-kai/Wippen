@@ -4,6 +4,7 @@ from base64 import b64encode
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Optional
 import os
+import re
 import selectors
 import shlex
 import signal
@@ -27,6 +28,12 @@ if TYPE_CHECKING:
 
 DEFAULT_TIMEOUT_SECONDS = 30
 MAX_TIMEOUT_SECONDS = 120
+# The C library's texts for EPERM, EACCES and EROFS, which a sandbox denial
+# produces. Go and Node.js print them in lower case. Seeing one only shows
+# that the command reported an OS permission error, not which rule caused it.
+_OS_PERMISSION_ERROR = re.compile(
+    r"\b(?:operation not permitted|permission denied|read-only file system)\b", re.IGNORECASE,
+)
 
 
 class SandboxLaunchError(ToolError):
@@ -71,6 +78,7 @@ class ShellTool:
                 cancelled=context.cancelled if context is not None else None,
                 report_connected=(lambda: context.report_untrusted("shell_network"))
                 if context is not None and context.report_untrusted is not None else None,
+                report_failure=report,
             )
         except SandboxLaunchError:
             if report is not None:
@@ -84,17 +92,17 @@ class ShellTool:
             if report is not None:
                 report("command_failed")
             raise
-        # The header is generated from the process status before any output.
-        # Preserve the existing tool-result format and error semantics.
-        if report is not None and not result.startswith("Exit code: 0\n"):
-            report("command_failed")
         return result
 
 
 def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
                 network=None, notice=None, call_id="shell", network_grants=(), report_approval_wait=None,
-                cancelled=None, report_connected=None) -> str:
-    """Launch a command only after the registry has approved this tool call."""
+                cancelled=None, report_connected=None, report_failure=None) -> str:
+    """Launch a command only after the registry has approved this tool call.
+
+    A nonzero exit is reported to `report_failure` from the command's own
+    output, before Wippen appends its notices to the result.
+    """
     try:
         directory = workspace.resolve(args.get("cwd") or ".", write=True)
         if not directory.is_dir():
@@ -120,6 +128,8 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
             raise CommandTimedOut(f"Command timed out after {timeout} seconds. The process tree was stopped.") from exc
         except (OSError, ValueError) as exc:
             raise CommandFailed("Could not start or read the PowerShell command.") from exc
+        if code and report_failure is not None:
+            report_failure("command_failed")
         return output.result(code)
     notices = []
 
@@ -188,10 +198,15 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
             # The temporary capability token should not reach the model log.
             encoded = b64encode(f"wippen:{managed.password}".encode("ascii")).decode("ascii")
             result = result.replace(managed.password, "[proxy password]").replace(encoded, "[proxy authorization]")
-        if managed is not None and not result.startswith("Exit code: 0\n"):
-            hint = network.transport_hint()
-            if hint is not None:
-                notices.append(hint)
+        # The header is generated from the process status before any output.
+        if not result.startswith("Exit code: 0\n"):
+            if report_failure is not None:
+                report_failure("permission_denied" if offline and _OS_PERMISSION_ERROR.search(result)
+                               else "command_failed")
+            if managed is not None:
+                hint = network.transport_hint(args["command"], result)
+                if hint is not None:
+                    notices.append(hint)
         return "\n".join([result, *notices])
 
 

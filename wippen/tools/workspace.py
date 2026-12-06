@@ -100,8 +100,7 @@ class Workspace:
     ):
         self._roots = [WorkspaceRoot.from_path(primary, load_config=True, read_only=False)]
         self.protected_write: tuple[Path, ...] = ()
-        home = home_directory()
-        self.private_paths = tuple(home / name for name in (
+        self.private_paths = tuple(home / name for home in _credential_homes() for name in (
             ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config/gh/hosts.yml",
             "Library/Keychains", ".local/share/keyrings",
         ))
@@ -379,6 +378,27 @@ def _check_module_scan_error(error: OSError) -> None:
 def _physical_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
     # Keep both spellings when a parent, or the leaf itself, is a symlink.
     return tuple(sorted({entry for path in paths for entry in (path, path.resolve())}))
+
+
+def _credential_homes() -> tuple[Path, ...]:
+    """Home directories whose credential locations are private.
+
+    Tools follow `$HOME`, but Wippen can run with it pointing elsewhere. The
+    account's own home from the password database keeps its credentials
+    masked then too.
+    """
+    homes = [home_directory()]
+    if os.name == "posix":
+        import pwd
+
+        try:
+            account = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        except KeyError:
+            # An account without a password database entry has only $HOME.
+            account = None
+        if account is not None and account.is_absolute() and account not in homes:
+            homes.append(account)
+    return tuple(homes)
 
 
 def is_git_control_file(target: Path) -> bool:

@@ -39,6 +39,9 @@ class _Client(asyncio.StreamReaderProtocol):
         super().__init__(reader, connected)
         self.lost = asyncio.Event()
         self.waiting = False
+        # Admitted by an approval for one invocation, which on a long-lived
+        # route ends with the current tool call.
+        self.call_scoped = False
         self.transport = None
 
     def connection_made(self, transport):
@@ -194,15 +197,37 @@ class _Invocation:
         The listener stays open for a long-lived client, such as an MCP
         server, but its next connection is decided as if it were the first.
         """
-        clients = tuple(self.clients.items())
-        for task, writer in clients:
-            writer.transport.abort()
-            task.cancel()
-        await asyncio.gather(*(task for task, _ in clients), return_exceptions=True)
+        await self._abort(lambda _client: True)
         for approval, _ in self.human_approvals.values():
             approval.cancel()
         self.human_approvals.clear()
         self.human_grants.clear()
+
+    async def end_call(self):
+        """End the answers a long-lived route received during one tool call.
+
+        An approval for one invocation and a refusal apply to the current
+        call only. Relays admitted by such an approval close with it, as do
+        clients still waiting for an answer. Preapproved and remembered
+        destinations keep their relays. In a marked context every relay
+        closes, because each call needs its own answers.
+        """
+        if self.require_human():
+            await self.close_connections()
+        else:
+            await self._abort(lambda client: client.call_scoped or client.waiting)
+        for approval, _ in self.approvals.values():
+            approval.cancel()
+        self.approvals.clear()
+        self.grants = {destination: grant for destination, grant in self.grants.items() if grant.scope != "once"}
+
+    async def _abort(self, selected):
+        clients = tuple((task, writer) for task, writer in self.clients.items()
+                        if selected(writer.transport.get_protocol()))
+        for task, writer in clients:
+            writer.transport.abort()
+            task.cancel()
+        await asyncio.gather(*(task for task, _ in clients), return_exceptions=True)
 
     def record(self, destination, outcome, grant=None):
         if self.audit is not None:
@@ -298,6 +323,7 @@ class _Invocation:
         elif effect == "ask":
             grant = await self.wait_for_approval(destination, client)
         assert grant is not None
+        client.call_scoped = grant.scope == "once"
         deadline = self.deadline if grant.expires_at is None else min(self.deadline, grant.expires_at)
         if client.lost.is_set() or self.closed:
             raise _Rejected("abandoned")
@@ -351,12 +377,16 @@ class _Invocation:
             else:
                 self.respond(writer, b"408 Request Timeout")
         except (OSError, ValueError):
-            if request is not None:
-                self.record(request.destination, "upstream_failed")
+            # A connection already recorded as allowed has no second outcome.
+            # A reset then only ends that relay, as a client closing it would.
+            # Expiry above stays recorded because the broker enforces it.
             if not started:
+                if request is not None:
+                    self.record(request.destination, "upstream_failed")
                 self.respond(writer, b"502 Bad Gateway")
         except asyncio.CancelledError:
-            if request is not None:
+            # Closing the route ends an allowed relay in the same way.
+            if request is not None and not started:
                 self.record(request.destination, "cancelled")
             if remote_writer is not None:
                 remote_writer.transport.abort()
@@ -401,6 +431,9 @@ class OutboundBroker:
 
     async def close_connections(self):
         await asyncio.gather(*(invocation.close_connections() for invocation in tuple(self._invocations)))
+
+    async def end_call(self):
+        await asyncio.gather(*(invocation.end_call() for invocation in tuple(self._invocations)))
 
     @asynccontextmanager
     async def connection_route(self, renew: Callable[[float], EndpointGrant]):

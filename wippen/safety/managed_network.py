@@ -4,16 +4,26 @@ import asyncio
 from base64 import b64encode
 from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import ip_address
 from pathlib import Path
 from queue import Empty, SimpleQueue
+import re
 from secrets import token_urlsafe
 from threading import Thread
 
 from .invocation_clock import InvocationClock
 from .outbound_broker import BrokerEvent, OutboundBroker
 from .outbound_policy import Destination, EndpointGrant
+
+# A command that runs Git or an SSH client, or output that shows a failed
+# lookup, a refused connection or an SSH or git:// remote.
+_TRANSPORT_COMMAND = re.compile(r"(?:^|[\s;&|(`/])(?:git|ssh|scp|sftp)(?=$|[\s;&|)`])")
+_TRANSPORT_FAILURE = re.compile(
+    r"resolve host|name resolution|nodename nor servname|name or service not known|"
+    r"connection refused|network is unreachable|ssh:|git@|git://",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -23,6 +33,8 @@ class NetworkRequest:
     destination: Destination
     tool: str = "run_command"
     human_only: bool = False
+    # What an approval for one invocation covers, as the prompt names it.
+    once: str = "this invocation"
 
 
 class NetworkSession:
@@ -46,8 +58,12 @@ class NetworkSession:
         self.forget()
         self._hinted = False
 
-    def transport_hint(self):
-        if self._hinted:
+    def transport_hint(self, command, output):
+        """Explain the HTTP(S)-only route once per session, after a failure that involved a network transport.
+
+        A failed command that only met a filesystem boundary gets no hint.
+        """
+        if self._hinted or not (_TRANSPORT_COMMAND.search(command) or _TRANSPORT_FAILURE.search(output)):
             return None
         self._hinted = True
         return "Confined network access uses HTTP(S). For Git, use an HTTPS URL instead of SSH or git://."
@@ -68,8 +84,10 @@ class NetworkSession:
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result()
 
     @contextmanager
-    def command(self, call_id, directory, roots, deadline, notify, *, grants=(), report_approval_wait=None, tool="run_command", on_connected=None):
-        invocation = _CommandNetwork(self, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool, on_connected)
+    def command(self, call_id, directory, roots, deadline, notify, *, grants=(), report_approval_wait=None, tool="run_command",
+                on_connected=None, once="this invocation"):
+        invocation = _CommandNetwork(self, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool,
+                                     on_connected, once)
         self._routes.add(invocation)
         try:
             yield invocation
@@ -88,10 +106,14 @@ class NetworkSession:
 
 
 class _CommandNetwork:
-    def __init__(self, session, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool, on_connected):
+    def __init__(self, session, call_id, directory, roots, deadline, notify, grants, report_approval_wait, tool,
+                 on_connected, once):
         self.session = session
         self.call_id = call_id
+        # The tool call a long-lived route is serving, if any. See call().
+        self.active_call = None
         self.tool = tool
+        self.once = once
         self.on_connected = on_connected
         self.directory = directory
         self.scope = roots
@@ -131,7 +153,7 @@ class _CommandNetwork:
                 for scope, destination in self.session._remembered if scope == self.scope
                 if destination not in self.session.preapproved
             )
-            broker = self.broker = OutboundBroker(audit=self.events.put)
+            broker = self.broker = OutboundBroker(audit=self._audit)
             context = broker.invocation(
                 self.call_id, deadline=self.deadline, grants=grants,
                 approve=self._ask if self.session.choose is not None else None,
@@ -142,6 +164,34 @@ class _CommandNetwork:
             return endpoint
 
         return self.session._run(start())
+
+    def _audit(self, event):
+        # The broker thread calls this as it decides. A decision made while a
+        # tool call is in progress belongs to that call.
+        active = self.active_call
+        self.events.put(event if active is None else replace(event, scope=active))
+
+    @contextmanager
+    def call(self, call_id):
+        """Serve one tool call on a long-lived route, such as an MCP server's.
+
+        The call's ID labels its connection records, and the answers it
+        received end with it. Records outside a call keep the route's own ID.
+        """
+        self.active_call = call_id
+        try:
+            yield
+        finally:
+            try:
+                self.end_call()
+            finally:
+                self.active_call = None
+
+    def end_call(self):
+        """End the answers given for the current call. Discovery ends its own scope this way too."""
+        if self.broker is not None:
+            self.session._run(self.broker.end_call())
+        self.pump(closing=True)
 
     async def _ask(self, destination):
         response = Future()
@@ -180,7 +230,9 @@ class _CommandNetwork:
             self.session._run(self.clock.pause())
             try:
                 human_only = self.session.require_human()
-                choice = self.session.choose(NetworkRequest(self.call_id, self.directory, destination, self.tool, human_only))
+                choice = self.session.choose(NetworkRequest(
+                    self.active_call or self.call_id, self.directory, destination, self.tool, human_only, self.once,
+                ))
                 if human_only and choice != "once":
                     choice = "deny"
             finally:

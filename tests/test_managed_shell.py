@@ -147,6 +147,33 @@ class ManagedProfileTests(unittest.TestCase):
         self.assertIn(trust, " ".join(_seatbelt(scope, Path("/tmp"), "true", 12345)))
 
 
+class TransportHintTests(unittest.TestCase):
+    def test_hint_follows_only_network_or_git_transport_failures(self):
+        network = NetworkSession()
+        denied = "Exit code: 1\ntouch: reference/x: Operation not permitted\n"
+        for command, output in (
+            ("touch reference/x", denied),
+            ("cat .git/config", "Exit code: 1\ncat: .git/config: No such file or directory\n"),
+            ("legit-tool --flag", "Exit code: 2\nusage: legit-tool\n"),
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(network.transport_hint(command, output))
+        for command, output in (
+            ("git push origin main", "Exit code: 128\nfatal: unable to access remote\n"),
+            ("cd repo && /usr/bin/ssh -T host", "Exit code: 255\n"),
+            ("scp file host:", "Exit code: 1\n"),
+            ("./fetch.sh", "Exit code: 128\nssh: Could not resolve hostname example.test\n"),
+            ("pip install fixture", "Exit code: 1\n[Errno 8] nodename nor servname provided, or not known\n"),
+            ("curl http://127.0.0.1:9", "Exit code: 7\ncurl: (7) Failed to connect: Connection refused\n"),
+            ("./clone.sh", "Exit code: 128\nCloning from git@example.test:fixture.git\n"),
+        ):
+            with self.subTest(command=command):
+                network.new_session()
+                self.assertIn("use an HTTPS URL", network.transport_hint(command, output))
+                # Once per session.
+                self.assertIsNone(network.transport_hint(command, output))
+
+
 @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1" and sys.platform in {"darwin", "linux"},
                      "requires a native sandbox")
 class ManagedShellTests(unittest.TestCase):
@@ -181,9 +208,43 @@ class ManagedShellTests(unittest.TestCase):
             self.assertFalse(outside.exists())
             self.assertEqual(accepted, ["/probe"])
             self.assertEqual(rejected, [])
-            self.assertTrue(any(event.scope == "mcp:probe" and event.outcome == "allowed" for event in events))
+            # Decisions made during the call are linked to it.
+            self.assertEqual([(event.scope, event.destination.port, event.outcome) for event in events],
+                             [("fixture", other, "address_denied"), ("fixture", port, "allowed")])
             sleep(1.1)
             self.assertFalse((work / "too-late").exists())
+
+    def test_confined_mcp_startup_failure_shows_a_redacted_stderr_tail(self):
+        import re
+
+        from wippen.config import MCPServerConfig
+        from wippen.tools.mcp_tools import open_mcp_tools
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            events, notices = [], []
+            network = NetworkSession()
+            self.addCleanup(network.close)
+            # The server prints its proxy setting and a terminal control
+            # sequence, then exits before it answers the handshake.
+            code = ("import os, sys; print('fixture startup failure', os.environ.get('HTTP_PROXY'), "
+                    "'\\x1b[2J', file=sys.stderr); sys.exit(3)")
+            server = MCPServerConfig("broken", "user", "stdio", sys.executable, ("-c", code))
+            with open_mcp_tools((server,), work, events.append, workspace=Workspace(work), network=network,
+                                notice=notices.append) as tools:
+                self.assertEqual(tools, ())
+            self.assertEqual([event["status"] for event in events], ["starting", "failed"])
+            self.assertEqual(notices[0], "MCP server broken wrote this to stderr before it stopped:")
+            text = "\n".join(notices[1:])
+            self.assertIn("fixture startup failure http://", text)
+            self.assertNotIn("\x1b", text)
+            # Only the classified reason is recorded.
+            self.assertNotIn("fixture startup failure", json.dumps(events))
+            if sys.platform == "darwin":
+                # Seatbelt clients get an authenticated proxy URL. Linux uses
+                # a listener inside the namespace without a credential.
+                self.assertIn("wippen:[proxy credential]@", text)
+                self.assertIsNone(re.search(r"wippen:(?!\[proxy credential\])", text))
 
     def test_cli_launches_project_stdio_mcp_with_the_default_shell_sandbox(self):
         from contextlib import redirect_stderr, redirect_stdout
@@ -247,7 +308,8 @@ class ManagedShellTests(unittest.TestCase):
                              ["starting", "ready", "exited"])
             connections = [(event["data"]["call_id"], event["data"]["port"], event["data"]["outcome"])
                            for event in events if event["event"] == "network.connection"]
-            self.assertEqual(connections, [("mcp:probe", other, "address_denied"), ("mcp:probe", port, "allowed")])
+            # The records carry the MCP tool call's ID, which /audit shows.
+            self.assertEqual(connections, [("probe-call", other, "address_denied"), ("probe-call", port, "allowed")])
 
     def test_allows_only_its_proxy_and_runs_the_command_once(self):
         with TemporaryDirectory() as tmp, origin() as (port, requests):
@@ -577,10 +639,17 @@ except (TimeoutError, URLError):
 
     def test_transport_hint_is_shown_once_per_session(self):
         with TemporaryDirectory() as tmp:
-            workspace = Workspace(Path(tmp).resolve())
+            root = Path(tmp).resolve()
+            (root / "reference").mkdir()
+            workspace = Workspace(root, (root / "reference",))
             network = NetworkSession()
             self.addCleanup(network.close)
-            run = lambda: run_command(workspace, {"command": "false"}, offline=True, network=network)
+            # A filesystem refusal is not a transport problem.
+            refused = run_command(workspace, {"command": "touch reference/blocked"}, offline=True, network=network)
+            self.assertFalse(refused.startswith("Exit code: 0\n"), refused)
+            self.assertNotIn("use an HTTPS URL", refused)
+            ssh = "echo 'ssh: connect to host example.test port 22: Connection refused' >&2; exit 255"
+            run = lambda: run_command(workspace, {"command": ssh}, offline=True, network=network)
             self.assertIn("use an HTTPS URL", run())
             network.forget()  # A changed workspace grant does not start a new session.
             self.assertNotIn("use an HTTPS URL", run())

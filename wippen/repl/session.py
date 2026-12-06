@@ -588,7 +588,7 @@ class Repl:
                 " · Untrusted context requires approval for this destination in each invocation." if request.human_only else ""
             ),
         ))
-        choice = self._choose(network=True, human_only=True) if request.human_only else self._choose(network=True)
+        choice = self._choose(network=request.once, human_only=request.human_only)
         if choice == "stop":
             raise KeyboardInterrupt
         return {"y": "once", "s": "remember", "n": "deny"}[choice]
@@ -619,8 +619,11 @@ class Repl:
             return ToolApproval(True, "user", scope="once")
         return ToolApproval(True, "user", scope="remembered_session" if approval.remembered else "session")
 
-    def _choose(self, *, network=False, human_only=False) -> str:
-        """Read one key: y, s, n, or esc and ctrl+c to stop the turn."""
+    def _choose(self, *, network: str | None = None, human_only=False) -> str:
+        """Read one key: y, s, n, or esc and ctrl+c to stop the turn.
+
+        For a destination, `network` names what allowing it once covers.
+        """
         bindings = KeyBindings()
         for key in ("y", "n") if human_only else ("y", "s", "n"):
             bindings.add(key)(lambda event, key=key: event.app.exit(result=key))
@@ -628,7 +631,7 @@ class Repl:
         bindings.add("c-c")(lambda event: event.app.exit(result="stop"))
         choices = FormattedText([
             ("class:dim", "      Text typed before this prompt was discarded.\n"),
-            ("", "      "), ("class:bold", "y"), ("", " allow for this invocation · " if network else " allow once · "),
+            ("", "      "), ("class:bold", "y"), ("", f" allow for {network} · " if network else " allow once · "),
             *([] if human_only else [("class:bold", "s"),
                                      ("", " remember for this session and scope · " if network else " allow for this session · ")]),
             ("class:bold", "n"), ("", " deny · "),

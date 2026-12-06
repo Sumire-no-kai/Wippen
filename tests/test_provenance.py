@@ -205,6 +205,19 @@ class MarkedSessionInterfaceTests(unittest.TestCase):
         self.assertNotIn("allow for this session", text)
         self.assertNotIn("remember for this session", text)
 
+    def test_mcp_destination_prompt_says_an_answer_covers_this_call(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        shown = io.StringIO()
+        request = NetworkRequest("c1", root / "work", Destination("packages.test", 443), "MCP web", once="this call")
+        with create_pipe_input() as keyboard, approval_keys(keyboard.send_text, "y"):
+            repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=PlainTextOutput(shown),
+                        display_output=PlainTextOutput(shown))
+            self.assertEqual(repl.approve_network(request), "once")
+        text = shown.getvalue()
+        self.assertIn("y allow for this call · s remember for this session and scope · n deny", text)
+        self.assertNotIn("invocation", text)
+
     def test_status_line_shows_the_marker(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
