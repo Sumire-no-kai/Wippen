@@ -105,3 +105,21 @@ class SavedOutputTests(TestCase):
                     capture.add(b"A")
                     self.assertTrue(capture.capped)
                     self.assertIsNone(capture.finish())
+
+
+    def test_mcp_redacts_decoded_credentials_before_archiving(self):
+        password = "synthetic-proxy-password"
+        encoded = b64encode(f"wippen:{password}".encode()).decode()
+        # Simulate text obtained after JSON parsing. A server can encode
+        # individual characters with escapes that a raw-line filter misses.
+        escaped = "".join(f"\\u{ord(character):04x}" for character in f"{password} {encoded}")
+        text = json.loads(f'"{escaped}"')
+        with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
+            store = OutputStore(log.path)
+            refs = []
+            with store.capture() as capture:
+                preview = _result_content(CallToolResult(content=[TextContent(type="text", text=text)]),
+                                          capture=capture, report_output=refs.append, proxy_password=password)
+            expected = "[proxy credential] [proxy credential]"
+            self.assertEqual(preview, expected)
+            self.assertEqual(store.read_output(refs[0]), expected.encode())
