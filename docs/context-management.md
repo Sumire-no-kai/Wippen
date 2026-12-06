@@ -109,6 +109,24 @@ exact text appears in recorded user input. The durable list can carry up to
 1,024 estimated tokens. Compaction using a provider-written checkpoint can pin
 verbatim input and retain earlier quotes. It makes no additional extraction call.
 
+## Artifact context after compaction
+
+Wippen rebuilds an artifact index from its own log. A bounded note carries
+recent files and commands, test results, reported commit IDs and the current
+todo list. The index includes confirmed built-in file operations in the
+current session. It does not inspect linked child logs, infer shell-created
+files or invoke Git. The adapter keeps the initial workspace instructions in
+its request prefix. A later logged update is carried only when it is no
+longer visible in the retained window.
+
+The primary session can explicitly opt in to file excerpts with
+`--compact-reread-files`. The feature checks current workspace and file-read
+permissions, skips files requiring an approval, and stays off when pre-tool
+hooks apply. It adds at most 2,048 estimated text tokens from up to five
+recently changed files, with a smaller cap on limited windows. Claude Code
+documents re-reading up to five files after compaction, checked on 2026-12-06
+[d8]. The benchmark uses Wippen's default of no file rereads.
+
 ## Expected position against existing harnesses
 
 **Inference, to be tested by the benchmark.** Layers 0–2 and the staged shrinking in layer 4 bring Wippen to parity with the practices above: saved outputs, masking, verbatim user messages and incremental checkpoints. Three parts aim further. None of this is a result yet. Masking breaks the prompt cache, re-attached context costs tokens, and a summary still depends on the model that writes it.

@@ -461,7 +461,8 @@ def _finished(
     log.append(
         "tool.finished", turn=turn, status=status,
         elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **record,
-        **({"file_version": asdict(observed)} if observed is not None else {}),
+        **({"file_version": {key: value for key, value in asdict(observed).items()
+                             if key != "operation" or value is not None}} if observed is not None else {}),
         **({"name": invocation.call.name, "failure": failure}
            if status == "completed" and failure else {}),
     )

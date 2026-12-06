@@ -47,8 +47,13 @@ class ModelSession:
     """An adapter encodes a snapshot supplied by the loop."""
 
     tools: Sequence[dict] = ()
+    compaction_file_reader: Callable[[str], str | None] | None = None
     tool_loading: DeferredTools | None = None
     compact_window: Callable[[Conversation, int, str | None], CompactedTurn[ModelReply]] | None = None
+
+    def checkpoint_user_texts(self, conversation: Conversation) -> tuple[str, ...]:
+        """Expose any visible user text already included in the provider checkpoint."""
+        return ()
 
     def maskable_suffix(self, conversation: Conversation) -> int | None:
         """Return the first message eligible for local edits, if the adapter can preserve its native state."""

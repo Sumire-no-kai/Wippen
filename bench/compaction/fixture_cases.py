@@ -27,7 +27,8 @@ def generate(name: str, protocol: str | None = None, archive: Path | None = None
     provider = protocol or provider
     with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
         task = f"Repair the {name} regression.\n{FIRST_RULE}"
-        log.append("session.started", task=task, typed=task, provider=provider, model="synthetic", system="You are a coding agent.", workspace_instructions="Use the existing test runner.")
+        log.append("session.started", task=task, typed=task, provider=provider, model="synthetic", system="You are a coding agent.\n\nUse the existing test runner.",
+                   workspace_instructions="Use the existing test runner.")
         turn = 0
 
         def model(text: str, call: ToolCall | None = None) -> None:

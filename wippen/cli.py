@@ -38,7 +38,7 @@ from .tools.child_limits import ChildTree
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
 from .safety.hook_settings import choose_hooks
-from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructions
+from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructions, read_text
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol", "gemini": "gemini-3.8-flash"}
@@ -182,6 +182,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--context-window", type=int, help="Set a lower context window or declare one for a custom model")
     parser.add_argument("--compact-after-turn", type=int, help="Compact after this completed tool turn")
     parser.add_argument("--compact-at", type=int, help="Automatically compact at this many input tokens")
+    parser.add_argument("--compact-reread-files", action="store_true",
+                        help="Re-read bounded excerpts of recently changed files after compaction")
     parser.add_argument("--clear-old-at", type=int, help="Clear old Anthropic tool results above this input count")
     parser.add_argument("--anthropic-prompt-cache", action=argparse.BooleanOptionalAction,
                         help="Enable or disable Anthropic automatic prompt caching")
@@ -422,7 +424,7 @@ def _run_provider(
 
     started = {
         "workdir": str(workdir), "provider": args.provider, "model": model, "system": system + workspace_instructions,
-        "workspace_instructions": workspace_instructions,
+        "workspace_instructions": workspace_instructions, "compaction_artifacts": True,
         "final_turn_prompt": FINAL_TURN, "preset": args.preset,
         "request_options": {
             **REQUEST_OPTIONS,
@@ -468,11 +470,25 @@ def _run_provider(
     for diagnostic in skills.diagnostics:
         print(f"wippen: {diagnostic}", file=sys.stderr)
 
-    def model_for(client, definitions):
-        """Apply the resolved CLI configuration to an already owned client."""
-        return Session(client, model, started["system"], args.max_output_tokens, tools=definitions, **session_options)
+    def reread_for_compaction(path):
+        # Opting in does not settle a file-specific approval or run hooks
+        # outside the ordinary tool admission path.
+        try:
+            target = workspace.resolve(path)
+            if config.policy.decide("read_file", read_only=True, resource=target).effect == "allow":
+                return read_text(workspace, str(target), preserve_newlines=True, expected=target)
+        except ReadError:
+            return None
+        return None
 
-    def replay_model(client, definitions, restored):
+    def model_for(client, definitions, *, primary=False):
+        """Apply the resolved CLI configuration to an already owned client."""
+        session = Session(client, model, started["system"], args.max_output_tokens, tools=definitions, **session_options)
+        if primary and args.compact_reread_files and not hooks:
+            session.compaction_file_reader = reread_for_compaction
+        return session
+
+    def replay_model(client, definitions, restored, *, primary=False):
         """Reuse the saved wire prefix with only the handlers admitted for this run."""
         saved = restored.started
         request_options = started["request_options"] | saved.get("request_options", {})
@@ -484,6 +500,8 @@ def _run_provider(
         resumed = Session(client, model, saved["system"], request_options[output_key],
                           final_turn_prompt=saved["final_turn_prompt"], tools=definitions, **options)
         resumed.tools = tuple(saved["tools"])
+        if primary and args.compact_reread_files and not hooks:
+            resumed.compaction_file_reader = reread_for_compaction
         _, deferred = _recorded_tools(saved["tools"], definitions, restored.deferred_tools)
         resumed.tool_loading.restore_catalog(deferred, inline=saved.get("tool_loading") == "inline")
         return resumed, request_options, options
@@ -517,7 +535,7 @@ def _run_provider(
 
         def log_configuration():
             keys = ("request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
-                    "preset", "child_limits")
+                    "preset", "child_limits", "compaction_artifacts")
             return {key: started[key] for key in keys} | session_options | {
                 "configuration": {"endpoint_origin": started["configuration"]["endpoint_origin"]},
                 "workspace_roots": [root.record() for root in parent_workspace.roots],
@@ -717,12 +735,12 @@ def _run_provider(
                 initial_registry = fresh_registry(registry)
 
                 def new_session():
-                    return model_for(client, initial_registry.definitions)
+                    return model_for(client, initial_registry.definitions, primary=True)
 
                 def resume_session(restored, current_registry=registry):
                     saved = restored.started
                     available = recorded_registry(current_registry, restored)
-                    resumed, request_options, options = replay_model(client, available.definitions, restored)
+                    resumed, request_options, options = replay_model(client, available.definitions, restored, primary=True)
                     fields = {
                         **started, **{key: saved[key] for key in (
                             "system", "workspace_instructions", "final_turn_prompt", "tools", "tool_loading", "deferred_tools",
@@ -753,7 +771,7 @@ def _run_provider(
                     if restored is not None:
                         return resume_session(restored, updated)
                     updated = fresh_registry(updated)
-                    session_model = model_for(client, updated.definitions)
+                    session_model = model_for(client, updated.definitions, primary=True)
                     return session_model, updated, startup_fields(session_model, started)
 
                 if scoped_remote is not None:
@@ -823,7 +841,7 @@ def _run_provider(
                 # The writer remains open until the extensions have emitted
                 # their shutdown events and the CLI writes session.finished.
                 opening = resources.enter_context(open_session(
-                    directory, registry, lambda definitions: nullcontext(model_for(client, definitions)),
+                    directory, registry, lambda definitions: nullcontext(model_for(client, definitions, primary=True)),
                     price=price_call, listeners=(revoke_prior_connections,),
                 ))
                 log = opening.log

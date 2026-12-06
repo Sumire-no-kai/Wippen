@@ -65,6 +65,22 @@ class ResponsesSession(SessionMedia):
         )
         self.tools = tuple(_encode_tool(tool) for tool in self.tool_loading.startup_tools)
 
+    def checkpoint_user_texts(self, conversation: Conversation) -> tuple[str, ...]:
+        if conversation.checkpoint is None:
+            return ()
+        texts = []
+        for item in conversation.checkpoint.items:
+            if item.get("role") != "user":
+                continue
+            content = item.get("content", ())
+            if isinstance(content, str):
+                texts.append(content)
+            elif isinstance(content, (list, tuple)):
+                texts.append("".join(part["text"] for part in content
+                                     if isinstance(part, dict) and part.get("type") == "input_text"
+                                     and isinstance(part.get("text"), str)))
+        return tuple(texts)
+
     def maskable_suffix(self, conversation: Conversation) -> int | None:
         if conversation.checkpoint is None:
             return None

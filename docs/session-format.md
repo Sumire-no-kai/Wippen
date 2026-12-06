@@ -317,6 +317,21 @@ selection ignores withdrawn inputs and requests the parent model sent to a
 child. The pending input is sent in its original
 position after the note.
 
+### Artifact context after compaction
+
+Successful file writes can include an optional `file_version.operation` of
+`created` or `wrote` on `tool.finished`. The digest replay is unchanged.
+Historical writes without this field are listed as writes, with creation
+unknown. The optional `session.started.compaction_artifacts` field enables
+artifact context for a new session. Historical sessions preserve the
+original behavior unless file rereads are explicitly enabled. A successful
+compaction stores its bounded artifact note in
+`window.messages`. The note is derived from the session's own event log. It
+can also include a changed workspace instruction set and opt-in file
+excerpts. Replay uses the exact note, without rebuilding the index or
+rereading files. The index lives in the private session log and requires no
+separate file or retention policy.
+
 ### Saved text output
 
 A completed shell or MCP result can carry a `saved_output` object in

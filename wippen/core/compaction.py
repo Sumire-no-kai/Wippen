@@ -3,13 +3,14 @@
 import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+from itertools import chain
 from pathlib import Path
 from time import monotonic_ns
 from typing import TYPE_CHECKING
 
 from .context import CompactedTurn, ContextLimits, InputCount, PreparedTurn
 from .events import EventLog
-from . import compaction_user_context as user_context, manual_compaction, old_images
+from . import compaction_artifacts as artifacts, compaction_user_context as user_context, manual_compaction, old_images
 from .retries import billing_failure, retry_delay, wait_for_retry
 from .messages import (
     RetryableModelError, AssistantMessage, CompactionError, ContextWindowError, Conversation, Message, ModelError, ModelReply,
@@ -70,6 +71,7 @@ def compact_context(
     limits: ContextLimits | None = None,
     active_input: str | None = None,
     carry_user: bool = True,
+    carry_artifacts: bool | None = None,
     source_log: tuple[Path, int] | None = None,
 ) -> CompactionResult:
     """Build, charge and record one replacement, while retaining an unsent input verbatim."""
@@ -212,7 +214,12 @@ def compact_context(
         window = window.append(continuation)
         prepared_for_turn = False
     if inputs:
-        carried = _carry_user_context(window, pins, inputs, target.constraints, quote_budget, retained_input)
+        carried = _carry_user_context(window, pins, inputs, target.constraints, quote_budget, retained_input,
+                                      session.checkpoint_user_texts(window))
+        prepared_for_turn = prepared_for_turn and carried is window
+        window = carried
+    if carry_artifacts is not False:
+        carried = _carry_artifacts(window, source_log or (log.path,), allowed_input, session, carry_artifacts)
         prepared_for_turn = prepared_for_turn and carried is window
         window = carried
     if retained_input is not None:
@@ -362,12 +369,13 @@ def _summarize(
 
 def _carry_user_context(
     window: Conversation, pins: user_context.UserPins, inputs: tuple[str, ...], old_quotes: tuple[str, ...],
-    quote_budget: int, retained_input: UserMessage | None,
+    quote_budget: int, retained_input: UserMessage | None, checkpoint_texts: tuple[str, ...],
 ) -> Conversation:
     quotes = user_context.validate_quotes((*old_quotes, *window.constraints), inputs, quote_budget)
     already_present = {
         message.text for message in window.messages if isinstance(message, UserMessage) and message.kind == "input"
     }
+    already_present.update(checkpoint_texts)
     if retained_input is not None:
         already_present.add(retained_input.text)
     tail = window.messages[-1] if window.messages else None
@@ -383,7 +391,12 @@ def _carry_user_context(
         parts.append(user_context.CONSTRAINT_HEADING + ":\n" + "\n".join(f"- {quote}" for quote in quotes))
     if not parts:
         return window
+    return replace(_append_compaction_note(window, parts), constraints=quotes)
+
+
+def _append_compaction_note(window: Conversation, parts: list[str]) -> Conversation:
     messages = window.messages
+    tail = messages[-1] if messages else None
     # Keep the continuation note as one user-side message, including when the
     # provider relies on its position immediately after a retained tool batch.
     if (isinstance(tail, UserMessage) and tail.kind == "compaction_resume"
@@ -391,4 +404,48 @@ def _carry_user_context(
         parts.insert(0, tail.text)
         messages = messages[:-1]
     note = UserMessage("\n\n".join(parts), kind="compaction_resume")
-    return replace(window, messages=(*messages, note), constraints=quotes)
+    return replace(window, messages=(*messages, note))
+
+
+
+def _carry_artifacts(
+    window: Conversation, source: tuple[Path] | tuple[Path, int], allowed_input: int, session: "ModelSession",
+    enabled: bool | None,
+) -> Conversation:
+    events = user_context.recorded_events(*source)
+    initial = next(events, None)
+    if initial is None:
+        return window
+    read_file = session.compaction_file_reader
+    if enabled is None and not initial["data"].get("compaction_artifacts") and read_file is None:
+        return window
+    index = artifacts.build_artifact_index(chain((initial,), events))
+    index_note = artifacts.render_artifacts(index, min(artifacts.INDEX_TOKENS, allowed_input // 8))
+    parts = [index_note] if index_note else []
+    if index.workspace_update is not None:
+        instructions = artifacts.render_workspace_update(
+            index.workspace_update, min(artifacts.INSTRUCTION_TOKENS, allowed_input // 16),
+        )
+        texts = tuple(message.text for message in window.messages if isinstance(message, UserMessage))
+        texts += session.checkpoint_user_texts(window)
+        if instructions and not _has_workspace_update(texts, index.workspace_update, instructions):
+            parts.append(instructions)
+    if read_file is not None:
+        excerpts = artifacts.render_file_excerpts(
+            index.changed_files, read_file, min(artifacts.FILE_TOKENS, allowed_input // 8),
+        )
+        if excerpts:
+            parts.append(excerpts)
+    return _append_compaction_note(window, parts) if parts else window
+
+
+def _has_workspace_update(texts: tuple[str, ...], update: str, note: str) -> bool:
+    # The initial system instructions are still sent by the adapter. Only a
+    # logged update needs carrying, and the retained window may already have it.
+    existing_header = "Workspace instructions (AGENTS.md) have changed."
+    for text in texts:
+        if note in text or text.startswith(existing_header) and (
+            update in text if update else "The workspace has no AGENTS.md instructions." in text
+        ):
+            return True
+    return False
