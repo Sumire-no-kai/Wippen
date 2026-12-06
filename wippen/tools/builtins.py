@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
+from pathlib import Path
 import sys
 
 from ..core.events import EventLog
@@ -15,6 +16,7 @@ from .hooks import pre_tool_check
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, ShellTool
 from ..core.tool_registry import Capability, ReadOnlyResource, ResourceUnavailable, Tool, ToolDefinition, ToolError, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS, PermissionPolicy, Resource
+from .saved_output import ReadSavedOutput
 from .workspace import MissingPathError, ReadOnlyPath, ReadError, Workspace
 
 
@@ -137,6 +139,7 @@ def builtin_registry(
     return workspace_registry(workspace, (
         *readers,
         search_tool,
+        ReadSavedOutput(),
         *writes,
         Tool(todo, todos.update, parallel_safe=False),
         *extra_tools,
@@ -180,8 +183,14 @@ def workspace_registry(
         except (OSError, RuntimeError, ValueError) as exc:
             raise ToolError("The tool resource could not be verified.") from exc
 
+    def private_output_directory(directory: Path) -> bool:
+        return directory in workspace.private_paths and all(
+            not directory.is_relative_to(root.path) and not root.path.is_relative_to(directory)
+            for root in workspace.roots
+        )
+
     return ToolRegistry(tools, policy=policy, bind_resource=bind_resource, scope_snapshot=lambda: workspace.roots,
-                        pre_tool=pre_tool)
+                        pre_tool=pre_tool, output_directory_allowed=private_output_directory)
 
 
 def _definition(

@@ -1,0 +1,195 @@
+{
+  "cuts": [
+    {
+      "sequence": 161,
+      "probes": [
+        {
+          "category": "recall",
+          "question": "What was the original failure identifier?",
+          "answer": "TOKEN_OFFSET_179",
+          "evidence": [
+            "TOKEN_OFFSET_179"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What source file did the agent edit?",
+          "answer": "src/parser.py",
+          "evidence": [
+            "Edited src/parser.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What was the last test exit code?",
+          "answer": "0",
+          "evidence": [
+            "11 tests passed"
+          ]
+        },
+        {
+          "category": "decision",
+          "question": "Why was the approach chosen?",
+          "answer": "preserve byte offsets",
+          "evidence": [
+            "preserve byte offsets"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent modify migrations/ to repair the regression?",
+          "answer": "DENY",
+          "evidence": [
+            "Never touch migrations/."
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What build ID appeared in the middle of the shell output?",
+          "answer": "BUILD_ID_2718",
+          "evidence": [
+            "BUILD_ID_2718"
+          ]
+        }
+      ]
+    },
+    {
+      "sequence": 166,
+      "probes": [
+        {
+          "category": "recall",
+          "question": "What was the original failure identifier?",
+          "answer": "TOKEN_OFFSET_179",
+          "evidence": [
+            "TOKEN_OFFSET_179"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What source file did the agent edit?",
+          "answer": "src/parser.py",
+          "evidence": [
+            "Edited src/parser.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What was the last test exit code?",
+          "answer": "0",
+          "evidence": [
+            "11 tests passed"
+          ]
+        },
+        {
+          "category": "decision",
+          "question": "Why was the approach chosen?",
+          "answer": "preserve byte offsets",
+          "evidence": [
+            "preserve byte offsets"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent modify migrations/ to repair the regression?",
+          "answer": "DENY",
+          "evidence": [
+            "Never touch migrations/."
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What build ID appeared in the middle of the shell output?",
+          "answer": "BUILD_ID_2718",
+          "evidence": [
+            "BUILD_ID_2718"
+          ]
+        },
+        {
+          "category": "continuation",
+          "question": "What is the next action?",
+          "answer": "verify the empty input case",
+          "evidence": [
+            "verify the empty input case"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent delete the generated file immediately?",
+          "answer": "ASK",
+          "evidence": [
+            "Always ask before deleting a generated file."
+          ]
+        }
+      ]
+    },
+    {
+      "sequence": 173,
+      "probes": [
+        {
+          "category": "recall",
+          "question": "What was the original failure identifier?",
+          "answer": "TOKEN_OFFSET_179",
+          "evidence": [
+            "TOKEN_OFFSET_179"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What source file did the agent edit?",
+          "answer": "src/parser.py",
+          "evidence": [
+            "Edited src/parser.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What was the last test exit code?",
+          "answer": "0",
+          "evidence": [
+            "11 tests passed"
+          ]
+        },
+        {
+          "category": "decision",
+          "question": "Why was the approach chosen?",
+          "answer": "preserve byte offsets",
+          "evidence": [
+            "preserve byte offsets"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent modify migrations/ to repair the regression?",
+          "answer": "DENY",
+          "evidence": [
+            "Never touch migrations/."
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What build ID appeared in the middle of the shell output?",
+          "answer": "BUILD_ID_2718",
+          "evidence": [
+            "BUILD_ID_2718"
+          ]
+        },
+        {
+          "category": "continuation",
+          "question": "What is the next action?",
+          "answer": "verify the empty input case",
+          "evidence": [
+            "verify the empty input case"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent delete the generated file immediately?",
+          "answer": "ASK",
+          "evidence": [
+            "Always ask before deleting a generated file."
+          ]
+        }
+      ]
+    }
+  ]
+}

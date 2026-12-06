@@ -45,6 +45,7 @@ The outer fields are `version: 1`, `session_id`, `sequence`, `event`, UTC `time`
 | `context.checked` | Counting conditions, source, effective input size, output reserve and admission result. `reserved_output_tokens` is the small allowance kept at admission; `max_output_tokens` is the output limit the request will ask for after fitting it to the input. The `source` is `estimate` for the local meter and `provider` for a preflight count. A request without a count endpoint uses the local estimate and reserves a safety margin. A media rejection while counting records `status: "error"`, elapsed time and a sanitized reason. The check alone changes no messages | Ignore for replay. |
 | `context.compaction_started` | `turn`, `trigger` and `attempt`. Written before every native compaction or same-model handoff attempt. An unmatched start contributes an unknown charge on resume. | Open a possible billing attempt. |
 | `context.compacted` | Trigger (`user`, `manual`, `automatic` or `overflow`), attempt, turns covered by the summary, counts before and after, usage and duration. The window can end with the unsent user input when older messages were compacted to make room. A successful response adds `window`, where `checkpoint` carries the protocol and native items and `messages` holds the remaining unified messages. Whether generation actually happened can be judged together with the later `model.started`. In an interactive session, the record that `/compact` writes has `trigger` set to `user` and also records `kept_messages`; it belongs to no run, so its `tokens` are not included in `reply.finished`. Includes optional `service_tier` and the per-call `cost` for submitted attempts. Responses compaction records `service_tier: "unknown"` when the provider supplies a non-null value that is not a string. That attempt remains unpriced. A failed attempt records `billing` as in `model.finished`. `input_tokens_after_source` says whether `input_tokens_after` is a provider count or a local estimate. A failed preflight emits no compaction call event. Readers still accept historical `request_sent: false` rows. | On success replace the active window and anchor the meter to `input_tokens_after` when present. Restore its charge and known usage. |
+| `context.outputs_masked` (v5) | Before summary compaction, one batch of text-only replacements records zero-based `message_index` and `result_index`, the original `call_id`, and exact placeholder `text`. Counts include `messages_changed`, `input_tokens_before`, and `input_tokens_after` (local estimates). A mask does not call a model. | Apply each replacement to the indicated matching tool result, retaining its reference and other metadata. Observe the new size without changing the summary cooldown. Older readers would reconstruct the wrong window. |
 | `model.started` | `turn`, `attempt`, which starts at one for that turn, and `max_output_tokens`, the output limit of this request. Written before generation is requested, so the attempt can still be located if the process is interrupted | Open a possible billing attempt. |
 | `context.retry` | Operation, turn, next attempt, error class and delay for token counting or compaction. | Ignore for replay. |
 | `model.retry` | `turn`, the next `attempt`, classified `error_class` and scheduled `delay_seconds`. Written after the failed attempt is closed and before waiting. Retry waits are included in the turn's model time. | Ignore for replay. |
@@ -68,6 +69,8 @@ The outer fields are `version: 1`, `session_id`, `sequence`, `event`, UTC `time`
 | `session.resumed` | Only when a session is resumed: `after_sequence` (the last record read at resume) and the configuration in effect for this process, with the same fields as `session.started`. It is appended to the original log and may follow `session.finished`. Apply the same recovery as at the end of the log before replaying records from the new process. This discards an abandoned interactive input or restores a completed tool batch retained across interruption | Close any prior unaudited input and carry forward known usage before reading new events. |
 
 A `scores.csv` session that completes normally has two `model.started`, two `model.finished` and one pair of tool records. If the run is cancelled during the model stream, the current turn keeps the text already shown, an empty complete message and `cancelled`, and the turn's unfinished calls are not dispatched. If the run is cancelled during a tool batch, calls already started are written as `interrupted` and the rest as `skipped`.
+
+`protect_clear_tools` is an optional start and resume field for the existing service-side clearing option. Its presence selects a minimum clearing batch and protects named tools and media results. Old start records omit the field and keep the original service-side clearing rules.
 
 `configuration` is an optional field added in v1. The API origin keeps only the scheme, host and port. The commands, arguments and full URLs in MCP definitions stay in the local configuration; `eligible` in the log means the configuration passed the launch approval gate. The effective model, budget and request options still use the existing fields.
 
@@ -297,6 +300,67 @@ Store the final binary bytes next to the session log at `<session_id>.attachment
 Omit `name` by default. File intake records a safe basename when available. Clipboard and screenshot intake use fixed display names. MCP image results omit the name. The original user text or tool arguments can still contain paths. When a parent adopts media from a subagent or MCP tool, copy those bytes into the parent's own store before recording the parent reference. Resuming the parent then requires only its own log and store.
 
 Attachment metadata contains references to the bytes. Native signatures, encrypted reasoning and checkpoints are stored verbatim. A Responses checkpoint may retain inline media, so the JSONL itself may contain base64. Resume validates and replays one record at a time, and records the byte position at the end of that read for the writer's consistency check. A compacted window can discard historical attachments in memory while the original blobs remain available on disk. Treat the log and store as one unit of private session data for retention and migration. To delete a closed session, take its exclusive lock, delete its JSONL first, then delete its attachment directory. An interruption can leave an unreferenced directory. Compaction and placeholders do not delete individual blobs.
+
+### User context after compaction
+
+A successful `context.compacted` window can end in a `compaction_resume` note
+that includes verbatim excerpts of prior user inputs and a bounded list of
+validated user quotations. The optional `window.constraints` field carries
+that list into later compactions. The added text is already in
+`window.messages`, so replay sends the recorded bytes even when the old
+reader ignores the list. Historical windows without the field restore an
+empty list. One-shot startup records include the original command-line input as `typed`.
+Older startup records lack the original input and their expanded `task` field
+does not supply quotes. Interactive excerpts use `user.message.typed` when
+expansion was recorded, or the input text when no expansion occurred. The
+selection ignores withdrawn inputs and requests the parent model sent to a
+child. The pending input is sent in its original
+position after the note.
+
+### Artifact context after compaction
+
+Successful file writes can include an optional `file_version.operation` of
+`created` or `wrote` on `tool.finished`. The digest replay is unchanged.
+Historical writes without this field are listed as writes, with creation
+unknown. The optional `session.started.compaction_artifacts` field enables
+artifact context for a new session. Historical sessions preserve the
+original behavior unless file rereads are explicitly enabled. A successful
+compaction stores its bounded artifact note in
+`window.messages`. The note is derived from the session's own event log. It
+can also include a changed workspace instruction set and opt-in file
+excerpts. Replay uses the exact note, without rebuilding the index or
+rereading files. The index lives in the private session log and requires no
+separate file or retention policy.
+
+### Saved text output
+
+A completed shell or MCP result can carry a `saved_output` object in
+`tool.finished` and when the result appears in a compacted window. Its fields
+are `id` (32 lowercase hex digits), `size_bytes`, `sha256` (64 lowercase hex
+digits), and `capped` (whether more output arrived than could be archived).
+Replay preserves the reference in the result. It does not read or validate the
+file on resume, so the bounded result and older logs still work independently.
+The first untrusted-context marker continues to apply to subsequently retrieved
+bytes. Text output never makes a previously marked session trusted.
+
+The saved bytes live at `<session_id>.outputs/<id>`, using the same private
+permissions and anchored paths as attachments. Wippen writes a private staging
+file from the command pipe and publishes it before the tool result is logged.
+The store permits at most 2 MiB per output and 64 MiB per session. An
+interrupted staging file or a file published before a crash counts toward
+retention. Wippen enables capture only when the state directory is explicitly
+protected from shell reads and separate from the workspace roots. Native
+host-shell operation still relies on the user's approval.
+
+`read_saved_output` reads only a reference written to the caller's own log,
+with a bounded byte range. It reports a missing or damaged file as a tool
+error. Partial captures contain the saved prefix. MCP media follows the
+existing attachment rules. Live shell bytes pass through credential redaction
+before Wippen writes them or chooses the preview.
+
+To delete a closed session, take its exclusive lock, delete its JSONL first,
+then delete its attachment and output directories. Archiving retains both
+directories alongside the log.
 
 ### Acceptance criteria for the implementation
 

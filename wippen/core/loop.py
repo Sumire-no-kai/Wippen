@@ -13,6 +13,7 @@ from .compaction import compact_context, count_with_retries
 from .cost import SharedCostAllowance
 from .events import EventLog
 from .manual_compaction import ManualCompaction, check_plan
+from .output_masking import mask_context
 from .media_submission import omit_unhandled_tool_media, recover_rejected_media
 from .messages import (
     FINAL_TURN, ContextWindowError, Conversation, MediaRejected, ModelError, ModelReply,
@@ -46,8 +47,17 @@ class ModelSession:
     """An adapter encodes a snapshot supplied by the loop."""
 
     tools: Sequence[dict] = ()
+    compaction_file_reader: Callable[[str], str | None] | None = None
     tool_loading: DeferredTools | None = None
     compact_window: Callable[[Conversation, int, str | None], CompactedTurn[ModelReply]] | None = None
+
+    def checkpoint_user_texts(self, conversation: Conversation) -> tuple[str, ...]:
+        """Expose any visible user text already included in the provider checkpoint."""
+        return ()
+
+    def maskable_suffix(self, conversation: Conversation) -> int | None:
+        """Return the first message eligible for local edits, if the adapter can preserve its native state."""
+        return None
 
     def check_compaction_plan(self, messages: Sequence[Message], plan: ManualCompaction) -> None:
         """Validate the adapter-independent window and reminder contract."""
@@ -515,6 +525,18 @@ def _prepare_turn(
         # threshold. An explicit turn trigger always requests an exact count.
         near = estimated >= max(1, policy.threshold(allowed) - max(1, allowed // 10))
         forced = policy.compact_after_turn == logical_turn - 1
+        if near and compact_now and (start := session.maskable_suffix(conversation)) is not None:
+            # Only a complete batch forms a durable recovery point. The next
+            # request can use this replacement even if the reply is interrupted.
+            if conversation.messages and isinstance(conversation.messages[-1], ToolMessage):
+                estimate = lambda window: meter.estimate(window, tuple(session.tools), prefix)
+                masked = mask_context(conversation, log, start=start, turn=turn, estimate=estimate)
+                if masked is not conversation:
+                    conversation = masked
+                    prepared = session.prepare(conversation, allow_tools=allow_tools)
+                    input_tokens = estimate(conversation)
+                    meter.observe(conversation, input_tokens)
+                    near = input_tokens >= max(1, policy.threshold(allowed) - max(1, allowed // 10))
         if prepared.count_input is not None and (near or forced):
             count = _checked_count(prepared, timing, log, turn, should_cancel)
             input_tokens, source = count.tokens, "provider"

@@ -70,6 +70,63 @@ Use the cheapest step that keeps information recoverable first, and spend a mode
 
 Compare the current behaviour, each layer and the provider's native compaction. The same benchmark decides whether Anthropic and OpenAI sessions should keep native summaries. It also feeds the M5 comparison of success on long tasks after compaction.
 
+## Tool output masking
+
+Wippen batches local placeholders only after a complete tool batch near the
+summary threshold. It protects roughly 45,000 recent tool-output tokens, the
+latest batch, todo updates, answers from `ask_user`, skill bodies and media.
+Only complete saved text results are eligible. A batch has to reclaim at least
+5,000 estimated tokens. Its event stores the change and the counts before the
+next request. A fitting window can continue without a summary call. The token
+band follows the idea of a protected suffix in the pinned Gemini CLI
+implementation [c56]. Wippen's thresholds are starting values.
+
+Provider notes, checked on 2026-12-06:
+
+- Anthropic uses the existing opt-in service-side clearing path. Its request
+  keeps tool arguments, excludes protected tools and uses a minimum batch on
+  new sessions. Wippen leaves signed thinking blocks untouched and the
+  provider performs the clearing. [Context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing) · [Preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking)
+- On Responses, the native checkpoint stays opaque and intact. Local masking
+  considers only the appended unified suffix after the checkpoint and after
+  the last retained reasoning item, whose preceding prefix is preserved.
+  [Compaction](https://developers.openai.com/api/docs/guides/compaction) · [Reasoning](https://developers.openai.com/api/docs/guides/reasoning)
+- In Gemini stateless replay, Wippen passes thought steps through with their
+  signatures. In Chat Completions, Wippen carries any returned
+  `reasoning_content` in the native assistant message. Local masking stays
+  disabled in both adapters pending live checks with retained reasoning.
+  [Gemini thought signatures](https://aistudio.google.com/docs/thought-signatures) · [DeepSeek thinking mode](https://api-docs.deepseek.com/guides/thinking_mode/)
+
+## User input after compaction
+
+The handoff notes include up to 4,096 estimated tokens of the newest user input,
+with a smaller allowance on small windows. The newest input goes first and the
+budget edge may cut an excerpt. This follows the pinned Codex selection [c14],
+with Wippen's own starting budget. Tool output and expanded file references are
+excluded. Where Wippen writes the handoff, it can ask for explicit requirements
+from user text outside the budget. It only saves a candidate quote if that
+exact text appears in recorded user input. The durable list can carry up to
+1,024 estimated tokens. Compaction using a provider-written checkpoint can pin
+verbatim input and retain earlier quotes. It makes no additional extraction call.
+
+## Artifact context after compaction
+
+Wippen rebuilds an artifact index from its own log. A bounded note carries
+recent files and commands, test results, reported commit IDs and the current
+todo list. The index includes confirmed built-in file operations in the
+current session. It does not inspect linked child logs, infer shell-created
+files or invoke Git. The adapter keeps the initial workspace instructions in
+its request prefix. A later logged update is carried only when it is no
+longer visible in the retained window.
+
+The primary session can explicitly opt in to file excerpts with
+`--compact-reread-files`. The feature checks current workspace and file-read
+permissions, skips files requiring an approval, and stays off when pre-tool
+hooks apply. It adds at most 2,048 estimated text tokens from up to five
+recently changed files, with a smaller cap on limited windows. Claude Code
+documents re-reading up to five files after compaction, checked on 2026-12-06
+[d8]. The benchmark uses Wippen's default of no file rereads.
+
 ## Expected position against existing harnesses
 
 **Inference, to be tested by the benchmark.** Layers 0–2 and the staged shrinking in layer 4 bring Wippen to parity with the practices above: saved outputs, masking, verbatim user messages and incremental checkpoints. Three parts aim further. None of this is a result yet. Masking breaks the prompt cache, re-attached context costs tokens, and a summary still depends on the model that writes it.
@@ -84,7 +141,8 @@ Compare the current behaviour, each layer and the provider's native compaction. 
 - Task success after compaction must not drop.
 - Tokens per task must not rise beyond what the report states.
 
-Until then, the README and user guide describe the upgrade as planned.
+Until then, the README and user guide describe the upgrade as planned. See the
+[offline results and proposed paid run](context-management-results.md).
 
 [c1]: https://github.com/openai/codex/blob/4a7cc49a2350e06aed1fcda8125a043bc18ed36b/codex-rs/protocol/src/openai_models.rs#L581-L592
 [c4]: https://github.com/openai/codex/blob/4a7cc49a2350e06aed1fcda8125a043bc18ed36b/codex-rs/core/src/session/context_window.rs#L86-L120

@@ -10,6 +10,7 @@ from time import monotonic_ns
 from .cost import SessionCost, SharedCostAllowance
 from .events import EventLog
 from .file_versions import FileTracking, FileVersion
+from .saved_outputs import OutputStore, SavedOutput
 from .messages import ToolCall, ToolResult, result_record
 from .tool_registry import ExecutionFailure, HookDecision, ToolApproval, ToolBudget, ToolContext, ToolRegistry, ToolInterrupted
 
@@ -106,6 +107,11 @@ class _Invocation:
     # Time inside this invocation spent waiting for the user's approval.
     approval_ns: int = 0
 
+    saved_output: SavedOutput | None = None
+
+    def report_output(self, output: SavedOutput) -> None:
+        self.saved_output = output
+
     def report_child(self, session_id: str, tokens: int | None) -> bool:
         """Store child linkage and usage for the parent log writer."""
         self.child_session_id = session_id
@@ -192,7 +198,11 @@ def execute_tool_batch(
                                   file_tracking=FileTracking(log.file_versions, invocation.report_file_version),
                                   report_execution_failure=invocation.report_execution_failure,
                                   untrusted=log.untrusted, report_untrusted=invocation.report_untrusted,
-                                  report_hook=invocation.hooks.append)
+                                  report_hook=invocation.hooks.append, output_store=OutputStore(log.path),
+                                  capture_output=bool(registry.is_read_only("read_saved_output")
+                                                      and registry.output_directory_allowed
+                                                      and registry.output_directory_allowed(log.path.parent)),
+                                  report_output=invocation.report_output)
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
@@ -428,6 +438,7 @@ def _finished(
         # Earlier siblings are already durable, including any archive-error fallback.
         result = normalize_result(result, tuple(earlier))
     try:
+        result = replace(result, saved_output=invocation.saved_output)
         record = result_record(result, log.attachments)
     except OSError:
         # The tool already ran. Record and return the same error without repeating it.
@@ -450,7 +461,8 @@ def _finished(
     log.append(
         "tool.finished", turn=turn, status=status,
         elapsed_ns=interval[1] - interval[0] - invocation.approval_ns, **waited, **record,
-        **({"file_version": asdict(observed)} if observed is not None else {}),
+        **({"file_version": {key: value for key, value in asdict(observed).items()
+                             if key != "operation" or value is not None}} if observed is not None else {}),
         **({"name": invocation.call.name, "failure": failure}
            if status == "completed" and failure else {}),
     )

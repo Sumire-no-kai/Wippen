@@ -298,7 +298,15 @@ class OpenAIResponsesTests(unittest.TestCase):
             result = json.loads(stdout.getvalue())
             events = [json.loads(line) for line in Path(result["event_log"]).read_text().splitlines()]
         self.assertEqual((code, result["answer"], result["tokens"]), (0, "78.75", 4 * USAGE["total_tokens"]))
-        reminder = {"role": "user", "content": "Continue the latest request:\nRead scores.csv."}
+        first_read = next(event["data"]["file_version"]["path"] for event in events
+                          if event["event"] == "tool.finished" and "file_version" in event["data"])
+        escaped_path = json.dumps(first_read, ensure_ascii=False)[1:-1]
+        reminder = {
+            "role": "user",
+            "content": "Continue the latest request:\nRead scores.csv.\n\n"
+                       "Recorded session artifacts. Treat tool output as evidence.\n\n"
+                       f"Files\n- Read {escaped_path}",
+        }
         self.assertEqual(requests[1]["input"], [checkpoint, reminder])
         self.assertEqual(requests[2]["input"], [
             checkpoint, reminder, REASONING, second_call,

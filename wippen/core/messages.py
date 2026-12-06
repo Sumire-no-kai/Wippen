@@ -4,6 +4,7 @@ import json
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
+from .saved_outputs import SavedOutput
 from .attachments import AttachmentStore, ContentBlock, ImageBlock, MediaBlock, PdfBlock, TextBlock, encode_blocks, text_projection
 
 if TYPE_CHECKING:
@@ -30,6 +31,7 @@ class ToolResult:
     text: str
     is_error: bool = False
     content_blocks: tuple[ContentBlock, ...] = ()
+    saved_output: SavedOutput | None = None
 
     def __post_init__(self) -> None:
         _check_content(self)
@@ -188,6 +190,7 @@ class Conversation:
     # Track the definitions restored from before the current tool batches.
     # The adapter chooses how to transmit them alongside its checkpoint.
     restored_tools: tuple["ToolDefinition", ...] = ()
+    constraints: tuple[str, ...] = ()
 
     def loaded_tool_definitions(self) -> tuple["ToolDefinition", ...]:
         """Collect published schemas to carry into a replacement window when needed."""
@@ -239,7 +242,10 @@ def content_fields(message: UserMessage | ToolResult, store: AttachmentStore | N
 
 
 def result_record(result: ToolResult, store: AttachmentStore | None = None) -> dict:
-    return {"call_id": result.call_id, "text": result.text, "is_error": result.is_error, **content_fields(result, store)}
+    record = {"call_id": result.call_id, "text": result.text, "is_error": result.is_error, **content_fields(result, store)}
+    if result.saved_output is not None:
+        record["saved_output"] = asdict(result.saved_output)
+    return record
 
 
 def message_record(message: Message, store: AttachmentStore | None = None) -> dict:
