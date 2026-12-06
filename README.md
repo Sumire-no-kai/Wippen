@@ -153,9 +153,12 @@ In a task, use `@path/to/file.py`, `@"a file with spaces.txt"`, or
 one-level listing. UTF-8 files up to 256 KB are included. Larger and media
 files remain path references.
 
-An approved shell command runs with the current user's OS permissions. Stage 2
-has no process sandbox. Commands have a timeout and their output is bounded, and
-provider API key environment variables are removed from the child environment.
+On macOS and Linux, an approved shell command runs in a sandbox by default.
+It writes only to granted directories and reaches the network only through
+approved destinations. On native Windows, approved commands run with the
+current user's permissions. Commands have a timeout and their output is bounded,
+and provider API key environment variables are removed from the child
+environment.
 
 Automatic compaction starts at 90% of usable input by default. Use
 `--compact-at 50000` for an absolute threshold or
@@ -165,6 +168,12 @@ Anthropic also
 supports `--clear-old-at 50000` for server-side tool-result clearing and
 `--anthropic-prompt-cache` for automatic prefix caching. OpenAI uses its
 automatic cache and its native compaction window to retire older history.
+
+Compaction can lose detail today. A command keeps the first and last 5 KB of its
+output, and the model cannot read history that a summary replaced. A layered
+upgrade is planned so that a long session keeps more of its original
+conversation recoverable, and each layer is measured before it ships. See
+[context management](docs/context-management.md).
 
 ### Gemini Interactions
 
