@@ -14,7 +14,7 @@ from wippen.core.messages import (
     message_record, replace_tool_media, result_record,
 )
 from wippen.core.saved_outputs import SavedOutput
-from wippen.core.output_masking import apply_masks, select_masks
+from wippen.core.output_masking import MASK_NOTICE, apply_masks, mask_context, select_masks
 from wippen.core.sessions import restore
 from wippen.core.tool_registry import ToolRegistry
 from wippen.providers.openai_responses import ResponsesSession
@@ -139,6 +139,31 @@ class MaskingTests(TestCase):
             restored = restore(log.path, started).conversation
         self.assertEqual(restored.messages[2].results[0].text, replace_tool_media(shot, 1).text)
         self.assertEqual(restored.messages[4].results[0].text, "[Older tool output from run_command]")
+
+    def test_outputs_whose_archive_is_missing_or_changed_are_not_masked(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "cache.jsonl"
+            data, _ = generate("cache", archive=root / "cache.outputs")
+            rows = [json.loads(line) for line in data.splitlines()]
+            cut = max(index for index, row in enumerate(rows) if row["event"] == "turn.finished")
+            path.write_bytes(b"\n".join(data.splitlines()[:cut + 1]) + b"\n")
+            state = restore(path, rows[0]["data"])
+            before = state.conversation
+            selected = select_masks(before, 0)
+            self.assertGreater(len(selected), 2)
+            result = lambda mask: before.messages[mask.message_index].results[mask.result_index]
+            missing, changed = (result(mask) for mask in selected[:2])
+            (root / "cache.outputs" / missing.saved_output.id).unlink()
+            with (root / "cache.outputs" / changed.saved_output.id).open("ab") as archive:
+                archive.write(b"appended")
+            with EventLog.reopen(path, state.session_id, state.sequence, state.read_size, version=state.version) as log:
+                after = mask_context(before, log, start=0, turn=state.last_turn + 1, estimate=lambda _: 0)
+            masked = {result.call_id for message in after.messages if isinstance(message, ToolMessage)
+                      for result in message.results if result.text.startswith(MASK_NOTICE)}
+            self.assertTrue(masked)
+            self.assertFalse(masked & {missing.call_id, changed.call_id})
+            self.assertEqual(restore(path, rows[0]["data"]).conversation, after)
 
     def test_responses_keeps_checkpoint_and_reasoning_prefix(self):
         with TemporaryDirectory() as directory:
