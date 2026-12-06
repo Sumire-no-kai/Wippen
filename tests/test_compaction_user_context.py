@@ -2,12 +2,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from wippen.core.attachments import ImageBlock, TextBlock
 from wippen.core.compaction import compact_context
 from wippen.core.compaction_user_context import recorded_user_inputs, select_user_pins, validate_quotes
 from wippen.core.context import PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession
-from wippen.core.messages import AssistantMessage, ModelReply, message_record
+from wippen.core.messages import (
+    FINAL_TURN, AssistantMessage, ModelReply, ToolCall, ToolResult, message_record, replace_tool_media, result_record,
+)
 from wippen.core.sessions import restore
 
 
@@ -25,6 +28,55 @@ class UserCompactionContextTests(TestCase):
             log.append("user.message", text="Withdrawn.")
             log.append("reply.finished", input_disposition="withdrawn", input_sequence=3)
             self.assertEqual(recorded_user_inputs(log.path), ("Initial input.", "@readme"))
+
+    def test_inputs_follow_the_rollback_decisions_of_replay(self):
+        started = {"workdir": "/work", "provider": "openai", "preset": None, "model": "m", "system": "s",
+                   "tools": [], "final_turn_prompt": FINAL_TURN}
+        image = ImageBlock(b"\x89PNG fixture", "image/png")
+        with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
+            log.append("session.started", task=None, interactive=True, **started)
+
+            def ask(text, turn, *, tool=None):
+                log.append("user.message", turn=turn, text=text)
+                log.append("turn.started", turn=turn, allow_tools=True)
+                if tool is not None:
+                    call = ToolCall(f"call{turn}", "read_file", {"path": "x"})
+                    log.append("model.finished", message=message_record(AssistantMessage("", (call,))), tokens=1)
+                    log.append("tool.started", turn=turn, call_id=call.id, name=call.name, arguments=call.arguments)
+                    log.append("tool.finished", turn=turn, status="completed",
+                               **result_record(ToolResult.from_blocks(call.id, tool), log.attachments))
+                    log.append("turn.finished", turn=turn)
+
+            ask("Answered.", 1)
+            log.append("model.finished", message=message_record(AssistantMessage("Done.")), tokens=1)
+            log.append("reply.finished", answer="Done.", stop_reason="end_turn", tokens=1)
+            # ctrl+c outside the loop: the REPL kept the conversation from before the input.
+            ask("Cancelled with ctrl+c.", 2)
+            log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
+            # The process ended during the reply; the next process resumed without it.
+            ask("Lost in a crash.", 3)
+            log.append("session.resumed", after_sequence=log.sequence)
+            ask("Withdrawn.", 4)
+            log.append("reply.finished", answer=None, stop_reason="context_limit", tokens=0,
+                       input_disposition="withdrawn", input_sequence=log.sequence - 1)
+            # A completed tool batch keeps the input on resume.
+            ask("Kept tool progress.", 5, tool=(TextBlock("result"),))
+            log.append("input.tool_progress_retained", turn=5)
+            log.append("session.resumed", after_sequence=log.sequence)
+            # A durable media replacement keeps an interrupted input as well.
+            ask("Kept media replacement.", 6, tool=(TextBlock("shot"), image))
+            original = ToolResult.from_blocks("call6", (TextBlock("shot"), image))
+            log.append("turn.started", turn=7, allow_tools=True)
+            log.append("tool.result_replaced", turn=7, tool_sequence=log.sequence - 2,
+                       result=result_record(replace_tool_media(original, 1), log.attachments))
+            log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
+            ask("Current request.", 8)
+
+            inputs = recorded_user_inputs(log.path)
+            self.assertEqual(inputs, ("Answered.", "Kept tool progress.", "Kept media replacement.", "Current request."))
+            log.append("model.finished", message=message_record(AssistantMessage("Ok.")), tokens=1)
+            log.append("reply.finished", answer="Ok.", stop_reason="end_turn", tokens=1)
+            self.assertEqual(inputs, tuple(user for user, _ in restore(log.path, started).exchanges))
 
     def test_filters_and_replays_quotes_across_compactions(self):
         class ScriptedSummary(ModelSession):

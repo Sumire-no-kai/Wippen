@@ -33,8 +33,19 @@ def recorded_events(path: Path, through_sequence: int | None = None) -> Iterator
 
 
 def recorded_user_inputs(path: Path, through_sequence: int | None = None) -> tuple[str, ...]:
-    """Take only submitted user text, before any harness expansion."""
+    """Take only submitted user text that the conversation kept, before any harness expansion.
+
+    An input the model never got must not come back as a pinned request or a
+    quotation source. These are the input boundaries `sessions._restore`
+    replays: a withdrawn input, a REPL input interrupted and not kept (its
+    `reply.finished` has neither an answer nor tokens), and an input still open
+    when a later process resumed the session are rolled back. A durable media
+    replacement during the input keeps it, as replay does. The input still open
+    at the end of the read is the one being worked on, so it counts.
+    """
     inputs = {}
+    open_input = None
+    replaced = False
     for event in recorded_events(path, through_sequence):
         name, data = event["event"], event["data"]
         if name == "session.started":
@@ -44,8 +55,19 @@ def recorded_user_inputs(path: Path, through_sequence: int | None = None) -> tup
                 inputs[event["sequence"]] = data["typed"]
         elif name == "user.message":
             inputs[event["sequence"]] = data.get("typed", data["text"])
+            open_input, replaced = event["sequence"], False
+        elif name == "tool.result_replaced":
+            replaced = True
         elif name in {"session.finished", "reply.finished"} and data.get("input_disposition") == "withdrawn":
             inputs.pop(data["input_sequence"], None)
+            open_input = None
+        elif name in {"reply.finished", "session.resumed"}:
+            rolled_back = name == "session.resumed" or data.get("answer") is None and data.get("tokens") is None
+            if open_input is not None and rolled_back and not replaced:
+                inputs.pop(open_input)
+            open_input = None
+        elif name in {"input.tool_progress_retained", "tool.batch_recovered"}:
+            open_input = None
     return tuple(text for text in inputs.values() if text)
 
 

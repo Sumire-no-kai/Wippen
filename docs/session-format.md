@@ -313,8 +313,11 @@ empty list. One-shot startup records include the original command-line input as 
 Older startup records lack the original input and their expanded `task` field
 does not supply quotes. Interactive excerpts use `user.message.typed` when
 expansion was recorded, or the input text when no expansion occurred. The
-selection ignores withdrawn inputs and requests the parent model sent to a
-child. The pending input is sent in its original
+selection ignores requests the parent model sent to a child and every input
+that replay rolls back: a withdrawn input, an interrupted input whose
+`reply.finished` has neither an answer nor tokens, and an input still open
+when a later `session.resumed` was written. An input kept by a media
+replacement or a retained tool batch still counts. The pending input is sent in its original
 position after the note.
 
 ### Artifact context after compaction
