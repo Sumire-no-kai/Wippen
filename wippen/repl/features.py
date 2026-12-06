@@ -82,7 +82,7 @@ def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, c
     repl.add_command(Command("audit", "show security decisions from this session and its child sessions", audit))
 
     for name in commands.names:
-        if name in repl.commands:
+        if repl.command(name) is not None:
             repl.display.error(f"The custom command /{name} has the name of a built-in command and is not available.")
             continue
 

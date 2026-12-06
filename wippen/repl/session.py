@@ -61,6 +61,11 @@ from .attachments import attachment_paths, clipboard_image, is_request_refusal
 if TYPE_CHECKING:
     from ..safety.managed_network import NetworkRequest, NetworkSession
 
+# At the prompt, a second ctrl+c within this many seconds quits. The first
+# press only clears the input, so a press meant to stop a turn that has just
+# ended cannot quit by itself. Claude Code documents the same two presses.
+QUIT_PRESS_SECONDS = 1.0
+
 
 @dataclass(frozen=True)
 class ReplSettings:
@@ -157,6 +162,7 @@ class Repl:
         self._output = output
         self.display = TerminalDisplay(display_output or output or create_output())
         self.commands: dict[str, Command] = {}
+        self._aliases: dict[str, str] = {}
         for command in BUILTIN_COMMANDS:
             self.add_command(command)
         self.completion_sources: list[CompletionSource] = [SlashCommands(self.commands)]
@@ -212,6 +218,8 @@ class Repl:
         self._log: EventLog | None = None
         self._session_resources = ExitStack()
         self._exit_status: int | None = None
+        self._clock: Callable[[], float] = monotonic
+        self._quit_armed_until: float | None = None
 
     @property
     def log(self) -> EventLog:
@@ -233,13 +241,19 @@ class Repl:
             self.conversation = self.conversation.append(message)
 
     def add_command(self, command: Command) -> None:
-        """Register a slash command; names are unique."""
-        if command.name in self.commands:
-            raise ValueError(f"/{command.name} is already registered.")
+        """Register a slash command; names and aliases are unique together."""
+        for name in (command.name, *command.aliases):
+            if self.command(name) is not None:
+                raise ValueError(f"/{name} is already registered.")
         self.commands[command.name] = command
+        self._aliases.update(dict.fromkeys(command.aliases, command.name))
+
+    def command(self, name: str) -> Command | None:
+        """Find a command by its name or one of its aliases."""
+        return self.commands.get(self._aliases.get(name, name))
 
     def run(self, resume: str | None = None) -> int:
-        """Read messages until /exit or ctrl+d, then close the log.
+        """Read messages until /exit, ctrl+d or a second ctrl+c, then close the log.
 
         `resume` is None for a new session, "latest" for the newest earlier
         session here, "pick" to choose from a list, or the start of a session ID.
@@ -265,9 +279,15 @@ class Repl:
                 except KeyboardInterrupt:
                     self._retry_text = None
                     self._attachments.clear()
+                    now = self._clock()
+                    if self._quit_armed_until is not None and now <= self._quit_armed_until:
+                        break
+                    self._quit_armed_until = now + QUIT_PRESS_SECONDS
+                    self.display.hint("press ctrl+c again to quit")
                     continue
                 except EOFError:
                     break
+                self._quit_armed_until = None
                 self._retry_text = None
                 entry = text.strip()
                 if not entry and not self._attachments:
@@ -467,7 +487,7 @@ class Repl:
     def run_command(self, text: str) -> None:
         """Run `/name args`, or say that the command does not exist."""
         name, _, args = text[1:].partition(" ")
-        command = self.commands.get(name)
+        command = self.command(name)
         if command is None:
             self.display.error(f"Unknown command /{name}. /help lists the commands.")
             return
@@ -933,8 +953,10 @@ def _home(path: Path) -> str:
 
 def _help(repl: Repl, args: str) -> None:
     for name, command in sorted(repl.commands.items()):
-        repl.display.line([("", f"    /{name:<12}{command.summary}")])
-    repl.display.hint("enter sends · esc enter or ctrl+j adds a line · ctrl+c stops a turn · /exit or ctrl+d quits")
+        also = f" (also {', '.join('/' + alias for alias in command.aliases)})" if command.aliases else ""
+        repl.display.line([("", f"    /{name:<12}{command.summary}{also}")])
+    repl.display.hint("enter sends · esc enter or ctrl+j adds a line · ctrl+c stops a turn · "
+                      "ctrl+c twice, ctrl+d or /exit quits")
     repl.display.line()
 
 
@@ -979,7 +1001,7 @@ def _todo(repl: Repl, args: str) -> None:
 
 BUILTIN_COMMANDS = (
     Command("compact", "summarize the conversation so far to free context", _compact),
-    Command("exit", "quit Wippen", _exit),
+    Command("exit", "quit Wippen", _exit, aliases=("quit", "q")),
     Command("help", "list commands and keys", _help),
     Command("new", "start a new session with an empty conversation", _new),
     Command("resume", "continue an earlier session in this directory", _resume),

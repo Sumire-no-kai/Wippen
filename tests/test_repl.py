@@ -115,7 +115,7 @@ def events_of(path):
 
 
 class ReplSessionTests(unittest.TestCase):
-    def drive(self, mock, keys, **options):
+    def drive(self, mock, keys, clock=None, **options):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
         shown = io.StringIO()
@@ -125,6 +125,8 @@ class ReplSessionTests(unittest.TestCase):
                 settings(mock, root, **options), input=keyboard, output=DummyOutput(),
                 display_output=PlainTextOutput(shown),
             )
+            if clock is not None:
+                repl._clock = clock
             self.assertEqual(repl.run(), 0)
         logs = sorted((root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
         return shown.getvalue(), [events_of(path) for path in logs]
@@ -200,6 +202,30 @@ class ReplSessionTests(unittest.TestCase):
         self.assertEqual(len(logs), 2)
         self.assertEqual([event["event"] for event in logs[1]], ["session.started", "session.finished"])
 
+    def test_quit_aliases_end_the_session(self):
+        for alias in ("/quit", "/q"):
+            with self.subTest(alias=alias):
+                shown, (events,) = self.drive(MockAnthropic(), f"/help\r{alias}\rignored\r")
+                self.assertIn("/exit        quit Wippen (also /quit, /q)", shown)
+                self.assertEqual([event["event"] for event in events], ["session.started", "session.finished"])
+
+    def test_ctrl_c_twice_at_the_prompt_quits(self):
+        shown, (events,) = self.drive(MockAnthropic(), "draft\x03\x03ignored\r")
+        self.assertEqual(shown.count("press ctrl+c again to quit"), 1)
+        self.assertEqual([event["event"] for event in events], ["session.started", "session.finished"])
+
+    def test_a_late_second_ctrl_c_only_clears_the_line(self):
+        # Presses at 0.0 and 2.0 are too far apart; the press at 2.5 follows 2.0.
+        shown, (events,) = self.drive(MockAnthropic(), "\x03\x03\x03ignored\r", clock=iter([0.0, 2.0, 2.5]).__next__)
+        self.assertEqual(shown.count("press ctrl+c again to quit"), 2)
+        self.assertNotIn("user.message", [event["event"] for event in events])
+
+    def test_a_message_between_presses_disarms_the_quit(self):
+        mock = MockAnthropic(sse("end_turn", text="Hi."))
+        shown, (events,) = self.drive(mock, "\x03Hello.\r\x03\x04", clock=iter([0.0, 0.5]).__next__)
+        self.assertEqual(shown.count("press ctrl+c again to quit"), 2)
+        self.assertEqual([e["data"]["text"] for e in events if e["event"] == "user.message"], ["Hello."])
+
     def test_added_commands_run_and_complete(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
@@ -214,6 +240,13 @@ class ReplSessionTests(unittest.TestCase):
         self.assertEqual(calls, ["../Tapedeck"])
         with self.assertRaises(ValueError):
             repl.add_command(Command("help", "again", lambda session, args: None))
+        with self.assertRaises(ValueError):
+            repl.add_command(Command("q", "an alias's name", lambda session, args: None))
+        with self.assertRaises(ValueError):
+            repl.add_command(Command("leave", "a name as an alias", lambda session, args: None, aliases=("new",)))
+        self.assertIs(repl.command("q"), repl.commands["exit"])
+        self.assertIsNone(repl.command("leave"))
+        # Aliases run the command but are not offered as completions.
         source = SlashCommands(repl.commands)
         self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/compact", "/exit", "/help", "/new", "/resume", "/todo", "/usage"])
         self.assertEqual([(s.text, s.replace) for s in source.suggest("/us")], [("/usage", 3)])
