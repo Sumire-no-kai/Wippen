@@ -34,11 +34,16 @@ class CompletionSource(Protocol):
 
 @dataclass(frozen=True)
 class Command:
-    """A slash command. `run` receives the session and the text after the command name."""
+    """A slash command. `run` receives the session and the text after the command name.
+
+    Aliases are other names typed to run the same command. Help lists them
+    beside the name, and completion offers only the name.
+    """
 
     name: str
     summary: str
     run: Callable[["Repl", str], None]
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

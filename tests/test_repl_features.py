@@ -310,6 +310,12 @@ class FeatureRepl(unittest.TestCase):
         self.assertEqual((result["tool_use_id"], result["is_error"]), ("w1", True))
         self.assertIn("Keep the workspace clean.", result["content"])
 
+    def test_a_custom_command_cannot_take_a_built_in_alias(self):
+        (self.root / "commands" / "q.md").write_text("Quietly do $ARGUMENTS.", encoding="utf-8")
+        _, _, requests, shown = self.run_repl("/q\r")
+        self.assertIn("The custom command /q has the name of a built-in command and is not available.", shown)
+        self.assertEqual(requests, [])
+
     def test_references_directories_and_commands_survive_a_resume(self):
         first, space, requests, _ = self.run_repl(
             "/add-dir ../extra\rRead @scores.csv\r/greet Bob\r/exit\r",

@@ -171,7 +171,7 @@ class TerminalDisplay:
             for detail in details:
                 self.line([("", "  "), *detail])
         self.line()
-        self.line([("class:dim", "  /help lists commands · ctrl+c stops a turn · /exit or ctrl+d quits")])
+        self.line([("class:dim", "  /help lists commands · ctrl+c stops a turn · ctrl+c twice or /exit quits")])
         self.line()
 
     def recap(self, session_id: str, exchanges: tuple[tuple[str, str], ...]) -> None:
