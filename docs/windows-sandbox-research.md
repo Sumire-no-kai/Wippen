@@ -190,6 +190,56 @@ The arrow from the command job to the broker is absent in the offline pilot. Eac
 | 2 · Mandatory HTTP(S) route | Use Wippen's current broker alongside a per-invocation native peer. Run HTTPS Git and package installs through synthetic origins. Refuse an unrelated loopback port, unapproved private endpoints and out-of-policy direct connections. Verify approval expiry, concurrent scopes and cancellation. Measure cold and warm startup on supported workstations. |
 | 3 · Opt-in rollout | Test install/remove on supported Windows Home and Pro x64/Arm as a standard user. Qualify OneDrive, endpoint protection and runtime layouts separately. Keep the selected backend visible. Leave the child shell absent until the same limits pass with inherited scope. Revisit the default only after these checks. |
 
+## Pilot spike
+
+**Scope and evidence date · 2026-12-06.** The [December 5 decision](plan.md#decision-record) limits the native pilot to offline Windows 11 hosts that can enforce the policy on local NTFS. Host PowerShell still requires an individual decision for each command in a marked context. This spike works entirely on disposable GitHub-hosted Windows runners. It does not enable a runtime backend or add a binary to Wippen's distribution.
+
+### Calling native ProcessContainer
+
+**Documented.** Microsoft lists .NET, Rust and TypeScript SDKs and documents a versioned executor request. The public source also defines the C entry points used by the managed bindings. The C ABI accepts exact-version JSON, gives the caller an owned process handle and exposes probe, wait, kill and cleanup operations. Microsoft explicitly describes the ABI as coupled to its matching library and generated bindings. No documented Python SDK, public COM interface or WinRT activation path for this contract was found in these sources. [Microsoft platform support][mxc-platform] · [C ABI and stability][pilot-mxc-ffi] · [Streaming ownership][pilot-mxc-streaming] · [.NET binding][pilot-mxc-dotnet]
+
+**Documented.** The pinned Codex Windows path links Microsoft's Rust MXC SDK into the current Codex executable. Its Windows release builds target x64 and Arm64. Setup, service and command-runner executables in the separate release helper bundle are not the native MXC adapter. [Codex wrapper][codex-mxc] · [Pinned Rust dependency][pilot-codex-dep] · [Windows release matrix][pilot-codex-release]
+
+**Inference.** Python can call a pinned MXC library with `ctypes` if the ABI and packaged native assets match. A separate program can instead own the process handle and the version-sensitive binding. Microsoft's .NET SDK offers that binding at the cost of a runtime dependency or a larger self-contained payload. A thin Rust helper would need its own size measurement. In all cases the native payload is per architecture. A platform wheel can contain the payload or Wippen can retain its universal wheel and depend on a version-matched companion package with Windows x64 and Arm64 wheels behind an optional extra. pip and uv would then resolve that dependency at install time when the user selects the extra. A separate release download needs its own trusted manifest, integrity checks, version pin and offline-install story. This spike makes no packaging change. [Wheel compatibility tags][pilot-wheel-tags] · [Dependency markers and extras][pilot-dependency-spec] · [uv tool installs][pilot-uv-tool]
+
+### Signing, edition and support
+
+**Documented.** The pinned SDK lists Process Isolation minimum cumulative-update builds for Windows 11. They are `26100.9278` for 24H2, `26200.9278` for 25H2, `28000.2804` for 26H1 and `26300.9550` for 26H2. The platform guide covers x64 and Arm64. These are starting points for a runtime capability check. The sources provide no Home, Pro and Enterprise matrix establishing that each edition can enforce the exact policy under a standard-user account. Native networking applies per-container policy without a UAC prompt. AppContainer variants requiring ACL preparation are outside this pilot. [Windows build matrix][mxc-builds] · [Platform support][mxc-platform] · [Native networking][mxc-network] · [Fallback preparation][mxc-quickstart]
+
+**Documented.** Microsoft documents launching SDK workloads from a normal .NET program. The cited sample does not add a signing or MSIX packaging step. This differs from a host's application-control policy. Smart App Control can block unsigned code that it cannot determine is safe and Microsoft recommends signing all application code with a certificate in its Trusted Root Program. Organizations can additionally enforce App Control for Business or AppLocker policies over executables, libraries and supported scripts. Microsoft Defender also accepts submissions for files it incorrectly detects, so an Authenticode timestamp or one successful CI launch cannot establish Defender behavior on another host. [Microsoft quickstart][mxc-quickstart] · [Smart App Control][pilot-smart-app] · [App Control feature availability][pilot-app-control] · [Defender file submissions][pilot-defender]
+
+**Inference.** Check trusted helper integrity and the real workspace's local NTFS volume before loading it. Probe both host availability and the exact request for native BaseContainer, required deny and network features, and no DACL augmentation. Seek an actual launch of a fixed control command before advertising the backend. Treat an unavailable probe, helper error, required capability missing or storage outside scope as a refusal. Proposed user-facing result:
+
+> The Windows sandbox could not enforce this command's policy. No command was run. Use Wippen inside WSL or use a supported Windows 11 host with native ProcessContainer, path denial and a local NTFS workspace.
+
+### Hosted qualification
+
+The [pilot workflow](../.github/workflows/windows-sandbox-pilot.yml) runs [the trusted driver](../experiments/windows-sandbox/pilot.py) and [its contained workloads](../experiments/windows-sandbox/pilot_workload.py) on `windows-latest` and `windows-11-arm`. It publishes the prior .NET probe in framework-dependent and self-contained layouts and records actual byte sizes and Authenticode status. The Python experiment then uses the matching DLL from the framework-dependent layout. It tests broad reads and the write ceiling together, checks controls from the host, and exercises a randomly named synthetic Credential Manager entry. Network controls use only local TCP and UDP listeners. The lifetime fixture observes the actual leader and descendant before checking the native stop result. Cold timing is the first exact-plan probe, spawn and wait in one driver process, followed by seven warm samples of the same command. Windows runs are pending.
+
+### Enterprise and OneDrive
+
+**Documented.** Enterprise or IT-managed machines may enforce separate executable, script and DLL policies. Microsoft documents management availability and policy features, not an MXC qualification for every managed Windows 11 image. OneDrive Files On-Demand can keep an item online-only until it is accessed, whereas its Always keep on this device option stores a local copy. Cloud Files uses placeholders and hydration. A volume reporting NTFS does not establish that a repository uses ordinary resident files. The sources do not establish Git or PSEC correctness under OneDrive. [App Control availability][pilot-app-control] · [Files On-Demand][pilot-onedrive] · [Cloud Files API][cloud-files]
+
+**Inference.** Qualify a disposable Enterprise VM with the target organization's policies, as a standard user. Capture exact build, architecture and enforcement state with the administrator's help, then attempt the signed package, the exact request probe and the offline fixture without policy changes from Wippen. Separately, qualify an isolated OneDrive test account and a synthetic repository in online-only, locally available and pinned states. Include a linked worktree, compare status/index/commit from host and sandbox, and verify behavior through dehydration and sync conflicts before admitting the storage. Keep both outside pilot claims until tested.
+
+### Gate for the offline backend
+
+**Inference.** Hold runtime work until the runner evidence is available. Unknown Windows builds, editions, configurations and storage remain outside qualification. No production command path changes in this PR.
+
+[pilot-mxc-ffi]: https://github.com/microsoft/mxc/blob/fe3f75a17a83a620ad90491bd044ef37b795c5c8/src/ffi/mxc_ffi/src/lib.rs
+[pilot-mxc-streaming]: https://github.com/microsoft/mxc/blob/fe3f75a17a83a620ad90491bd044ef37b795c5c8/src/ffi/mxc_ffi/src/streaming.rs
+[pilot-mxc-dotnet]: https://github.com/microsoft/mxc/blob/fe3f75a17a83a620ad90491bd044ef37b795c5c8/sdk/dotnet/Microsoft.Mxc.Sdk/V1/MxcContainer.cs
+[pilot-codex-dep]: https://github.com/openai/codex/blob/3ce8141ab3590a1afb0e5845e2e1e90647f36910/codex-rs/Cargo.toml#L460
+[pilot-codex-release]: https://github.com/openai/codex/blob/3ce8141ab3590a1afb0e5845e2e1e90647f36910/.github/workflows/rust-release-windows.yml#L36-L71
+[pilot-wheel-tags]: https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/
+[pilot-dependency-spec]: https://packaging.python.org/en/latest/specifications/dependency-specifiers/
+[pilot-uv-tool]: https://docs.astral.sh/uv/concepts/tools/
+[pilot-smart-app]: https://learn.microsoft.com/en-us/windows/security/application-security/application-control/smart-app-control
+[pilot-app-control]: https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/feature-availability
+[pilot-defender]: https://learn.microsoft.com/en-us/defender-endpoint/submission-guide
+[pilot-onedrive]: https://support.microsoft.com/en-us/onedrive/save-disk-space-with-onedrive-files-on-demand-for-windows
+
+
 [codex-docs]: https://learn.chatgpt.com/docs/windows/windows-sandbox
 [codex-select]: https://github.com/openai/codex/blob/3ce8141ab3590a1afb0e5845e2e1e90647f36910/codex-rs/core/src/config/windows_sandbox_config.rs
 [codex-mxc]: https://github.com/openai/codex/blob/3ce8141ab3590a1afb0e5845e2e1e90647f36910/codex-rs/mxc-sandbox/README.md
