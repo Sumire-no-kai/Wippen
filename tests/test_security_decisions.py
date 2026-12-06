@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -94,6 +95,30 @@ class SecurityDecisionTests(unittest.TestCase):
         self.assertEqual(timed["failure"], "command_timeout")
         self.assertIn("timed out", timed["text"])
 
+    @unittest.skipIf(sys.platform == "win32", "uses POSIX process fixtures")
+    def test_confined_os_permission_errors_have_their_own_failure_category(self):
+        @contextmanager
+        def host_launcher(workspace, directory, command, managed):
+            # The real launch command, marker included, without the sandbox.
+            yield ["/bin/sh", "-c", command], dict(os.environ), (), None, None
+
+        approve = lambda _: ToolApproval(True, "--yes")
+        for output, status, expected in (
+            ("touch: reference/x: Operation not permitted", 1, "permission_denied"),
+            ("EACCES: permission denied, open 'reference/x'", 1, "permission_denied"),
+            ("touch: cannot touch 'reference/x': Read-only file system", 1, "permission_denied"),
+            # Whole phrases only, and only for a failed command.
+            ("permission deniedx", 1, "command_failed"),
+            ("touch: reference/x: Operation not permitted", 0, None),
+        ):
+            call = ToolCall("shell", "run_command", {"command": f"echo {shlex.quote(output)} >&2; exit {status}"})
+            with self.subTest(output=output, status=status), \
+                    patch("wippen.tools.shell_tool.managed_launch", host_launcher):
+                self.assertEqual(self.batch(call, offline=True, approve=approve)["tool.finished"].get("failure"), expected)
+        # A host shell is not confined, so its permission errors stay ordinary failures.
+        call = ToolCall("shell", "run_command", {"command": "echo 'Operation not permitted' >&2; exit 1"})
+        self.assertEqual(self.batch(call, approve=approve)["tool.finished"]["failure"], "command_failed")
+
     @unittest.skipIf(sys.platform == "win32", "uses the POSIX launcher")
     def test_backend_launch_messages_reach_the_model(self):
         call = ToolCall("shell", "run_command", {"command": "true"})
@@ -124,6 +149,25 @@ class SecurityDecisionTests(unittest.TestCase):
         self.assertEqual(rows["tool.finished"]["failure"], "command_failed")
         self.assertNotIn("synthetic secret", json.dumps(rows))
 
+    @unittest.skipUnless(os.environ.get("WIPPEN_TEST_SANDBOX") == "1" and sys.platform in {"darwin", "linux"},
+                         "requires native shell sandbox")
+    def test_native_sandbox_refusal_is_recorded_as_a_permission_error(self):
+        from wippen.repl.audit import audit_rows
+
+        # Seatbelt reports EPERM and the read-only bubblewrap mount EROFS.
+        call = ToolCall("refused", "run_command", {"command": "touch reference/blocked"})
+        with EventLog(self.root / "logs") as log:
+            registry, _ = builtin_registry(self.workspace, log, offline_shell=True)
+            execute_tool_batch((call,), registry, log, 1, approve=lambda _: ToolApproval(True, "--yes"))
+        finished = next(row["data"] for line in log.path.read_text().splitlines()
+                        if (row := json.loads(line))["event"] == "tool.finished")
+        self.assertEqual(finished["failure"], "permission_denied", finished["text"])
+        self.assertFalse((self.reference / "blocked").exists())
+        self.assertEqual(audit_rows(log.path, 5), (
+            f"#2 refused · run_command · {self.root} · allowed by --yes (mode_default)",
+            "#3 refused · run_command · the command failed with an OS permission error inside the sandbox",
+        ))
+
     def test_audit_projects_legacy_entries_and_never_renders_payloads(self):
         from wippen.repl.audit import audit_rows
 
@@ -146,12 +190,15 @@ class SecurityDecisionTests(unittest.TestCase):
             log.append("tool.approval", call_id="write", name="write_file", approved=False, by="user", source="ask_rule")
             log.append("tool.finished", call_id="launch", name="run_command", failure="sandbox_startup_failed")
             log.append("tool.finished", call_id="slow", name="run_command", failure="command_timeout")
+            log.append("tool.finished", call_id="refused", name="run_command", failure="permission_denied")
             for index in range(30):
                 log.append("tool.finished", call_id=f"grep-{index}", name="run_command", failure="command_failed")
         entries = audit_rows(log.path, 25)
         self.assertEqual(entries, (
             "#1 write · write_file · denied by user (ask_rule)",
             "#2 launch · run_command · sandbox_startup_failed",
+            # The view says what the output showed, not which rule refused it.
+            "#4 refused · run_command · the command failed with an OS permission error inside the sandbox",
         ))
 
     def test_audit_includes_linked_child_decisions_once(self):

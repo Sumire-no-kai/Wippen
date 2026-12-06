@@ -11,6 +11,9 @@ from ..safety.outbound_policy import Destination
 # The log keeps them, but ordinary failures such as a grep without a match
 # would crowd decisions out of a short view.
 COMMAND_OUTCOMES = frozenset({"command_failed", "command_timeout"})
+# The command's output named an OS permission error. The sandbox is the likely
+# cause, but the log cannot show which rule, so the view does not claim one.
+FAILURE_TEXT = {"permission_denied": "the command failed with an OS permission error inside the sandbox"}
 SESSION_ID = re.compile(r"[0-9a-f]{32}")
 
 
@@ -68,7 +71,7 @@ def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | No
                 name = _text(data.get("name"), active.pop(call, "tool"))
                 failure = data.get("failure")
                 if isinstance(failure, str) and failure not in COMMAND_OUTCOMES:
-                    entries.append(f"{prefix} · {name} · {_text(failure)}")
+                    entries.append(f"{prefix} · {name} · {FAILURE_TEXT.get(failure) or _text(failure)}")
             elif event == "security.context_marked":
                 entries.append(f"{prefix} · context marked untrusted ({_text(data.get('source'))})")
             elif event == "hook.finished":
@@ -107,8 +110,8 @@ def audit(session, args: str) -> None:
         session.display.error("Could not read this session’s security history.")
         return
     session.display.notice(
-        "Security decisions from this session and its child sessions. Command exit failures and timeouts "
-        "are left out. Previous approvals do not grant access."
+        "Security decisions from this session and its child sessions. Command timeouts and exit failures "
+        "are left out unless a confined command reported an OS permission error. Previous approvals do not grant access."
     )
     for entry in entries:
         session.display.notice(entry)

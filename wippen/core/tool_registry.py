@@ -36,7 +36,7 @@ class HookDecision:
     failure: str | None = None
 
 
-ExecutionFailure = Literal["sandbox_startup_failed", "command_timeout", "command_failed"]
+ExecutionFailure = Literal["sandbox_startup_failed", "command_timeout", "command_failed", "permission_denied"]
 
 
 class ToolInterrupted(KeyboardInterrupt):

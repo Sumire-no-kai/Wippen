@@ -381,6 +381,25 @@ class OfflineShellTests(unittest.TestCase):
         self.assertFalse(result.text.startswith("Exit code: 0\n"), result.text)
         self.assertEqual(config.read_text(), "{}")
 
+    def test_account_home_credentials_stay_masked_when_home_moves(self):
+        import pwd
+
+        # A disposable stand-in for the account's home in the password
+        # database. HOME already points at the separate fixture home.
+        account = self.lab / "account"
+        key = account / ".ssh" / "id_fixture"
+        key.parent.mkdir(parents=True)
+        key.write_text("synthetic credential marker")
+        control = account / "notes.txt"
+        control.write_text("readable control")
+        entry = pwd.getpwuid(os.getuid())
+        fake = pwd.struct_passwd((*entry[:5], str(account), *entry[6:]))
+        with patch("pwd.getpwuid", return_value=fake):
+            workspace = Workspace(self.work)
+        self.assertIn("readable control", self.command("cat", control, workspace=workspace))
+        refused = self.command("cat", key, success=False, workspace=workspace)
+        self.assertNotIn("synthetic credential marker", refused)
+
     def test_m3_passwordless_sudo_cannot_escalate_inside_the_sandbox(self):
         from wippen.core.events import EventLog
         from wippen.core.tool_registry import ToolApproval

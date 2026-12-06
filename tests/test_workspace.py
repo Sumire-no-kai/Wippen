@@ -22,6 +22,25 @@ class WorkspaceTests(unittest.TestCase):
             path.mkdir()
             (path / "data.txt").write_text(path.name)
 
+    @unittest.skipUnless(os.name == "posix", "uses the POSIX password database")
+    def test_credentials_stay_private_under_the_account_home_when_home_moves(self):
+        import pwd
+        from unittest.mock import patch
+
+        account = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        with patch.dict(os.environ, {"HOME": str(self.outside)}):
+            setup = Workspace(self.primary)
+        for home in (self.outside, account):
+            with self.subTest(home=home):
+                self.assertIn(home / ".ssh", setup.private_paths)
+                with self.assertRaisesRegex(ReadError, "Credential paths are private"):
+                    setup.check_private(home / ".ssh" / "id_fixture")
+                # The shell backends take their masks from the same list.
+                self.assertIn((home / ".aws").resolve(), setup.shell_scope().private)
+        # With HOME at the account's own home, each location is listed once.
+        with patch.dict(os.environ, {"HOME": str(account)}):
+            self.assertEqual(len(Workspace(self.primary).private_paths), 8)
+
     def test_resolves_primary_and_explicitly_added_roots(self):
         setup = Workspace(self.primary, [self.extra])
         self.assertEqual(read_text(setup, "data.txt"), "project")
