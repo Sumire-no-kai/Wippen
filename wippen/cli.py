@@ -226,9 +226,10 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
         try:
             workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config,
                                   writable=args.add_write_dir)
-            # Check before any configuration is read from an added root.
+            # Check before any configuration is read from a root. A primary
+            # root inside the state directory would keep it from being hidden too.
             workspace.state_directory = _session_directory(args.log_dir)
-            for root in workspace.roots[1:]:
+            for root in workspace.roots:
                 workspace.check_root(root)
             if saved is not None and workspace.primary != Path(saved["workdir"]):
                 raise ReadError("The saved directory now resolves elsewhere.")

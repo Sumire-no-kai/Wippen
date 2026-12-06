@@ -139,7 +139,7 @@ class Workspace:
         self._roots.append(root)
 
     def check_root(self, root: WorkspaceRoot) -> None:
-        """Refuse an additional root inside the state directory.
+        """Refuse a root inside the state directory.
 
         Session logs and saved outputs, including those of earlier runs, must
         stay hidden from confined commands. The CLI can hide the state
