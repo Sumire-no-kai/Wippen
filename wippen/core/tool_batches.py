@@ -438,7 +438,10 @@ def _finished(
         # Earlier siblings are already durable, including any archive-error fallback.
         result = normalize_result(result, tuple(earlier))
     try:
-        result = replace(result, saved_output=invocation.saved_output)
+        if status == "completed":
+            # An interrupted call's text never showed the output, and its
+            # untrusted source is not marked below, so it gets no reference.
+            result = replace(result, saved_output=invocation.saved_output)
         record = result_record(result, log.attachments)
     except OSError:
         # The tool already ran. Record and return the same error without repeating it.

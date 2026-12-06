@@ -13,7 +13,7 @@ from wippen.core.messages import AssistantMessage, ToolCall, ToolResult, message
 from wippen.core.saved_outputs import OutputStore
 from wippen.core.sessions import restore
 from wippen.core.tool_batches import execute_tool_batch
-from wippen.core.tool_registry import ToolApproval, ToolError
+from wippen.core.tool_registry import ToolApproval, ToolDefinition, ToolError
 from wippen.tools.builtins import builtin_registry
 from wippen.tools.mcp_tools import _result_content
 from wippen.tools.saved_output import read_range
@@ -170,3 +170,37 @@ class SavedOutputTests(TestCase):
                 self.assertEqual(preview(short, used), "Exit code: 0\nshort output\n")
             self.assertIn("The storage limit was reached.", preview(long, 0))
             self.assertIn("[Saved output unavailable: session storage limit reached.]", preview(long, 10))
+
+    def test_an_interrupted_call_records_no_saved_output_reference(self):
+        class Interrupted:
+            definition = ToolDefinition("fetch", "Fetch a page.", {"type": "object"}, read_only=False)
+            parallel_safe = False
+
+            def invoke(self, call, context):
+                # The archive is published, then Ctrl+C arrives before the
+                # result reaches the model or the untrusted source is marked.
+                with context.output_store.capture() as capture:
+                    capture.add(b"fetched page " * 1000)
+                    context.report_output(capture.finish())
+                context.report_untrusted("shell_network")
+                raise KeyboardInterrupt
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workdir = root / "workspace"
+            workdir.mkdir()
+            workspace = Workspace(workdir)
+            state = root / "state"
+            workspace.private_paths += (state,)
+            call = ToolCall("fetch", "fetch", {})
+            with EventLog(state) as log:
+                log.append("session.started", task="Fetch the page.")
+                registry, _ = builtin_registry(workspace, log, extra_tools=(Interrupted(),))
+                batch = execute_tool_batch((call,), registry, log, 1, approve=lambda _: ToolApproval(True, "--yes"))
+            self.assertTrue(batch.cancelled)
+            self.assertIsNone(batch.results[0].saved_output)
+            rows = [json.loads(line) for line in log.path.read_bytes().splitlines()]
+            finished, = (row["data"] for row in rows if row["event"] == "tool.finished")
+            self.assertEqual(finished["status"], "interrupted")
+            self.assertNotIn("saved_output", finished)
+            self.assertFalse(log.untrusted)
