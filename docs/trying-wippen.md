@@ -306,6 +306,13 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
 
 - A local handoff can replace retained images with text placeholders when the new window would still exceed the input budget after the summary. It starts with the oldest retained images and keeps the originals in the session archive.
 - Chat Completions and Gemini use a same-model handoff for compaction. Their input estimates are approximate, and very large attachments can trigger provider limits that the local estimate cannot predict.
+- Compaction can lose detail:
+  - A shell command keeps the first and last 5 KB of its output; the middle is not stored anywhere.
+  - Old tool output stays in context until compaction, except on Anthropic with `--clear-old-at`.
+  - A local handoff leaves the middle of a very long transcript out of its summary request.
+  - After compaction the model can read only the summary and the messages kept verbatim, not the history the summary replaced.
+
+  A layered upgrade addressing these points is planned and will be measured before it ships. See [context management](context-management.md).
 - File edits and overwrites check whether a previously read or written file has changed. Read the file again to continue after a stale-version error. If it was deleted, a read that reports it missing lets a later write recreate it.
 - For WSL projects on Windows drives such as `/mnt/c`, NTFS mounts are case-insensitive by default. The `case=dir` option uses each directory's setting. File observations use filesystem lookup, so existing aliases exposed by the mount share a version. Native Windows 8.3 short names and trailing dots or spaces are documented separately from DrvFs lookup. These variants were not tested on WSL. [WSL case sensitivity](https://learn.microsoft.com/en-us/windows/wsl/case-sensitivity) · [Windows file naming](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file) (checked 2026-12-05).
 - Native Windows file tools use local drive paths, resolve existing case and 8.3 aliases, and refuse UNC or device namespaces, alternate data streams, reserved device names, trailing dots or spaces, and links, junctions and other reparse points that stand for another name. Reparse points that keep the file in place, such as OneDrive placeholders and compressed files, are read through their filters. Reads and atomic writes use paths anchored to open directory handles. [Windows file naming](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file) · [Rename by handle](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) (checked 2026-12-05).

@@ -72,13 +72,19 @@ Compare the current behaviour, each layer and the provider's native compaction. 
 
 ## Expected position against existing harnesses
 
-**Inference, to be tested by the benchmark.**
-- **Matches existing practice.** Layers 0–2 and the staged shrinking in layer 4 bring Wippen to parity with the practices above: saved outputs, masking, verbatim user messages, incremental checkpoints.
-- **Goes further.**
-  - A deterministic artifact index aims at the probe category every published method scored lowest on.
-  - Retrieval over the compacted history goes further than any of the four harnesses by default.
-  - A separate constraint list addresses the largest measured loss.
-- **Untested.** None of this establishes better task results. Masking breaks the prompt cache, extra context costs tokens, and a summary still depends on the model that writes it. Report it as better only where the benchmark shows it.
+**Inference, to be tested by the benchmark.** Layers 0–2 and the staged shrinking in layer 4 bring Wippen to parity with the practices above: saved outputs, masking, verbatim user messages and incremental checkpoints. Three parts aim further. None of this is a result yet. Masking breaks the prompt cache, re-attached context costs tokens, and a summary still depends on the model that writes it.
+
+| Intended advantage | Why we expect it | Default in the four harnesses | How the benchmark checks it |
+| --- | --- | --- | --- |
+| Nothing is lost for good | The event log already keeps every turn. Layer 0 adds complete tool output with IDs, and layer 5 lets the model read any of it back. | Codex, OpenCode, Gemini CLI and Claude Code keep transcripts or saved outputs on disk. Only Codex has history-reading tools, and they are experimental and off by default. | Recall probes whose answers sit only in removed or truncated content. |
+| Artifacts survive compaction | Layer 3 builds the list of changed files, commands, tests and commits from the log without a model call. | Artifact probes scored lowest for every method in Factory's evaluation. Gemini CLI asks its summary for an artifact trail. Claude Code re-reads five recent files. | Artifact probes. |
+| The user's constraints survive compaction | Layer 2 keeps user messages verbatim and re-appends a constraint list after every compaction. | Codex keeps up to 20k tokens of user messages. The CONPACT study measured 17% retention of side constraints without re-appending. | Injected constraints, scored by compliance. |
+
+**What counts as better.** Wippen may call its context management better than another approach only on the probe categories where the layered strategy beats both the current behaviour and the provider's native compaction on the same fixtures and model. Two further conditions apply:
+- Task success after compaction must not drop.
+- Tokens per task must not rise beyond what the report states.
+
+Until then, the README and user guide describe the upgrade as planned.
 
 [c1]: https://github.com/openai/codex/blob/4a7cc49a2350e06aed1fcda8125a043bc18ed36b/codex-rs/protocol/src/openai_models.rs#L581-L592
 [c4]: https://github.com/openai/codex/blob/4a7cc49a2350e06aed1fcda8125a043bc18ed36b/codex-rs/core/src/session/context_window.rs#L86-L120
