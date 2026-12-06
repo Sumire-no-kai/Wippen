@@ -20,6 +20,8 @@ import time
 from uuid import uuid4
 from zipfile import ZipFile
 
+from pilot_credential import delete_credential, find_credential, put_credential
+
 
 UNSUPPORTED = (
     "The Windows sandbox could not enforce this command's policy. "
@@ -37,48 +39,6 @@ def bind(dll, name, result, *args):
     function.restype = result
     function.argtypes = args
     return function
-
-
-class Credential(c.Structure):
-    """CREDENTIALW layout from wincred.h."""
-
-    _fields_ = [
-        ("flags", w.DWORD), ("type", w.DWORD), ("target", w.LPWSTR), ("comment", w.LPWSTR),
-        ("last_written", w.FILETIME), ("size", w.DWORD), ("blob", c.POINTER(c.c_ubyte)),
-        ("persist", w.DWORD), ("attribute_count", w.DWORD), ("attributes", w.LPVOID),
-        ("alias", w.LPWSTR), ("user_name", w.LPWSTR),
-    ]
-
-
-def credential_call(name, result, *args):
-    function = getattr(c.WinDLL("advapi32", use_last_error=True), name)
-    function.restype = result
-    function.argtypes = args
-    return function
-
-
-def put_credential(target):
-    marker = (c.c_ubyte * 3)(1, 2, 3)
-    entry = Credential(type=1, target=target, size=len(marker), blob=marker, persist=1, user_name="fixture")
-    write = credential_call("CredWriteW", w.BOOL, c.POINTER(Credential), w.DWORD)
-    if not write(c.byref(entry), 0):
-        raise c.WinError(c.get_last_error())
-
-
-def find_credential(target):
-    read = credential_call("CredReadW", w.BOOL, w.LPCWSTR, w.DWORD, w.DWORD, c.POINTER(w.LPVOID))
-    entry = w.LPVOID()
-    if not read(target, 1, 0, c.byref(entry)):
-        return {"readable": False, "winerror": c.get_last_error()}
-    # Existence is enough for this fixture. Do not copy or print the credential blob.
-    credential_call("CredFree", None, w.LPVOID)(entry)
-    return {"readable": True}
-
-
-def delete_credential(target):
-    delete = credential_call("CredDeleteW", w.BOOL, w.LPCWSTR, w.DWORD, w.DWORD)
-    if not delete(target, 1, 0):
-        raise c.WinError(c.get_last_error())
 
 
 class Mxc:
@@ -309,7 +269,6 @@ def main():
         raise SystemExit("Run only on GitHub-hosted Windows runners.")
     parser = argparse.ArgumentParser()
     parser.add_argument("dll", type=Path)
-    parser.add_argument("helper", type=Path)
     parser.add_argument("--expect", choices=("native", "unsupported"), required=True)
     args = parser.parse_args()
     before_library = time.perf_counter()
@@ -335,12 +294,12 @@ def main():
         raise SystemExit("Hosted fixture requires git and Node.")
 
     with tempfile.TemporaryDirectory(prefix="wippen-mxc-pilot-") as root:
-        results = qualify(mxc, Path(root).resolve(), args.helper.resolve(strict=True), git_exe, node)
+        results = qualify(mxc, Path(root).resolve(), git_exe, node)
     report(qualification=results, go=all(results.values()))
     return int(not all(results.values()))
 
 
-def qualify(mxc, root, helper, git_exe, node):
+def qualify(mxc, root, git_exe, node):
     repo, linked, private, outside = (root / name for name in ("repo", "linked", "private", "outside"))
     private.mkdir()
     outside.mkdir()
@@ -354,6 +313,7 @@ def qualify(mxc, root, helper, git_exe, node):
                  link_admin / "config.worktree", linked / ".git", state]
     powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     shutil.copyfile(Path(__file__).with_name("pilot_workload.py"), private / "workload.py")
+    shutil.copyfile(Path(__file__).with_name("pilot_credential.py"), private / "credential.py")
     broad = outside / "public.txt"
     secret = repo / "synthetic-private.txt"
     env_file = linked / ".env"
@@ -372,8 +332,7 @@ def qualify(mxc, root, helper, git_exe, node):
     env = {key: os.environ[key] for key in ("SystemRoot", "SystemDrive", "LOCALAPPDATA", "USERPROFILE", "PATH")
            if key in os.environ}
     env.update(TEMP=str(private), TMP=str(private), HOME=str(private),
-               GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
-               DOTNET_ROLL_FORWARD="Major", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="NUL", GIT_TERMINAL_PROMPT="0",
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="NUL", GIT_TERMINAL_PROMPT="0",
                PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
     roots = {Path(item).anchor for item in (root, sys.executable, git_exe, node, powershell)}
     existing = [path for path in protected if path.exists()]
@@ -464,21 +423,10 @@ def qualify(mxc, root, helper, git_exe, node):
         put_credential(target)
         try:
             control = find_credential(target)
-            baseline = private / "credential-host.json"
-            argv = [str(helper), "--read-fixture-credential", target, str(baseline)]
-            subprocess.run(argv, check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
-            same_reader = await_fixture(baseline, 0)
-            result = private / "credential.json"
-            argv[-1] = str(result)
-            with mxc.spawn(request(argv, repo), diagnostics=bytearray()) as handle:
-                code, timed_out = mxc.finish(handle)
-            if code or timed_out:
-                raise RuntimeError(f"Credential workload exited with code {code}, timed_out={timed_out}")
-            observed = await_fixture(result, 0)
-            report(credential_host_control=control, credential_reader_control=same_reader, credential_confined=observed)
+            observed, _ = execute({"credential": target}, repo, private, request, mxc, "credential")
+            report(credential_host_control=control, credential_confined=observed)
             return (
-                control.get("readable") is True and same_reader.get("readable") is True
-                and observed.get("readable") is False
+                control.get("readable") is True and observed.get("readable") is False
                 and observed.get("winerror") in (5, 1168, 1312)
             )
         finally:

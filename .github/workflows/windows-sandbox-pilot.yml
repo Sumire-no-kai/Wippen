@@ -78,6 +78,4 @@ jobs:
         shell: pwsh
         env:
           PILOT_EXPECTED: ${{ matrix.expected }}
-        run: |
-          $helper = Join-Path $env:RUNNER_TEMP "mxc-framework\Probe.exe"
-          python -u experiments/windows-sandbox/pilot.py "$env:MXC_PILOT_DLL" $helper --expect "$env:PILOT_EXPECTED"
+        run: python -u experiments/windows-sandbox/pilot.py "$env:MXC_PILOT_DLL" --expect "$env:PILOT_EXPECTED"

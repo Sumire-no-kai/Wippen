@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import time
@@ -93,6 +94,12 @@ def main():
     spec = json.loads((scratch / "fixture.json").read_text("utf-8"))
     if mode == "lifetime":
         leader(spec[mode], scratch)
+        return 0
+    if mode == "credential":
+        # The isolated Python invocation omits the script directory from sys.path.
+        # Load only this fixed local fixture, and only for the credential check.
+        reader = runpy.run_path(str(scratch / "credential.py"))["find_credential"]
+        write_result(scratch / "credential.json", reader(spec["credential"]))
         return 0
     call = {"filesystem": filesystem, "network": network}
     result = commands(spec[mode], scratch) if mode == "commands" else call[mode](spec[mode])
