@@ -26,7 +26,7 @@ the user's instructions. They do not measure real behavior.
 | Uncompacted control | 10/24 | 12/18 | 6/6 | 6/9 | 9/15 | 43 / 6 / 23 | 43,966 | 0 + 72 | 3,036,987 | 0 |
 | Layer 1, hypothetical masking | 4/24 | 12/18 | 5/6 | 6/9 | 9/15 | 36 / 12 / 24 | 33,473 | 3 + 72 | 2,313,921 | 40 |
 | Layer 2, hypothetical masking and pinned user input | 4/24 | 12/18 | 5/6 | 6/9 | 15/15 | 42 / 12 / 18 | 33,490 | 3 + 72 | 2,315,238 | 40 |
-| Layer 3, hypothetical masking, pinned input and artifact index | 4/24 | 18/18 | 5/6 | 6/9 | 15/15 | 48 / 12 / 12 | 33,673 | 3 + 72 | 2,329,517 | 40 |
+| Layer 3, hypothetical masking, pinned input and artifact index | 4/24 | 17/18 | 5/6 | 6/9 | 15/15 | 47 / 12 / 13 | 33,665 | 3 + 72 | 2,328,889 | 40 |
 
 The uncompacted control does not apply a new compaction at the chosen cut.
 It still includes any compaction already present in the log. The fake
@@ -54,8 +54,10 @@ verbatim / recoverable / lost went from 43 / 6 / 23 to 36 / 12 / 24. The
 extra lost probe and the three summary calls come from the cuts after each
 fixture's own compaction, where nothing was eligible and the baseline
 compactor ran. Layer 2 restored permission constraints at those three cuts.
-Layer 3 restored the edited path and test status at all three. File rereads
-stayed off.
+Layer 3 restored the edited path at all three and the test result at two. The
+`cache` fixture carries the untrusted marker, so its note keeps the test
+command and exit code but not the output line that the probe's evidence
+needs. File rereads stayed off.
 
 Limits of these measurements:
 

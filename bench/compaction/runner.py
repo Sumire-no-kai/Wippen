@@ -198,7 +198,10 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
             masking = "hypothetical" if live is None else "adapter"
             start = 0 if live is None else session.maskable_suffix(candidate)
             if start is not None:
-                candidate = mask_context(before, log, start=start, turn=state.last_turn, estimate=estimate)
+                # The masking record goes to a scratch log, but the saved
+                # outputs belong to the source log, so check them there.
+                candidate = mask_context(before, log, start=start, turn=state.last_turn, estimate=estimate,
+                                         store=OutputStore(path))
         if strategy == "uncompacted" or candidate is not before and estimate(candidate) < allowed_input * 9 // 10:
             after = candidate
             status = "ok"
