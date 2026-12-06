@@ -2,6 +2,8 @@
 
 M3's operating-system sandbox targets macOS, Linux and WSL. Native Windows uses approval-only PowerShell and is outside the sandbox acceptance requirement. Its x64 and Arm CI jobs still run the portable policy, audit and replay tests. See the [Windows decision](plan.md#decision-record) and the [stage 3 review gate](stage-3-sandbox-design.md#m3-acceptance).
 
+On WSL 2, the native fixtures and the full suite passed on 2026-12-06 on the author's Windows x64 computer (Ubuntu 26.04.1, master `d1c2596`). See [WSL 2 qualification](stage-3-shell-qualification.md#wsl-2).
+
 The fixtures use disposable workspaces, a temporary home, generated credentials, local HTTP listeners and fake provider responses. They require neither production credentials nor paid model calls.
 
 The runs below are at 3bfe4a9, the last change to code and tests on this branch, after every slice 4 PR it builds on had merged. The native runs list each test by name. The macOS and Linux full suite runs every portable test but does not name them, and the Native Windows run lists the same portable tests by name.
