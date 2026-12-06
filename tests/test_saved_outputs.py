@@ -9,7 +9,7 @@ from unittest.mock import patch
 from mcp.types import CallToolResult, TextContent
 
 from wippen.core.events import EventLog
-from wippen.core.messages import AssistantMessage, ToolCall, message_record
+from wippen.core.messages import AssistantMessage, ToolCall, ToolResult, message_record, result_record
 from wippen.core.saved_outputs import OutputStore
 from wippen.core.sessions import restore
 from wippen.core.tool_batches import execute_tool_batch
@@ -123,3 +123,27 @@ class SavedOutputTests(TestCase):
             expected = "[proxy credential] [proxy credential]"
             self.assertEqual(preview, expected)
             self.assertEqual(store.read_output(refs[0]), expected.encode())
+
+    def test_older_references_resume_and_read_after_the_output_quota_shrinks(self):
+        # The quota bounds new captures only. A reference written under a
+        # larger quota must still resume and read, or the session is lost.
+        with TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            started = {"task": "Inspect the output."}
+            call = ToolCall("shell", "run_command", {"command": "true"})
+            with EventLog(state) as log:
+                log.append("session.started", **started)
+                log.append("turn.started", turn=1, allow_tools=True)
+                log.append("model.finished", message=message_record(AssistantMessage("", (call,))))
+                log.append("tool.started", turn=1, call_id="shell", name="run_command", arguments=call.arguments)
+                store = OutputStore(log.path)
+                with store.capture() as capture:
+                    capture.add(b"x" * 100)
+                    output = capture.finish()
+                log.append("tool.finished", turn=1, status="completed", elapsed_ns=1,
+                           **result_record(ToolResult("shell", "Exit code: 0", saved_output=output)))
+                log.append("turn.finished", turn=1)
+            with patch("wippen.core.saved_outputs.OUTPUT_LIMIT", 50):
+                restored = restore(log.path, started, through_sequence=log.sequence)
+                self.assertEqual(restored.conversation.messages[-1].results[0].saved_output, output)
+                self.assertTrue(read_range(store, {"id": output.id}).endswith("x" * 100))

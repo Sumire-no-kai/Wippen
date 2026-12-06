@@ -28,9 +28,11 @@ class SavedOutput:
 
     @classmethod
     def from_record(cls, item: dict) -> "SavedOutput":
+        # Check the format only. OUTPUT_LIMIT applies when capturing, so a
+        # later change to the quota cannot stop an older log from resuming.
         identifier, size, digest, capped = (item.get(key) for key in ("id", "size_bytes", "sha256", "capped"))
         if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier)
-                or type(size) is not int or not 1 <= size <= OUTPUT_LIMIT
+                or type(size) is not int or size < 1
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                 or type(capped) is not bool):
             raise ValueError("Invalid saved output reference.")
