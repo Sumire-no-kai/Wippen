@@ -6,7 +6,7 @@ The starting point was master `3adad61`. The config switch is `shell_sandbox` in
 
 The slice 3 integration passed the native [macOS hosted job](https://github.com/Sumire-no-kai/Wippen/actions/runs/47474826959/job/145531681196) and [Linux hosted job](https://github.com/Sumire-no-kai/Wippen/actions/runs/47474826959/job/145531681438) on 2026-12-05, on integration commit `deacb88`. Each ran the production launcher with local positive proxy and negative direct connection fixtures, a late approval, an invocation-credential check, and Git and pip against a disposable HTTPS origin. The pip fixture verifies TLS using its supplied CA without reading the system keychain. The credential-store tests use synthetic entries. Run the managed fixtures with `WIPPEN_TEST_SANDBOX=1 python -m unittest discover -s tests -p test_managed_shell.py -v`.
 
-This qualifies the hosted Linux bubblewrap and macOS Seatbelt backends used by CI. Native Windows has no backend, and WSL has not been qualified separately. Managed outbound approvals are available for an interactive confined shell. One-shot confined shell commands use only preapproved destinations.
+This qualifies the hosted Linux bubblewrap and macOS Seatbelt backends used by CI. Native Windows has no backend. WSL 2 was qualified separately on 2026-12-06; see [WSL 2](#wsl-2). Managed outbound approvals are available for an interactive confined shell. One-shot confined shell commands use only preapproved destinations.
 
 ## macOS
 
@@ -45,6 +45,30 @@ The Linux filter supports native x86-64 and AArch64 instruction sets. A host or 
 The author compared ordinary Git operations with a missing pointer and with a self pointer in Git 2.55.0. Status, add, commit, log, stash, branches, worktree operations, gc, fsck and hook execution agreed. During the lease, `git rev-parse --git-common-dir` at the regular repository root and `git config --show-origin` for its local config display absolute paths. [Author's measurements](https://github.com/Sumire-no-kai/Wippen/pull/176#issuecomment-7369020015)
 
 The Linux regression holds a real bubblewrap command open while the host checks status in the regular checkout and an initialized submodule, creates a commit, lists linked worktrees, and checks both forms of path output. Only the writable administration directory receives a temporary pointer because the submodule administration directory is already read-only. On exit the temporary pointer disappears and the existing linked pointer retains its inode and contents. The empty-pointer control runs independently of bubblewrap. [Regression tests](../tests/test_offline_shell.py)
+
+## WSL 2
+
+**Measured on 2026-12-06** on the author's Windows x64 computer.
+
+**Environment.**
+- Ubuntu 26.04.1 LTS under WSL 2, kernel `6.6.87.2-microsoft-standard-WSL2`, x86_64.
+- bubblewrap 0.11.1. No AppArmor restriction on unprivileged user namespaces.
+- System Python 3.14.4, with a virtual environment built by uv 0.13.10 because the distribution lacked `python3-venv`.
+- Wippen master `d1c2596`.
+- The checkout lived on the distribution's ext4 filesystem, not on a Windows drive under `/mnt`.
+
+**Results.** All runs set `WIPPEN_TEST_SANDBOX=1`.
+
+| Suite | Result | Skipped tests |
+| --- | --- | --- |
+| `test_offline_shell.py` | 41 tests, 3 skipped | Seatbelt only; a disposable native keyring; passwordless sudo, which this WSL account did not have |
+| `test_managed_shell.py` | 18 tests, 1 skipped | A Darwin-only zombie-group case |
+| `test_child_execution.py -k test_native` | 4 tests, none skipped | — |
+| Full suite | 635 tests, 24 skipped by platform | — |
+
+The first `test_managed_shell.py` run failed `test_https_git_refs_and_package_install`. The Git reference query through the broker succeeded, but the uv-built environment had no `pip` module. After `pip` was installed into the environment, the suite passed.
+
+**Not covered.** Projects on Windows drives under `/mnt/c` (DrvFs) were not exercised, and WSL 1 has no supported backend.
 
 ## Reading order
 
