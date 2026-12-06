@@ -127,8 +127,10 @@ class ChatCompletionsSession(SessionMedia):
             "model": self._model, "max_tokens": self._output_tokens,
             "messages": messages, "tools": list(self.tools), "tool_choice": "auto" if allow_tools else "none",
         }
-        if "reasoning_effort" in self._request_options:
-            request["reasoning_effort"] = self._request_options["reasoning_effort"]
+        # Provider-specific fields, such as DeepSeek's `thinking` switch, are not
+        # SDK arguments. The SDK merges `extra_body` into the JSON request.
+        if "extra_body" in self._request_options:
+            request["extra_body"] = self._request_options["extra_body"]
         return PreparedTurn(
             self._output_tokens, None, partial(self._send, request, media),
             send_at_limit=lambda limit, mark, show: self._send(request | {"max_tokens": limit}, media, mark, show),

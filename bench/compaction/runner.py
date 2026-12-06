@@ -180,7 +180,7 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
     session = (native or fake) if strategy in {"current", "native", "layer1", "layer2", "layer3"} else fake
     if live is not None and (strategy == "handoff" or session is fake):
         session = live.session(state, native=False)
-    probe_session = fake if live is None else live.session(state, native=True)
+    probe_session = fake if live is None else live.session(state, native=True, probe=True)
     tools = tuple(started.get("tools", ())) if live is None else tuple(probe_session.tools)
     estimate = lambda window: estimated_tokens(window, system, tools)
     compaction_calls = []

@@ -4,6 +4,7 @@ import os
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from wippen.core.context import DEFAULT_OUTPUT_TOKENS
 from wippen.core.tool_registry import ToolDefinition
 from wippen.providers.presets import CHAT_PRESETS
 from wippen.providers.pricing import price_call, price_is_known
@@ -13,6 +14,9 @@ FIXTURE_TOOLS = tuple(
     ToolDefinition(name, "A tool represented in the synthetic coding history.", {"type": "object"})
     for name in ("run_command", "edit_file", "mcp__catalog__lookup", "subagent")
 )
+# A probe asks for one short exact value. Compaction requests keep Wippen's
+# shipped output limit, so a summary is not cut short or rejected for length.
+PROBE_OUTPUT_TOKENS = 512
 
 
 class LiveRun:
@@ -45,15 +49,20 @@ class LiveRun:
         self.client = resources.enter_context(Client(api_key=key, base_url=base_url, max_retries=0))
         self.session_type = Session
 
-    def session(self, state, *, native: bool):
+    def session(self, state, *, native: bool, probe: bool = False):
         started = state.started
         options = {}
         if self.provider == "deepseek" and started.get("model") == "synthetic":
-            # Fixture histories have no real reasoning to pass back. Test
-            # reasoning compatibility separately with captured native outputs.
-            options["request_options"] = {"reasoning_effort": "none"}
+            # DeepSeek thinks by default, and with tools present it requires
+            # every earlier `reasoning_content` back (checked 2026-12-06,
+            # https://api-docs.deepseek.com/guides/thinking_mode/). Fixture
+            # histories have none, so use the documented switch to turn it off.
+            # Test reasoning compatibility separately with captured native outputs.
+            options["request_options"] = {"extra_body": {"thinking": {"type": "disabled"}}}
+        output_tokens = PROBE_OUTPUT_TOKENS if probe else DEFAULT_OUTPUT_TOKENS
         session = self.session_type(
-            self.client, self.model, started.get("system", ""), output_tokens=512, tools=FIXTURE_TOOLS, **options,
+            self.client, self.model, started.get("system", ""), output_tokens=output_tokens, tools=FIXTURE_TOOLS,
+            **options,
         )
         if started.get("tools") and started.get("provider") == self.protocol:
             session.tools = tuple(started["tools"])
