@@ -46,6 +46,13 @@ def generate(name: str, protocol: str | None = None, archive: Path | None = None
                          "arguments": json.dumps(call.arguments)} if call else
                         {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
                 native = NativeContent(provider, (item,))
+            elif provider == "chat-completions":
+                item = {"role": "assistant", "content": text or None}
+                if call is not None:
+                    item["tool_calls"] = [{"id": call.id, "type": "function", "function": {
+                        "name": call.name, "arguments": json.dumps(call.arguments),
+                    }}]
+                native = NativeContent(provider, (item,))
             message = AssistantMessage(text, (call,) if call else (), native)
             log.append("model.finished", turn=turn, attempt=1, message=message_record(message),
                        stop_reason="tool_use" if call else "end_turn", tokens=100)

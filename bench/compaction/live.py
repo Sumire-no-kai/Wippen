@@ -4,17 +4,22 @@ import os
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from wippen.core.tool_registry import ToolDefinition
 from wippen.providers.presets import CHAT_PRESETS
 from wippen.providers.pricing import price_call, price_is_known
 
 PROVIDERS = ("anthropic", "openai", *CHAT_PRESETS)
+FIXTURE_TOOLS = tuple(
+    ToolDefinition(name, "A tool represented in the synthetic coding history.", {"type": "object"})
+    for name in ("run_command", "edit_file", "mcp__catalog__lookup", "subagent")
+)
 
 
 class LiveRun:
     """Stop before the next operation when measured spend reaches the limit."""
 
     def __init__(self, provider: str, model: str, max_cost: Decimal, resources):
-        self.model, self.max_cost = model, max_cost
+        self.provider, self.model, self.max_cost = provider, model, max_cost
         self.spent = Decimal(0)
         self.protocol = "chat-completions" if provider in CHAT_PRESETS else provider
         if provider == "anthropic":
@@ -40,8 +45,19 @@ class LiveRun:
         self.client = resources.enter_context(Client(api_key=key, base_url=base_url, max_retries=0))
         self.session_type = Session
 
-    def session(self, system: str, *, native: bool):
-        session = self.session_type(self.client, self.model, system, output_tokens=512, tools=())
+    def session(self, state, *, native: bool):
+        started = state.started
+        options = {}
+        if self.provider == "deepseek" and started.get("model") == "synthetic":
+            # Fixture histories have no real reasoning to pass back. Test
+            # reasoning compatibility separately with captured native outputs.
+            options["request_options"] = {"reasoning_effort": "none"}
+        session = self.session_type(
+            self.client, self.model, started.get("system", ""), output_tokens=512, tools=FIXTURE_TOOLS, **options,
+        )
+        if started.get("tools") and started.get("provider") == self.protocol:
+            session.tools = tuple(started["tools"])
+            session.tool_loading.restore_catalog(state.deferred_tools or (), inline=started.get("tool_loading") == "inline")
         if not native:
             session.compact_window = None
         return session

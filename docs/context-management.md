@@ -141,7 +141,8 @@ documents re-reading up to five files after compaction, checked on 2026-12-06
 - Task success after compaction must not drop.
 - Tokens per task must not rise beyond what the report states.
 
-Until then, the README and user guide describe the upgrade as planned.
+Until then, the README and user guide describe the upgrade as planned. See the
+[offline results and proposed paid run](context-management-results.md).
 
 [c1]: https://github.com/openai/codex/blob/4a7cc49a2350e06aed1fcda8125a043bc18ed36b/codex-rs/protocol/src/openai_models.rs#L581-L592
 [c4]: https://github.com/openai/codex/blob/4a7cc49a2350e06aed1fcda8125a043bc18ed36b/codex-rs/core/src/session/context_window.rs#L86-L120

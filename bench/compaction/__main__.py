@@ -38,6 +38,7 @@ def main() -> int:
     rows = []
     error = None
     info = {"mode": "live" if args.provider else "fake", "results": rows}
+    live = None
     try:
         with ExitStack() as resources:
             scratch = Path(resources.enter_context(TemporaryDirectory()))
@@ -47,12 +48,16 @@ def main() -> int:
                     for strategy in args.strategy or STRATEGIES:
                         if row := run_cut(log, cut, strategy, scratch, args.allowed_input, live=live):
                             rows.append(row)
-            if live:
-                info.update(provider=args.provider, model=args.model, cost_usd=format(live.spent, "f"))
     except (OSError, ValueError, ModelError, ResumeError, InvalidOperation, KeyError) as exc:
         error = str(exc)
         print(f"Benchmark stopped: {error}", file=sys.stderr)
         info["status"] = "stopped"
+    if live is not None:
+        info.update(provider=args.provider, model=args.model, cost_usd=format(live.spent, "f"))
+        if live.spent > live.max_cost:
+            error = error or "The final call took measured cost above the requested limit."
+            info["status"] = "over_limit"
+            print(error, file=sys.stderr)
     if not rows and error is None:
         print("No strategies apply to the selected logs.", file=sys.stderr)
         return 1

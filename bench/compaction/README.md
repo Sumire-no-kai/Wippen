@@ -17,7 +17,8 @@ and never executes it.
 The benchmark reuses the session replay reader and compaction code. The
 `current` strategy uses the recorded protocol's normal compactor. `handoff`
 forces the same-model handoff. `native` is applicable only to the two adapters
-that implement it. `layer1` runs the mask before considering that baseline compactor.
+that implement it. `layer1` runs the mask before considering the baseline
+compactor. `layer2` also carries user input and `layer3` adds the artifact note.
 `uncompacted` is an evidence control and replays any
 compaction that was already in the source log.
 
@@ -44,3 +45,5 @@ the planned paid experiment. The budget is a measured-spend stop, checked
 before the next operation. It can be exceeded by an in-flight operation, and
 an unknown price stops the run. SDK retries are disabled. The compactor retains
 its normal retry policy. No live calls were used to develop this benchmark.
+
+See the [offline results and proposed paid experiment](../../docs/context-management-results.md).

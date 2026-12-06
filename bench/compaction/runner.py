@@ -169,7 +169,7 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
         raise ValueError(f"Cut {cut.sequence} has no committed conversation.")
     system = started.get("system", "")
     fake = FakeSession(cut.probes)
-    native = fake_native(started.get("provider"), system) if live is None else live.session(system, native=True)
+    native = fake_native(started.get("provider"), system) if live is None else live.session(state, native=True)
     if live is not None:
         source_protocol = started.get("provider")
         if source_protocol != live.protocol:
@@ -179,9 +179,9 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
         return None
     session = (native or fake) if strategy in {"current", "native", "layer1", "layer2", "layer3"} else fake
     if live is not None and (strategy == "handoff" or session is fake):
-        session = live.session(system, native=False)
-    probe_session = fake if live is None else live.session(system, native=True)
-    tools = tuple(started.get("tools", ()))
+        session = live.session(state, native=False)
+    probe_session = fake if live is None else live.session(state, native=True)
+    tools = tuple(started.get("tools", ())) if live is None else tuple(probe_session.tools)
     estimate = lambda window: estimated_tokens(window, system, tools)
     compaction_calls = []
     def record(name, data):
@@ -212,6 +212,7 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
                 live.charge_compaction(compaction_calls, native=session.compact_window is not None)
             status, after = result.status, result.conversation
     scores = []
+    probe_usage = []
     probe_tokens = 0
     verbatim = text_in(after)
     recovered = recover_visible_outputs(after, OutputStore(path)) if status == "ok" else ""
@@ -224,6 +225,8 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
             if live is not None:
                 live.charge(reply.usage, service_tier=reply.service_tier)
             probe_tokens += reply.tokens or 0
+            probe_usage.append({"category": probe.category, "tokens": reply.tokens, "usage": reply.usage,
+                                "stop_reason": reply.stop_reason, "service_tier": reply.service_tier})
             scores.append({
                 "category": probe.category,
                 "correct": reply.stop_reason == "end_turn" and probe.matches(reply.message.text),
@@ -238,6 +241,11 @@ def run_cut(path: Path, cut: Cut, strategy: str, scratch: Path, allowed_input: i
         "changed_earlier_messages": changed_messages(before, after),
         "compaction_calls": len(compaction_calls), "probe_calls": len(scores),
         "compaction_tokens": sum(call.get("tokens") or 0 for call in compaction_calls), "probe_tokens": probe_tokens,
+        "compaction_usage": [{
+            key: call[key] for key in ("usage", "tokens", "stop_reason", "service_tier", "billing", "attempt", "status")
+            if key in call
+        } for call in compaction_calls],
+        "probe_usage": probe_usage,
     }
 
 
