@@ -160,3 +160,29 @@ class RuleItemsTests(unittest.TestCase):
             restored = restore(log.path, {})
             self.assertEqual(restored.conversation.messages, previous.messages)
             self.assertEqual([item.record for item in restored.chat_rules], [rule])
+
+    def test_adding_for_all_projects_keeps_every_stored_project_within_the_cap(self):
+        from types import SimpleNamespace
+        from wippen.core.rule_items import SessionRules
+        from wippen.repl.rules_commands import connect_rules
+
+        def run(workdir, *arguments):
+            commands, errors = [], []
+            state = SessionRules(self.config, workdir, PermissionPolicy())
+            connect_rules(SimpleNamespace(add_command=commands.append), state)
+            with EventLog(self.root / "logs") as log:
+                log.append("session.started", task=None, workdir=str(workdir))
+                session = SimpleNamespace(log=log, add_message=lambda _: None, forget_tool_approvals=lambda: None,
+                                          display=SimpleNamespace(notice=lambda _: None, error=errors.append))
+                for args in arguments:
+                    commands[0].run(session, args)
+            return errors
+
+        other = self.root / "other"
+        other.mkdir()
+        self.assertEqual(run(self.work, *[f"add project {'p' * 1000}"] * 6), [])
+        errors = run(other, *[f"add all {'a' * 1000}"] * 5)
+        # Only the fifth global item would push the first project past the cap.
+        self.assertEqual(len(errors), 1)
+        self.assertIn(str(self.work), errors[0])
+        self.assertEqual(len(self.load().items), 10)
