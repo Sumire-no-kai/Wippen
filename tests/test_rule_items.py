@@ -180,6 +180,7 @@ class RuleItemsTests(unittest.TestCase):
             log.append("session.started", task=None, workdir=str(self.work))
             registry, _ = builtin_registry(Workspace(self.work), log, policy=lambda: state.policy)
             session = SimpleNamespace(log=log, add_message=messages.append, forget_tool_approvals=lambda: None,
+                                      tool_names=frozenset(tool.name for tool in registry.definitions),
                                       display=SimpleNamespace(notice=notices.append, error=errors.append))
             command = commands[0].run
             for args in ("add Keep this chat rule", "add all Keep this global rule", "add project Keep this local rule",
@@ -236,6 +237,7 @@ class RuleItemsTests(unittest.TestCase):
             with EventLog(self.root / "logs") as log:
                 log.append("session.started", task=None, workdir=str(workdir))
                 session = SimpleNamespace(log=log, add_message=lambda _: None, forget_tool_approvals=lambda: None,
+                                          tool_names=frozenset(),
                                           display=SimpleNamespace(notice=lambda _: None, error=errors.append))
                 for args in arguments:
                     commands[0].run(session, args)
@@ -318,6 +320,7 @@ class RuleItemsTests(unittest.TestCase):
             log.append("session.started", task="Initial task.", system="stable" + state.files.prompt(),
                        rules=state.files.record())
             session = SimpleNamespace(log=log, add_message=lambda _: None, forget_tool_approvals=lambda: None,
+                                      tool_names=frozenset(),
                                       display=SimpleNamespace(notice=lambda _: None, error=self.fail))
             commands[0].run(session, "remove old")
             commands[0].run(session, "add project Use tabs.")
@@ -410,3 +413,38 @@ class RuleItemsTests(unittest.TestCase):
         note = restated_rules(recorded_events(self.root / "children" / f"{child}.jsonl"))
         self.assertIn("All projects:\n- [newer] Use four spaces.", note)
         self.assertIn("[new]", note)
+
+    def test_restrictions_must_name_a_known_action(self):
+        import io
+        from dataclasses import replace
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from prompt_toolkit.output.plain_text import PlainTextOutput
+        from test_repl import MockAnthropic, settings
+        from wippen.core.rule_items import SessionRules
+        from wippen.repl.rules_commands import connect_rules
+        from wippen.repl.session import Repl
+
+        rules = SessionRules(self.config, self.work, PermissionPolicy())
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            session = Repl(replace(settings(MockAnthropic(), self.root), rules=rules), input=keyboard,
+                           output=DummyOutput(), display_output=PlainTextOutput(shown))
+            connect_rules(session, rules)
+            session._open_session()
+            try:
+                # A typo would otherwise be stored as a restriction that never matches.
+                session.run_command("/rules deny reed_file all")
+                self.assertIn("No tool is named reed_file. Use one of:", shown.getvalue())
+                self.assertIn("read_file", shown.getvalue().rsplit("Use one of:", 1)[1])
+                self.assertEqual(rules.files.items, ())
+                # A known permission action without a loaded tool is still valid.
+                session.run_command("/rules ask run_command chat")
+                # MCP tools differ by project and connect later, so their names only warn.
+                session.run_command("/rules deny mcp__tracker__delete_issue project")
+            finally:
+                session._close_session()
+        self.assertEqual([item.record["rule"]["action"] for item in rules.chat], ["run_command"])
+        self.assertEqual([item.record["rule"]["action"] for item in self.load().project.items],
+                         ["mcp__tracker__delete_issue"])
+        self.assertIn("No loaded tool is named mcp__tracker__delete_issue", shown.getvalue())

@@ -196,10 +196,12 @@ teammates in the project's `AGENTS.md`.
 ```
 
 `/rules ask ACTION [PATH] [SCOPE]` and `/rules deny ACTION [PATH] [SCOPE]`
-use the permission policy. They take effect immediately, and a deny
-overrides an allow. For the shell the path is its working directory. Resolve
-relative paths from the session's start directory and quote paths containing
-spaces or matching a scope name. The default scope is `chat`.
+use the permission policy. ACTION is a tool name. Wippen refuses a name no
+tool has, and keeps an MCP tool name that is not loaded yet with a warning.
+They take effect immediately, and a deny overrides an allow. For the shell
+the path is its working directory. Resolve relative paths from the session's
+start directory and quote paths containing spaces or matching a scope name.
+The default scope is `chat`.
 
 `/rules` shows each item's scope, ID, size and text. An instruction can have
 up to 1,000 characters. All active instructions together can have up to

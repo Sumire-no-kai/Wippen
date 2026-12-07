@@ -230,6 +230,12 @@ class Repl:
             raise RuntimeError("No session is open.")
         return self._log
 
+    @property
+    def tool_names(self) -> frozenset[str]:
+        """Names of the tools this process offers, which are also the permission actions."""
+        registries = (self.settings.registry, *((self._registry,) if self._log is not None else ()))
+        return frozenset(definition.name for registry in registries for definition in registry.definitions)
+
     def ask_questions(self, questions: list[dict]) -> list[dict]:
         from .questions import question_dialog
 
