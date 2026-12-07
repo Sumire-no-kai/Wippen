@@ -369,6 +369,10 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
   reserve keeps up to 1,024 estimated tokens, and the remaining pinned budget
   favors newer inputs. Use `recall` for exact details that fell out of the
   window. [Context management](context-management.md)
+- In default configurations old tool output stays in context until
+  compaction, except on Anthropic with `--clear-old-at`. Local masking does
+  not apply before compaction on any protocol.
+  [Results](context-management-results.md#offline-measurements)
 - Saved text output depends on a private state directory outside all workspace
   roots. Archives keep up to 2 MiB per output and 64 MiB per session. Once a
   limit is reached, only the captured prefix is available for lookup.

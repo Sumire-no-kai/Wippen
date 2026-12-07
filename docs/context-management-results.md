@@ -125,8 +125,11 @@ On the long fixture by itself:
 The long fixture's first task is visible at the final cut under Layer 3 and
 the forced Wippen handoff with Layer 3. Replaying both with the earlier
 newest-first-only selection changes that probe from 1/1 to 0/1. The forced
-handoff keeps 4/4 side constraints through the recorded verified-quote list
-in both runs. The native Layer 3 arm gets 0/4 on the fixed fake native summary.
+handoff's 4/4 side constraints in both runs start from the scripted handoff,
+which quotes all four rules at the first cut, the only cut whose extraction
+excerpts still contain them. Wippen verifies those quotes against recorded
+input and carries the list through the three later compactions. The native
+Layer 3 arm gets 0/4 on the fixed fake native summary.
 Its pinned first-input result comes from user input, independent of summary
 wording. The first retry trace is outside every compacted window and
 recoverable with the real `recall` search. The exact probe scores still
