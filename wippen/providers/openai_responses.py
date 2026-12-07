@@ -306,6 +306,15 @@ class ResponsesSession(SessionMedia):
             )
             or len({item.call_id for item in function_calls}) != len(function_calls)
         )
+        calls = ()
+        if not invalid_calls:
+            try:
+                calls = tuple(
+                    ToolCall(item.call_id, item.name, _decode_arguments(item.arguments))
+                    for item in function_calls
+                )
+            except (TypeError, ValueError):
+                invalid_calls = True
 
         refusal = any(
             part.type == "refusal"
@@ -313,9 +322,6 @@ class ResponsesSession(SessionMedia):
             for part in item.content
         )
         detail = None
-        calls = () if invalid_calls else tuple(
-            ToolCall(item.call_id, item.name, item.arguments) for item in function_calls
-        )
         if status == "incomplete":
             detail = response.incomplete_details.reason if response.incomplete_details else None
             stop = {"max_output_tokens": "max_tokens", "content_filter": "refusal"}.get(detail, "error")
@@ -325,17 +331,9 @@ class ResponsesSession(SessionMedia):
         elif invalid_calls:
             detail = "invalid_function_calls"
             stop = "error"
-            calls = ()
         elif refusal:
             stop = "refusal"
         else:
-            try:
-                calls = tuple(
-                    ToolCall(item.call_id, item.name, validate_tool_arguments(json.loads(item.arguments)))
-                    for item in function_calls
-                )
-            except (TypeError, ValueError) as exc:
-                raise ModelError("OpenAI returned incomplete or invalid tool arguments.") from exc
             stop = "tool_use" if calls else "end_turn"
 
         usage = response.usage
@@ -352,6 +350,21 @@ class ResponsesSession(SessionMedia):
             input_tokens=usage.input_tokens if usage is not None else None,
             replayable=not invalid_calls,
         )
+
+
+def _decode_arguments(arguments: str) -> dict:
+    return validate_tool_arguments(json.loads(arguments))
+
+
+def _has_invalid_saved_arguments(calls: Sequence[ToolCall]) -> bool:
+    # Older incomplete Responses records kept raw arguments as a string.
+    try:
+        for call in calls:
+            if not isinstance(call.arguments, dict):
+                _decode_arguments(call.arguments)
+    except (TypeError, ValueError):
+        return True
+    return False
 
 
 def _encode_tool(tool: ToolDefinition) -> dict:
@@ -376,6 +389,7 @@ def _encode_input(conversation: Conversation, media: WireMedia, *, inline_tools:
     """Replay native output items and encode new user input and tool results."""
     checkpoint = conversation.checkpoint
     items = list(checkpoint.for_protocol("openai")) if checkpoint is not None else []
+    discarded_calls: set[str] = set()
     if conversation.restored_tools:
         if not inline_tools:
             raise ModelError("This Responses session cannot replay inline tool definitions.")
@@ -385,14 +399,18 @@ def _encode_input(conversation: Conversation, media: WireMedia, *, inline_tools:
             if message.native is None:
                 raise ModelError("Responses assistant message is missing its native items.")
             native = message.native.for_protocol("openai")
+            discarded_calls.clear()
             # Previously written logs may contain rejected native function
-            # items without normalized calls or corresponding results.
-            if message.calls or all(item.get("type") != "function_call" for item in native):
+            # items without normalized calls or with truncated arguments.
+            has_functions = any(item.get("type") == "function_call" for item in native)
+            if has_functions and (not message.calls or _has_invalid_saved_arguments(message.calls)):
+                discarded_calls.update(call.id for call in message.calls)
+            else:
                 items.extend(native)
         elif isinstance(message, ToolMessage):
             items.extend({
                 "type": "function_call_output", "call_id": result.call_id, "output": media.tool(result, index),
-            } for result in message.results)
+            } for result in message.results if result.call_id not in discarded_calls)
             if message.loaded_tools:
                 if not inline_tools:
                     raise ModelError("This Responses session cannot replay inline tool definitions.")

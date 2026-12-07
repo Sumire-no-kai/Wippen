@@ -16,7 +16,7 @@ from wippen import cli
 from wippen.core.tool_registry import ToolRegistry
 from wippen.tools.file_tools import read_file_tool
 from wippen.tools import file_tools
-from wippen.core.messages import AssistantMessage, NativeContent, UserMessage, message_record, FINAL_TURN, CompactionError, Conversation, ModelError, ToolMessage, ToolResult
+from wippen.core.messages import AssistantMessage, NativeContent, UserMessage, message_record, FINAL_TURN, CompactionError, Conversation, ModelError, ToolCall, ToolMessage, ToolResult
 from wippen.providers.openai_responses import ResponsesSession
 
 
@@ -176,9 +176,11 @@ class OpenAIResponsesTests(unittest.TestCase):
         from wippen.core.loop import run
         from wippen.core.sessions import restore
 
-        bad = {**CALL, "status": "incomplete"}
+        bad = {key: value for key, value in CALL.items() if key != "status"}
+        bad["arguments"] = '{"path":'
         session, requests, _ = self.create_session(
-            sse(terminal([bad])), *(sse(terminal([ANSWER])) for _ in range(3)),
+            sse(terminal([bad], "incomplete", "max_output_tokens")),
+            *(sse(terminal([ANSWER])) for _ in range(3)),
         )
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -195,18 +197,22 @@ class OpenAIResponsesTests(unittest.TestCase):
             with EventLog(root) as legacy:
                 legacy.append("session.started", **started)
                 legacy.append("turn.started", turn=1, allow_tools=False)
+                call = ToolCall(bad["call_id"], bad["name"], bad["arguments"])
                 legacy.append("model.finished", tokens=38,
-                              message=message_record(AssistantMessage("", native=NativeContent("openai", (bad,)))))
-                legacy.append("session.finished", answer="", tokens=38, stop_reason="error")
+                              message=message_record(AssistantMessage("", (call,), NativeContent("openai", (bad,)))))
+                legacy.append("tool.finished", call_id=call.id, is_error=True, text="Skipped.")
+                legacy.append("turn.finished", turn=1)
+                legacy.append("session.finished", answer="", tokens=38, stop_reason="max_tokens")
             restored_legacy = restore(legacy.path, started)
-        self.assertEqual((result.stop_reason, result.tokens), ("error", 38))
+        self.assertEqual((result.stop_reason, result.tokens), ("max_tokens", 38))
         self.assertEqual(result.conversation, conversation)
         self.assertEqual(restored.conversation, conversation)
         self.assertEqual(restored.tokens, 38)
         for history in (result.conversation, restored.conversation, restored_legacy.conversation):
             reply(session, history.append(UserMessage("Try again.")), allow_tools=True,
                   on_output=lambda: None, on_text=self.fail)
-            self.assertTrue(all(item.get("type") != "function_call" for item in requests[-1]["input"]))
+            self.assertTrue(all(item.get("type") not in {"function_call", "function_call_output"}
+                                for item in requests[-1]["input"]))
 
     def test_native_compaction_preserves_the_returned_window_and_appends_final_reminder(self):
         retained = {
@@ -236,8 +242,11 @@ class OpenAIResponsesTests(unittest.TestCase):
         for arguments in ('{"path":', "null", '{"unused":1e999}', ""):
             with self.subTest(arguments=arguments):
                 session, _, _ = self.create_session(sse(terminal([{**CALL, "arguments": arguments}])))
-                with self.assertRaisesRegex(ModelError, "invalid tool arguments"):
-                    reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
+                result = reply(session, Conversation.start("Read scores.csv."), allow_tools=True,
+                               on_output=lambda: None, on_text=self.fail)
+                self.assertEqual((result.stop_reason, result.tokens, result.usage), ("error", 38, USAGE))
+                self.assertFalse(result.replayable)
+                self.assertEqual(result.message.calls, ())
         session, _, _ = self.create_session(sse(terminal([{**CALL, "arguments": "{}"}])))
         result = reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
         self.assertEqual(result.message.calls[0].arguments, {})
