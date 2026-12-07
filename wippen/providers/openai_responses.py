@@ -384,7 +384,11 @@ def _encode_input(conversation: Conversation, media: WireMedia, *, inline_tools:
         if isinstance(message, AssistantMessage):
             if message.native is None:
                 raise ModelError("Responses assistant message is missing its native items.")
-            items.extend(message.native.for_protocol("openai"))
+            native = message.native.for_protocol("openai")
+            # Previously written logs may contain rejected native function
+            # items without normalized calls or corresponding results.
+            if message.calls or all(item.get("type") != "function_call" for item in native):
+                items.extend(native)
         elif isinstance(message, ToolMessage):
             items.extend({
                 "type": "function_call_output", "call_id": result.call_id, "output": media.tool(result, index),

@@ -243,11 +243,13 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
                     calls = recovery = legacy = False
             if pending is not None and not (calls or recovery):
                 title, count = pending
-        if (count == 0 and not withdrawn and forked_from is None) or log_in_use(path):
+        if (not before_input and forked_from is None) or log_in_use(path):
             return None
     except (OSError, ResumeError):
         return None
-    fallback = (forked_input or {}).get("typed") or ("[Branch]" if forked_from else "[Withdrawn input]")
+    fallback = (forked_input or {}).get("typed") or (
+        "[Branch]" if forked_from else "[Withdrawn input]" if withdrawn else "[Interrupted input]"
+    )
     return SessionSummary(path, opening["session_id"], last["time"].astimezone(),
                           fallback if title is None else title, count, first.get("workdir"), forked_from)
 
@@ -581,16 +583,6 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     if one_shot_open and legacy_recovery is None:
                         one_shot_answer = _field(data, "partial_text", str, NoneType, default=None) or one_shot_answer
                     continue  # This model attempt supplied no replayable reply.
-                message = _message(saved_message)
-                if not isinstance(message, AssistantMessage):
-                    raise ResumeError("Expected an assistant message for a model reply.")
-                # Older Responses logs retained rejected native function items
-                # without corresponding normalized calls or tool results.
-                if (not message.calls and message.native is not None and message.native.protocol == "openai"
-                        and any(item.get("type") == "function_call" for item in message.native.items)):
-                    continue
-                if one_shot_open and legacy_recovery is None:
-                    one_shot_answer = message.text or one_shot_answer
                 withdrawable, media_sequences = None, {}
                 if conversation is None:
                     raise ResumeError("A model reply has no preceding input.")
@@ -600,6 +592,11 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     if not isinstance(first.get("final_turn_prompt"), str):
                         raise ResumeError("The log does not record the last-turn note it sent.")
                     conversation = conversation.append(UserMessage(first["final_turn_prompt"], kind="final_turn"))
+                message = _message(saved_message)
+                if not isinstance(message, AssistantMessage):
+                    raise ResumeError("Expected an assistant message for a model reply.")
+                if one_shot_open and legacy_recovery is None:
+                    one_shot_answer = message.text or one_shot_answer
                 conversation = conversation.append(message)
                 calls = message.calls
             elif event == "tool.started":
