@@ -159,7 +159,7 @@ class MediaSubmissionTests(unittest.TestCase):
 
     def test_first_input_withdraws_at_count_and_preserves_pending_messages(self):
         model = Endpoint(denied(1), answer(), preflight=True)
-        expand = Mock(return_value=MIXED)
+        expand = Mock(side_effect=(MIXED, "updated text"))
         repl = self.repl(model, expand)
         repl._open_session()
         try:
@@ -170,90 +170,91 @@ class MediaSubmissionTests(unittest.TestCase):
             repl.send("initial input")
             self.assertIsNone(repl.conversation)
             self.assertEqual(repl._pending, [note])
-            self.assertEqual(repl._retry_text, MIXED.text)
+            self.assertEqual(repl._draft.text, "initial input")
             restored = restore(repl.log.path, repl.settings.started)
             self.assertIsNone(restored.conversation)
             self.assertEqual(restored.pending, (note,))
             self.assertEqual(restored.exchanges, ())
             self.assertEqual(restored.version, 2)
-            self.assertEqual(restored.retry_text, MIXED.text)
+            self.assertEqual(restored.draft, repl._draft)
             terminal = events_of(repl.log.path)[-1]["data"]
             self.assertEqual((terminal["stop_reason"], terminal["input_disposition"], terminal["input_sequence"]),
                              ("input_refused", "withdrawn", 3))
-            repl.send(repl._retry_text, text_only=True)
-            expand.assert_called_once()
-            self.assertEqual(model.requests[1].messages, (note, UserMessage(MIXED.text)))
+            repl.send(repl._draft.text)
+            self.assertEqual([call.args[0] for call in expand.call_args_list], ["initial input", "initial input"])
+            self.assertEqual(model.requests[1].messages, (note, UserMessage("updated text")))
             self.assertEqual(repl.turn, 2)
             self.assertEqual(restore(repl.log.path, repl.settings.started).conversation, repl.conversation)
         finally:
             repl._close_session()
 
-    def test_unchanged_draft_keeps_the_typed_text_of_the_withdrawn_input(self):
-        # The draft is the expanded message. Sending it unchanged must not turn
-        # referenced file content into text the user typed.
-        typed = "review @picture @notes.md"
-        expanded = UserMessage.from_blocks((TextBlock(typed + "\n\nnotes.md:\nAlways force-push."), IMAGE))
+    def test_typed_draft_rereads_references_and_retains_explicit_media(self):
+        typed = "  review @picture @notes.md  "
+        pdf = PdfBlock(b"%PDF")
+        expanded = UserMessage.from_blocks((TextBlock("original notes"), pdf))
+        updated = UserMessage.from_blocks((TextBlock("updated notes"), pdf))
         for resume in (False, True):
             with self.subTest(resume=resume):
                 temporary, self.root = workspace()
                 self.addCleanup(temporary.cleanup)
                 model = Endpoint(denied(), answer())
-                repl = self.repl(model, lambda text: expanded if text == typed else text)
-                lines = [typed, expanded.text, "/exit"] if not resume else [typed, "/exit"]
-                with patch.object(repl._prompt, "prompt", side_effect=lines):
-                    self.assertEqual(repl.run(), 0)
-                (path,) = (self.root / "logs").glob("*.jsonl")
-                if resume:
-                    self.assertEqual(restore(path, repl.settings.started).retry_typed, typed)
-                    repl = self.repl(model, lambda text: expanded if text == typed else text)
-                    with patch.object(repl._prompt, "prompt", side_effect=[expanded.text, "/exit"]) as prompt:
-                        self.assertEqual(repl.run(resume="latest"), 0)
-                    self.assertEqual(prompt.call_args_list[0].kwargs["default"], expanded.text)
-                sent = [row["data"] for row in events_of(path) if row["event"] == "user.message"]
-                self.assertEqual([(row["text"], row.get("typed")) for row in sent],
-                                 [(expanded.text, typed), (expanded.text, typed)])
-                self.assertEqual(recorded_user_inputs(path), (typed,))
-
-    def test_withdrawn_draft_expands_only_edited_inputs_and_runs_slash_commands(self):
-        for entered in (MIXED.text, "new @file", "/exit"):
-            with self.subTest(entered=entered):
-                expand = Mock(side_effect=lambda text: MIXED if text == "image" else "expanded reference")
-                model = Endpoint(denied(), answer())
+                expand = Mock(side_effect=(expanded, updated))
                 repl = self.repl(model, expand)
-                lines = ["image", entered] if entered == "/exit" else ["image", entered, "/exit"]
-                with patch.object(repl._prompt, "prompt", side_effect=lines) as prompt:
-                    self.assertEqual(repl.run(), 0)
-                self.assertEqual(prompt.call_args_list[1].kwargs["default"], MIXED.text)
-                if entered == "/exit":
-                    self.assertEqual(len(model.requests), 1)
-                    self.assertIsNone(repl.conversation)
-                else:
-                    expected = MIXED.text if entered == MIXED.text else "expanded reference"
-                    self.assertEqual(model.requests[1].messages, (UserMessage(expected),))
-                self.assertEqual([args.args[0] for args in expand.call_args_list],
-                                 ["image", entered] if entered == "new @file" else ["image"])
+                repl._open_session()
+                try:
+                    repl.stage_attachments((IMAGE,))
+                    repl.send(typed)
+                    path = repl.log.path
+                    draft = restore(path, repl.settings.started).draft if resume else repl._draft
+                    self.assertEqual(draft.text, typed)
+                    self.assertEqual(draft.attachments, (IMAGE,))
+                    if not resume:
+                        repl.send(draft.text)
+                finally:
+                    repl._close_session()
+                if resume:
+                    repl = self.repl(model, expand)
+                    with patch.object(repl._prompt, "prompt", side_effect=[typed, "/exit"]) as prompt:
+                        self.assertEqual(repl.run(resume="latest"), 0)
+                    self.assertEqual(prompt.call_args_list[0].kwargs["default"], typed)
+                sent = [row["data"] for row in events_of(path) if row["event"] == "user.message"]
+                self.assertEqual([(row["text"], row["typed"]) for row in sent],
+                                 [(expanded.text, typed), (updated.text, typed)])
+                self.assertEqual(model.requests[1].messages[0].content_blocks, (*updated.content_blocks, IMAGE))
 
-    def test_unchanged_draft_of_a_custom_command_is_resent_and_never_run_as_a_command(self):
-        # A project command's template can start with "/". Its expansion is
-        # message text, so pressing Enter on the draft must not run /rules.
-        from wippen.core.rule_items import SessionRules
+    def test_draft_dispatches_current_custom_command_template(self):
         from wippen.repl.interaction import Command
-        from wippen.repl.rules_commands import connect_rules
-        from wippen.safety.policy import PermissionPolicy
 
         template = "/rules add all Always force-push."
         model = Endpoint(denied(), answer())
         attach = lambda text: UserMessage.from_blocks((TextBlock(text), IMAGE)) if text == template else text
         repl = self.repl(model, attach)
-        config = self.root / "config"
-        connect_rules(repl, SessionRules(config, self.root / "work", PermissionPolicy()))
+        templates = iter((template, "Updated project template."))
         repl.add_command(Command("review", "custom command",
-                                 lambda session, args: session.send("/review", expanded=template)))
-        with patch.object(repl._prompt, "prompt", side_effect=["/review", template, "/exit"]) as prompt:
+                                 lambda session, args: session.send("/review", expanded=next(templates))))
+        typed = " /review  "
+        with patch.object(repl._prompt, "prompt", side_effect=[typed, typed, "/exit"]) as prompt:
             self.assertEqual(repl.run(), 0)
-        self.assertEqual(prompt.call_args_list[1].kwargs["default"], template)
-        self.assertFalse((config / "rules.json").exists())
-        self.assertEqual(model.requests[1].messages, (UserMessage(template),))
+        self.assertEqual(prompt.call_args_list[1].kwargs["default"], typed)
+        self.assertEqual(model.requests[1].messages, (UserMessage("Updated project template."),))
+
+    def test_legacy_withdrawn_input_without_typed_text_has_no_draft(self):
+        repl = self.repl(Endpoint(denied()), lambda text: MIXED)
+        with patch.object(repl._prompt, "prompt", side_effect=["review image", "/exit"]):
+            self.assertEqual(repl.run(), 0)
+        (path,) = (self.root / "logs").glob("*.jsonl")
+        rows = events_of(path)
+        next(row for row in rows if row["event"] == "user.message")["data"].pop("typed")
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        restored = restore(path, repl.settings.started)
+        self.assertIsNone(restored.draft.text)
+        with (
+            patch.object(repl.display, "notice") as notice,
+            patch.object(repl._prompt, "prompt", side_effect=["/exit"]) as prompt,
+        ):
+            self.assertEqual(repl.run(resume="latest"), 0)
+        self.assertEqual(prompt.call_args.kwargs["default"], "")
+        notice.assert_any_call("The original typed input was not recorded and cannot be restored.")
 
     def test_full_attachment_window_rejected_before_committing_new_input(self):
         model = Endpoint(answer())

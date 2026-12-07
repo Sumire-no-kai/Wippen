@@ -51,6 +51,7 @@ from ..core.messages import (
 from ..core.old_images import ImagePosition, old_images
 from ..core.session_open import CurrentLog, open_session
 from ..core.rule_items import RuleError, SessionRules
+from ..core.input_draft import InputDraft, input_draft
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS
@@ -176,6 +177,7 @@ class Repl:
         self._pending: list[Message] = []
         self.attachment_workspace: Workspace | None = None
         self._attachments: list[MediaBlock] = []
+        self._typed_command: str | None = None
         self._refused_turn: int | None = None
         bindings = KeyBindings()
 
@@ -280,13 +282,13 @@ class Repl:
             self._warn_rule_caps()
             while True:
                 try:
-                    draft, draft_typed = self._retry_text, self._retry_typed
+                    draft = self._draft
                     text = self._prompt.prompt(
-                        self._prompt_message, bottom_toolbar=self._status, default=draft or "",
+                        self._prompt_message, bottom_toolbar=self._status, default=draft.text if draft and draft.text is not None else "",
                         placeholder=FormattedText([("class:placeholder", "Ask Wippen. / opens commands.")]),
                     )
                 except KeyboardInterrupt:
-                    self._retry_text = None
+                    self._draft = None
                     self._attachments.clear()
                     now = self._clock()
                     if self._quit_armed_until is not None and now <= self._quit_armed_until:
@@ -297,7 +299,7 @@ class Repl:
                 except EOFError:
                     break
                 self._quit_armed_until = None
-                self._retry_text = None
+                self._draft = None
                 entry = text.strip()
                 if not entry and not self._attachments:
                     continue
@@ -307,16 +309,10 @@ class Repl:
                 except ModelError as exc:
                     self.display.error(str(exc))
                     continue
-                if draft is not None and text == draft:
-                    # The draft is the expanded message. Log what the user typed,
-                    # so referenced content never counts as the user's own words.
-                    # It is checked before commands because a custom command's
-                    # template may start with "/" and must not run as /rules.
-                    self.send(draft_typed or text, expanded=text, text_only=True)
-                elif entry.startswith("/"):
-                    self.run_command(entry)
+                if entry.startswith("/"):
+                    self.run_command(text)
                 else:
-                    self.send(entry)
+                    self.send(text)
                 if self._exit_status is not None:
                     return self._exit_status
         finally:
@@ -327,14 +323,16 @@ class Repl:
                 self._close_session()
         return 0
 
-    def send(self, typed: str, *, expanded: str | None = None, text_only: bool = False) -> None:
+    def send(self, typed: str, *, expanded: str | None = None) -> None:
         """Add a message to the conversation and run the loop until it stops.
 
         `expanded` replaces what was typed, for example a custom command's
         template; the log keeps both.
         """
-        source = typed if expanded is None else expanded
-        prepared = source if text_only or self.settings.prepare_input is None else self.settings.prepare_input(source)
+        source = typed.strip() if expanded is None else expanded
+        if expanded is not None and self._typed_command is not None:
+            typed = self._typed_command
+        prepared = source if self.settings.prepare_input is None else self.settings.prepare_input(source)
         message = prepared if isinstance(prepared, UserMessage) else UserMessage(prepared)
         previous, pending = self.conversation, list(self._pending)
         try:
@@ -349,11 +347,12 @@ class Repl:
             return
         text = message.text
         # The log keeps what was sent, so a resumed session sends it again.
-        self._log.append("user.message", turn=self.turn + 1, text=text, **content_fields(message, self.log.attachments),
-                         **({"typed": typed} if typed != text else {}))
+        draft_fields = {"draft_attachment_count": len(self._attachments)} if self._attachments else {}
+        self.log.append("user.message", turn=self.turn + 1, text=text, typed=typed, **draft_fields,
+                        **content_fields(message, self.log.attachments))
         input_sequence = self.log.sequence
         self._attachments.clear()
-        self._retry_text = None
+        self._draft = None
         self._refused_turn = None
         self._pending = []
         self._timing = ReplyTiming()
@@ -402,14 +401,12 @@ class Repl:
             self.turn = result.last_turn
             self.tokens += result.tokens
             self.last_timing = self._timing
-            self._retry_text = message.text or None
-            self._retry_typed = typed
+            self._set_draft(input_draft({"typed": typed, "content_blocks": message.content_blocks, **draft_fields}))
+            notice = "The message was not added. Edit the draft to retry."
             if attributed:
-                self.display.error(f"{result.input_error} The message was not added. Edit the text to send it again.")
-            elif self._retry_text:
-                self.display.notice("Attachments dropped. Press Enter to resend the text or edit it first.")
+                self.display.error(f"{result.input_error} {notice}")
             else:
-                self.display.notice("Attachments dropped.")
+                self.display.notice(notice)
             return
         self.conversation = result.conversation
         self.turn = result.last_turn
@@ -478,11 +475,17 @@ class Repl:
         self.stage_attachments(tuple(read_attachment(path) for path in paths))
         return True
 
+    def _set_draft(self, draft: InputDraft | None) -> None:
+        self._draft = draft
+        self._attachments[:] = draft.attachments if draft is not None else ()
+        if draft is not None and draft.text is None:
+            self.display.notice("The original typed input was not recorded and cannot be restored.")
+
     def _confirm_attachment_retry(self) -> bool:
         """Use a separate prompt so Enter alone never authorizes withdrawal."""
         try:
             answer = PromptSession(input=self._input, output=self._output).prompt(
-                "The request with attachments was rejected. Drop the new attachments? [y/N] ",
+                "The request with attachments was rejected. Return the input to the editor? [y/N] ",
             )
         except (KeyboardInterrupt, EOFError):
             return False
@@ -500,12 +503,16 @@ class Repl:
 
     def run_command(self, text: str) -> None:
         """Run `/name args`, or say that the command does not exist."""
-        name, _, args = text[1:].partition(" ")
+        name, _, args = text.strip()[1:].partition(" ")
         command = self.command(name)
         if command is None:
             self.display.error(f"Unknown command /{name}. /help lists the commands.")
             return
-        command.run(self, args.strip())
+        self._typed_command = text
+        try:
+            command.run(self, args.strip())
+        finally:
+            self._typed_command = None
 
     def quit(self) -> None:
         """Leave after the current command; the log is closed as with ctrl+d."""
@@ -751,8 +758,7 @@ class Repl:
         self.answer = restored.answer if restored else ""
         self.last_timing: ReplyTiming | None = None
         self.context: tuple[int, int] | None = None
-        self._retry_text = restored.retry_text if restored else None
-        self._retry_typed = restored.retry_typed if restored else None
+        self._set_draft(restored.draft if restored else None)
         self._logged_turn = self.turn
         self._timing = ReplyTiming()
         self._model = opening.model

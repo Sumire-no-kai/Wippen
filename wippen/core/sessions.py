@@ -19,6 +19,7 @@ from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
 from .context import ContextMeter
 from .cost import CostLedger, PriceCall, SessionCost
 from .rule_items import Item, RuleError, chat_items
+from .input_draft import InputDraft, input_draft
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, block_locations, event_log_version, log_in_use
 from .file_versions import FileVersion
 from .messages import (
@@ -102,10 +103,7 @@ class RestoredSession:
     pending: tuple[UserMessage, ...] = ()
     cost: SessionCost = SessionCost()
     version: int = LOG_VERSION
-    retry_text: str | None = None
-    # What the user typed for the withdrawn input, so an unchanged resend of
-    # the expanded draft is still logged with the user's own words.
-    retry_typed: str | None = None
+    draft: InputDraft | None = None
     interrupted_batch: tuple[ToolResult, ...] | None = None
     workspace_instructions: str | None = None
     rules: dict | None = None
@@ -309,6 +307,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     one_shot_open = task is not None
     withdrawable = 1 if task is not None else None
     withdrawable_media = bool(first.get("task_blocks"))
+    input_data = first
     media_sequences: dict[str, int] = {}
     file_versions: dict[str, str | None] = {}
     recovery = None
@@ -317,7 +316,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     # but do not advance this boundary for a compaction or a final reply.
     legacy_recovery = None
     reply_tokens = 0
-    retry_text = retry_typed = None
+    draft = None
     exchanges: list[list[str]] = [[task, ""]] if task is not None else []
     tokens = 0
     answer = ""
@@ -344,10 +343,10 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                         or data.get("stop_reason") == "input_refused" and not withdrawable_media
                         or withdrawable is None or data.get("input_sequence") != withdrawable or conversation is None):
                     raise ResumeError("Invalid input withdrawal.")
-                retry_text = conversation.messages[-1].text or None
-                # A one-shot exchange shows the expanded task; its typed text is in the start record.
-                typed = first.get("typed") if event == "session.finished" else exchanges[-1][0]
-                retry_typed = typed if isinstance(typed, str) else None
+                try:
+                    draft = input_draft(input_data, task=event == "session.finished")
+                except ValueError as exc:
+                    raise ResumeError(str(exc)) from exc
                 conversation, pending = before
                 tokens += _field(data, "tokens", int)
                 exchanges.pop()
@@ -369,7 +368,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 legacy_recovery = None
                 calls, results, loaded = (), {}, ()
             elif event == "user.message":
-                retry_text = retry_typed = None
+                draft = None
+                input_data = data
                 withdrawable = record["sequence"]
                 withdrawable_media = bool(data.get("content_blocks"))
                 reply_tokens, recovery, media_sequences = 0, None, {}
@@ -594,8 +594,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     return RestoredSession(
         path, record["session_id"], first, conversation, last_turn, tokens, answer,
         tuple((user, reply) for user, reply in exchanges), record["sequence"], stream.tell(),
-        tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], retry_text=retry_text,
-        retry_typed=retry_typed,
+        tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], draft=draft,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter, rules=rules, chat_rules=chat,
         retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
