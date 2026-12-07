@@ -285,7 +285,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         options = first.get("request_options", {})
         for key, types in (
             ("max_tokens", (int,)), ("max_output_tokens", (int,)), ("stream_options", (dict,)),
-            ("reasoning", (dict,)), ("include", (list,)),
+            ("reasoning", (dict,)), ("include", (list,)), ("output_config", (dict,)),
         ):
             if key in options:
                 value = _field(options, key, *types)

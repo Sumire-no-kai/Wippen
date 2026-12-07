@@ -1,0 +1,64 @@
+"""Build portable install and one-shot commands without importing Harbor."""
+
+import re
+import shlex
+from pathlib import PurePosixPath
+
+HARBOR_VERSION = "0.28.0"
+PYTHON_VERSION = "3.13"
+WIPPEN_REPOSITORY = "https://github.com/Sumire-no-kai/Wippen.git"
+DEFAULT_TOOL_PATH = 'export PATH="$HOME/.local/bin:$PATH"'
+ROUTES = {
+    "openai": ("--provider", "openai"),
+    "anthropic": ("--provider", "anthropic"),
+    "gemini": ("--provider", "gemini"),
+    "google": ("--provider", "gemini"),
+    "deepseek": ("--preset", "deepseek"),
+    "kimi": ("--preset", "kimi"),
+    "moonshot": ("--preset", "kimi"),
+    "chat-completions": ("--provider", "chat-completions"),
+}
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def model_flags(name: str | None, effort: str | None = None) -> tuple[str, ...]:
+    """Select an explicit Wippen route from Harbor's provider/model notation."""
+    provider, _, model = (name or "").partition("/")
+    if provider not in ROUTES or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", model):
+        raise ValueError("Use a supported provider/model name for Wippen.")
+    flags = (*ROUTES[provider], "--model", model)
+    if effort is None:
+        return flags
+    if provider not in {"openai", "anthropic"} or effort not in EFFORTS:
+        raise ValueError("This route does not support the requested Wippen reasoning effort.")
+    return (*flags, "--reasoning-effort", effort)
+
+
+def install_requirement(version: str | None, commit: str | None) -> str:
+    """Require one reproducible distribution source instead of a moving install target."""
+    if version and not commit and re.fullmatch(r"\d+(?:\.\d+)+(?:[A-Za-z0-9.+-]*)", version):
+        return f"wippen=={version}"
+    if commit and not version and re.fullmatch(r"[0-9a-f]{40}", commit):
+        return f"git+{WIPPEN_REPOSITORY}@{commit}"
+    raise ValueError("Set one explicit wippen_version or full wippen_commit.")
+
+
+def install_command(requirement: str) -> str:
+    """Use an independent Python even when system packages use an older one."""
+    return (
+        f'{DEFAULT_TOOL_PATH}; '
+        'if ! command -v uv >/dev/null 2>&1; then curl -LsSf https://astral.sh/uv/install.sh | sh; fi && '
+        f'{DEFAULT_TOOL_PATH} && uv python install {PYTHON_VERSION} && '
+        f'uv tool install --python {PYTHON_VERSION} {shlex.quote(requirement)} && wippen --version'
+    )
+
+
+def run_command(flags: tuple[str, ...], instruction: str, logs: PurePosixPath) -> str:
+    """Keep the native artifacts in the agent log mount and task text in one argv slot."""
+    result = shlex.quote(str(logs / "wippen.stdout.json"))
+    stderr = shlex.quote(str(logs / "wippen.stderr.log"))
+    command = shlex.join(("wippen", "--container-trusted", *flags, "--", instruction))
+    return (
+        f'{DEFAULT_TOOL_PATH}; umask 077; export XDG_STATE_HOME={shlex.quote(str(logs))}; '
+        f'exec {command} </dev/null > {result} 2> {stderr}'
+    )

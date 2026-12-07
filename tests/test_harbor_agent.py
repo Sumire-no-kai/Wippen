@@ -1,0 +1,105 @@
+"""Validate the pinned adapter's routing and artifacts without starting Harbor."""
+
+import json
+import os
+import shlex
+import unittest
+from argparse import Namespace
+from importlib.util import find_spec
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from bench.harbor.results import measured_tokens, trial_metrics
+from bench.harbor.wiring import install_command, install_requirement, model_flags, run_command
+from wippen.cli import _resolve_endpoint
+from wippen.core.events import EventLog
+from wippen.repl.audit import audit_rows
+
+
+class HarborWiringTests(unittest.TestCase):
+    def test_accepts_only_pinned_distribution_sources(self):
+        self.assertEqual(install_requirement("0.1.0b4", None), "wippen==0.1.0b4")
+        self.assertTrue(install_requirement(None, "a" * 40).endswith("@" + "a" * 40))
+        for version, commit in ((None, None), ("latest", None), (None, "master"), ("0.1.0", "a" * 40)):
+            with self.assertRaises(ValueError):
+                install_requirement(version, commit)
+        self.assertIn("uv python install 3.13", install_command("wippen==0.1.0b4"))
+
+    def test_routes_provider_model_and_quotes_task(self):
+        self.assertEqual(model_flags("openai/gpt-6.2-sol", "max"),
+                         ("--provider", "openai", "--model", "gpt-6.2-sol", "--reasoning-effort", "max"))
+        for route, flag, name in (
+            ("anthropic/claude-haiku-5-5", "--provider", "anthropic"),
+            ("google/gemini-3.8-flash", "--provider", "gemini"),
+            ("deepseek/deepseek-flash", "--preset", "deepseek"),
+            ("moonshot/kimi-k3.1-pro", "--preset", "kimi"),
+            ("chat-completions/org/model", "--provider", "chat-completions"),
+        ):
+            with self.subTest(route=route):
+                self.assertEqual(model_flags(route)[:2], (flag, name))
+        for invalid in ("bad", "other/model", "openai/", "openai/oops with spaces"):
+            with self.assertRaises(ValueError):
+                model_flags(invalid)
+        with self.assertRaises(ValueError):
+            model_flags("deepseek/deepseek-flash", "max")
+        instruction = "--look here: 'quoted'\nand another line"
+        cmd = run_command(("--fake",), instruction, PurePosixPath("/logs/agent"))
+        self.assertIn(f" -- {shlex.quote(instruction)} </dev/null", cmd)
+
+    def test_every_provider_accepts_an_environment_base_url(self):
+        config = SimpleNamespace(sources={"base_url": "default"})
+        for provider, preset, key in (
+            ("openai", None, "OPENAI_BASE_URL"), ("anthropic", None, "ANTHROPIC_BASE_URL"),
+            ("gemini", None, "GEMINI_BASE_URL"), ("chat-completions", "deepseek", "DEEPSEEK_BASE_URL"),
+            ("chat-completions", "kimi", "MOONSHOT_BASE_URL"), ("chat-completions", None, "WIPPEN_CHAT_BASE_URL"),
+        ):
+            args = Namespace(base_url=None, preset=preset, provider=provider)
+            url = "https://fixture.invalid/v1"
+            with self.subTest(key=key), patch.dict(os.environ, {key: url}, clear=True):
+                self.assertEqual(_resolve_endpoint(args, config)[1], url)
+
+    def test_usage_parsing_includes_cache_and_reasoning(self):
+        self.assertEqual(measured_tokens("anthropic", {"iterations": [
+            {"input_tokens": 10, "cache_read_input_tokens": 4, "cache_creation_input_tokens": 3, "output_tokens": 9},
+            {"input_tokens": 8, "output_tokens": 12},
+        ]}), (25, 4, 21))
+        self.assertEqual(measured_tokens("gemini", {"total_input_tokens": 4, "total_cached_tokens": 2,
+                                                   "total_output_tokens": 5, "total_thought_tokens": 1}), (4, 2, 6))
+
+    def test_trial_results_use_complete_prefix_and_linked_children_once(self):
+        def price(*_args, **_kw):
+            from decimal import Decimal
+            return Decimal("0.01")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with EventLog(root, price=price) as main, EventLog(root, price=price) as child:
+                for event_log, fields in ((main, {}), (child, {"parent_session_id": main.session_id})):
+                    event_log.append("session.started", provider="openai", container_trusted="docker", **fields)
+                    event_log.append("model.started")
+                    event_log.append("model.finished", usage={"input_tokens": 20, "output_tokens": 8,
+                                                            "input_tokens_details": {"cached_tokens": 6}})
+                main.append("subagent.linked", child_session_id=child.session_id, cost=child.cost.record())
+            with main.path.open("ab") as stream:
+                stream.write(b'{"partial":')
+            path, result = trial_metrics(root)
+            self.assertEqual(path, main.path)
+            self.assertEqual((result["n_input_tokens"], result["n_cache_tokens"], result["n_output_tokens"],
+                              result["cost_usd"]), (40, 12, 16, .02))
+            self.assertIn("container-trusted mode (docker)", audit_rows(path, limit=None, allow_partial=True)[0])
+
+    @unittest.skipUnless(find_spec("harbor"), "requires the pinned Harbor package")
+    def test_harbor_subclass_only_dispatches_as_agent(self):
+        import asyncio
+        from bench.harbor.agent import WippenAgent
+
+        with TemporaryDirectory() as tmp:
+            agent = WippenAgent(Path(tmp), model_name="openai/gpt-6.2-sol",
+                                wippen_commit="a" * 40, reasoning_effort="max")
+            environment = object()
+            with patch.object(agent, "exec_as_agent", new_callable=AsyncMock) as execute:
+                asyncio.run(agent.run("Check fixture.", environment, None))
+            self.assertIn("--container-trusted", execute.call_args.kwargs["command"])
+            self.assertIn("--reasoning-effort max", execute.call_args.kwargs["command"])

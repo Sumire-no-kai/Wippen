@@ -33,7 +33,7 @@ from .providers.pricing import (
     catalog_refresh_error, configure_model_catalog, model_limits, price_call, price_is_known,
 )
 from .core.sessions import ResumeError, SessionNotFound, find_session, session_start
-from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
+from .providers.presets import CHAT_BASE_URL_ENV, CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.attachments import read_attachment, resize_new_images
 from .tools.child_limits import ChildTree
@@ -159,6 +159,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     mode.add_argument("--provider", choices=PROVIDERS, help="Model protocol to use")
     mode.add_argument("--preset", choices=CHAT_PRESETS, help="Chat Completions platform preset")
     parser.add_argument("--model", help="Model ID. Defaults to the selected provider's learning model.")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max"),
+                        help="Request a reasoning effort for a one-shot Messages or Responses run")
     parser.add_argument("--base-url", help="Model API base URL, including a local proxy if selected")
     parser.add_argument("--workdir", type=Path, default=Path.cwd())
     parser.add_argument("--add-dir", type=Path, action="append", default=[], help="Add a read-only workspace directory")
@@ -313,11 +315,12 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
         parser.error("--compact-after-turn must leave a subsequent generation turn.")
     if args.provider != "anthropic" and (args.clear_old_at is not None or args.anthropic_prompt_cache):
         parser.error("--clear-old-at and --anthropic-prompt-cache require --provider anthropic.")
+    if args.reasoning_effort and (args.task is None or args.provider not in ("anthropic", "openai")):
+        parser.error("--reasoning-effort requires a one-shot Anthropic or OpenAI task.")
     if args.provider == "chat-completions":
         if not args.model:
             parser.error("Chat Completions requires --model.")
-        if not args.preset and not args.base_url:
-            parser.error("Use --base-url with --provider chat-completions, or select a --preset.")
+
 
     # A wheel install uses the process environment. An editable install can load the checkout's .env.
     project_root = Path(__file__).resolve().parents[1]
@@ -466,6 +469,15 @@ def _run_provider(
 
     identity = str(project_identity(workdir))
 
+    request_options = dict(REQUEST_OPTIONS)
+    output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
+    request_options[output_key] = args.max_output_tokens
+    if args.reasoning_effort is not None:
+        if args.provider == "anthropic":
+            request_options["output_config"] = {"effort": args.reasoning_effort}
+        else:
+            request_options["reasoning"] = REQUEST_OPTIONS["reasoning"] | {"effort": args.reasoning_effort}
+
     def rule_fields() -> dict:
         return {"rules": rules.files.record(), "system": system + workspace_instructions + rules.files.prompt()}
 
@@ -476,10 +488,7 @@ def _run_provider(
         "workdir": str(workdir), "provider": args.provider, "model": model, **rule_fields(),
         "workspace_instructions": workspace_instructions, "compaction_artifacts": True, "project_identity": identity,
         "final_turn_prompt": FINAL_TURN, "preset": args.preset,
-        "request_options": {
-            **REQUEST_OPTIONS,
-            ("max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"): args.max_output_tokens,
-        },
+        "request_options": request_options,
         "context_window_tokens": limits.window_tokens, "max_input_tokens": limits.max_input_tokens,
         "max_turns": args.max_turns, "token_budget": args.token_budget,
         "child_limits": {"max_depth": args.child_depth, "max_concurrent": args.child_concurrency},
@@ -533,8 +542,11 @@ def _run_provider(
 
     def model_for(client, definitions, *, primary=False, prompt=None):
         """Apply the resolved CLI configuration to an already owned client."""
+        options = session_options.copy()
+        if args.provider in ("anthropic", "openai"):
+            options["request_options"] = started["request_options"]
         session = Session(client, model, started["system"] if prompt is None else prompt, args.max_output_tokens,
-                          tools=definitions, **session_options)
+                          tools=definitions, **options)
         if primary and args.compact_reread_files and not hooks:
             session.compaction_file_reader = reread_for_compaction
         return session
@@ -546,7 +558,7 @@ def _run_provider(
         output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
         options = {key: saved.get(key, False if key == "protect_clear_tools" else default)
                    for key, default in session_options.items()}
-        if args.provider in ("openai", "chat-completions"):
+        if args.provider in ("anthropic", "openai", "chat-completions"):
             options["request_options"] = request_options
         resumed = Session(client, model, saved["system"], request_options[output_key],
                           final_turn_prompt=saved["final_turn_prompt"], tools=definitions, **options)
@@ -1059,16 +1071,16 @@ def _resolve_endpoint(args: argparse.Namespace, config: RuntimeConfig) -> tuple[
     """Keep SDK defaults and check project-supplied origins before creating a client."""
     preset = CHAT_PRESETS.get(args.preset)
     if preset:
-        default = preset.base_url
+        default = os.getenv(CHAT_BASE_URL_ENV[args.preset]) or preset.base_url
     elif args.provider in DEFAULT_ENDPOINTS:
         env_name, default = DEFAULT_ENDPOINTS[args.provider]
         default = os.getenv(env_name) or default
     else:
-        default = None
+        default = os.getenv(CHAT_BASE_URL_ENV[None])
 
     endpoint = args.base_url or default
     if endpoint is None:
-        raise ConfigError("Select an API base URL.")
+        raise ConfigError("Use --base-url or WIPPEN_CHAT_BASE_URL with --provider chat-completions.")
     origin = endpoint_origin(endpoint)
     if config.sources["base_url"] == "project":
         print(f"wippen: project configuration sets the API base URL to {origin} (origin shown).",
@@ -1076,7 +1088,7 @@ def _resolve_endpoint(args: argparse.Namespace, config: RuntimeConfig) -> tuple[
         trusted = config.user_base_url or default
         if (trusted is None or origin != endpoint_origin(trusted)) and not args.allow_project_base_url:
             raise ConfigError("Pass --allow-project-base-url to use this project endpoint or override it with --base-url.")
-    return args.base_url or (preset.base_url if preset else None), endpoint
+    return args.base_url or (default if args.provider == "chat-completions" else None), endpoint
 
 
 def _resolve_limits(known: ContextLimits | None, requested_window: int | None) -> ContextLimits | None:

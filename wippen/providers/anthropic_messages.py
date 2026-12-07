@@ -50,7 +50,7 @@ class AnthropicSession(SessionMedia):
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
         clear_old_at: int | None = None, prompt_cache: bool = False, protect_clear_tools: bool = False,
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
-        final_turn_prompt: str = FINAL_TURN,
+        final_turn_prompt: str = FINAL_TURN, request_options: dict | None = None,
     ):
         """Fix the client, model, system prompt and provider options for the run."""
         endpoint = str(getattr(client, "base_url", "")).rstrip("/")
@@ -63,6 +63,8 @@ class AnthropicSession(SessionMedia):
         self._clear_old_at = clear_old_at
         self._protect_clear_tools = protect_clear_tools
         self._prompt_cache = prompt_cache
+        output_config = (request_options or {}).get("output_config")
+        self._output_config = {"output_config": output_config} if output_config else {}
         self.tool_loading = ToolLoading(
             tools, enabled=model in INLINE_TOOL_MODELS
             and str(getattr(client, "base_url", "")).rstrip("/") == "https://api.anthropic.com",
@@ -94,7 +96,7 @@ class AnthropicSession(SessionMedia):
 
         request = {
             "model": self._model, "system": self._system, "tools": list(self.tools),
-            "tool_choice": {"type": "auto" if allow_tools else "none"}, "messages": messages,
+            "tool_choice": {"type": "auto" if allow_tools else "none"}, "messages": messages, **self._output_config,
         }
         # A signed summary must retain its beta header during both count and
         # generation. Service-side clearing preserves the original call inputs.
@@ -234,7 +236,7 @@ class AnthropicSession(SessionMedia):
                 model=self._model, max_tokens=self._output_tokens,
                 system=self._system, tools=tools, messages=messages,
                 betas=[COMPACTION_BETA, *([INLINE_TOOLS_BETA] if self.tool_loading.active else [])],
-                compaction={"type": "summarize"},
+                compaction={"type": "summarize"}, **self._output_config,
             )
         except anthropic.APIStatusError as exc:
             retry = http_retry(exc.status_code, exc.response.headers, operation="compaction")
