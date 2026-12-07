@@ -78,6 +78,7 @@ class RestoredSession:
     retry_typed: str | None = None
     interrupted_batch: tuple[ToolResult, ...] | None = None
     workspace_instructions: str | None = None
+    rules: dict | None = None
     deferred_tools: tuple[ToolDefinition, ...] | None = None
     context_meter: ContextMeter = field(default_factory=ContextMeter)
     retained_tool_turn: int | None = None
@@ -241,6 +242,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             raise ResumeError(f"The {name} differs from the saved session. Restore it or start a new session.")
     try:
         instructions = _field(first, "workspace_instructions", str, NoneType, default=None)
+        rules = _field(first, "rules", dict, NoneType, default=None)
         deferred_tools = tuple(_definition(item) for item in _field(first, "deferred_tools", list)) if "deferred_tools" in first else None
         for key, types in (
             ("system", (str,)), ("final_turn_prompt", (str,)), ("tools", (list,)),
@@ -371,10 +373,13 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     conversation = conversation.append(user)
                 exchanges.append([_field(data, "typed", str, default=text), ""])
                 open_input = True
-            elif event in {"workspace.directory_added", "workspace.instructions_updated"}:
+            elif event in {"workspace.directory_added", "workspace.instructions_updated", "rules.changed"}:
                 if event == "workspace.directory_added":
                     roots.append(_workspace_root(_field(data, "root", dict)))
                     message = _message(_field(data, "message", dict))
+                elif event == "rules.changed":
+                    rules = _field(data, "rules", dict)
+                    message = UserMessage(_field(data, "message", str))
                 else:
                     instructions = _field(data, "instructions", str)
                     message = instructions_message(instructions)
@@ -579,7 +584,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], retry_text=retry_text,
         retry_typed=retry_typed,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
-        context_meter=meter,
+        context_meter=meter, rules=rules,
         retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=untrusted,
     )
 
@@ -621,7 +626,7 @@ def _records(lines: Iterable[bytes], store: AttachmentStore | None = None) -> It
             locations = tuple(block_locations(record["event"], data))
         except (KeyError, TypeError, ValueError) as exc:
             raise ResumeError(f"Cannot decode record {index}: {exc}") from exc
-        version = event_log_version(version, record["event"], bool(locations))
+        version = event_log_version(version, record["event"], bool(locations), data)
         recorded = record.get("version")
         if type(recorded) is not int or recorded != version:
             label = f" {recorded}" if type(recorded) is int else ""

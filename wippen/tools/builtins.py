@@ -78,7 +78,7 @@ def workspace_read_tools(workspace: Workspace, *, bound_paths: bool = False) -> 
 
 def builtin_registry(
     workspace: Workspace, log: EventLog | CurrentLog, *, extra_tools: Iterable[Capability] = (),
-    policy: PermissionPolicy = PermissionPolicy(), offline_shell: bool = False,
+    policy: PermissionPolicy | Callable[[], PermissionPolicy] = PermissionPolicy(), offline_shell: bool = False,
     network=None, shell_notice=None, tree: ChildTree | None = None, backend_problem=None,
     child_shell: bool = False, hooks=(),
     resolve_skill: Callable[[str], Resource] | None = None,
@@ -148,7 +148,7 @@ def builtin_registry(
 
 
 def workspace_registry(
-    workspace: Workspace, tools: Iterable[Capability], policy: PermissionPolicy, *,
+    workspace: Workspace, tools: Iterable[Capability], policy: PermissionPolicy | Callable[[], PermissionPolicy], *,
     resolve_skill: Callable[[str], Resource] | None = None,
     pre_tool=None,
 ) -> ToolRegistry:

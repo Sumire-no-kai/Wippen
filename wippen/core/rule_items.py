@@ -1,0 +1,213 @@
+"""Load personal rules and turn restrictions into ordinary permission rules."""
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from ..safety.policy import PATH_ACTIONS, PermissionPolicy, Rule
+
+ITEM_LIMIT = 1_000
+SESSION_LIMIT = 10_000
+FILE_SCOPES = ("all", "project")
+SCOPE_NAMES = {"all": "All projects", "project": "This project, me only", "chat": "This conversation"}
+_ACTION = re.compile(r"[A-Za-z0-9_-]+")
+
+
+class RuleError(ValueError):
+    """A rules operation failed with a message suitable for the user."""
+
+
+def project_identity(start: Path) -> Path:
+    """Use the common Git directory so separate worktrees share personal rules."""
+    start = start.resolve()
+    for directory in (start, *start.parents):
+        marker = directory / ".git"
+        if marker.is_dir():
+            gitdir = marker
+        elif marker.is_file():
+            line = marker.read_text(encoding="utf-8").strip()
+            if not line.startswith("gitdir: ") or "\n" in line or not line[8:]:
+                raise RuleError(f"Invalid Git directory pointer in {marker}.")
+            gitdir = directory / line[8:]
+        else:
+            continue
+        try:
+            common = (gitdir / "commondir").read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return gitdir.resolve()
+        if not common or "\n" in common:
+            raise RuleError(f"Invalid common Git directory pointer in {gitdir / 'commondir'}.")
+        return (gitdir / common).resolve()
+    return start
+
+
+@dataclass(frozen=True)
+class Item:
+    """A validated item with its original fields for a lossless file update."""
+
+    record: dict
+
+    @property
+    def id(self) -> str:
+        return self.record["id"]
+
+    @property
+    def text(self) -> str:
+        return self.record["text"] if self.record["kind"] == "instruction" else ""
+
+    @classmethod
+    def parse(cls, record: object) -> "Item":
+        if (not isinstance(record, dict) or not isinstance(record.get("id"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]+", record["id"])
+                or not isinstance(record.get("added_at"), str)):
+            raise RuleError("Each rule item needs an ID and an added_at timestamp.")
+        try:
+            datetime.fromisoformat(record["added_at"])
+        except ValueError as exc:
+            raise RuleError("Invalid rule timestamp.") from exc
+        item = cls(record)
+        if record.get("kind") == "instruction":
+            if not isinstance(record.get("text"), str) or not item.text.strip():
+                raise RuleError("An instruction needs text.")
+        elif record.get("kind") == "restriction":
+            rule = record.get("rule")
+            if (not isinstance(rule, dict) or not isinstance(rule.get("action"), str)
+                    or not _ACTION.fullmatch(rule["action"]) or rule.get("effect") not in ("ask", "deny")):
+                raise RuleError("A restriction needs an action and an ask or deny effect.")
+            if "resource" in rule and (
+                rule["action"] not in PATH_ACTIONS or not isinstance(rule["resource"], str)
+                or not rule["resource"].strip() or "\0" in rule["resource"]
+            ):
+                raise RuleError("A restriction resource must name a path for a file tool or shell working directory.")
+        else:
+            raise RuleError("A rule item must be an instruction or restriction.")
+        return item
+
+    def restriction(self, workdir: Path) -> Rule | None:
+        if self.record["kind"] != "restriction":
+            return None
+        rule = self.record["rule"]
+        resource = rule.get("resource")
+        return Rule(rule["action"], rule["effect"], (workdir / Path(resource).expanduser()).resolve() if resource else None)
+
+
+def instruction_size(items: tuple[Item, ...]) -> int:
+    return sum(len(item.text) for item in items)
+
+
+def check_caps(items: tuple[Item, ...]) -> None:
+    """Admit the complete set or report the limit so no instruction disappears silently."""
+    if any(len(item.text) > ITEM_LIMIT for item in items) or instruction_size(items) > SESSION_LIMIT:
+        raise RuleError(f"Instructions total {instruction_size(items):,}/{SESSION_LIMIT:,} characters "
+                        f"with a limit of {ITEM_LIMIT:,} characters per instruction.")
+
+
+def _object(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise RuleError("Duplicate JSON fields.")
+    return result
+
+
+@dataclass(frozen=True)
+class RuleFile:
+    path: Path
+    data: dict
+    items: tuple[Item, ...]
+    digest: str | None
+
+    @classmethod
+    def load(cls, path: Path) -> "RuleFile":
+        try:
+            try:
+                raw = path.read_bytes()
+            except FileNotFoundError:
+                return cls(path, {}, (), None)
+            data = json.loads(raw, object_pairs_hook=_object)
+            if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                raise RuleError("Expected an object containing an items list.")
+            items = tuple(Item.parse(row) for row in data["items"])
+            check_caps(items)
+            return cls(path, data, items, hashlib.sha256(raw).hexdigest())
+        except (OSError, ValueError, KeyError) as exc:
+            raise RuleError(f"Cannot load rules from {path}: {exc}") from exc
+
+    def write(self, items: tuple[Item, ...], *, project: Path | None = None) -> None:
+        """Publish a private replacement while preserving fields from this file."""
+        check_caps(items)
+        data = self.data | {"items": [item.record for item in items]}
+        if project is not None:
+            data["project"] = str(project)
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # mkdir(parents=True) creates intermediate directories with its default
+        # mode. A private leaf and private replacement protect the contents.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.close()
+                temporary.replace(self.path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def record(self) -> dict:
+        return {"ids": [item.id for item in self.items], "digest": self.digest}
+
+
+@dataclass(frozen=True)
+class FileRules:
+    all: RuleFile
+    project: RuleFile
+
+    @classmethod
+    def load(cls, config: Path, workdir: Path) -> "FileRules":
+        identity = project_identity(workdir)
+        key = hashlib.sha256(os.fsencode(os.path.normcase(identity))).hexdigest()
+        files = cls(RuleFile.load(config / "rules.json"), RuleFile.load(config / "projects" / key / "rules.json"))
+        if len({item.id for item in files.items}) != len(files.items):
+            raise RuleError(f"Duplicate rule ID in {files.all.path} or {files.project.path}.")
+        try:
+            check_caps(files.items)
+        except RuleError as exc:
+            raise RuleError(f"{files.all.path} and {files.project.path}: {exc}") from exc
+        return files
+
+    @property
+    def items(self) -> tuple[Item, ...]:
+        return self.all.items + self.project.items
+
+    def record(self) -> dict:
+        return {scope: getattr(self, scope).record() for scope in FILE_SCOPES}
+
+    def prompt(self) -> str:
+        sections = []
+        for scope in FILE_SCOPES:
+            lines = [f"- [{item.id}] {item.text}" for item in getattr(self, scope).items if item.text]
+            if lines:
+                sections.append(f"{SCOPE_NAMES[scope]}:\n" + "\n".join(lines))
+        return "\n\nPersonal rules\n" + "\n\n".join(sections) if sections else ""
+
+    def policy(self, base: PermissionPolicy, workdir: Path) -> PermissionPolicy:
+        restrictions = tuple(rule for item in self.items if (rule := item.restriction(workdir)) is not None)
+        return PermissionPolicy(base.mode, base.rules + restrictions)
+
+    def change_message(self, previous: dict | None) -> str | None:
+        """Compare the last applied files so an unchanged resume appends nothing."""
+        if previous is None and not self.items:
+            return None
+        if previous is not None and all(previous.get(scope, {}).get("digest") == getattr(self, scope).digest
+                                        for scope in FILE_SCOPES):
+            return None
+        current = self.prompt() or "\n\nThere are no active personal instructions in the files."
+        return "Personal rule files have changed. Use the current rules below going forward." + current
+
+    def banner(self) -> str:
+        return f"rules {len(self.items)} · {instruction_size(self.items):,}/{SESSION_LIMIT:,} characters"

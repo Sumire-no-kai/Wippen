@@ -24,8 +24,12 @@ UNTRUSTED_SOURCES = frozenset({"mcp", "shell_network", "child", "parent"})
 REPLAY_EVENTS_V3 = frozenset({"input.tool_progress_retained", "tool.batch_recovered", "workspace.instructions_updated"})
 
 
-def event_log_version(version: int, event: str, has_media: bool) -> int:
+def event_log_version(version: int, event: str, has_media: bool, data: dict | None = None) -> int:
     """Promote at the first record an older reader cannot safely replay."""
+    rules = data.get("rules") if event == "session.started" and data else None
+    has_items = isinstance(rules, dict) and any(isinstance(scope, dict) and scope.get("ids") for scope in rules.values())
+    if event == "rules.changed" or has_items:
+        return max(version, 6)
     if event == "context.outputs_masked":
         return max(version, 5)
     if event == "security.context_marked":
@@ -196,7 +200,7 @@ class EventLog:
         """Flush one complete record and then advance the in-memory sequence."""
         if self._file is None:
             raise RuntimeError("Event log is not open")
-        version = event_log_version(self.version, event, next(block_locations(event, data), None) is not None)
+        version = event_log_version(self.version, event, next(block_locations(event, data), None) is not None, data)
         now = datetime.now(timezone.utc)
         costs, charge = self._costs.advance(event, data, now)
         if charge is not None:
