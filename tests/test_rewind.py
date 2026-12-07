@@ -1,4 +1,5 @@
 import io
+import json
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
@@ -13,7 +14,7 @@ from test_subagents import Session, reply
 from wippen.core.compaction_user_context import recorded_user_inputs
 from wippen.core.context import ContextLimits
 from wippen.core.messages import Conversation, NativeContent, ToolCall, UserMessage, message_record
-from wippen.core.rewind import restore_points
+from wippen.core.rewind import RestorePoint, file_restore_plan, restore_points
 from wippen.core.session_open import CurrentLog
 from wippen.core.sessions import restore
 from wippen.core.tool_registry import ToolApproval
@@ -143,6 +144,35 @@ class RewindTests(unittest.TestCase):
             self.assertEqual(self.path.read_bytes(), b"agent")
             repl.send("Use the same child for another edit")
             self.assertEqual(second_path.read_bytes(), b"agent")
+
+            rows = events_of(repl.log.path)
+            links = [row for row in rows if row["event"] == "subagent.linked"]
+            first, second = [row["sequence"] for row in rows if row["event"] == "user.message"]
+            child_name = links[0]["data"]["child_session_id"] + ".jsonl"
+            child_rows = events_of(self.log_directory / child_name)
+            fixture = self.root / "interrupted"
+            fixture.mkdir()
+            parent_copy = fixture / repl.log.path.name
+            child_copy = fixture / child_name
+
+            def prefix(path, records, *, torn=False):
+                text = "".join(json.dumps(row) + "\n" for row in records)
+                path.write_text(text + ('{"unfinished":' if torn else ""), encoding="utf-8", newline="\n")
+
+            prefix(parent_copy, rows[:links[1]["sequence"] - 1], torn=True)
+            prefix(child_copy, child_rows, torn=True)
+            plan = file_restore_plan(parent_copy, RestorePoint(second, "Second input"))
+            self.assertEqual([entry.first_write.version.path for entry in plan.files], [str(second_path)])
+            self.assertEqual(plan.notices, ())
+            all_writes = file_restore_plan(parent_copy, RestorePoint(first, "First input"))
+            self.assertEqual({entry.first_write.version.path for entry in all_writes.files},
+                             {str(self.path), str(second_path)})
+
+            resume = next(row["sequence"] for row in child_rows if row["event"] == "session.resumed")
+            prefix(child_copy, child_rows[:resume - 1])
+            not_started = file_restore_plan(parent_copy, RestorePoint(second, "Second input"))
+            self.assertEqual((not_started.files, not_started.notices), ((), ()))
+
             self.command(repl, "2", "3")
             self.assertFalse(second_path.exists())
             self.assertEqual(self.path.read_bytes(), b"agent")
