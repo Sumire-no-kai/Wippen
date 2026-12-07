@@ -300,12 +300,14 @@ class Repl:
                 except ModelError as exc:
                     self.display.error(str(exc))
                     continue
-                if entry.startswith("/"):
-                    self.run_command(entry)
-                elif draft is not None and text == draft:
+                if draft is not None and text == draft:
                     # The draft is the expanded message. Log what the user typed,
                     # so referenced content never counts as the user's own words.
+                    # It is checked before commands because a custom command's
+                    # template may start with "/" and must not run as /rules.
                     self.send(draft_typed or text, expanded=text, text_only=True)
+                elif entry.startswith("/"):
+                    self.run_command(entry)
                 else:
                     self.send(entry)
                 if self._exit_status is not None:
