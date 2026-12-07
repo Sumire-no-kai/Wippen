@@ -163,11 +163,20 @@ def instruction_size(items: tuple[Item, ...]) -> int:
     return sum(len(item.text) for item in items)
 
 
+def cap_excess(items: tuple[Item, ...]) -> str | None:
+    """Describe how a set of items exceeds the caps, or return None when it fits."""
+    longer = [item.id for item in items if len(item.text) > ITEM_LIMIT]
+    if not longer and instruction_size(items) <= SESSION_LIMIT:
+        return None
+    detail = f" Longer than that: {', '.join(longer)}." if longer else ""
+    return (f"Instructions total {instruction_size(items):,}/{SESSION_LIMIT:,} characters "
+            f"with a limit of {ITEM_LIMIT:,} characters per instruction.{detail}")
+
+
 def check_caps(items: tuple[Item, ...]) -> None:
-    """Admit the complete set or report the limit so no instruction disappears silently."""
-    if any(len(item.text) > ITEM_LIMIT for item in items) or instruction_size(items) > SESSION_LIMIT:
-        raise RuleError(f"Instructions total {instruction_size(items):,}/{SESSION_LIMIT:,} characters "
-                        f"with a limit of {ITEM_LIMIT:,} characters per instruction.")
+    """Refuse a new instruction unless the complete set it joins fits the caps."""
+    if (excess := cap_excess(items)) is not None:
+        raise RuleError(excess)
 
 
 def _object(pairs: list[tuple[str, object]]) -> dict:
@@ -195,14 +204,12 @@ class RuleFile:
             if not isinstance(data, dict) or not isinstance(data.get("items"), list):
                 raise RuleError("Expected an object containing an items list.")
             items = tuple(Item.parse(row) for row in data["items"])
-            check_caps(items)
             return cls(path, data, items, hashlib.sha256(raw).hexdigest())
         except (OSError, ValueError, KeyError) as exc:
             raise RuleError(f"Cannot load rules from {path}: {exc}") from exc
 
     def write(self, items: tuple[Item, ...], *, project: Path | None = None) -> "RuleFile":
         """Publish a private replacement while preserving fields from this file."""
-        check_caps(items)
         data = self.data | {"items": [item.record for item in items]}
         if project is not None:
             data["project"] = str(project)
@@ -242,10 +249,6 @@ class FileRules:
         files = cls(RuleFile.load(config / "rules.json"), RuleFile.load(config / "projects" / key / "rules.json"))
         if len({item.id for item in files.items}) != len(files.items):
             raise RuleError(f"Duplicate rule ID in {files.all.path} or {files.project.path}.")
-        try:
-            check_caps(files.items)
-        except RuleError as exc:
-            raise RuleError(f"{files.all.path} and {files.project.path}: {exc}") from exc
         return files
 
     @property
@@ -287,7 +290,6 @@ class FileRules:
 def chat_items(records: list) -> tuple[Item, ...]:
     """Decode a complete snapshot so an interrupted edit needs no special replay."""
     items = tuple(Item.parse(record) for record in records)
-    check_caps(items)
     if len({item.id for item in items}) != len(items):
         raise RuleError("Duplicate conversation rule ID.")
     return items
@@ -307,8 +309,8 @@ def restated_rules(events: Iterable[dict]) -> str:
     instructions added since the start, and the IDs removed since then, so a
     removed instruction still shown in the system prompt is not followed
     again. It is rebuilt from the log alone, so a resumed session writes the
-    same note. The restated instructions are part of the active set and are
-    checked against the same caps.
+    same note. The restated instructions are part of the active set, which
+    loads in full even over the caps, so they are restated in full too.
     """
     loaded: set[str] = set()
     seen: dict[str, None] = {}
@@ -333,7 +335,6 @@ def restated_rules(events: Iterable[dict]) -> str:
     current = chat_items(chat)
     new = {scope: tuple(item for item in map(Item.parse, (added or {}).get(scope, ())) if item.id not in loaded)
            for scope in FILE_SCOPES}
-    check_caps(current + new["all"] + new["project"])
     sections = [f"{SCOPE_NAMES[scope]}:\n" + "\n".join(f"- [{item.id}] {item.text}" for item in items)
                 for scope, items in new.items() if items]
     parts = [chat_instructions(current)]
@@ -370,7 +371,6 @@ class SessionRules:
     def validated_policy(self, files: FileRules, chat: tuple[Item, ...]) -> PermissionPolicy:
         if len({item.id for item in files.items + chat}) != len(files.items) + len(chat):
             raise RuleError("A file rule and a conversation rule have the same ID.")
-        check_caps(files.items + chat)
         base = files.policy(self.base, self.workdir)
         restrictions = tuple(rule for item in chat if (rule := item.restriction(self.workdir)) is not None)
         return PermissionPolicy(base.mode, base.rules + restrictions)
@@ -381,3 +381,16 @@ class SessionRules:
     def totals(self) -> str:
         items = self.files.items + self.chat
         return f"{len(items)} rules · {instruction_size(items):,}/{SESSION_LIMIT:,} instruction characters"
+
+    def cap_warning(self) -> str | None:
+        """Explain a set over the caps, which loads in full but admits no new instruction.
+
+        The files hold only the user's own text, so refusing to start would
+        only lock them out of the project. Restrictions are not counted and
+        protect the user, so they stay available, as do removals.
+        """
+        excess = cap_excess(self.files.items + self.chat)
+        if excess is None:
+            return None
+        return (f"Personal rules are over the limit. {excess} All of them are loaded, but no instruction can be "
+                "added until /rules remove ID brings them within it.")

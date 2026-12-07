@@ -8,7 +8,9 @@ import unittest
 from pathlib import Path
 
 from wippen.core.events import EventLog
-from wippen.core.rule_items import FileRules, Item, RuleError, check_caps, project_identity
+from wippen.core.rule_items import (
+    FileRules, Item, RuleError, SessionRules, chat_items, check_caps, project_identity, restated_rules,
+)
 from wippen.core.sessions import restore
 from wippen.safety.policy import PermissionPolicy, Rule
 
@@ -120,17 +122,33 @@ class RuleItemsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuleError, "Invalid common Git directory pointer"):
             project_identity(self.work)
 
-    def test_caps_and_malformed_files(self):
+    def test_rules_over_the_caps_load_and_malformed_files_fail(self):
         items = tuple(Item.parse(instruction(f"r{i}", "a" * 1000)) for i in range(10))
         check_caps(items)
         with self.assertRaisesRegex(RuleError, "10,001/10,000"):
             check_caps((*items, Item.parse(instruction("extra", "z"))))
-        with self.assertRaisesRegex(RuleError, "1,000 characters per instruction"):
+        with self.assertRaisesRegex(RuleError, "1,000 characters per instruction. Longer than that: long."):
             check_caps((Item.parse(instruction("long", "x" * 1001)),))
+        # The files hold only the user's own text, so a set over either cap
+        # loads in full with a warning instead of refusing to start.
+        long = Item.parse(instruction("long", "x" * 1001))
         files = self.load()
         files.all.write(items[:7])
-        files.project.write(items[7:] + (Item.parse(instruction("extra", "z")),))
-        with self.assertRaisesRegex(RuleError, "10,001/10,000"):
+        files.project.write(items[7:] + (long,))
+        self.assertEqual(self.load().items, (*items, long))
+        warning = SessionRules(self.config, self.work, PermissionPolicy()).cap_warning()
+        self.assertIn("11,001/10,000", warning)
+        self.assertIn("Longer than that: long.", warning)
+        self.assertIn("/rules remove ID", warning)
+        # Resume decodes conversation items, and compaction restates file items
+        # added since the start, from the same over-cap set.
+        self.assertEqual(chat_items([long.record]), (long,))
+        note = restated_rules([{"event": "session.started", "data": {"rules": {}}},
+                               {"event": "rules.changed", "data": self.load().change_fields()}])
+        self.assertIn(f"- [long] {long.text}", note)
+
+        files.all.write((long,))
+        with self.assertRaisesRegex(RuleError, "Duplicate rule ID"):
             self.load()
         files.all.path.write_text('{"items":[{"kind":"instruction"}]}', encoding="utf-8")
         with self.assertRaisesRegex(RuleError, "Cannot load rules from .*rules.json"):
@@ -226,41 +244,66 @@ class RuleItemsTests(unittest.TestCase):
             self.assertEqual(restored.conversation.messages, previous.messages)
             self.assertEqual([item.record for item in restored.chat_rules], [rule])
 
-    def test_adding_for_all_projects_keeps_every_stored_project_within_the_cap(self):
+    def test_over_the_cap_only_restrictions_and_removals_change_rules_until_there_is_room(self):
         from types import SimpleNamespace
-        from wippen.core.rule_items import SessionRules
         from wippen.repl.rules_commands import connect_rules
 
-        def run(workdir, *arguments):
-            commands, errors = [], []
-            state = SessionRules(self.config, workdir, PermissionPolicy())
-            connect_rules(SimpleNamespace(add_command=commands.append), state)
-            with EventLog(self.root / "logs") as log:
-                log.append("session.started", task=None, workdir=str(workdir))
-                session = SimpleNamespace(log=log, add_message=lambda _: None, forget_tool_approvals=lambda: None,
-                                          tool_names=frozenset(),
-                                          display=SimpleNamespace(notice=lambda _: None, error=errors.append))
-                for args in arguments:
-                    commands[0].run(session, args)
-            return errors
+        files = self.load()
+        files.all.write(tuple(Item.parse(instruction(f"a{i}", "a" * 1000)) for i in range(6)))
+        files.project.write(tuple(Item.parse(instruction(f"p{i}", "p" * 1000)) for i in range(6)), project=self.work)
+        commands, notices, errors = [], [], []
+        state = SessionRules(self.config, self.work, PermissionPolicy())
+        connect_rules(SimpleNamespace(add_command=commands.append), state)
+        (self.work / "private.txt").write_text("fixture")
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task=None, workdir=str(self.work))
+            session = SimpleNamespace(log=log, add_message=lambda _: None, forget_tool_approvals=lambda: None,
+                                      tool_names=frozenset(), display=SimpleNamespace(notice=notices.append,
+                                                                                       error=errors.append))
 
-        other = self.root / "other"
-        other.mkdir()
-        self.assertEqual(run(self.work, *[f"add project {'p' * 1000}"] * 6), [])
-        errors = run(other, *[f"add all {'a' * 1000}"] * 5)
-        # Only the fifth global item would push the first project past the cap.
-        self.assertEqual(len(errors), 1)
-        self.assertIn(str(self.work), errors[0])
-        self.assertEqual(len(self.load().items), 10)
+            def run(args):
+                del notices[:], errors[:]
+                commands[0].run(session, args)
 
-    def test_resume_over_the_cap_reports_it_without_leaving_the_repl(self):
+            run("")
+            self.assertIn("12,000/10,000", errors[-1])
+            for scope in ("", "chat ", "project ", "all "):
+                with self.subTest(scope=scope):
+                    run(f"add {scope}Keep it short.")
+                    self.assertIn("12,014/10,000", errors[-1])
+                    self.assertIn("Current size: 12 rules · 12,000/10,000", errors[-1])
+            self.assertEqual((len(self.load().items), state.chat), (12, ()))
+            # Restrictions are not counted and protect the user, so they stay available.
+            run("deny read_file private.txt project")
+            run("ask write_file chat")
+            self.assertEqual(errors, [])
+            self.assertEqual(state.policy.decide("read_file", read_only=True, resource=self.work / "private.txt").effect,
+                             "deny")
+            run("remove a0")
+            self.assertEqual(errors, [])
+            self.assertIn("11,000/10,000", notices[-1])
+            run("remove p0")
+            self.assertEqual(errors, [])
+            self.assertTrue(notices[-1].startswith("Removed rule p0"))
+            # A new instruction is still checked strictly against the caps.
+            run("add x")
+            self.assertIn("10,001/10,000", errors[-1])
+            run("remove a1")
+            for scope in ("chat", "project", "all"):
+                run(f"add {scope} Keep {scope} rules short.")
+                self.assertEqual(errors, [])
+        self.assertEqual([item.text for item in state.chat], ["", "Keep chat rules short."])
+        self.assertEqual(self.load().items[-1].text, "Keep project rules short.")
+        self.assertEqual(self.load().all.items[-1].text, "Keep all rules short.")
+        self.assertIsNone(state.cap_warning())
+
+    def test_startup_new_and_resume_over_the_cap_load_with_a_warning(self):
         import io
         from dataclasses import replace
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
         from prompt_toolkit.output.plain_text import PlainTextOutput
         from test_repl import MockAnthropic, settings, sse
-        from wippen.core.rule_items import SessionRules
         from wippen.repl.rules_commands import connect_rules
         from wippen.repl.session import Repl
 
@@ -279,29 +322,101 @@ class RuleItemsTests(unittest.TestCase):
             connect_rules(session, rules)
             return session
 
+        filled = tuple(Item.parse(instruction(f"a{i}", "a" * 950)) for i in range(10))
         shown = io.StringIO()
         with create_pipe_input() as keyboard:
             session = repl(keyboard, shown)
             session._open_session()
             try:
                 session.run_command("/rules add " + "c" * 1000)
+                chat_rule = rules.chat[0]
                 session.send("Hello.")
                 earlier = session.log.session_id
+                # Another session fills the files after that conversation rule was added.
+                self.load().all.write(filled)
+                session.run_command("/new")
+                # The files alone are within the caps.
+                self.assertNotIn("/rules remove ID", shown.getvalue())
+                session.run_command(f"/resume {earlier[:8]}")
+                self.assertEqual(session.log.session_id, earlier)
+                self.assertEqual(rules.chat, (chat_rule,))
+                self.assertIn("Personal rules are over the limit. Instructions total 10,500/10,000", shown.getvalue())
+                self.assertIn("/rules remove ID", shown.getvalue())
+
+                # A file item that reuses a conversation rule's ID still refuses resume.
                 session.run_command("/new")
                 current = session.log.session_id
-                # Another session fills the files after that conversation rule was added.
-                self.load().all.write(tuple(Item.parse(instruction(f"a{i}", "a" * 950)) for i in range(10)))
+                self.load().all.write((*filled, Item.parse(chat_rule.record | {"text": "Clash."})))
                 session.run_command(f"/resume {earlier[:8]}")
                 self.assertEqual(session.log.session_id, current)
-                self.assertIn("10,500/10,000", shown.getvalue())
+                self.assertIn("Its conversation rules cannot be applied beside the personal rule files. "
+                              "A file rule and a conversation rule have the same ID.", shown.getvalue())
             finally:
                 session._close_session()
-        shown = io.StringIO()
-        with create_pipe_input() as keyboard:
-            keyboard.send_text("/exit\r")
-            self.assertEqual(repl(keyboard, shown).run(resume=earlier[:8]), 0)
-        self.assertIn("10,500/10,000", shown.getvalue())
-        self.assertIn("Starting a new session.", shown.getvalue())
+
+        self.load().all.write(filled + (Item.parse(instruction("over", "o" * 600)),))
+        for resume in (None, earlier[:8]):
+            with self.subTest(resume=resume):
+                shown = io.StringIO()
+                with create_pipe_input() as keyboard:
+                    keyboard.send_text("/new\r/exit\r")
+                    self.assertEqual(repl(keyboard, shown).run(resume=resume), 0)
+                text = shown.getvalue()
+                self.assertNotIn("Starting a new session.", text)
+                total = "10,100/10,000" if resume is None else "11,100/10,000"
+                # The warning follows the banner and any recap, just above the prompt.
+                self.assertGreater(text.index(f"Personal rules are over the limit. Instructions total {total}"),
+                                   text.index("resumed session" if resume else "session "))
+                # /new loads the files again and repeats the warning.
+                self.assertIn("Personal rules are over the limit. Instructions total 10,100/10,000",
+                              text.split("new session · log", 1)[1])
+
+    def test_one_shot_run_and_its_child_load_rules_over_the_cap_with_a_warning(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest.mock import patch
+        import httpx2
+        from openai import OpenAI
+        import test_chat_completions as chat
+        from catalog_fixture import cli_main
+        from wippen import cli
+
+        settings = self.root / "config" / "wippen"
+        long = Item.parse(instruction("long", "Keep answers brief. " + "x" * 1000))
+        FileRules.load(settings, self.work).all.write(
+            (*(Item.parse(instruction(f"a{i}", "a" * 950)) for i in range(10)), long))
+        call = {"index": 0, "id": "delegate", "type": "function",
+                "function": {"name": "run_subagent", "arguments": '{"task":"Inspect.","access":"read"}'}}
+        usage = chat.chunk(usage=chat.USAGE)
+        responses = iter((
+            chat.stream(chat.chunk({"tool_calls": [call]}), chat.chunk(finish="tool_calls"), usage),
+            chat.stream(chat.chunk({"content": "Child result"}), chat.chunk(finish="stop"), usage),
+            chat.stream(chat.chunk({"content": "Parent result"}), chat.chunk(finish="stop"), usage),
+        ))
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return next(responses)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, {"WIPPEN_CHAT_API_KEY": "fixture-key", "XDG_CONFIG_HOME": str(settings.parent)},
+                       clear=True),
+            patch.object(cli, "load_dotenv"),
+            patch("openai.OpenAI", side_effect=lambda **options: OpenAI(
+                **options, http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))),
+            redirect_stdout(stdout), redirect_stderr(stderr),
+        ):
+            code = cli_main(["--provider", "chat-completions", "--base-url", "http://test.invalid/v1",
+                             "--model", "fixture-model", "--context-window", "64000", "--workdir", str(self.work),
+                             "--log-dir", str(self.root / "logs"), "--child-depth", "1", "Parent task."])
+        self.assertEqual((code, json.loads(stdout.getvalue())["answer"]), (0, "Parent result"), stderr.getvalue())
+        self.assertIn("wippen: Personal rules are over the limit. Instructions total 10,520/10,000", stderr.getvalue())
+        # The parent and its child both receive every loaded instruction.
+        self.assertEqual(len(requests), 3)
+        for request in requests[:2]:
+            self.assertIn(f"- [long] {long.text}", request["messages"][0]["content"])
 
     def test_file_rule_changes_since_start_survive_compactions_and_resume(self):
         from types import SimpleNamespace

@@ -141,6 +141,9 @@ active instructions and restrictions.
 
 The REPL owns `/rules`. It publishes file edits atomically and appends a
 `rules.changed` message. Conversation items live in that event stream.
+Only a new instruction is checked against the caps. Rules already over them
+load in full everywhere, with a warning whenever a session opens, because
+the files hold only the user's own text.
 Resume uses the recorded system prompt and last file digests, appends a notice
 on a file change, and enforces the current file restrictions. Active
 conversation instructions, file instructions added since the start and the
