@@ -6,6 +6,7 @@ loop changes the conversation.
 """
 
 import json
+import os
 import re
 from copy import copy
 from collections.abc import Iterable, Iterator
@@ -21,7 +22,7 @@ from .context import ContextMeter
 from .cost import CostLedger, PriceCall, SessionCost
 from .rule_items import Item, RuleError, chat_items
 from .input_draft import InputDraft, input_draft
-from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, block_locations, event_log_version, log_in_use
+from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, TornLogTail, block_locations, event_log_version, log_in_use
 from .file_versions import FileVersion
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
@@ -115,6 +116,7 @@ class RestoredSession:
     retained_tool_turn: int | None = None
     file_versions: dict[str, str | None] = field(default_factory=dict)
     untrusted: bool = False
+    torn_tail: TornLogTail | None = None
 
     def record_recovery(self, log: EventLog) -> bool:
         """Commit the same interruption decision for startup and an in-process cancel."""
@@ -144,15 +146,27 @@ class InputBoundary:
     draft: InputDraft
 
 
-def _rewind_targets(path: Path, through_sequence: int | None) -> set[int]:
+def _complete_lines(stream: BinaryIO, through_sequence: int | None = None,
+                    tail: list[int] | None = None) -> Iterator[bytes]:
+    """Yield complete writes. A final unterminated write is outside the log."""
+    for line in islice(stream, through_sequence):
+        if not line.endswith(b"\n"):
+            if tail is not None:
+                tail.append(stream.tell() - len(line))
+            break
+        yield line
+
+
+def _rewind_targets(stream: BinaryIO, through_sequence: int | None) -> set[int]:
     # Read the positions first so replay retains only the historical windows
     # actually named by a rewind, including earlier compaction checkpoints.
-    with path.open("rb") as stream:
-        return {
-            _field(row["data"], "input_sequence", int)
-            for row in _records(islice(stream, through_sequence))
-            if row["event"] == "conversation.rewound"
-        }
+    targets = {
+        _field(row["data"], "input_sequence", int)
+        for row in _records(_complete_lines(stream, through_sequence))
+        if row["event"] == "conversation.rewound"
+    }
+    stream.seek(0)
+    return targets
 
 
 def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = None) -> list[SessionSummary]:
@@ -161,49 +175,81 @@ def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = 
     Child sessions, sessions without any input and sessions that another
     process holds open are left out.
     """
-    sessions = []
-    for path in log_dir.glob("*.jsonl") if log_dir.is_dir() else ():
-        try:
-            with path.open("rb") as stream:
-                records = _records(stream)
-                last = opening = next(records, None)
-                if opening is None or opening["event"] != "session.started" or opening["session_id"] == exclude:
-                    continue
-                first = opening["data"]
-                if "parent_session_id" in first:
-                    continue
-                if started is not None and any(first.get(field) != started.get(field) for field in MATCHING_FIELDS):
-                    continue
-                inputs = {1: first["task"]} if first.get("task") is not None else {}
-                withdrawn = False
-                forked_from, _, forked_input = _fork_record(first)
-                targets = _rewind_targets(path, None)
-                before_input = {1: {}} if 1 in targets else {}
-                for last in records:
-                    event, data = last["event"], last["data"]
-                    if event == "user.message":
-                        if last["sequence"] in targets:
-                            before_input[last["sequence"]] = inputs.copy()
-                        inputs[last["sequence"]] = data["text"]
-                    elif event == "conversation.rewound":
-                        if data["input_sequence"] not in before_input:
-                            raise ResumeError("Invalid conversation rewind boundary.")
-                        inputs = before_input[data["input_sequence"]].copy()
-                        withdrawn = True
-                    elif event in {"reply.finished", "session.finished"} and data.get("input_disposition") == "withdrawn":
-                        inputs.pop(data["input_sequence"], None)
-                        withdrawn = True
-        except ResumeError:
-            continue
-        if (not inputs and not withdrawn and forked_from is None) or log_in_use(path):
-            continue
-        updated = last["time"].astimezone()
-        sessions.append(SessionSummary(
-            path, opening["session_id"], updated,
-            next(iter(inputs.values()), (forked_input or {}).get("typed") or ("[Branch]" if forked_from else "[Withdrawn input]")),
-            len(inputs), first.get("workdir"), forked_from,
-        ))
+    sessions = [summary for path in log_dir.glob("*.jsonl")
+                if (summary := _session_summary(path, started, exclude)) is not None]
     return sorted(sessions, key=lambda session: session.updated, reverse=True)
+
+
+def _session_summary(path: Path, started: dict | None, exclude: str | None,
+                     reference: str = "") -> SessionSummary | None:
+    """Project just the first kept input and count, without decoding stored media."""
+    try:
+        if not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            records = _records(_complete_lines(stream))
+            opening = last = next(records, None)
+            if (opening is None or opening["event"] != "session.started" or opening["session_id"] == exclude
+                    or not opening["session_id"].startswith(reference)):
+                return None
+            first = opening["data"]
+            if "parent_session_id" in first or (
+                    started is not None and any(first.get(field) != started.get(field) for field in MATCHING_FIELDS)):
+                return None
+            task = first.get("task")
+            title, count = (task, 1) if task is not None else (None, 0)
+            forked_from, _, forked_input = _fork_record(first)
+            before_input = {1: (None, 0)} if task is not None else {}
+            pending = None
+            active = 1 if task is not None else None
+            withdrawn = calls = recovery = legacy = False
+            for last in records:
+                event, data = last["event"], last["data"]
+                if event == "user.message":
+                    active = last["sequence"]
+                    pending = before_input[active] = (title, count)
+                    title = _field(data, "typed", str, default=data["text"]) if count == 0 else title
+                    count += 1
+                    calls = recovery = legacy = False
+                elif event == "conversation.rewound":
+                    target = _field(data, "input_sequence", int)
+                    if target not in before_input:
+                        raise ResumeError("Invalid conversation rewind boundary.")
+                    title, count = before_input[target]
+                    withdrawn, active, pending = True, None, None
+                    calls = recovery = legacy = False
+                elif event in {"reply.finished", "session.finished"} and data.get("input_disposition") == "withdrawn":
+                    if data["input_sequence"] != active:
+                        raise ResumeError("Invalid input withdrawal.")
+                    title, count = before_input[active]
+                    withdrawn, active, pending = True, None, None
+                elif event == "turn.started":
+                    calls = False
+                elif event == "model.finished":
+                    message = data.get("message")
+                    calls = bool(isinstance(message, dict) and message.get("calls"))
+                elif event == "turn.finished" and calls:
+                    calls, recovery = False, True
+                elif event == "tool.result_replaced":
+                    recovery = legacy = True
+                elif event in {"tool.batch_recovered", "input.tool_progress_retained"}:
+                    pending, active = None, None
+                    calls = recovery = legacy = False
+                elif event in {"reply.finished", "session.resumed"}:
+                    if pending is not None and not legacy and (
+                            event == "session.resumed" or data.get("answer") is None and data.get("tokens") is None):
+                        title, count = pending
+                    pending, active = None, None
+                    calls = recovery = legacy = False
+            if pending is not None and not (calls or recovery):
+                title, count = pending
+        if (count == 0 and not withdrawn and forked_from is None) or log_in_use(path):
+            return None
+    except (OSError, ResumeError):
+        return None
+    fallback = (forked_input or {}).get("typed") or ("[Branch]" if forked_from else "[Withdrawn input]")
+    return SessionSummary(path, opening["session_id"], last["time"].astimezone(),
+                          fallback if title is None else title, count, first.get("workdir"), forked_from)
 
 
 def find_session(
@@ -211,12 +257,17 @@ def find_session(
     preferred_workdir: Path | None = None,
 ) -> SessionSummary:
     """The latest session for `reference="latest"`, or the one whose ID starts with `reference`."""
-    sessions = list_sessions(log_dir, started, exclude=exclude)
     if reference == "latest":
+        sessions = list_sessions(log_dir, started, exclude=exclude)
         if not sessions:
             raise ResumeError("There is no earlier session for this directory and model.")
         return sessions[0]
-    matches = [session for session in sessions if session.session_id.startswith(reference)]
+    if re.fullmatch(r"[0-9a-f]{32}", reference):
+        exact = _session_summary(log_dir / f"{reference}.jsonl", started, exclude, reference)
+        if exact is not None and exact.session_id == reference:
+            return exact
+    matches = [summary for path in log_dir.glob("*.jsonl")
+               if (summary := _session_summary(path, started, exclude, reference)) is not None]
     if not matches:
         raise SessionNotFound(f"No earlier session here starts with {reference}.")
     if len(matches) > 1 and preferred_workdir is not None:
@@ -295,7 +346,10 @@ def restore(path: Path, started: dict, *, price: PriceCall | None = None,
 def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | None,
              require_finished: bool, through_sequence: int | None = None) -> RestoredSession:
     # Replay in order so only data still needed by the conversation stays live.
-    records = _records(islice(stream, through_sequence), AttachmentStore(path))
+    observed = os.fstat(stream.fileno())
+    targets = _rewind_targets(stream, through_sequence)
+    tail: list[int] = []
+    records = _records(_complete_lines(stream, through_sequence, tail), AttachmentStore(path))
     record = next(records, None)
     if record is None or record["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
@@ -303,7 +357,6 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     _, fork_sequence, forked_input = _fork_record(first)
     fork_prefix = max(1, fork_sequence - 1) if fork_sequence else 0
     forked_draft = _input_draft(forked_input) if forked_input is not None else None
-    targets = _rewind_targets(path, through_sequence)
     boundaries: dict[int, InputBoundary] = {}
     if "workspace_roots" in first:
         try:
@@ -362,6 +415,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     # but do not advance this boundary for a compaction or a final reply.
     legacy_recovery = None
     reply_tokens = 0
+    one_shot_answer = ""
     draft = None
     exchanges: list[list[str]] = [[task, ""]] if task is not None else []
     tokens = 0
@@ -417,6 +471,12 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             elif event == "file.written":
                 observed = FileVersion.from_record(data)
                 file_versions[observed.path] = observed.sha256
+            elif event == "session.resumed" and one_shot_open:
+                if legacy_recovery is not None:
+                    conversation = legacy_recovery
+                tokens += reply_tokens
+                answer = exchanges[-1][1] = one_shot_answer
+                one_shot_open, withdrawable, recovery, legacy_recovery = False, None, None, None
             elif event == "session.resumed" and (open_input or legacy_recovery is not None):
                 # The first resume applied the end-of-log recovery below. Replay
                 # that same boundary before consuming records from the new process.
@@ -518,6 +578,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             elif event == "model.finished":
                 saved_message = _field(data, "message", dict, NoneType)
                 if saved_message is None:
+                    if one_shot_open and legacy_recovery is None:
+                        one_shot_answer = _field(data, "partial_text", str, NoneType, default=None) or one_shot_answer
                     continue  # This model attempt supplied no replayable reply.
                 message = _message(saved_message)
                 if not isinstance(message, AssistantMessage):
@@ -527,6 +589,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 if (not message.calls and message.native is not None and message.native.protocol == "openai"
                         and any(item.get("type") == "function_call" for item in message.native.items)):
                     continue
+                if one_shot_open and legacy_recovery is None:
+                    one_shot_answer = message.text or one_shot_answer
                 withdrawable, media_sequences = None, {}
                 if conversation is None:
                     raise ResumeError("A model reply has no preceding input.")
@@ -571,6 +635,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 results.update((item.call_id, item) for item in recovered)
                 conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
                 tokens += reply_tokens
+                if one_shot_open:
+                    answer = exchanges[-1][1] = one_shot_answer
                 open_input, one_shot_open, recovery, withdrawable = False, False, None, None
                 legacy_recovery = None
                 calls, results, loaded = (), {}, ()
@@ -653,7 +719,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         interrupted_batch = _interrupted_results(calls, results, started_calls)
         results.update((item.call_id, item) for item in interrupted_batch)
         conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
-        tokens += reply_tokens
+        if open_input:
+            tokens += reply_tokens
     elif open_input:
         tokens += reply_tokens
         if recovery is not None:
@@ -665,7 +732,9 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             exchanges.pop()
     elif legacy_recovery is not None and one_shot_open:
         conversation = legacy_recovery
+    if one_shot_open:
         tokens += reply_tokens
+        answer = exchanges[-1][1] = one_shot_answer
     if conversation is not None:
         _check_pairs(conversation)
     return RestoredSession(
@@ -675,6 +744,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter, rules=rules, chat_rules=chat,
         retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
+        torn_tail=TornLogTail(tail[0], observed) if tail else None,
     )
 
 

@@ -15,6 +15,7 @@ from test_compaction import ScriptedSession as CompactingSession
 from test_repl import MockAnthropic, ScriptedSession, calling, events_of, settings, sse, workspace
 from catalog_fixture import cli_main
 from wippen import cli
+from wippen.core import sessions
 from wippen.core.attachments import PdfBlock
 from wippen.core.context import ContextLimits, ContextPolicy
 from wippen.core.events import EventLog, LogUnavailable
@@ -169,7 +170,7 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual([e["event"] for e in events_of(b)][-1], "session.finished")
         self.assertEqual(mock.requests[2]["messages"][0], {"role": "user", "content": "First topic."})
 
-    def test_busy_changed_and_incomplete_logs_are_not_resumed(self):
+    def test_busy_or_changed_logs_fail_and_an_unchanged_torn_tail_recovers(self):
         original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
         (path,) = self.logs()
         restored = restore(path, original.settings.started)
@@ -177,13 +178,53 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(list_sessions(self.root / "logs", original.settings.started), [])
             with self.assertRaisesRegex(LogUnavailable, "another Wippen process"):
                 EventLog.reopen(path, restored.session_id, restored.sequence, restored.read_size).__enter__()
+        prefix = path.read_bytes()
         with path.open("a") as log:
             log.write('{"version": 1')
         with self.assertRaisesRegex(LogUnavailable, "changed after it was read"):
             EventLog.reopen(path, restored.session_id, restored.sequence, restored.read_size).__enter__()
-        with self.assertRaisesRegex(ResumeError, "incomplete record"):
-            restore(path, original.settings.started)
-        self.assertEqual(list_sessions(self.root / "logs", original.settings.started), [])
+        recovered = restore(path, original.settings.started)
+        self.assertEqual(recovered.conversation, restored.conversation)
+        self.assertEqual(path.read_bytes(), prefix + b'{"version": 1')
+        self.assertEqual(list_sessions(self.root / "logs", original.settings.started)[0].path, path)
+        self.repl(MockAnthropic(), "/exit\r", resume="latest")
+        self.assertEqual(self.logs(), [path])
+        self.assertTrue(path.read_bytes().startswith(prefix))
+        self.assertIsNone(restore(path, original.settings.started).torn_tail)
+        self.assertIn("session.resumed", [event["event"] for event in events_of(path)])
+
+    def test_picker_matches_resume_and_full_id_reads_only_one_log(self):
+        directory = self.root / "logs"
+        (directory / "archive.jsonl").mkdir(parents=True)
+        with EventLog(directory) as other:
+            other.append("session.started", task="Other", **STARTED)
+        with EventLog(directory) as log:
+            log.append("session.started", task=None, **STARTED)
+            log.append("user.message", text="Cancelled")
+            log.append("reply.finished", answer=None, tokens=None)
+            log.append("user.message", text="Kept expansion", typed="Kept")
+            log.append("reply.finished", answer="Done.", tokens=1)
+            log.append("user.message", text="Abandoned")
+        with patch.object(sessions, "_records", wraps=sessions._records) as records:
+            summary = find_session(directory, STARTED, log.session_id)
+            self.assertEqual(records.call_count, 1)
+        rebuilt = restore(log.path, STARTED)
+        self.assertEqual((summary.title, summary.inputs), (rebuilt.exchanges[0][0], len(rebuilt.exchanges)))
+        self.assertEqual({row.path for row in list_sessions(directory, STARTED)}, {log.path, other.path})
+
+    def test_missing_one_shot_summary_restores_answer_and_tokens_after_repeated_resume(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Hello", **STARTED)
+            log.append("turn.started", turn=1, allow_tools=True)
+            log.append("model.finished", message=message_record(AssistantMessage("Done.")), tokens=380)
+        for _ in range(3):
+            restored = restore(log.path, STARTED)
+            self.assertEqual((restored.tokens, restored.answer, restored.exchanges), (
+                380, "Done.", (("Hello", "Done."),),
+            ))
+            with EventLog.reopen(log.path, restored.session_id, restored.sequence, restored.read_size,
+                                 version=restored.version) as reopened:
+                reopened.append("session.resumed", after_sequence=restored.sequence)
 
     def test_resume_rejects_a_changed_endpoint_without_echoing_either_origin(self):
         with EventLog(self.root / "logs") as log:
