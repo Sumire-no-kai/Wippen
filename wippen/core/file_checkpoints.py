@@ -51,10 +51,10 @@ class FileCheckpoints:
         self._committed: set[str] = set()
         self._before: dict[str, int] = {}
 
-    def capture(self, path: str, size: int | None, read: Callable[[], bytes]) -> None:
+    def capture(self, path: str, size: int | None, read: Callable[[], bytes]) -> str:
         """Publish the old bytes and the record before permitting the write."""
         if path in self._committed:
-            return
+            return "already_captured"
         fields = {}
         if size is None:
             state = "absent"
@@ -70,6 +70,7 @@ class FileCheckpoints:
                 fields = {"sha256": digest, "size_bytes": len(raw)}
         self.log.append("file.before_write", input_sequence=self.input_sequence, path=path, state=state, **fields)
         self._before[path] = self.log.sequence
+        return state
 
     def written(self, path: str, digest: str | None) -> None:
         """Record which capture a successful mutation used, even before tool completion."""

@@ -30,6 +30,8 @@ def event_log_version(version: int, event: str, has_media: bool, data: dict | No
     """Promote at the first record an older reader cannot safely replay."""
     rules = data.get("rules") if event == "session.started" and data else None
     has_items = isinstance(rules, dict) and any(isinstance(scope, dict) and scope.get("ids") for scope in rules.values())
+    if event == "conversation.rewound":
+        return max(version, 7)
     if event == "rules.changed" or has_items or (event == "session.started" and data and data.get("chat_rules")):
         return max(version, 6)
     if event == "context.outputs_masked":
@@ -222,7 +224,7 @@ class EventLog:
         }
         self._file.write(json.dumps(record, allow_nan=False) + "\n")
         self._file.flush()
-        if event in {"file.before_write", "file.written"}:
+        if event in {"file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}:
             os.fsync(self._file.fileno())
         self._sequence += 1
         self.version = version

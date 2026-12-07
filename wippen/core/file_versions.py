@@ -32,4 +32,4 @@ class FileTracking:
 
     last_seen: Mapping[str, str | None]
     report: Callable[[FileVersion], None]
-    capture: Callable[[str, int | None, Callable[[], bytes]], None] | None = None
+    capture: Callable[[str, int | None, Callable[[], bytes]], str] | None = None

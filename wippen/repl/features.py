@@ -17,6 +17,7 @@ from ..core.messages import ModelError
 from ..tools.workspace import ReadError, Workspace, WorkspaceRoot
 from .attachments import screenshot
 from .audit import audit
+from .checkpoint_commands import connect_checkpoints
 from .workspace_commands import add_directory
 
 
@@ -46,6 +47,7 @@ def connect_features(repl: Repl, *, workspace: Workspace, todos: SessionTodos, c
     fixed = workspace.roots[1:]
     writable = {root.path for root in fixed if not root.read_only}
     repl.attachment_workspace = workspace
+    connect_checkpoints(repl, workspace)
 
     repl.todos = lambda: [TodoItem(item["text"], item["status"]) for item in todos.items]
     repl.completion_sources.append(ReferenceSource(workspace))

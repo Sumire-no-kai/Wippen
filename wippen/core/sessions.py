@@ -7,6 +7,7 @@ loop changes the conversation.
 
 import json
 import re
+from copy import copy
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
@@ -125,6 +126,34 @@ class RestoredSession:
         return True
 
 
+@dataclass(frozen=True)
+class InputBoundary:
+    """State that participates in conversation rewind, excluding metered use and trust."""
+
+    conversation: Conversation | None
+    pending: tuple[UserMessage, ...]
+    exchanges: tuple[tuple[str, str], ...]
+    answer: str
+    meter: ContextMeter
+    todos: tuple[dict, ...]
+    roots: tuple[dict, ...]
+    instructions: str | None
+    rules: dict | None
+    chat: tuple[Item, ...]
+    draft: InputDraft
+
+
+def _rewind_targets(path: Path, through_sequence: int | None) -> set[int]:
+    # Read the positions first so replay retains only the historical windows
+    # actually named by a rewind, including earlier compaction checkpoints.
+    with path.open("rb") as stream:
+        return {
+            _field(row["data"], "input_sequence", int)
+            for row in _records(islice(stream, through_sequence))
+            if row["event"] == "conversation.rewound"
+        }
+
+
 def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = None) -> list[SessionSummary]:
     """Sessions for the same directory, provider and model, newest first.
 
@@ -146,10 +175,19 @@ def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = 
                     continue
                 inputs = {1: first["task"]} if first.get("task") is not None else {}
                 withdrawn = False
+                targets = _rewind_targets(path, None)
+                before_input = {1: {}} if 1 in targets else {}
                 for last in records:
                     event, data = last["event"], last["data"]
                     if event == "user.message":
+                        if last["sequence"] in targets:
+                            before_input[last["sequence"]] = inputs.copy()
                         inputs[last["sequence"]] = data["text"]
+                    elif event == "conversation.rewound":
+                        if data["input_sequence"] not in before_input:
+                            raise ResumeError("Invalid conversation rewind boundary.")
+                        inputs = before_input[data["input_sequence"]].copy()
+                        withdrawn = True
                     elif event in {"reply.finished", "session.finished"} and data.get("input_disposition") == "withdrawn":
                         inputs.pop(data["input_sequence"], None)
                         withdrawn = True
@@ -259,6 +297,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     if record is None or record["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
     first = record["data"]
+    targets = _rewind_targets(path, through_sequence)
+    boundaries: dict[int, InputBoundary] = {}
     if "workspace_roots" in first:
         try:
             for root in _field(first, "workspace_roots", list):
@@ -329,6 +369,9 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     costs = CostLedger(started=first, price=price)
     meter = ContextMeter()
     trust = HistoryTrust()
+    if task is not None and 1 in targets:
+        boundaries[1] = InputBoundary(None, (), (), "", copy(meter), (), (), instructions, rules, chat,
+                                     _input_draft(first, task=True))
     for record in records:
         event, data = record["event"], record["data"]
         try:
@@ -343,17 +386,30 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                         or data.get("stop_reason") == "input_refused" and not withdrawable_media
                         or withdrawable is None or data.get("input_sequence") != withdrawable or conversation is None):
                     raise ResumeError("Invalid input withdrawal.")
-                try:
-                    draft = input_draft(input_data, task=event == "session.finished")
-                except ValueError as exc:
-                    raise ResumeError(str(exc)) from exc
+                draft = _input_draft(input_data, task=event == "session.finished")
                 conversation, pending = before
                 tokens += _field(data, "tokens", int)
                 exchanges.pop()
                 withdrawable, open_input, one_shot_open = None, False, False
                 recovery = legacy_recovery = None
                 continue
-            if event == "session.resumed" and (open_input or legacy_recovery is not None):
+            if event == "conversation.rewound":
+                target = _field(data, "input_sequence", int)
+                boundary = boundaries.get(target)
+                if boundary is None or target >= record["sequence"] or open_input or calls:
+                    raise ResumeError("Invalid conversation rewind boundary.")
+                conversation, pending = boundary.conversation, list(boundary.pending)
+                exchanges = [list(exchange) for exchange in boundary.exchanges]
+                todos, roots = list(boundary.todos), list(boundary.roots)
+                answer, meter, draft = boundary.answer, copy(boundary.meter), boundary.draft
+                instructions, rules, chat = boundary.instructions, boundary.rules, boundary.chat
+                withdrawable = recovery = legacy_recovery = completed_tool_turn = None
+                one_shot_open = False
+                reply_tokens = 0
+            elif event == "file.written":
+                observed = FileVersion.from_record(data)
+                file_versions[observed.path] = observed.sha256
+            elif event == "session.resumed" and (open_input or legacy_recovery is not None):
                 # The first resume applied the end-of-log recovery below. Replay
                 # that same boundary before consuming records from the new process.
                 # Billed usage counts even when the input is rolled back, so
@@ -368,6 +424,12 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 legacy_recovery = None
                 calls, results, loaded = (), {}, ()
             elif event == "user.message":
+                sequence = record["sequence"]
+                if sequence in targets:
+                    boundaries[sequence] = InputBoundary(
+                        conversation, tuple(pending), tuple((user, reply) for user, reply in exchanges),
+                        answer, copy(meter), tuple(todos), tuple(roots), instructions, rules, chat, _input_draft(data),
+                    )
                 draft = None
                 input_data = data
                 withdrawable = record["sequence"]
@@ -566,7 +628,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 legacy_recovery = None
                 tokens, answer = _field(data, "tokens", int), _field(data, "answer", str, NoneType) or ""
                 exchanges[-1][1] = answer
-        except (ResumeError, RuleError) as exc:
+        except (ResumeError, RuleError, ValueError) as exc:
             raise ResumeError(f"Cannot resume at record {record['sequence']}: {exc}") from exc
     if require_finished and record["event"] != "session.finished":
         raise ResumeError("The child session has not finished.")
@@ -605,6 +667,29 @@ def instructions_message(instructions: str) -> UserMessage:
     """Append changed workspace instructions without invalidating the saved request prefix."""
     return UserMessage("Workspace instructions (AGENTS.md) have changed. Use these instructions going forward.\n\n"
                        + (instructions or "The workspace has no AGENTS.md instructions."))
+
+
+def _input_draft(data: dict, *, task: bool = False) -> InputDraft:
+    try:
+        return input_draft(data, task=task)
+    except (TypeError, ValueError) as exc:
+        raise ResumeError(str(exc)) from exc
+
+
+def restore_before_input(path: Path, started: dict, sequence: int, *, price: PriceCall | None = None) -> RestoredSession:
+    """Validate the selected input and reconstruct its predecessor for the live UI."""
+    with path.open("rb") as stream:
+        records = _records(islice(stream, sequence), AttachmentStore(path))
+        target = next(islice(records, sequence - 1, sequence), None)
+    task = sequence == 1
+    if target is None or (task and (target["event"] != "session.started" or target["data"].get("task") is None)
+                          or not task and target["event"] != "user.message"):
+        raise ResumeError("Choose a recorded user input.")
+    draft = _input_draft(target["data"], task=task)
+    before = restore(path, started, through_sequence=max(1, sequence - 1), price=price)
+    if task:
+        before = replace(before, conversation=None, exchanges=())
+    return replace(before, draft=draft)
 
 
 def _records(lines: Iterable[bytes], store: AttachmentStore | None = None) -> Iterator[dict]:

@@ -53,19 +53,30 @@ def recorded_user_inputs(path: Path, through_sequence: int | None = None) -> tup
     replacement during the input keeps it, as replay does. The input still open
     at the end of the read is the one being worked on, so it counts.
 
-    The REPL offers a withdrawn input again as a draft of its expanded text.
-    Before 0.1.0b4, sending that draft unchanged logged it without `typed`, so
+    Older REPLs offered withdrawn input as expanded text. Before 0.1.0b4,
+    sending that draft unchanged logged it without `typed`, so
     such a resend takes the withdrawn input's own words, which a start record
     without `typed` does not have.
     """
     inputs = {}
+    targets = {
+        row["data"]["input_sequence"]
+        for row in recorded_events(path, through_sequence)
+        if row["event"] == "conversation.rewound"
+    }
+    before_input = {}
     sent = {}  # The expanded text each input recorded, to recognize a resent draft.
     draft = None  # (expanded text, own words) of a withdrawn input, until the next input.
     open_input = None
     replaced = False
     for event in recorded_events(path, through_sequence):
         name, data = event["event"], event["data"]
-        if name == "session.started":
+        if event["sequence"] in targets:
+            before_input[event["sequence"]] = inputs.copy()
+        if name == "conversation.rewound":
+            inputs = before_input[data["input_sequence"]].copy()
+            open_input, replaced, draft = None, False, None
+        elif name == "session.started":
             if "parent_session_id" in data:
                 return ()  # Child requests come from the parent model.
             # Without `typed`, an older one-shot log has only the expanded task,

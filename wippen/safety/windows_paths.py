@@ -1,5 +1,6 @@
 """Local Windows paths anchored to open directory handles."""
 
+from collections.abc import Callable
 import ctypes as C
 from ctypes import wintypes as W
 from contextlib import ExitStack, contextmanager
@@ -221,6 +222,19 @@ class Directory:
         except BaseException:
             _close(handle)
             raise
+
+    def remove_file(self, name: str, verify: Callable[[], None]) -> None:
+        """Delete by handle while the checked name cannot be replaced."""
+        handle, _ = _relative(self.handle, name, _DELETE, 1, _OPEN, _FILE)
+        try:
+            if not same_spelling(_path(handle), self.path / name):
+                raise OSError("The opened Windows filename changed after admission.")
+            verify()
+            removal = W.BOOL(True)
+            if not _set_file_info(handle, 4, C.byref(removal), C.sizeof(removal)):
+                raise C.WinError(C.get_last_error())
+        finally:
+            _close(handle)
 
     @contextmanager
     def stage(self, name: str):

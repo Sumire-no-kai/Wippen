@@ -247,7 +247,7 @@ class FileTools:
             encoded = updated.encode("utf-8")
             if tracking is not None and tracking.capture is not None:
                 tracking.capture(str(key), version.st_size, lambda: raw)
-            _replace_file(self._workspace, target, encoded, version)
+            replace_file_bytes(self._workspace, target, encoded, version)
             if tracking is not None:
                 tracking.report(FileVersion(str(key), sha256(encoded).hexdigest(), "wrote"))
         except ReadError as exc:
@@ -279,7 +279,7 @@ class FileTools:
             if tracking is not None and tracking.capture is not None:
                 tracking.capture(str(key), previous.st_size if previous is not None else None,
                                  lambda: read_snapshot(target, previous))
-            _replace_file(self._workspace, target, encoded, previous)
+            replace_file_bytes(self._workspace, target, encoded, previous)
             if tracking is not None:
                 tracking.report(FileVersion(str(key), sha256(encoded).hexdigest(), "created" if previous is None else "wrote"))
         except ReadError as exc:
@@ -320,10 +320,29 @@ class FileTools:
         return target
 
 
-def _replace_file(workspace: Workspace, target: Path, data: bytes, previous: os.stat_result | None) -> None:
+def replace_file_bytes(workspace: Workspace, target: Path, data: bytes | None, previous: os.stat_result | None) -> None:
     """Write beside the destination and verify scope and version before replacement."""
     if previous is not None and not stat.S_ISREG(previous.st_mode):
         raise ToolError("Path must name a regular file.")
+    if data is None:
+        if previous is None:
+            raise ToolError("The file no longer exists.")
+        if sys.platform == "win32":
+            def verify() -> None:
+                checked = workspace.resolve(str(target), write=True)
+                if (not windows_paths.same_spelling(checked, target)
+                        or _version(target.lstat()) != _version(previous)):
+                    raise ToolError("The file changed before removal.")
+            with windows_paths.open_directory(target.parent) as parent:
+                parent.remove_file(target.name, verify)
+        else:
+            with open_parent(target) as parent:
+                if (workspace.resolve(str(target), write=True) != target
+                        or not os.path.samestat(os.fstat(parent), target.parent.stat())
+                        or _version(os.stat(target.name, dir_fd=parent, follow_symlinks=False)) != _version(previous)):
+                    raise ToolError("The file changed before removal.")
+                os.unlink(target.name, dir_fd=parent)
+        return
     if sys.platform == "win32":
         with windows_paths.open_directory(target.parent) as parent:
             with parent.stage(".wippen-write-" + token_hex(16)) as (stream, publish):

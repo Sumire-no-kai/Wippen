@@ -52,7 +52,7 @@ from ..core.old_images import ImagePosition, old_images
 from ..core.session_open import CurrentLog, open_session
 from ..core.rule_items import RuleError, SessionRules
 from ..core.input_draft import InputDraft, input_draft
-from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
+from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore, restore_before_input
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS
 from ..tools.attachments import read_attachment, resize_new_images
@@ -491,6 +491,34 @@ class Repl:
             return False
         return answer.strip().casefold() in {"y", "yes"}
 
+    def private_archive_allowed(self) -> bool:
+        check = self._registry.output_directory_allowed
+        return check is not None and check(self.log.path.parent)
+
+    def rewind_boundary(self, sequence: int) -> RestoredSession:
+        """Check the chosen conversation before a combined rewind changes any files."""
+        boundary = restore_before_input(self.log.path, self.settings.started, sequence, price=self.settings.price)
+        self._check_chat_rules(boundary)
+        return boundary
+
+    def rewind_conversation(self, sequence: int, boundary: RestoredSession) -> None:
+        """Commit the rewind and switch to the window the next resume will reconstruct."""
+        self.log.append("conversation.rewound", input_sequence=sequence)
+        self.conversation = boundary.conversation
+        self.answer = boundary.answer
+        self._pending = list(boundary.pending)
+        self._context_meter = boundary.context_meter
+        self.context = None
+        self.last_timing = None
+        self._set_draft(boundary.draft)
+        self.forget_tool_approvals()
+        if self.prepare_session_state is not None:
+            self.prepare_session_state(boundary)()
+        if self.settings.rules is not None:
+            self.settings.rules.reload(boundary.chat_rules)
+        self._sync_session_instructions(boundary)
+        self.display.notice("Conversation restored. Review the draft before sending.")
+
     def _restore_interrupted_input(self) -> bool:
         restored = restore(self.log.path, self.settings.started, price=self.settings.price)
         if not restored.record_recovery(self.log):
@@ -767,7 +795,15 @@ class Repl:
         self._context_prefix = fields.get("system", "")
         self._context_meter = restored.context_meter if restored is not None else ContextMeter()
         self._pending = list(restored.pending) if restored else []
-        if restored is not None and "workspace_instructions" in self.settings.started:
+        if restored is not None:
+            self._sync_session_instructions(restored)
+        if self.settings.current_log is not None:
+            self.settings.current_log.attach(self._log)
+        if finish_state is not None:
+            finish_state()
+
+    def _sync_session_instructions(self, restored: RestoredSession) -> None:
+        if "workspace_instructions" in self.settings.started:
             current = self.settings.started["workspace_instructions"]
             previous = restored.workspace_instructions
             if previous is None:
@@ -779,16 +815,11 @@ class Repl:
             if current != previous:
                 self.log.append("workspace.instructions_updated", instructions=current)
                 self.add_message(instructions_message(current))
-        if restored is not None and self.settings.rules is not None:
+        if self.settings.rules is not None:
             rules = self.settings.rules.files
             if (change := rules.change_message(restored.rules)) is not None:
                 self.log.append("rules.changed", **rules.change_fields(), message=change)
                 self.add_message(UserMessage(change))
-        if self.settings.current_log is not None:
-            self.settings.current_log.attach(self._log)
-        if finish_state is not None:
-            finish_state()
-
     def _restore_at_start(self, resume: str) -> RestoredSession | None:
         """Find and rebuild the session to continue, or explain why a new one starts."""
         try:
@@ -806,6 +837,10 @@ class Repl:
     def _restore(self, path: Path) -> RestoredSession:
         """Rebuild a chosen session and check its conversation rules before the current one closes."""
         restored = restore(path, self.settings.started, price=self.settings.price)
+        self._check_chat_rules(restored)
+        return restored
+
+    def _check_chat_rules(self, restored: RestoredSession) -> None:
         if self.settings.rules is not None:
             try:
                 self.settings.rules.check(restored.chat_rules)
@@ -816,7 +851,6 @@ class Repl:
                 raise ResumeError(
                     f"Its conversation rules cannot be applied beside the personal rule files. {exc}",
                 ) from exc
-        return restored
 
     def _pick(self, cancel: str, *, exclude: str | None = None) -> SessionSummary | None:
         """List up to ten earlier sessions and read the number of one."""
