@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -99,7 +100,7 @@ class RuleItemsTests(unittest.TestCase):
         ):
             with self.subTest(target=target.name):
                 (spoofed / ".git").write_text(f"gitdir: {target}\n", encoding="utf-8")
-                with self.assertRaisesRegex(RuleError, f"{spoofed / '.git'}.*{reason}"):
+                with self.assertRaisesRegex(RuleError, f"{re.escape(str(spoofed / '.git'))}.*{reason}"):
                     project_identity(spoofed)
         (spoofed / ".git").unlink()
         (spoofed / ".git").mkdir()
