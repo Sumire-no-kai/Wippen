@@ -199,7 +199,8 @@ spaces or matching a scope name. The default scope is `chat`.
 
 `/rules` shows each item's scope, ID, size and text. An instruction can have
 up to 1,000 characters. All active instructions together can have up to
-10,000. Use the listed ID to remove a rule. When you remove an instruction,
+10,000, and an `all` instruction is refused if any project's rules would
+then exceed that. Use the listed ID to remove a rule. When you remove an instruction,
 Wippen adds a notice for the model. Earlier copies can still appear in the
 current session's history or system prompt. `/new` starts with the current
 file rules. Conversation rules persist through compaction and resume, and
