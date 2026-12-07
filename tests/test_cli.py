@@ -100,6 +100,28 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn(message, stderr.getvalue())
 
+    def test_added_roots_inside_the_state_directory_are_refused(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "project").mkdir()
+            (root / "state" / "inside").mkdir(parents=True)
+            for flag in ("--add-dir", "--add-write-dir"):
+                with self.subTest(flag=flag):
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                        cli_main(["--provider", "anthropic", "--workdir", str(root / "project"),
+                                  "--log-dir", str(root / "state"), flag, str(root / "state" / "inside"), "test"])
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn("Invalid --workdir or --add-dir: Wippen configuration and session state are protected.",
+                                  stderr.getvalue())
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                cli_main(["--provider", "anthropic", "--workdir", str(root / "state" / "inside"),
+                          "--log-dir", str(root / "state"), "test"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("Invalid --workdir or --add-dir: Wippen configuration and session state are protected.",
+                          stderr.getvalue())
+
     def test_chat_configuration_requires_compatible_settings(self):
         base = ["--model", "example", "--context-window", "16000"]
         cases = (

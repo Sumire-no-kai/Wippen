@@ -110,6 +110,24 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ReadError, "read-only"):
             setup.resolve("reference/new.txt", allow_missing=True, write=True)
 
+    def test_roots_inside_the_state_directory_are_refused_before_logging(self):
+        state = self.directory / "state"
+        (state / "inside").mkdir(parents=True)
+        setup = Workspace(self.primary)
+        setup.state_directory = state.resolve()
+        conversation = Conversation.start("Use the project")
+        with EventLog(self.directory / "logs") as log:
+            for path in (state, state / "inside"):
+                with self.assertRaisesRegex(ReadError, "session state are protected"):
+                    append_directory(setup, conversation, log, path)
+                with self.assertRaisesRegex(ReadError, "session state are protected"):
+                    setup.add_root(WorkspaceRoot.from_path(path))
+            # A root that contains the state directory is still allowed.
+            append_directory(setup, conversation, log, self.directory)
+        self.assertEqual([root.path for root in setup.roots], [self.primary.resolve(), self.directory.resolve()])
+        records = [json.loads(line) for line in log.path.read_text().splitlines()]
+        self.assertEqual([record["data"]["root"]["path"] for record in records], [str(self.directory.resolve())])
+
     def test_command_appends_history_and_logs_the_added_root(self):
         setup = Workspace(self.primary)
         conversation = Conversation.start("Use the project")

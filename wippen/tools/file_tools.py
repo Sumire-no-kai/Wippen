@@ -261,7 +261,8 @@ class FileTools:
             text = args["text"]
             _replace_file(self._workspace, target, text, previous)
             if tracking is not None:
-                tracking.report(FileVersion(str(observation_path(target)), sha256(text.encode("utf-8")).hexdigest()))
+                tracking.report(FileVersion(str(observation_path(target)), sha256(text.encode("utf-8")).hexdigest(),
+                                            "created" if previous is None else "wrote"))
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
         except UnicodeError as exc:

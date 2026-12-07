@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from threading import Lock
 from typing import Literal, Protocol
 
@@ -11,6 +12,7 @@ from ..safety.policy import Decision, PermissionPolicy, Resource
 from .cost import SessionCost, SharedCostAllowance
 from .file_versions import FileTracking, FileVersion
 from .messages import ToolCall, ToolResult
+from .saved_outputs import OutputStore, SavedOutput
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,9 @@ class ToolContext:
     untrusted: bool = False
     report_untrusted: Callable[[str], None] | None = None
     report_hook: Callable[[HookDecision], None] | None = None
+    output_store: OutputStore | None = None
+    capture_output: bool = False
+    report_output: Callable[[SavedOutput], None] | None = None
 
 
 class ToolBudget:
@@ -176,6 +181,7 @@ class ToolRegistry:
         bind_resource: Callable[[ToolCall], Resource | None] | None = None,
         scope_snapshot: Callable[[], tuple] = tuple,
         pre_tool: Callable[[ToolCall, Resource | None, ToolContext | None], str | None] | None = None,
+        output_directory_allowed: Callable[[Path], bool] | None = None,
     ):
         """Freeze the declaration order and check schemas before any request."""
         from jsonschema import Draft202012Validator
@@ -186,6 +192,7 @@ class ToolRegistry:
         self._bind_resource = bind_resource
         self._scope_snapshot = scope_snapshot
         self._pre_tool = pre_tool
+        self.output_directory_allowed = output_directory_allowed
         self._tools = {}
         self._definitions = {}
         self._validators = {}
@@ -211,6 +218,7 @@ class ToolRegistry:
         return ToolRegistry(
             (tool for name, tool in self._tools.items() if name in names), policy=self._policy,
             bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot, pre_tool=self._pre_tool,
+            output_directory_allowed=self.output_directory_allowed,
         )
 
     def with_tools(self, extra: Iterable[Capability]) -> "ToolRegistry":
@@ -218,6 +226,7 @@ class ToolRegistry:
         return ToolRegistry(
             (*self._tools.values(), *extra), policy=self._policy,
             bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot, pre_tool=self._pre_tool,
+            output_directory_allowed=self.output_directory_allowed,
         )
 
     def is_read_only(self, name: str) -> bool:

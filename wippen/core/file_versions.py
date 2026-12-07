@@ -10,6 +10,7 @@ import re
 class FileVersion:
     path: str
     sha256: str | None
+    operation: str | None = None
 
     @classmethod
     def from_record(cls, data: object) -> "FileVersion":

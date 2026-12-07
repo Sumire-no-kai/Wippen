@@ -68,6 +68,9 @@ def text_projection(blocks: tuple[ContentBlock, ...]) -> str:
 class AttachmentStore:
     """Read and publish blobs relative to the log, without following archive symlinks."""
 
+    suffix = ".attachments"
+    subdirectories = ("sha256",)
+
     def __init__(self, log_path: Path):
         self.log_path = log_path
 
@@ -75,11 +78,12 @@ class AttachmentStore:
     def _directory(self, create: bool):
         # Anchor both traversals and the final file operation to already-open directory
         # descriptors. Checking resolved path strings first would leave a rename race.
+        components = (self.log_path.stem + self.suffix, *self.subdirectories)
         if sys.platform == "win32":
             from ..safety.windows_paths import open_directory
 
             parent = self.log_path.parent.resolve(strict=True)
-            with open_directory(parent / (self.log_path.stem + ".attachments") / "sha256",
+            with open_directory(parent.joinpath(*components),
                                 create_from=len(parent.parts) if create else None) as directory:
                 yield directory
             return
@@ -87,7 +91,7 @@ class AttachmentStore:
         with ExitStack() as stack:
             parent = os.open(self.log_path.parent, flags)
             stack.callback(os.close, parent)
-            for component in (self.log_path.stem + ".attachments", "sha256"):
+            for component in components:
                 if create:
                     try:
                         os.mkdir(component, 0o700, dir_fd=parent)

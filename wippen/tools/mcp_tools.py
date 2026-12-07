@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import re
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, wait
 from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
@@ -27,6 +27,7 @@ from mcp.types import CONNECTION_CLOSED, PARSE_ERROR, REQUEST_TIMEOUT, CallToolR
 from ..config import MCPServerConfig
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock, text_projection
 from ..core.messages import ModelError
+from ..core.saved_outputs import begin_capture, complete_capture
 from ..core.tool_registry import MCP_TOOL_PREFIX, Tool, ToolDefinition, ToolError, ToolRegistry
 from ..safety.remote_endpoint import (
     ApprovedRemoteTransport, POLICY_DENIALS, RESPONSE_ENCODING_ERROR, RESPONSE_LIMIT_ERROR,
@@ -172,8 +173,38 @@ def _image_content(item: ImageContent) -> ImageBlock:
     return image
 
 
-def _result_content(result: CallToolResult) -> str | tuple[ContentBlock, ...]:
+def _credential_redactor(password: str | None) -> Callable[[str], str]:
+    """Remove a confined server's proxy password and its Basic authorization.
+
+    A JSON escape can conceal a credential from the raw transport filter, so
+    decoded text is scrubbed again before the model or the log sees it.
+    """
+    secrets = (password, b64encode(f"wippen:{password}".encode("ascii")).decode("ascii")) if password else ()
+
+    def redact(text: str) -> str:
+        for secret in secrets:
+            text = text.replace(secret, "[proxy credential]")
+        return text
+
+    return redact
+
+
+def _redact_json(value, redact: Callable[[str], str]):
+    """Apply `redact` to every string in decoded JSON, object keys included."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [_redact_json(item, redact) for item in value]
+    if isinstance(value, dict):
+        return {_redact_json(key, redact): _redact_json(item, redact) for key, item in value.items()}
+    return value
+
+
+def _result_content(
+    result: CallToolResult, *, capture=None, report_output=None, proxy_password: str | None = None,
+) -> str | tuple[ContentBlock, ...]:
     """Preserve text and images in order, leaving endpoint policy to the result normalizer."""
+    redact = _credential_redactor(proxy_password)
     parts: list[str | ImageBlock] = []
     invalid_image = False
     unsupported = False
@@ -181,7 +212,7 @@ def _result_content(result: CallToolResult) -> str | tuple[ContentBlock, ...]:
     has_text_item = False
     for item in result.content:
         if isinstance(item, TextContent):
-            parts.append(item.text)
+            parts.append(redact(item.text))
             has_text = has_text or has_text_item or bool(item.text)
             has_text_item = True
         elif isinstance(item, ImageContent):
@@ -195,10 +226,19 @@ def _result_content(result: CallToolResult) -> str | tuple[ContentBlock, ...]:
     if not has_text:
         parts = [part for part in parts if part != ""]
         if result.structured_content is not None:
-            parts.insert(0, json.dumps(result.structured_content, ensure_ascii=False, allow_nan=False))
+            parts.insert(0, redact(json.dumps(result.structured_content, ensure_ascii=False, allow_nan=False)))
     if unsupported:
         parts.append("MCP returned content that this version cannot attach.")
 
+    if capture is not None:
+        first = True
+        for part in parts:
+            if isinstance(part, str):
+                if not first:
+                    capture.add(b"\n")
+                first = False
+                for offset in range(0, len(part), 8192):
+                    capture.add(part[offset:offset + 8192].encode("utf-8"))
     blocks: list[ContentBlock] = []
     used = 0
     has_previous_text = False
@@ -214,6 +254,9 @@ def _result_content(result: CallToolResult) -> str | tuple[ContentBlock, ...]:
             if used > TEXT_LIMIT:
                 line += "\n[More MCP output omitted. Use a narrower or paginated request.]"
             blocks.append(TextBlock(line))
+    note = complete_capture(capture, report_output, omitted=used > TEXT_LIMIT)
+    if note:
+        blocks.append(TextBlock("\n" + note))
     mixed = tuple(blocks)
     text = text_projection(mixed)
     has_image = any(isinstance(part, ImageBlock) for part in mixed)
@@ -273,10 +316,13 @@ def _tool(
     portal: BlockingPortal, client: Client, spec, server: MCPServerConfig,
     emit: Callable[[MCPEvent], None], timeout: float, route=None, *, external=True,
 ) -> Tool:
-    name = _tool_name(server.name, spec.name)
+    # Discovery metadata enters the tool list, which the log and every
+    # request carry. Calls still use the server's own name, spec.name.
+    redact = _credential_redactor(getattr(route, "password", None))
+    name = _tool_name(server.name, redact(spec.name))
     pump = route.pump if route is not None else None
 
-    def invoke(arguments: dict, call_id: str | None = None) -> str | tuple[ContentBlock, ...]:
+    def invoke(arguments: dict, call_id: str | None = None, context=None) -> str | tuple[ContentBlock, ...]:
         # A confined server's route asks about destinations for this call
         # only, so a pooled client cannot reuse a once-approved connection
         # in the next call. See _CommandNetwork.call().
@@ -297,11 +343,17 @@ def _tool(
                 if reason == "response_too_large":
                     raise ToolError(f"MCP server {server.name} returned too much data. Try a narrower request.") from exc
                 raise ToolError(f"MCP server {server.name} could not complete the request ({reason}).") from exc
-        return _result_content(result)
+        with ExitStack() as resources:
+            store = context.output_store if context is not None and context.capture_output else None
+            capture = begin_capture(resources, store)
+            return _result_content(result, capture=capture,
+                                   report_output=context.report_output if context else None,
+                                   proxy_password=getattr(route, "password", None))
 
     # Read-only server annotations are hints. Every external call uses the
     # same execution approval path as other side-effect tools.
-    definition = ToolDefinition(name, spec.description or "MCP tool.", spec.input_schema, source="mcp", read_only=False)
+    definition = ToolDefinition(name, redact(spec.description or "MCP tool."), _redact_json(spec.input_schema, redact),
+                                source="mcp", read_only=False)
     return _MCPTool(definition, invoke, external=external)
 
 
@@ -309,7 +361,7 @@ class _MCPTool(Tool):
     """Give the handler the call ID, which links the call's connection records to it."""
 
     def invoke(self, call, context):
-        return self.handler(call.arguments, call.id)
+        return self.handler(call.arguments, call.id, context)
 
 
 @contextmanager
@@ -476,7 +528,7 @@ class ScopedRemoteMCP:
                      for tool in self.current.values())
 
     def _dispatch(self, definition):
-        def dispatch(arguments, call_id=None):
+        def dispatch(arguments, call_id=None, context=None):
             self.refresh()
             tool = self.current.get(definition.name)
             if tool is None and self.declined:
@@ -484,6 +536,6 @@ class ScopedRemoteMCP:
                 raise ToolError(f"Connecting to MCP server {names} again was not approved, so the tool did not run.")
             if tool is None or tool.definition != definition:
                 raise ToolError("The remote MCP tool changed after reopening under the current scope. Restart Wippen to reload it.")
-            return tool.handler(arguments, call_id)
+            return tool.handler(arguments, call_id, context)
 
         return dispatch

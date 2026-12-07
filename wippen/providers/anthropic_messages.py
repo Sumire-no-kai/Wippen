@@ -15,6 +15,7 @@ from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, Pre
 from .retries import http_retry, stream_retry, transport_retry
 from .media import MESSAGES_INPUTS, SessionMedia, WireMedia
 from .media_rejection import classify_messages_media_rejection
+from ..core.output_masking import MIN_MASK_TOKENS, PROTECTED_TOOLS, protected_tool_uses
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
@@ -47,7 +48,7 @@ class AnthropicSession(SessionMedia):
     def __init__(
         self, client: anthropic.Anthropic, model: str, system: str,
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
-        clear_old_at: int | None = None, prompt_cache: bool = False,
+        clear_old_at: int | None = None, prompt_cache: bool = False, protect_clear_tools: bool = False,
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
         final_turn_prompt: str = FINAL_TURN,
     ):
@@ -60,6 +61,7 @@ class AnthropicSession(SessionMedia):
         self._output_tokens = output_tokens
         self._final_turn_prompt = final_turn_prompt
         self._clear_old_at = clear_old_at
+        self._protect_clear_tools = protect_clear_tools
         self._prompt_cache = prompt_cache
         self.tool_loading = ToolLoading(
             tools, enabled=model in INLINE_TOOL_MODELS
@@ -103,12 +105,38 @@ class AnthropicSession(SessionMedia):
             betas.append(INLINE_TOOLS_BETA)
         if self._clear_old_at is not None and results:
             betas.append(CLEAR_BETA)
-            request["context_management"] = {"edits": [{
+            edit = {
                 "type": "clear_tool_uses_20250919",
                 "trigger": {"type": "input_tokens", "value": self._clear_old_at},
                 "keep": {"type": "tool_uses", "value": max(1, len(results))},
                 "clear_tool_inputs": False,
-            }]}
+            }
+            if self._protect_clear_tools:
+                media_calls = {
+                    result.call_id for message in conversation.messages if isinstance(message, ToolMessage)
+                    for result in message.results if result.content_blocks
+                }
+                # `exclude_tools` works on names, not calls, so protecting a
+                # media result also keeps every text result of the same tool.
+                # Whether to accept that or let media be cleared is an open
+                # author decision; this keeps the conservative choice.
+                media_tools = {
+                    call.name for message in conversation.messages if isinstance(message, AssistantMessage)
+                    for call in message.calls if call.id in media_calls
+                }
+                # The context editing guide (checked 2026-12-06) does not say
+                # whether names this request does not declare are accepted, so
+                # list only the startup tools and definitions loaded inline.
+                declared = {tool["name"] for tool in self.tools} | {
+                    definition.name for definition in conversation.loaded_tool_definitions()
+                }
+                edit.update(
+                    keep={"type": "tool_uses", "value": max(1, protected_tool_uses(conversation))},
+                    clear_at_least={"type": "input_tokens", "value": MIN_MASK_TOKENS},
+                )
+                if excluded := sorted((PROTECTED_TOOLS | media_tools) & declared):
+                    edit["exclude_tools"] = excluded
+            request["context_management"] = {"edits": [edit]}
         if betas:
             request["betas"] = betas
         if self._prompt_cache:

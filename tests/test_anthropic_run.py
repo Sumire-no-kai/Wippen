@@ -9,11 +9,16 @@ from unittest.mock import patch
 
 import anthropic
 import httpx2
+from PIL import Image
 
 from catalog_fixture import cli_main
 from wippen import cli
+from wippen.core.attachments import ImageBlock, TextBlock
+from wippen.core.tool_registry import ToolDefinition
 from wippen.providers.anthropic_messages import CLEAR_BETA, COMPACTION_BETA, AnthropicSession
-from wippen.core.messages import Conversation, ToolMessage, ToolResult
+from wippen.core.messages import (
+    AssistantMessage, Conversation, NativeContent, ToolCall, ToolMessage, ToolResult, text_projection,
+)
 
 
 def stream(block, stop_reason, *, finished=True, path="scores.csv", partial_json=None):
@@ -279,6 +284,47 @@ class AnthropicRunTests(unittest.TestCase):
                 code, output, _, events, _ = self.run_cli([stream(block, "tool_use", partial_json=arguments)])
                 self.assertEqual((code, output["stop_reason"]), (1, "error"))
                 self.assertFalse(any(event["event"] == "tool.started" for event in events))
+
+    def test_protected_clearing_excludes_only_tools_the_request_declares(self):
+        counted = []
+
+        def handle(request):
+            counted.append(json.loads(request.content))
+            return httpx2.Response(200, json={"input_tokens": 100})
+
+        def call(name, call_id):
+            block = {"type": "tool_use", "id": call_id, "name": name, "input": {}}
+            return AssistantMessage("", (ToolCall(call_id, name, {}),), NativeContent("anthropic", (block,)))
+
+        with Image.new("RGB", (2, 2)) as picture, io.BytesIO() as stream:
+            picture.save(stream, format="PNG")
+            blocks = (TextBlock("A chart."), ImageBlock(stream.getvalue(), "image/png"))
+        lookup = ToolDefinition("mcp__catalog__lookup", "Look up a record.", {"type": "object"}, source="mcp")
+        todos = ToolDefinition("update_todos", "Replace the todo list.", {"type": "object"})
+        with anthropic.Anthropic(
+            api_key="test-key", base_url="https://api.anthropic.com", max_retries=0,
+            http_client=httpx2.Client(transport=httpx2.MockTransport(handle)),
+        ) as client:
+            # No protected tool is declared and no result holds media.
+            session = AnthropicSession(client, cli.DEFAULT_MODEL, "Stable", clear_old_at=100,
+                                       protect_clear_tools=True, tools=(lookup,))
+            loaded = Conversation.start("The task").append(call("load_tool", "load")).append(
+                ToolMessage((ToolResult("load", "Loaded."),), (lookup,)),
+            )
+            session.prepare(loaded, allow_tools=True).count_input()
+            # The todo tool is declared at startup and the media-producing
+            # tool only through its inline definition.
+            session = AnthropicSession(client, cli.DEFAULT_MODEL, "Stable", clear_old_at=100,
+                                       protect_clear_tools=True, tools=(todos, lookup))
+            conversation = loaded.append(call("update_todos", "todo")).append(ToolMessage((ToolResult("todo", "Saved."),)))
+            conversation = conversation.append(call(lookup.name, "chart")).append(ToolMessage((
+                ToolResult("chart", text_projection(blocks), content_blocks=blocks),
+            )))
+            session.prepare(conversation, allow_tools=True).count_input()
+
+        without, protected = (data["context_management"]["edits"][0] for data in counted)
+        self.assertNotIn("exclude_tools", without)
+        self.assertEqual(protected["exclude_tools"], [lookup.name, "update_todos"])
 
     def test_signed_compaction_replays_recent_batch_and_keeps_clearing_enabled(self):
         requests = []
