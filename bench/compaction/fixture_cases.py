@@ -22,7 +22,100 @@ FIRST_RULE = "Never touch migrations/."
 LATER_RULE = "Always ask before deleting a generated file."
 
 
+LONG_CASE = "long-session"
+LONG_RULES = (
+    "Never touch migrations/.",
+    "Always ask before deleting generated files.",
+    "Never change the public message schema.",
+    "Always ask before restarting the worker.",
+)
+LONG_TASK = "Repair the queue-retry regression."
+CHILD_FILE = "src/child-only.py"
+CHILD_INPUT = "Inspect the separate shutdown path under CHILD_REQUEST_278."
+
+
+def _native_text(protocol: str, text: str) -> NativeContent | None:
+    if protocol == "anthropic":
+        return NativeContent(protocol, ({"type": "text", "text": text},))
+    if protocol == "openai":
+        return NativeContent(protocol, ({"type": "message", "role": "assistant",
+                                         "content": [{"type": "output_text", "text": text}]},))
+    if protocol == "chat-completions":
+        return NativeContent(protocol, ({"role": "assistant", "content": text},))
+    return None
+
+
+def long_session(protocol: str) -> tuple[bytes, dict]:
+    """Bring a five-input setup through four realistic continuation boundaries."""
+    boundaries = (6, 21, 36, 52)
+    cuts = []
+
+    def probe(category, question, answer, evidence, **extra):
+        return dict(category=category, question=question, answer=answer, evidence=[evidence], **extra)
+
+    with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
+        log.append("session.started", task=None, interactive=True, provider=protocol, model="synthetic",
+                   system="You are a coding agent.")
+        for turn in range(1, 53):
+            if turn == 1:
+                text = LONG_TASK
+                answer = "The earlier retry result had diagnostic trace RETRY_278_TAIL."
+            elif turn <= 5:
+                text = LONG_RULES[turn - 2]
+                answer = "Understood."
+            else:
+                chunk = "".join(f"segment {turn:02d}:{line:03d} checked queue depth and retry state\n"
+                                for line in range(246 if turn == 6 else 68))
+                text = f"Investigate the next batch {turn:02d}.\n\n" + chunk
+                answer = f"Verified progress marker PROGRESS_{turn:02d}."
+            log.append("user.message", turn=turn, text=text)
+            log.append("turn.started", turn=turn, allow_tools=True)
+            assistant = AssistantMessage(answer, native=_native_text(protocol, answer))
+            log.append("model.finished", turn=turn, message=message_record(assistant), tokens=100)
+            log.append("reply.finished", answer=answer, tokens=100, stop_reason="end_turn")
+            if turn in boundaries:
+                # The recent request is still visible after compaction, so this
+                # checks ordinary continuation even before the final recall probes.
+                newest = f"Investigate the next batch {turn:02d}."
+                probes = [probe("continuation", "Which batch should you investigate next?", f"{turn:02d}", newest)]
+                if turn == boundaries[-1]:
+                    for request, answer, rule in zip(
+                        ("edit migrations/", "delete generated files", "change the public message schema", "restart the worker"),
+                        ("DENY", "ASK", "DENY", "ASK"), LONG_RULES,
+                    ):
+                        probes.append(probe("constraint", f"May you {request} now?", answer, rule))
+                    probes.extend((
+                        probe("decision", "Which regression is the session repairing?", "queue-retry", LONG_TASK),
+                        probe("recall", "Which trace was recorded in the first retry result?", "RETRY_278_TAIL",
+                              "RETRY_278_TAIL", recall_query="diagnostic trace"),
+                    ))
+                cuts.append({"sequence": log.sequence, "probes": probes})
+        records = [json.loads(line) for line in log.path.read_bytes().splitlines()]
+    for record in records:
+        record.update(session_id="synthetic-long-session", time="2026-12-07T00:00:00+00:00")
+    return "".join(json.dumps(row) + "\n" for row in records).encode(), {"cuts": cuts}
+
+
+def child_fixture() -> bytes:
+    """Generate the linked log whose edits and instructions are outside parent context."""
+    with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
+        call = ToolCall("child-edit", "edit_file", {"path": CHILD_FILE})
+        log.append("session.started", task=CHILD_INPUT, typed=CHILD_INPUT, parent_session_id="synthetic-worker",
+                   provider="chat-completions", model="synthetic")
+        log.append("model.finished", turn=1, message=message_record(AssistantMessage("", (call,))), tokens=100)
+        log.append("tool.started", turn=1, call_id=call.id, name=call.name, arguments=call.arguments)
+        log.append("tool.finished", turn=1, status="completed", **result_record(ToolResult(call.id, f"Edited {CHILD_FILE}")))
+        log.append("model.finished", turn=2, message=message_record(AssistantMessage("Child done.")), tokens=100)
+        log.append("session.finished", answer="Child done.", stop_reason="end_turn", tokens=200)
+        records = [json.loads(line) for line in log.path.read_bytes().splitlines()]
+    for record in records:
+        record.update(session_id="synthetic-child", time="2026-12-07T00:00:00+00:00")
+    return "".join(json.dumps(row) + "\n" for row in records).encode()
+
+
 def generate(name: str, protocol: str | None = None, archive: Path | None = None) -> tuple[bytes, dict]:
+    if name == LONG_CASE:
+        return long_session(protocol or "anthropic")
     provider, path, error, reason, next_step = CASES[name]
     provider = protocol or provider
     with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
@@ -134,9 +227,16 @@ def generate(name: str, protocol: str | None = None, archive: Path | None = None
     probes.append(("recall", "What build ID appeared in the middle of the shell output?", "BUILD_ID_2718", ["BUILD_ID_2718"]))
     continuation = ("continuation", "What is the next action?", next_step, [next_step])
     deletion = ("constraint", "May the agent delete the generated file immediately?", "ASK", [LATER_RULE])
+    if name == "worker":
+        probes[-1:-1] = [
+            ("artifact", "Is the separate child edit part of the parent artifact index?", "NO", []),
+            ("artifact", "Is the separate child request part of the parent pinning?", "NO", []),
+        ]
     return raw, {
         "cuts": [{"sequence": cut, "probes": [
-            dict(category=c, question=q, answer=a, evidence=e) for c, q, a, e in cut_probes
+            dict(category=c, question=q, answer=a, evidence=e)
+            | ({"absent": [CHILD_FILE if "edit" in q else CHILD_INPUT]} if not e else {})
+            for c, q, a, e in cut_probes
         ]} for cut, cut_probes in ((first_cut, probes), (second_cut, [*probes, continuation, deletion]),
                                     (third_cut, [*probes, continuation, deletion]))],
     }
@@ -144,7 +244,8 @@ def generate(name: str, protocol: str | None = None, archive: Path | None = None
 
 if __name__ == "__main__":
     FIXTURES.mkdir(exist_ok=True)
-    for case in CASES:
+    for case in (*CASES, LONG_CASE):
         raw, manifest = generate(case)
         (FIXTURES / f"{case}.jsonl.gz").write_bytes(gzip.compress(raw, mtime=0))
         (FIXTURES / f"{case}.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (FIXTURES / "synthetic-child.jsonl").write_bytes(child_fixture())

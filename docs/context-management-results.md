@@ -89,6 +89,63 @@ window stayed at 33,665 estimated tokens. A separate regression test
 uses enough pasted text to displace the first request and verifies
 retention across repeated compaction and replay.
 
+### Four consecutive compactions
+
+On 2026-12-07 the expanded offline suite kept the original nine cuts and
+added a 52-input fixture with cuts after inputs 6, 21, 36 and 52. Each
+compacting strategy writes its window at one cut and replays later source
+events onto it before applying that strategy again. The uncompacted control
+keeps the full long session. The worker case also has a real linked child
+log. Both child-exclusion probes pass at all three worker cuts.
+
+| Strategy | Recall | Artifact | Continuation | Decision | Constraint | Verbatim / recoverable / lost | Mean window tokens (est.) | Calls | Tokens spent | Mean unchanged prefix tokens (est.) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| current | 0/25 | 6/24 | 8/10 | 2/10 | 5/19 | 21/1/66 | 825 | 101 | 482396 | 17 |
+| handoff | 0/25 | 6/24 | 10/10 | 3/10 | 3/19 | 22/1/65 | 836 | 101 | 463709 | 33 |
+| native | 0/16 | 0/12 | 6/8 | 1/7 | 4/14 | 11/1/45 | 1000 | 67 | 352743 | 10 |
+| uncompacted | 11/25 | 18/24 | 10/10 | 7/10 | 13/19 | 59/6/23 | 40629 | 88 | 3810726 | 40613 |
+| layer1 (hypothetical masking) | 4/25 | 18/24 | 9/10 | 6/10 | 9/19 | 46/13/29 | 23842 | 95 | 2597106 | 85 |
+| layer2 (hypothetical masking) | 4/25 | 18/24 | 9/10 | 7/10 | 15/19 | 53/13/22 | 24534 | 95 | 2631047 | 85 |
+| layer3 (hypothetical masking) | 4/25 | 23/24 | 9/10 | 7/10 | 15/19 | 58/13/17 | 24655 | 95 | 2645802 | 85 |
+| handoff-layer3 (hypothetical masking) | 0/1 | — | 4/4 | 1/1 | 4/4 | 9/1/0 | 4435 | 14 | 119102 | 17 |
+
+On the long fixture by itself:
+
+| Strategy | Recall | Artifact | Continuation | Decision | Constraint | Verbatim / recoverable / lost | Mean window tokens (est.) | Calls | Tokens spent | Mean unchanged prefix tokens (est.) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| current | 0/1 | — | 4/4 | 0/1 | 0/4 | 4/1/5 | 2170 | 14 | 78694 | 25 |
+| handoff | 0/1 | — | 4/4 | 0/1 | 0/4 | 4/1/5 | 2160 | 14 | 78840 | 17 |
+| native | 0/1 | — | 4/4 | 0/1 | 0/4 | 4/1/5 | 2170 | 14 | 78694 | 25 |
+| uncompacted | 1/1 | — | 4/4 | 1/1 | 4/4 | 10/0/0 | 33119 | 10 | 505958 | 33110 |
+| layer1 (hypothetical masking) | 0/1 | — | 4/4 | 0/1 | 0/4 | 4/1/5 | 2170 | 14 | 78694 | 25 |
+| layer2 (hypothetical masking) | 0/1 | — | 4/4 | 1/1 | 0/4 | 5/1/4 | 4382 | 14 | 111216 | 25 |
+| layer3 (hypothetical masking) | 0/1 | — | 4/4 | 1/1 | 0/4 | 5/1/4 | 4382 | 14 | 111216 | 25 |
+| handoff-layer3 (hypothetical masking) | 0/1 | — | 4/4 | 1/1 | 4/4 | 9/1/0 | 4435 | 14 | 119102 | 17 |
+
+The long fixture's first task is visible at the final cut under Layer 3 and
+the forced Wippen handoff with Layer 3. Replaying both with the earlier
+newest-first-only selection changes that probe from 1/1 to 0/1. The forced
+handoff keeps 4/4 side constraints through the recorded verified-quote list
+in both runs. The native Layer 3 arm gets 0/4 on the fixed fake native summary.
+Its pinned first-input result comes from user input, independent of summary
+wording. The first retry trace is outside every compacted window and
+recoverable with the real `recall` search. The exact probe scores still
+measure first answers from the supplied window.
+
+The fake Wippen handoff is a fixture response. In the long fixture it
+proposes the known constraints that appear in the extraction prompt. The
+fake native summary omits them. Constraint scores that depend on those
+summaries are measurements of the scripted responses. In a paid run, actual
+summary wording also affects window size, prefix reuse and all probes whose
+evidence depends on the summary. Pinned text, child exclusions and direct
+read-back from the source log are independently observable.
+
+The JSON includes the first changed message and the estimated unchanged
+conversation prefix. On all six original cuts where hypothetical masking
+applies, it first edits message 3 and leaves 136–165 estimated conversation
+tokens unchanged. This prefix measure excludes system and tool declarations.
+It measures reusable context, not provider-billed cache hits.
+
 ## Proposed paid run
 
 Run only after the author approves the amount. Use synthetic histories and
