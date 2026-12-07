@@ -201,16 +201,20 @@ tool has, and keeps an MCP tool name that is not loaded yet with a warning.
 They take effect immediately, and a deny overrides an allow. For the shell
 the path is its working directory. Resolve relative paths from the session's
 start directory and quote paths containing spaces or matching a scope name.
-The default scope is `chat`.
+The default scope is `chat`. In the same way, `/rules add` reads a first word
+that is a scope name as the scope: `/rules add all tests must pass` adds
+"tests must pass" for all projects. Write
+`/rules add chat all tests must pass` to keep that text in this conversation.
 
 `/rules` shows each item's scope, ID, size and text. An instruction can have
 up to 1,000 characters. All active instructions together can have up to
 10,000, and an `all` instruction is refused if any project's rules would
-then exceed that. Use the listed ID to remove a rule. When you remove an instruction,
-Wippen adds a notice for the model. Earlier copies can still appear in the
-current session's history or system prompt. `/new` starts with the current
-file rules. Conversation rules persist through compaction and resume, and
-new children receive the parent's active items.
+then exceed that. Use the listed ID to remove a rule. When you remove an
+instruction, Wippen adds a notice for the model. Earlier copies can still
+appear in the current session's history or system prompt. `/new` starts with
+the current file rules. Conversation rules, and file rules added or removed
+during the session, persist through compaction and resume, and new children
+receive the parent's active items.
 
 ## Look up earlier details
 
