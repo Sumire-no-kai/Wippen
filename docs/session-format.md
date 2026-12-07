@@ -342,7 +342,7 @@ separate file or retention policy.
 
 ### Saved text output
 
-A completed shell or MCP result can carry a `saved_output` object in
+A completed shell, MCP or shortened child result can carry a `saved_output` object in
 `tool.finished` and when the result appears in a compacted window. Its fields
 are `id` (32 lowercase hex digits), `size_bytes`, `sha256` (64 lowercase hex
 digits), and `capped` (whether more output arrived than could be archived).
@@ -353,7 +353,7 @@ bytes. Text output never makes a previously marked session trusted.
 
 The saved bytes live at `<session_id>.outputs/<id>`, using the same private
 permissions and anchored paths as attachments. Wippen writes a private staging
-file from the command pipe and publishes it before the tool result is logged.
+file from the redacted text and publishes it before the tool result is logged.
 The store permits at most 2 MiB per output and 64 MiB per session. An
 interrupted staging file or a file published before a crash counts toward
 retention. Wippen enables capture only when the state directory is explicitly
@@ -365,7 +365,10 @@ Native host-shell operation still relies on the user's approval.
 with a bounded byte range. It reports a missing or damaged file as a tool
 error. Partial captures contain the saved prefix. MCP media follows the
 existing attachment rules. Live shell bytes pass through credential redaction
-before Wippen writes them or chooses the preview.
+before Wippen writes them or chooses the preview. A child answer is redacted
+with its configured API credential before it reaches the parent's preview
+or archive. The child link and context marker retain their existing replay
+effects. Concurrent child completions share the parent session's archive quota.
 
 To delete a closed session, take its exclusive lock, delete its JSONL first,
 then delete its attachment and output directories. Archiving retains both

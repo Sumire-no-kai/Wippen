@@ -26,6 +26,7 @@ from .core.loop import run
 from .core.media_submission import UnreadyAttachmentInput, validate_user_media
 from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage
 from .core.rule_items import RuleError, SessionRules, chat_instructions, project_identity
+from .core.saved_outputs import redact_text
 from .core.session_open import CurrentLog, open_session, startup_fields
 from .providers.limits import MODEL_LIMITS
 from .providers.pricing import (
@@ -576,6 +577,7 @@ def _run_provider(
             max_turns=args.child_max_turns, token_budget=args.child_token_budget, timeout=args.child_timeout,
             log_configuration=log_configuration, tree=tree, depth=depth,
             rule_snapshot=(lambda: inherited[1]) if inherited is not None else inherited_rules,
+            answer_redactor=lambda text: redact_text(text, (api_key,), "[API credential]"),
         )
         current = SubagentTool(child_session, lambda: child_registry(False), select_access=True,
                                write_tools=(lambda: child_registry(True)) if can_write else None,

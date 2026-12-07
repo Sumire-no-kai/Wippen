@@ -14,6 +14,7 @@ from ..core.loop import ModelSession, run
 from ..core.messages import FINAL_TURN, Conversation, ToolCall, UserMessage
 from ..core.rule_items import chat_instructions, chat_items
 from ..core.session_open import open_session
+from ..core.saved_outputs import begin_capture, complete_capture
 from ..core.sessions import ResumeError, restore_child
 from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry
 from .child_limits import ChildTree
@@ -79,6 +80,7 @@ class SubagentTool:
         resume_registry=None,
         rule_snapshot=None,
         resume_factory=None,
+        answer_redactor: Callable[[str], str] | None = None,
     ):
         """Keep local budgets and share execution capacity with the entire tree."""
         self.definition = CHILD_EXECUTION if select_access else CHILD_TOOL
@@ -90,6 +92,7 @@ class SubagentTool:
         self._resume_registry = resume_registry
         self._rule_snapshot = rule_snapshot
         self._resume_factory = resume_factory
+        self._answer_redactor = answer_redactor
         self._read_tools = read_tools
         self._workdir = workdir
         self._log_dir = log_dir
@@ -290,6 +293,12 @@ class SubagentTool:
             raise ToolInterrupted("Run cancelled during child execution." + suffix)
         if result.stop_reason not in ("end_turn", "max_turns") or not result.answer:
             raise ToolError(f"Child session stopped with {result.stop_reason}." + suffix)
-        if len(result.answer) > 10_000:
-            return result.answer[:10_000] + "\n[Child answer shortened. Ask a narrower follow-up for more detail.]" + suffix
-        return result.answer + suffix
+        answer = self._answer_redactor(result.answer) if self._answer_redactor is not None else result.answer
+        if len(answer) <= 10_000:
+            return answer + suffix
+        with ExitStack() as resources:
+            capture = begin_capture(resources, parent.output_store if parent.capture_output else None)
+            if capture is not None:
+                capture.add(answer.encode("utf-8"))
+            note = complete_capture(capture, parent.report_output, omitted=True)
+        return answer[:10_000] + "\n" + (note or "[Child answer shortened. Saved output is unavailable.]") + suffix

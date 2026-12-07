@@ -8,11 +8,13 @@ from datetime import datetime, timezone
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from functools import cached_property
 from typing import TextIO
 from uuid import uuid4
 
 from .attachments import AttachmentStore
 from .cost import CostLedger, PriceCall, SessionCost
+from .saved_outputs import OutputStore
 
 if sys.platform == "win32":
     import msvcrt
@@ -139,6 +141,11 @@ class EventLog:
     @property
     def attachments(self) -> AttachmentStore:
         return AttachmentStore(self.path)
+
+    @cached_property
+    def output_store(self) -> OutputStore:
+        """Share one quota lock across tool batches and their child workers."""
+        return OutputStore(self.path)
 
     @property
     def sequence(self) -> int:
