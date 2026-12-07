@@ -179,11 +179,13 @@ conversation, `project` for your own sessions in this repository, or `all`
 for every project. The default scope is `chat`. Project rules follow Git
 worktrees, submodules and subdirectories. Outside Git they apply to the
 session's start directory. They are stored by the repository's location, so
-moving or renaming the repository leaves its project rules behind. Wippen
-refuses to start where a `.git` file names a Git directory that does not link
-back to it, such as a removed worktree, a hand-made pointer or a repository
-made with `git init --separate-git-dir`. Keep instructions shared with
-teammates in the project's `AGENTS.md`.
+moving or renaming the repository leaves its project rules behind. A work
+tree made with `git init --separate-git-dir`, or any other `.git` file naming
+a Git directory that records no work tree, has project rules of its own
+directory. Wippen refuses to start where a `.git` file names a missing Git
+directory or one that links to another work tree, such as a removed or moved
+worktree. Keep instructions shared with teammates in the project's
+`AGENTS.md`.
 
 ```text
 /rules add all Keep commit messages concise.

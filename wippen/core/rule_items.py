@@ -27,9 +27,13 @@ def project_identity(start: Path) -> Path:
     """Use the common Git directory so separate worktrees share personal rules.
 
     The identity also selects the past sessions that recall may search, so a
-    `.git` file is trusted only when the Git directory it names links back to
-    it, as Git records for linked worktrees and submodules. A missing or
-    unlinked target fails closed instead of borrowing another identity.
+    `.git` file shares its Git directory's identity only when that directory
+    links back to it, as Git records for linked worktrees and submodules. A
+    Git directory that records no work tree, as `git init --separate-git-dir`
+    makes, gives the work tree its own identity, which borrows nothing from
+    another repository. A missing target, or one that belongs to another work
+    tree, fails closed, since a worktree or submodule whose link broke would
+    otherwise lose its repository's restrictions without notice.
     """
     start = start.resolve()
     for directory in (start, *start.parents):
@@ -52,8 +56,7 @@ def _linked_identity(marker: Path) -> Path:
     gitdir = (marker.parent / line[8:]).resolve()
     if not gitdir.is_dir():
         raise RuleError(f"{marker} names a missing Git directory, {gitdir}.")
-    unlinked = RuleError(f"{marker} names {gitdir}, which does not link back to it. "
-                         "Only linked worktrees and submodules are accepted.")
+    unlinked = RuleError(f"{marker} names {gitdir}, which does not link back to it.")
     if (gitdir / "commondir").is_file():
         # Git keeps a linked worktree's directory in <common>/worktrees and
         # records the worktree's .git file in it, relative to that directory
@@ -66,7 +69,12 @@ def _linked_identity(marker: Path) -> Path:
         return common
     # A submodule's Git directory records its work tree in core.worktree.
     worktree = _core_worktree(gitdir / "config")
-    if worktree is None or (gitdir / worktree).resolve() != marker.parent:
+    if worktree is None:
+        # A main Git directory kept apart from its work tree records no work
+        # tree, so any number of pointers could name it. Each gets its own
+        # directory instead of the Git directory's identity.
+        return marker.parent
+    if (gitdir / worktree).resolve() != marker.parent:
         raise unlinked
     return gitdir
 
@@ -89,7 +97,8 @@ def _pointer(path: Path, label: str) -> str:
 def _core_worktree(config: Path) -> str | None:
     """Read the plain `worktree = PATH` line Git writes in a submodule's [core] section.
 
-    Any other spelling reads as absent, which fails closed.
+    Any other spelling reads as absent, which gives the work tree its own
+    identity and so still never selects another work tree's.
     """
     try:
         lines = config.read_text(encoding="utf-8").splitlines()

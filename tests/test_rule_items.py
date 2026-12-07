@@ -93,9 +93,13 @@ class RuleItemsTests(unittest.TestCase):
         (fake / "commondir").write_text(f"{other / '.git'}\n", encoding="utf-8")
         (fake / "gitdir").write_text("../.git\n", encoding="utf-8")
         spoofed = self.root / "download"
+        # A hand-made pointer to another repository's Git directory, which
+        # records no work tree, gets its own directory's identity.
+        (spoofed / ".git").write_text(f"gitdir: {other / '.git'}\n", encoding="utf-8")
+        self.assertEqual(project_identity(spoofed), spoofed)
+        self.assertNotEqual(project_identity(spoofed), project_identity(other))
         for target, reason in (
             (self.root / "missing", "missing Git directory"),
-            (other / ".git", "does not link back"),  # A hand-made pointer to another repository.
             (other / ".git" / "worktrees" / "real", "does not link back"),  # Another worktree's directory.
             (fake, "does not link back"),  # A self-consistent directory outside the common directory.
             (module, "does not link back"),  # Another work tree's submodule directory.
@@ -109,6 +113,27 @@ class RuleItemsTests(unittest.TestCase):
         (spoofed / ".git" / "commondir").write_text(f"{other / '.git'}\n", encoding="utf-8")
         with self.assertRaisesRegex(RuleError, "commondir"):
             project_identity(spoofed)
+
+    def test_separate_git_dir_work_tree_gets_its_own_identity(self):
+        # The layout `git init --separate-git-dir=STORE work` writes with Git
+        # 2.55.0, checked on 2026-12-07: work/.git names STORE, a main Git
+        # directory with no commondir file and no core.worktree.
+        store = self.root / "store"
+        (store / "objects").mkdir(parents=True)
+        (store / "refs").mkdir()
+        (store / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (store / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+                                      "\tlogallrefupdates = true\n", encoding="utf-8")
+        (self.work / ".git").write_text(f"gitdir: {store}\n", encoding="utf-8")
+        nested = self.work / "src"
+        nested.mkdir()
+        self.assertEqual(project_identity(self.work), self.work)
+        self.assertEqual(project_identity(nested), self.work)
+        self.load().project.write((Item.parse(instruction("local", "Use tabs.")),), project=self.work)
+        self.assertEqual([item.id for item in self.load(nested).project.items], ["local"])
+        # The project rules file is keyed by the work tree, not by the store.
+        self.assertNotEqual(self.load().project.path, self.load(store).project.path)
+        self.assertEqual(self.load(store).project.items, ())
 
     def test_undecodable_git_pointers_are_reported_as_rule_errors(self):
         # The CLI reports rule errors at startup; any other exception is a traceback.
