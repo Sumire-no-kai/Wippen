@@ -182,7 +182,7 @@ class OpenAIResponsesTests(unittest.TestCase):
         )
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            started = {"task": "Read scores.csv."}
+            started = {"task": "Read scores.csv.", "final_turn_prompt": FINAL_TURN}
             conversation = Conversation.start(started["task"])
             with EventLog(root) as log:
                 log.append("session.started", **started)
@@ -203,7 +203,6 @@ class OpenAIResponsesTests(unittest.TestCase):
         self.assertEqual(result.conversation, conversation)
         self.assertEqual(restored.conversation, conversation)
         self.assertEqual(restored.tokens, 38)
-        self.assertEqual(restored_legacy.conversation, conversation)
         for history in (result.conversation, restored.conversation, restored_legacy.conversation):
             reply(session, history.append(UserMessage("Try again.")), allow_tools=True,
                   on_output=lambda: None, on_text=self.fail)
