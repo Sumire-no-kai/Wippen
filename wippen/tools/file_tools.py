@@ -1,5 +1,6 @@
 """Read UTF-8 files and update them atomically after tool approval."""
 
+import errno
 import os
 import re
 import stat
@@ -67,6 +68,26 @@ def _edit_text(content: str, old: str, new: str) -> str:
 def _version(info: os.stat_result) -> tuple[int, int, int, int, int]:
     """Include inode and change time to detect replacements and external edits."""
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _copy_macos_xattrs(parent: int, name: str, destination: int, previous: os.stat_result) -> None:
+    """Use the checked source descriptor, keeping security and mode handling separate."""
+    import ctypes
+
+    fcopyfile = ctypes.CDLL(None, use_errno=True).fcopyfile
+    fcopyfile.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    fcopyfile.restype = ctypes.c_int
+    copyfile_xattr = 1 << 2  # COPYFILE_XATTR from <copyfile.h>.
+    source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    try:
+        if _version(os.fstat(source)) != _version(previous):
+            raise ToolError("The file changed before writing. Read it again.")
+        if fcopyfile(source, destination, None, copyfile_xattr) != 0:
+            code = ctypes.get_errno()
+            if code != errno.ENOTSUP:
+                raise OSError(code, os.strerror(code))
+    finally:
+        os.close(source)
 
 
 def _opened_version(stream, path: Path) -> os.stat_result:
@@ -371,6 +392,8 @@ def replace_file_bytes(workspace: Workspace, target: Path, data: bytes | None, p
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
                 if previous is not None:
+                    if sys.platform == "darwin":
+                        _copy_macos_xattrs(parent, target.name, stream.fileno(), previous)
                     os.fchmod(stream.fileno(), stat.S_IMODE(previous.st_mode))
                 stream.flush()
                 os.fsync(stream.fileno())

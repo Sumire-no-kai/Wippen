@@ -81,8 +81,8 @@ An explicit ID restores its saved directory, provider, preset and model unless y
 | Tool | What it does | Asks first |
 |---|---|---|
 | `read_file` | Reads a file in pages of 10,000 characters, or a range of lines | No |
-| `search_files` | Finds paths by glob or lines by regular expression, skipping ignored files and `.git` | No |
-| `edit_file` | Replaces one match in a UTF-8 file up to 16 MiB while treating line endings as equivalent and preserving the BOM | Yes |
+| `search_files` | Finds paths by glob or lines by regular expression, skipping ignored files and `.git`. Regex scans report limits and skipped oversized lines | No |
+| `edit_file` | Replaces one match in a UTF-8 file up to 16 MiB while treating line endings as equivalent and preserving the BOM and macOS extended attributes | Yes |
 | `write_file` | Creates or replaces a whole file | Yes |
 | `run_command` | Runs a shell command, with a 30 s timeout by default and at most 120 s | Yes |
 | `update_todos` | Keeps the session's task list | No |

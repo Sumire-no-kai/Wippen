@@ -3,6 +3,8 @@
 from contextlib import nullcontext
 from hashlib import sha256
 import os
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -30,6 +32,23 @@ def execute(registry, log, call, turn=1):
 
 
 class StaleWriteTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "macOS extended attributes")
+    def test_atomic_edit_preserves_extended_attributes(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "fixture.txt"
+            target.write_text("old contents", encoding="utf-8")
+            attribute = "org.wippen.fixture"
+            subprocess.run(["/usr/bin/xattr", "-w", attribute, "metadata", str(target)], check=True)
+            with EventLog(root / "logs") as log:
+                registry, _ = builtin_registry(Workspace(root), log)
+                call = ToolCall("edit", "edit_file", {"path": target.name, "old_text": "old", "new_text": "new"})
+                result = execute(registry, log, call)
+            self.assertFalse(result.is_error, result.text)
+            self.assertEqual(target.read_text(encoding="utf-8"), "new contents")
+            metadata = subprocess.check_output(["/usr/bin/xattr", "-p", attribute, str(target)], text=True)
+            self.assertEqual(metadata.strip(), "metadata")
+
     def test_case_alias_protects_the_same_file_before_and_after_resume(self):
         for resume, legacy in ((False, False), (True, False), (True, True)):
             with self.subTest(resume=resume, legacy=legacy), TemporaryDirectory() as tmp:

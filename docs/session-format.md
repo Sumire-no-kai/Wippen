@@ -399,7 +399,9 @@ added workspace root inside the state directory, at startup or with `/add-dir`.
 Native host-shell operation still relies on the user's approval.
 
 `read_saved_output` reads only a reference written to the caller's own log,
-with a bounded byte range. It reports a missing or damaged file as a tool
+with a bounded byte range. Page boundaries preserve intact UTF-8 characters.
+If the requested length is shorter than the first character, it returns
+that character to keep the next byte offset advancing. It reports a missing or damaged file as a tool
 error. Partial captures contain the saved prefix. MCP media follows the
 existing attachment rules. Live shell bytes pass through credential redaction
 before Wippen writes them or chooses the preview. A child answer is redacted
