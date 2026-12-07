@@ -14,7 +14,7 @@ from wippen.core.context import ContextLimits, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession, run
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolCall
-from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
+from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
 from wippen.tools.subagents import SubagentTool
 
 
@@ -39,15 +39,26 @@ class CostLimitTests(unittest.TestCase):
                 lambda _: nullcontext(child), lambda: (search,), workdir=root, log_dir=root,
                 model="fixture", provider="fixture", system="", context_limits=limits, price=price,
             )
-            call = ToolCall("delegate", capability.definition.name, {"task": "Review the fixture."})
-            parent = Session(ModelReply(AssistantMessage("", (call,)), "tool_use", "tool_use", {"usd": "0.01"}, 1))
+            called = []
+            writer = Tool(ToolDefinition("write_fixture", "Record a write.", {"type": "object"}, read_only=False),
+                          lambda _: called.append("write") or "written")
+            calls = (
+                ToolCall("delegate", capability.definition.name, {"task": "Review the fixture."}),
+                ToolCall("write", writer.definition.name, {}),
+            )
+            parent = Session(ModelReply(AssistantMessage("", calls), "tool_use", "tool_use", {"usd": "0.01"}, 1))
             with EventLog(root, price=price) as log:
                 result = run(
                     parent, log, root, conversation=Conversation.start("parent"), context_limits=limits, max_turns=None,
-                    token_budget=None, max_cost=Decimal("0.05"), on_text=lambda _: None, registry=ToolRegistry((capability,)),
+                    token_budget=None, max_cost=Decimal("0.05"), on_text=lambda _: None,
+                    registry=ToolRegistry((capability, writer)), approve_tool=lambda _: ToolApproval(True, "user"),
                 )
                 self.assertEqual((result.stop_reason, result.last_turn, result.tokens), ("cost_limit", 1, 2))
                 self.assertEqual(log.cost.known_usd, Decimal("0.05"))
+                self.assertEqual(called, [])
+                paired = result.conversation.messages[-1].results
+                self.assertEqual([(item.call_id, item.is_error) for item in paired], [("delegate", False), ("write", True)])
+                self.assertEqual(paired[1].text, "Tool skipped: cost_limit.")
 
     def test_limit_stops_tool_dispatch_and_starts_fresh_with_each_input(self):
         class Session(ModelSession):

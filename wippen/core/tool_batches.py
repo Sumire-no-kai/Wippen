@@ -147,6 +147,7 @@ def execute_tool_batch(
     available_tokens: int | None = None,
     normalize_result: Callable[[ToolResult, Sequence[ToolResult]], ToolResult] | None = None,
     cost_allowance: SharedCostAllowance | None = None,
+    cost_stop: Callable[[], str | None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     checkpoints: FileCheckpoints | None = None,
 ) -> ToolBatchResult:
@@ -178,8 +179,13 @@ def execute_tool_batch(
             outcomes.extend(record_skipped(log, turn, calls[group[0]:], "Run cancelled before execution."))
             return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns,
                                    True, child_tokens, approval_ns, media_sequences)
-        if budget is not None and budget.exhausted():
-            outcomes.extend(record_skipped(log, turn, calls[group[0]:], "Tool skipped: token_budget."))
+        # The preceding group has published its child charges. Apply them
+        # before dispatching another group whose results need a model turn.
+        limit = cost_stop() if cost_stop is not None else None
+        if limit is None and budget is not None and budget.exhausted():
+            limit = "token_budget"
+        if limit is not None:
+            outcomes.extend(record_skipped(log, turn, calls[group[0]:], f"Tool skipped: {limit}."))
             break
         if len(group) == 1:
             call = calls[group[0]]
