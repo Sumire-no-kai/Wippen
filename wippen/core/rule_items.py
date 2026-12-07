@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -199,6 +200,12 @@ class FileRules:
     def record(self) -> dict:
         return {scope: getattr(self, scope).record() for scope in FILE_SCOPES}
 
+    def change_fields(self) -> dict:
+        """Fields of a rules.changed record, with the instruction text a later compaction restates."""
+        instructions = {scope: [item.record for item in getattr(self, scope).items if item.text]
+                        for scope in FILE_SCOPES}
+        return {"rules": self.record(), "file_instructions": instructions}
+
     def prompt(self) -> str:
         sections = []
         for scope in FILE_SCOPES:
@@ -234,6 +241,55 @@ def chat_items(records: list) -> tuple[Item, ...]:
 def chat_instructions(items: tuple[Item, ...]) -> str:
     lines = [f"- [{item.id}] {item.text}" for item in items if item.text]
     return "Active conversation rules:\n" + "\n".join(lines) if lines else ""
+
+
+def restated_rules(events: Iterable[dict]) -> str:
+    """Restate from the log the rules that a compaction summary could drop.
+
+    The system prompt keeps the file instructions loaded at session start,
+    and every later change is an ordinary message that a summary can lose.
+    The note lists the active conversation instructions, the file
+    instructions added since the start, and the IDs removed since then, so a
+    removed instruction still shown in the system prompt is not followed
+    again. It is rebuilt from the log alone, so a resumed session writes the
+    same note. The restated instructions are part of the active set and are
+    checked against the same caps.
+    """
+    loaded: set[str] = set()
+    seen: dict[str, None] = {}
+    active: set[str] = set()
+    chat: list = []
+    added: dict | None = None
+    for event in events:
+        name, data = event["event"], event["data"]
+        if name not in ("session.started", "rules.changed"):
+            continue
+        if "chat_rules" in data:
+            chat = data["chat_rules"]
+            seen.update(dict.fromkeys(record["id"] for record in chat))
+        if isinstance(snapshot := data.get("rules"), dict):
+            active = {identifier for scope in FILE_SCOPES for identifier in snapshot.get(scope, {}).get("ids", ())}
+            seen.update(dict.fromkeys(active))
+            if name == "session.started":
+                loaded = set(active)
+        if name == "rules.changed":
+            # A record without the field cannot say which texts were added.
+            added = data.get("file_instructions")
+    current = chat_items(chat)
+    new = {scope: tuple(item for item in map(Item.parse, (added or {}).get(scope, ())) if item.id not in loaded)
+           for scope in FILE_SCOPES}
+    check_caps(current + new["all"] + new["project"])
+    sections = [f"{SCOPE_NAMES[scope]}:\n" + "\n".join(f"- [{item.id}] {item.text}" for item in items)
+                for scope, items in new.items() if items]
+    parts = [chat_instructions(current)]
+    if sections:
+        parts.append("Personal rules added since this session started:\n" + "\n\n".join(sections))
+    kept = active | {item.id for item in current}
+    if removed := [identifier for identifier in seen if identifier not in kept]:
+        listed = ", ".join(f"[{identifier}]" for identifier in removed)
+        parts.append("Personal rules removed since this session started no longer apply, even where the system "
+                     f"prompt or earlier messages show them: {listed}.")
+    return "\n\n".join(part for part in parts if part)
 
 
 class SessionRules:

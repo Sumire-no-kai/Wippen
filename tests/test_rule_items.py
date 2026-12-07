@@ -248,3 +248,114 @@ class RuleItemsTests(unittest.TestCase):
             self.assertEqual(repl(keyboard, shown).run(resume=earlier[:8]), 0)
         self.assertIn("10,500/10,000", shown.getvalue())
         self.assertIn("Starting a new session.", shown.getvalue())
+
+    def test_file_rule_changes_since_start_survive_compactions_and_resume(self):
+        from types import SimpleNamespace
+        from test_compaction import ScriptedSession
+        from wippen.core.compaction import compact_context
+        from wippen.core.context import CompactedTurn
+        from wippen.core.messages import Conversation, UserMessage
+        from wippen.core.rule_items import SessionRules
+        from wippen.repl.rules_commands import connect_rules
+
+        self.load().all.write((Item.parse(instruction("old", "Use spaces.")),))
+        commands = []
+        state = SessionRules(self.config, self.work, PermissionPolicy())
+        connect_rules(SimpleNamespace(add_command=commands.append), state)
+        with EventLog(self.root / "logs") as log:
+            # The system prompt holds the file instructions of the start.
+            log.append("session.started", task="Initial task.", system="stable" + state.files.prompt(),
+                       rules=state.files.record())
+            session = SimpleNamespace(log=log, add_message=lambda _: None, forget_tool_approvals=lambda: None,
+                                      display=SimpleNamespace(notice=lambda _: None, error=self.fail))
+            commands[0].run(session, "remove old")
+            commands[0].run(session, "add project Use tabs.")
+            commands[0].run(session, "add Ask before deleting.")
+            previous = Conversation.start(UserMessage("Initial task."))
+            scripted = ScriptedSession()
+            for turn in range(1, 4):
+                compacted = scripted.compact()
+                result = compact_context(scripted, previous, log, turn=turn, trigger="user", before=900,
+                                         allowed_input=800, allow_tools=True, budget=None, recount=False,
+                                         operation=lambda: CompactedTurn(compacted.prepared,
+                                                                         Conversation("Handoff", ()), None, 0, "end_turn"))
+                note = result.conversation.messages[-1].text
+                self.assertIn("This project, me only:\n- [", note)
+                self.assertIn("] Use tabs.", note)
+                self.assertIn("[old]", note.split("removed", 1)[1])
+                self.assertIn("Ask before deleting.", note)
+                self.assertNotIn("Use spaces.", note)
+                previous = result.conversation
+            self.assertEqual(restore(log.path, {}).conversation.messages, previous.messages)
+
+    def test_resume_and_child_notices_record_the_file_text_compaction_restates(self):
+        import io
+        from contextlib import contextmanager
+        from dataclasses import replace
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from prompt_toolkit.output.plain_text import PlainTextOutput
+        from test_repl import MockAnthropic, settings, sse
+        from test_subagents import Session, reply
+        from wippen.core.compaction_user_context import recorded_events
+        from wippen.core.context import ContextLimits
+        from wippen.core.messages import ToolCall
+        from wippen.core.rule_items import SessionRules, restated_rules
+        from wippen.core.tool_batches import execute_tool_batch
+        from wippen.core.tool_registry import ToolRegistry
+        from wippen.repl.session import Repl
+        from wippen.tools.file_tools import read_file_tool
+        from wippen.tools.subagents import SubagentTool
+
+        self.load().all.write((Item.parse(instruction("old", "Use spaces.")),))
+        rules = SessionRules(self.config, self.work, PermissionPolicy())
+        mock = MockAnthropic(sse("end_turn", text="Hi."))
+        base = settings(mock, self.root)
+
+        def prepare(restored):
+            rules.reload(restored.chat_rules if restored is not None else ())
+            return mock.session(), base.registry, base.started | {"rules": rules.files.record()}
+
+        with create_pipe_input() as keyboard:
+            session = Repl(replace(base, prepare_session=prepare, rules=rules), input=keyboard, output=DummyOutput(),
+                           display_output=PlainTextOutput(io.StringIO()))
+            session._open_session()
+            try:
+                session.send("Hello.")
+                earlier = session.log
+                session.run_command("/new")
+                self.load().all.write((Item.parse(instruction("new", "Use tabs.")),))
+                session.run_command(f"/resume {earlier.session_id[:8]}")
+                self.assertEqual(session.log.session_id, earlier.session_id)
+                note = restated_rules(recorded_events(session.log.path))
+            finally:
+                session._close_session()
+        self.assertIn("All projects:\n- [new] Use tabs.", note)
+        self.assertIn("[old]", note)
+
+        # A resumed child records the current files beside its notice in the same way.
+        sessions = iter((Session(reply("First.")), Session(reply("Second."))))
+
+        def snapshot():
+            files = self.load()
+            return {"rules": files.record(), "system": "Fixture" + files.prompt(), "chat_rules": []}, files
+
+        @contextmanager
+        def factory(definitions, prompt=None):
+            yield next(sessions)
+
+        tool = SubagentTool(factory, lambda: ToolRegistry((read_file_tool(self.work),)), workdir=self.work, log_dir=self.root / "children",
+                            model="fixture", provider="fixture", system="Fixture", context_limits=ContextLimits(1_000),
+                            rule_snapshot=snapshot, select_access=True)
+        with EventLog(self.root / "children") as parent:
+            parent.append("session.started", task="Delegate.")
+            first, = execute_tool_batch((ToolCall("first", tool.definition.name, {"task": "First task.", "access": "read"}),),
+                                        ToolRegistry((tool,)), parent, 1).results
+            child = first.text.rsplit("Child session ID: ", 1)[1]
+            self.load().all.write((Item.parse(instruction("newer", "Use four spaces.")),))
+            follow, = execute_tool_batch((ToolCall("follow", tool.definition.name, {"task": "Follow up.", "access": "read", "session_id": child}),),
+                                         ToolRegistry((tool,)), parent, 2).results
+            self.assertFalse(follow.is_error, follow.text)
+        note = restated_rules(recorded_events(self.root / "children" / f"{child}.jsonl"))
+        self.assertIn("All projects:\n- [newer] Use four spaces.", note)
+        self.assertIn("[new]", note)

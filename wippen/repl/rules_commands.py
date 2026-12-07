@@ -32,7 +32,7 @@ def connect_rules(repl, state: SessionRules) -> None:
             return
         # A failure to append after a file update ends the session. Resume
         # compares digests and appends the actual file change before sending.
-        session.log.append("rules.changed", rules=state.files.record(), message=message,
+        session.log.append("rules.changed", **state.files.change_fields(), message=message,
                            chat_rules=[item.record for item in state.chat])
         session.add_message(UserMessage(message))
         session.forget_tool_approvals()

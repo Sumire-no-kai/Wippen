@@ -189,7 +189,7 @@ class SubagentTool:
         restored = None
         open_model = self._session_factory
         if self._rule_snapshot is not None:
-            snapshot, file_instructions = self._rule_snapshot()
+            snapshot, files = self._rule_snapshot()
             fields.update(snapshot)
             open_model = lambda definitions: self._session_factory(definitions, prompt=fields["system"])
         if reference := call.arguments.get("session_id"):
@@ -241,7 +241,7 @@ class SubagentTool:
                 chat = fields["chat_rules"]
                 has_rules = restored.rules is not None or restored.chat_rules or any(row["ids"] for row in fields["rules"].values()) or chat
                 if has_rules and (restored.rules != fields["rules"] or [item.record for item in restored.chat_rules] != chat):
-                    sections = (file_instructions, chat_instructions(chat_items(chat)))
+                    sections = (files.prompt().strip(), chat_instructions(chat_items(chat)))
                     text = "\n\n".join(filter(None, (
                         "Inherited personal rules have changed. Use the current rules going forward.", *sections,
                     )))
@@ -253,7 +253,7 @@ class SubagentTool:
             else:
                 opening.start(fields)
                 if updated_rules is not None:
-                    log.append("rules.changed", rules=fields["rules"], chat_rules=fields["chat_rules"],
+                    log.append("rules.changed", **files.change_fields(), chat_rules=fields["chat_rules"],
                                message=updated_rules.text)
                 log.append("user.message", turn=turn, text=task)
             input_sequence = log.sequence

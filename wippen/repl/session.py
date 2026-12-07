@@ -761,7 +761,7 @@ class Repl:
         if restored is not None and self.settings.rules is not None:
             rules = self.settings.rules.files
             if (change := rules.change_message(restored.rules)) is not None:
-                self.log.append("rules.changed", rules=rules.record(), message=change)
+                self.log.append("rules.changed", **rules.change_fields(), message=change)
                 self.add_message(UserMessage(change))
         if self.settings.current_log is not None:
             self.settings.current_log.attach(self._log)

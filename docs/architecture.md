@@ -140,8 +140,10 @@ The REPL owns `/rules`. It publishes file edits atomically and appends a
 `rules.changed` message. Conversation items live in that event stream.
 Resume uses the recorded system prompt and last file digests, appends a notice
 on a file change, and enforces the current file restrictions. Active
-conversation instructions join verified requirements and pinned user input in
-the recorded compaction note. When the first input would be displaced, it
+conversation instructions, file instructions added since the start and the
+IDs of removed items join verified requirements and pinned user input in the
+recorded compaction note, since the system prompt keeps the start's file
+instructions. When the first input would be displaced, it
 gets up to 1,024 estimated tokens of the 4,096-token pin budget.
 [Session format](session-format.md)
 
