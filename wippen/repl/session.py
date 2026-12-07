@@ -50,7 +50,7 @@ from ..core.messages import (
 )
 from ..core.old_images import ImagePosition, old_images
 from ..core.session_open import CurrentLog, open_session
-from ..core.rule_items import SessionRules
+from ..core.rule_items import RuleError, SessionRules
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS
@@ -512,7 +512,7 @@ class Repl:
                 summary = self._pick("enter keeps this session", exclude=current)
                 if summary is None:
                     return
-            restored = restore(summary.path, self.settings.started, price=self.settings.price)
+            restored = self._restore(summary.path)
         except ResumeError as exc:
             self.display.error(str(exc))
             return
@@ -775,10 +775,24 @@ class Repl:
                     return None
             else:
                 summary = find_session(self.settings.log_dir, self.settings.started, resume)
-            return restore(summary.path, self.settings.started, price=self.settings.price)
+            return self._restore(summary.path)
         except ResumeError as exc:
             self.display.error(f"{exc} Starting a new session.")
             return None
+
+    def _restore(self, path: Path) -> RestoredSession:
+        """Rebuild a chosen session and check its conversation rules before the current one closes."""
+        restored = restore(path, self.settings.started, price=self.settings.price)
+        if self.settings.rules is not None:
+            try:
+                self.settings.rules.check(restored.chat_rules)
+            except RuleError as exc:
+                # The personal files may have grown since its conversation rules
+                # were added. Opening it would fail only after this session closed.
+                raise ResumeError(
+                    f"Its conversation rules no longer fit beside the personal rule files. {exc}",
+                ) from exc
+        return restored
 
     def _pick(self, cancel: str, *, exclude: str | None = None) -> SessionSummary | None:
         """List up to ten earlier sessions and read the number of one."""

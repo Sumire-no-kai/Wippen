@@ -241,6 +241,10 @@ class SessionRules:
     def reload(self, chat: tuple[Item, ...] = ()) -> None:
         self.set_items(FileRules.load(self.config, self.workdir), chat)
 
+    def check(self, chat: tuple[Item, ...]) -> None:
+        """Validate a session's conversation items beside the current files without applying them."""
+        self.validated_policy(FileRules.load(self.config, self.workdir), chat)
+
     def set_items(self, files: FileRules, chat: tuple[Item, ...]) -> None:
         self.policy = self.validated_policy(files, chat)
         self.files, self.chat = files, chat

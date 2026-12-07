@@ -186,3 +186,53 @@ class RuleItemsTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn(str(self.work), errors[0])
         self.assertEqual(len(self.load().items), 10)
+
+    def test_resume_over_the_cap_reports_it_without_leaving_the_repl(self):
+        import io
+        from dataclasses import replace
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from prompt_toolkit.output.plain_text import PlainTextOutput
+        from test_repl import MockAnthropic, settings, sse
+        from wippen.core.rule_items import SessionRules
+        from wippen.repl.rules_commands import connect_rules
+        from wippen.repl.session import Repl
+
+        rules = SessionRules(self.config, self.work, PermissionPolicy())
+        mock = MockAnthropic(sse("end_turn", text="Hi."))
+        base = settings(mock, self.root)
+
+        def prepare(restored):
+            # The CLI applies the current files and the restored conversation items here.
+            rules.reload(restored.chat_rules if restored is not None else ())
+            return mock.session(), base.registry, base.started
+
+        def repl(keyboard, shown):
+            session = Repl(replace(base, prepare_session=prepare, rules=rules), input=keyboard, output=DummyOutput(),
+                           display_output=PlainTextOutput(shown))
+            connect_rules(session, rules)
+            return session
+
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            session = repl(keyboard, shown)
+            session._open_session()
+            try:
+                session.run_command("/rules add " + "c" * 1000)
+                session.send("Hello.")
+                earlier = session.log.session_id
+                session.run_command("/new")
+                current = session.log.session_id
+                # Another session fills the files after that conversation rule was added.
+                self.load().all.write(tuple(Item.parse(instruction(f"a{i}", "a" * 950)) for i in range(10)))
+                session.run_command(f"/resume {earlier[:8]}")
+                self.assertEqual(session.log.session_id, current)
+                self.assertIn("10,500/10,000", shown.getvalue())
+            finally:
+                session._close_session()
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            keyboard.send_text("/exit\r")
+            self.assertEqual(repl(keyboard, shown).run(resume=earlier[:8]), 0)
+        self.assertIn("10,500/10,000", shown.getvalue())
+        self.assertIn("Starting a new session.", shown.getvalue())
