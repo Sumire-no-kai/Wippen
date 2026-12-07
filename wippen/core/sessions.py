@@ -18,6 +18,7 @@ from typing import BinaryIO
 from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
 from .context import ContextMeter
 from .cost import CostLedger, PriceCall, SessionCost
+from .rule_items import Item, RuleError, chat_items
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, block_locations, event_log_version, log_in_use
 from .file_versions import FileVersion
 from .messages import (
@@ -79,6 +80,7 @@ class RestoredSession:
     interrupted_batch: tuple[ToolResult, ...] | None = None
     workspace_instructions: str | None = None
     rules: dict | None = None
+    chat_rules: tuple[Item, ...] = ()
     deferred_tools: tuple[ToolDefinition, ...] | None = None
     context_meter: ContextMeter = field(default_factory=ContextMeter)
     retained_tool_turn: int | None = None
@@ -243,6 +245,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     try:
         instructions = _field(first, "workspace_instructions", str, NoneType, default=None)
         rules = _field(first, "rules", dict, NoneType, default=None)
+        chat = chat_items(_field(first, "chat_rules", list, default=[]))
         deferred_tools = tuple(_definition(item) for item in _field(first, "deferred_tools", list)) if "deferred_tools" in first else None
         for key, types in (
             ("system", (str,)), ("final_turn_prompt", (str,)), ("tools", (list,)),
@@ -262,7 +265,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         recorded_origin = _field(first, "configuration", dict, default={}).get("endpoint_origin")
         if recorded_origin is not None and recorded_origin != started.get("configuration", {}).get("endpoint_origin"):
             raise ResumeError("The API origin differs from the saved session. Restore it or start a new session.")
-    except ResumeError as exc:
+    except (ResumeError, RuleError) as exc:
         raise ResumeError(f"Cannot resume at record 1: {exc}") from exc
 
     task = first.get("task")
@@ -379,6 +382,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     message = _message(_field(data, "message", dict))
                 elif event == "rules.changed":
                     rules = _field(data, "rules", dict)
+                    if "chat_rules" in data:
+                        chat = chat_items(_field(data, "chat_rules", list))
                     message = UserMessage(_field(data, "message", str))
                 else:
                     instructions = _field(data, "instructions", str)
@@ -553,7 +558,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 legacy_recovery = None
                 tokens, answer = _field(data, "tokens", int), _field(data, "answer", str, NoneType) or ""
                 exchanges[-1][1] = answer
-        except ResumeError as exc:
+        except (ResumeError, RuleError) as exc:
             raise ResumeError(f"Cannot resume at record {record['sequence']}: {exc}") from exc
     if require_finished and record["event"] != "session.finished":
         raise ResumeError("The child session has not finished.")
@@ -584,7 +589,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], retry_text=retry_text,
         retry_typed=retry_typed,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
-        context_meter=meter, rules=rules,
+        context_meter=meter, rules=rules, chat_rules=chat,
         retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=untrusted,
     )
 

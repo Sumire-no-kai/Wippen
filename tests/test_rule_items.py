@@ -101,3 +101,62 @@ class RuleItemsTests(unittest.TestCase):
             self.assertEqual(saved.started["system"], started["system"])
             self.assertEqual([message.text for message in saved.pending], [notice])
             self.assertIsNone(after.change_message(saved.rules))
+
+    def test_slash_commands_and_chat_replay(self):
+        from types import SimpleNamespace
+        from wippen.core.rule_items import SessionRules
+        from wippen.repl.rules_commands import connect_rules
+        from wippen.tools.builtins import builtin_registry
+        from wippen.tools.workspace import Workspace
+
+        commands, notices, errors, messages = [], [], [], []
+        state = SessionRules(self.config, self.work, PermissionPolicy())
+        connect_rules(SimpleNamespace(add_command=commands.append), state)
+        (self.work / "private.txt").write_text("fixture")
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task=None, workdir=str(self.work))
+            registry, _ = builtin_registry(Workspace(self.work), log, policy=lambda: state.policy)
+            session = SimpleNamespace(log=log, add_message=messages.append, forget_tool_approvals=lambda: None,
+                                      display=SimpleNamespace(notice=notices.append, error=errors.append))
+            command = commands[0].run
+            for args in ("add Keep this chat rule", "add all Keep this global rule", "add project Keep this local rule",
+                         "ask write_file project", "deny read_file private.txt chat", ""):
+                command(session, args)
+            self.assertEqual(errors, [])
+            self.assertTrue(any("5 rules" in notice for notice in notices))
+            self.assertTrue({"all", "project", "chat"} <= {scope for scope, items in state.by_scope() if items})
+            self.assertFalse(any(tool.name == "rules" for tool in registry.definitions))
+            result = state.policy.decide("read_file", read_only=True, resource=self.work / "private.txt")
+            self.assertEqual(result.effect, "deny")
+            command(session, f"remove {state.chat[-1].id}")
+            self.assertEqual(state.policy.decide("read_file", read_only=True, resource=self.work / "private.txt").effect,
+                             "allow")
+            command(session, "add " + "x" * 1001)
+            self.assertIn("Current size:", errors[-1])
+            restored = restore(log.path, {"workdir": str(self.work)})
+            self.assertEqual(restored.pending, tuple(messages))
+            self.assertEqual(restored.chat_rules, state.chat)
+
+    def test_chat_instruction_survives_three_compactions_and_resume(self):
+        from test_compaction import ScriptedSession
+        from wippen.core.compaction import compact_context
+        from wippen.core.context import CompactedTurn
+        from wippen.core.messages import Conversation, UserMessage
+
+        rule = instruction("chat", "Ask before deleting.")
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Initial task.")
+            log.append("rules.changed", rules={}, chat_rules=[rule], message=rule["text"])
+            previous = Conversation.start(UserMessage("Initial task."))
+            session = ScriptedSession()
+            for turn in range(1, 4):
+                compacted = session.compact()
+                result = compact_context(session, previous, log, turn=turn, trigger="user", before=900,
+                                         allowed_input=800, allow_tools=True, budget=None, recount=False,
+                                         operation=lambda: CompactedTurn(compacted.prepared,
+                                                                         Conversation("Handoff", ()), None, 0, "end_turn"))
+                self.assertIn("Ask before deleting.", result.conversation.messages[-1].text)
+                previous = result.conversation
+            restored = restore(log.path, {})
+            self.assertEqual(restored.conversation.messages, previous.messages)
+            self.assertEqual([item.record for item in restored.chat_rules], [rule])

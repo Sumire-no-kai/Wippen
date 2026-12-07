@@ -28,7 +28,7 @@ def event_log_version(version: int, event: str, has_media: bool, data: dict | No
     """Promote at the first record an older reader cannot safely replay."""
     rules = data.get("rules") if event == "session.started" and data else None
     has_items = isinstance(rules, dict) and any(isinstance(scope, dict) and scope.get("ids") for scope in rules.values())
-    if event == "rules.changed" or has_items:
+    if event == "rules.changed" or has_items or (event == "session.started" and data and data.get("chat_rules")):
         return max(version, 6)
     if event == "context.outputs_masked":
         return max(version, 5)

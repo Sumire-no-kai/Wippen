@@ -12,6 +12,7 @@ from ..core.cost import PriceCall, SessionCost
 from ..core.events import LogUnavailable
 from ..core.loop import ModelSession, run
 from ..core.messages import FINAL_TURN, Conversation, ToolCall, UserMessage
+from ..core.rule_items import chat_instructions, chat_items
 from ..core.session_open import open_session
 from ..core.sessions import ResumeError, restore_child
 from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry
@@ -76,6 +77,7 @@ class SubagentTool:
         write_tools: Callable[[], ToolRegistry] | None = None,
         allow_commands: bool = False,
         resume_registry=None,
+        rule_snapshot=None,
         resume_factory=None,
     ):
         """Keep local budgets and share execution capacity with the entire tree."""
@@ -86,6 +88,7 @@ class SubagentTool:
         self._depth = depth
         self._session_factory = session_factory
         self._resume_registry = resume_registry
+        self._rule_snapshot = rule_snapshot
         self._resume_factory = resume_factory
         self._read_tools = read_tools
         self._workdir = workdir
@@ -182,6 +185,10 @@ class SubagentTool:
         )
         restored = None
         open_model = self._session_factory
+        if self._rule_snapshot is not None:
+            snapshot, file_instructions = self._rule_snapshot()
+            fields.update(snapshot)
+            open_model = lambda definitions: self._session_factory(definitions, prompt=fields["system"])
         if reference := call.arguments.get("session_id"):
             try:
                 restored = restore_child(self._log_dir, parent.session_id, reference, fields, price=self._price)
@@ -226,18 +233,33 @@ class SubagentTool:
             # the client's startup is blocked.
             if not parent.report_child(log.session_id, None):
                 raise ToolError("Child session was cancelled by its parent.")
+            updated_rules = None
+            if restored is not None and self._rule_snapshot is not None:
+                chat = fields["chat_rules"]
+                has_rules = restored.rules is not None or restored.chat_rules or any(row["ids"] for row in fields["rules"].values()) or chat
+                if has_rules and (restored.rules != fields["rules"] or [item.record for item in restored.chat_rules] != chat):
+                    sections = (file_instructions, chat_instructions(chat_items(chat)))
+                    text = "\n\n".join(filter(None, (
+                        "Inherited personal rules have changed. Use the current rules going forward.", *sections,
+                    )))
+                    updated_rules = UserMessage(text)
             message = UserMessage(task)
             turn = restored.last_turn + 1 if restored is not None else 1
             if restored is None:
                 opening.start(fields, message=message)
             else:
                 opening.start(fields)
+                if updated_rules is not None:
+                    log.append("rules.changed", rules=fields["rules"], chat_rules=fields["chat_rules"],
+                               message=updated_rules.text)
                 log.append("user.message", turn=turn, text=task)
             input_sequence = log.sequence
             if parent.untrusted:
                 log.mark_untrusted(call.id, "parent")
             conversation = (restored.conversation.append(message) if restored is not None and restored.conversation is not None
                             else Conversation.start(message))
+            if updated_rules is not None:
+                conversation = replace(conversation, messages=(*conversation.messages[:-1], updated_rules, message))
             result = run(
                 opening.model, log, self._workdir, conversation=conversation, first_turn=turn, input_sequence=input_sequence,
                 context_limits=self._context_limits,
@@ -246,7 +268,7 @@ class SubagentTool:
                 on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
                 final_turn_prompt=(restored.started if restored is not None else fields).get("final_turn_prompt", FINAL_TURN),
                 context_meter=restored.context_meter if restored is not None else None,
-                context_prefix=restored.started.get("system", self._system) if restored is not None else self._system,
+                context_prefix=restored.started.get("system", self._system) if restored is not None else fields["system"],
             )
             reply = {"answer": result.answer, "stop_reason": result.stop_reason, "tokens": result.tokens}
             if restored is not None:

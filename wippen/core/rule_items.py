@@ -137,26 +137,31 @@ class RuleFile:
         except (OSError, ValueError, KeyError) as exc:
             raise RuleError(f"Cannot load rules from {path}: {exc}") from exc
 
-    def write(self, items: tuple[Item, ...], *, project: Path | None = None) -> None:
+    def write(self, items: tuple[Item, ...], *, project: Path | None = None) -> "RuleFile":
         """Publish a private replacement while preserving fields from this file."""
         check_caps(items)
         data = self.data | {"items": [item.record for item in items]}
         if project is not None:
             data["project"] = str(project)
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # mkdir(parents=True) creates intermediate directories with its default
-        # mode. A private leaf and private replacement protect the contents.
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as stream:
+        raw = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        missing = []
+        for directory in self.path.parents:
+            if directory.exists():
+                break
+            missing.append(directory)
+        for directory in reversed(missing):
+            directory.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="wb", dir=self.path.parent, delete=False) as stream:
             temporary = Path(stream.name)
             try:
-                json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
-                stream.write("\n")
+                stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
                 stream.close()
                 temporary.replace(self.path)
             finally:
                 temporary.unlink(missing_ok=True)
+        return RuleFile(self.path, data, items, hashlib.sha256(raw).hexdigest())
 
     def record(self) -> dict:
         return {"ids": [item.id for item in self.items], "digest": self.digest}
@@ -209,5 +214,48 @@ class FileRules:
         current = self.prompt() or "\n\nThere are no active personal instructions in the files."
         return "Personal rule files have changed. Use the current rules below going forward." + current
 
-    def banner(self) -> str:
-        return f"rules {len(self.items)} · {instruction_size(self.items):,}/{SESSION_LIMIT:,} characters"
+
+def chat_items(records: list) -> tuple[Item, ...]:
+    """Decode a complete snapshot so an interrupted edit needs no special replay."""
+    items = tuple(Item.parse(record) for record in records)
+    check_caps(items)
+    if len({item.id for item in items}) != len(items):
+        raise RuleError("Duplicate conversation rule ID.")
+    return items
+
+
+def chat_instructions(items: tuple[Item, ...]) -> str:
+    lines = [f"- [{item.id}] {item.text}" for item in items if item.text]
+    return "Active conversation rules:\n" + "\n".join(lines) if lines else ""
+
+
+class SessionRules:
+    """The active rules for one session, backed by personal files and its log."""
+
+    def __init__(self, config: Path, workdir: Path, base: PermissionPolicy):
+        self.config = config
+        self.workdir = workdir
+        self.base = base
+        self.reload()
+
+    def reload(self, chat: tuple[Item, ...] = ()) -> None:
+        self.set_items(FileRules.load(self.config, self.workdir), chat)
+
+    def set_items(self, files: FileRules, chat: tuple[Item, ...]) -> None:
+        self.policy = self.validated_policy(files, chat)
+        self.files, self.chat = files, chat
+
+    def validated_policy(self, files: FileRules, chat: tuple[Item, ...]) -> PermissionPolicy:
+        if len({item.id for item in files.items + chat}) != len(files.items) + len(chat):
+            raise RuleError("A file rule and a conversation rule have the same ID.")
+        check_caps(files.items + chat)
+        base = files.policy(self.base, self.workdir)
+        restrictions = tuple(rule for item in chat if (rule := item.restriction(self.workdir)) is not None)
+        return PermissionPolicy(base.mode, base.rules + restrictions)
+
+    def by_scope(self) -> tuple[tuple[str, tuple[Item, ...]], ...]:
+        return (("all", self.files.all.items), ("project", self.files.project.items), ("chat", self.chat))
+
+    def totals(self) -> str:
+        items = self.files.items + self.chat
+        return f"{len(items)} rules · {instruction_size(items):,}/{SESSION_LIMIT:,} instruction characters"

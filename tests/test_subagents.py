@@ -122,6 +122,10 @@ class SubagentTests(unittest.TestCase):
             (settings / "config.json").write_text(json.dumps({
                 "child_max_turns": 2, "child_token_budget": 400, "child_timeout": 30,
             }))
+            (settings / "rules.json").write_text(json.dumps({"items": [{
+                "id": "fixture-rule", "kind": "instruction", "text": "Keep the child answer brief.",
+                "added_at": "2026-12-07T00:00:00Z",
+            }]}))
             stdout = io.StringIO()
             with (
                 patch.dict(os.environ, {"WIPPEN_CHAT_API_KEY": "fixture-key", "XDG_CONFIG_HOME": str(settings.parent)}, clear=True),
@@ -142,6 +146,7 @@ class SubagentTests(unittest.TestCase):
             self.assertNotIn("run_readonly_subagent", exposed)
             child_request = requests[1]
             self.assertEqual(child_request["model"], requests[0]["model"])
+            self.assertIn("Keep the child answer brief.", child_request["messages"][0]["content"])
             self.assertEqual(child_request["messages"][-2]["content"], "Inspect the fixture.")
             self.assertEqual([item["function"]["name"] for item in child_request["tools"]], ["read_file", "search_files"])
             self.assertEqual(requests[-1]["messages"][-1]["content"].splitlines()[0], "Child result")
