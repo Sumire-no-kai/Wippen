@@ -6,9 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
 from unittest.mock import patch
 
 import httpx2
@@ -214,6 +215,81 @@ class SubagentTests(unittest.TestCase):
             ]
             self.assertEqual(tuple(child_started[key] for key in ("max_turns", "token_budget", "session_timeout_seconds")),
                              (1, 400, 30))
+
+    def test_cli_child_deadline_interrupts_delayed_headers_and_a_slow_stream(self):
+        step, response = chat_fixtures.chunk, chat_fixtures.stream
+        usage = step(usage=chat_fixtures.USAGE)
+        call = {"index": 0, "id": "delegate", "type": "function", "function": {
+            "name": "run_subagent", "arguments": '{"task":"Slow child request.","access":"read"}',
+        }}
+        delegate = response(step({"tool_calls": [call]}), step(finish="tool_calls"), usage).content
+        answer = response(step({"content": "Parent continued"}), step(finish="stop"), usage).content
+        for stream_started in (False, True):
+            with self.subTest(stream_started=stream_started), TemporaryDirectory() as tmp:
+                release = Event()
+                child_reached = Event()
+                child_expired_fixture = Event()
+                continuations = []
+
+                class Handler(BaseHTTPRequestHandler):
+                    def log_message(self, *_args):
+                        pass
+
+                    def do_POST(self):
+                        messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+                        if any(message["content"] == "Slow child request." for message in messages):
+                            child_reached.set()
+                            try:
+                                if stream_started:
+                                    self.send_response(200)
+                                    self.send_header("Content-Type", "text/event-stream")
+                                    self.end_headers()
+                                    for _ in range(40):
+                                        if release.wait(0.1):
+                                            return
+                                        self.wfile.write(b": ping\n\n")
+                                        self.wfile.flush()
+                                elif release.wait(4):
+                                    return
+                            except (BrokenPipeError, ConnectionResetError):
+                                return
+                            child_expired_fixture.set()
+                            return
+                        tool_results = [message["content"] for message in messages if message["role"] == "tool"]
+                        if tool_results:
+                            continuations.extend(tool_results)
+                        body = answer if tool_results else delegate
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                root = Path(tmp)
+                output = io.StringIO()
+                with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+                    worker = Thread(target=server.serve_forever, daemon=True)
+                    worker.start()
+                    try:
+                        endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+                        env = {"WIPPEN_CHAT_API_KEY": "fixture-key", "XDG_CONFIG_HOME": str(root / "config")}
+                        with patch.dict(os.environ, env, clear=True), patch.object(cli, "load_dotenv"), \
+                             redirect_stdout(output), redirect_stderr(io.StringIO()):
+                            code = cli_main([
+                                "--provider", "chat-completions", "--base-url", endpoint, "--model", "fixture-model",
+                                "--context-window", "16000", "--max-turns", "3", "--child-timeout", "1",
+                                "--workdir", tmp, "--log-dir", str(root / "logs"), "Parent task.",
+                            ])
+                    finally:
+                        release.set()
+                        server.shutdown()
+                        worker.join()
+                self.assertEqual((code, json.loads(output.getvalue())["answer"]), (0, "Parent continued"))
+                self.assertTrue(child_reached.is_set())
+                self.assertFalse(child_expired_fixture.is_set())
+                continued, = continuations
+                self.assertIn("Child session timed out.", continued)
+                self.assertIn("Child session ID:", continued)
 
     def test_cli_offers_confined_child_shell_only_when_the_backend_is_available(self):
         step, response = chat_fixtures.chunk, chat_fixtures.stream

@@ -1,7 +1,7 @@
 """Run isolated child conversations under the shared execution ceiling."""
 
 from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -81,6 +81,7 @@ class SubagentTool:
         rule_snapshot=None,
         resume_factory=None,
         answer_redactor: Callable[[str], str] | None = None,
+        request_scope: Callable[[float | None], AbstractContextManager[float | None]] = nullcontext,
     ):
         """Keep local budgets and share execution capacity with the entire tree."""
         self.definition = CHILD_EXECUTION if select_access else CHILD_TOOL
@@ -93,6 +94,7 @@ class SubagentTool:
         self._rule_snapshot = rule_snapshot
         self._resume_factory = resume_factory
         self._answer_redactor = answer_redactor
+        self._request_scope = request_scope
         self._read_tools = read_tools
         self._workdir = workdir
         self._log_dir = log_dir
@@ -222,6 +224,7 @@ class SubagentTool:
                 parent.report_child_cost(charge.plus(SessionCost.from_record(None)))
 
         with ExitStack() as resources:
+            deadline = resources.enter_context(self._request_scope(deadline))
             try:
                 opening = resources.enter_context(open_session(
                     self._log_dir, tools, open_model, listeners=(report_cost,), price=self._price, restored=restored,

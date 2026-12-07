@@ -577,11 +577,15 @@ def _run_provider(
     def child_session(definitions, restored=None, *, prompt=None):
         """Give each child an independent client with the parent's provider settings."""
         with open_client() as child_client:
+            if (deadline := child_deadline.get()) is not None:
+                limit_client(child_client if args.provider == "gemini" else child_client._client, deadline)
             if restored is None:
                 yield model_for(child_client, definitions, prompt=prompt)
             else:
                 resumed, _, _ = replay_model(child_client, definitions, restored)
                 yield resumed
+
+    from .providers.deadline import child_deadline, child_request_scope, limit_client
 
     # Keep the tree until cancelled workers finish, even if the REPL has
     # already begun another session in the same workspace.
@@ -621,6 +625,7 @@ def _run_provider(
             log_configuration=log_configuration, tree=tree, depth=depth,
             rule_snapshot=(lambda: inherited[1]) if inherited is not None else inherited_rules,
             answer_redactor=lambda text: redact_text(text, (api_key,), "[API credential]"),
+            request_scope=child_request_scope,
         )
         current = SubagentTool(child_session, lambda: child_registry(False), select_access=True,
                                write_tools=(lambda: child_registry(True)) if can_write else None,
