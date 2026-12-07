@@ -78,6 +78,17 @@ task within the ceiling the report states. This run establishes differences
 in readable evidence. It does not yet establish better overall task
 performance or cost.
 
+### First-input reserve
+
+On 2026-12-07, rerunning `python -m bench.compaction` before and after
+adding the reserve reproduced every row above. The original fixtures had
+at most three short user inputs per cut, so the first input already fit
+whenever pinning ran. Layer 3 remained at 4/24 recall, 17/18 artifact,
+5/6 continuation, 6/9 decision, and 15/15 constraint probes. Its mean
+window stayed at 33,665 estimated tokens. A separate regression test
+uses enough pasted text to displace the first request and verifies
+retention across repeated compaction and replay.
+
 ## Proposed paid run
 
 Run only after the author approves the amount. Use synthetic histories and

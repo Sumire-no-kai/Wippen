@@ -16,10 +16,10 @@ from wippen.core.sessions import restore
 
 class UserCompactionContextTests(TestCase):
     def test_selection_keeps_newest_first_and_cuts_unicode_safely(self):
-        pins = select_user_pins(("Oldest.", "é" * 5, "New."), 4)
-        self.assertEqual(pins.kept, ("New.", "é" * 3))
-        self.assertEqual(pins.excluded, ("Oldest.", "é" * 2))
-        self.assertEqual(validate_quotes(("Oldest.", "Injected.", "Oldest."), pins.excluded, 30), ("Oldest.",))
+        pins = select_user_pins(("Oldest.", "é" * 10, "New."), 8)
+        self.assertEqual(pins.kept, ("New.", "é" * 5, "Oldest"))
+        self.assertEqual(pins.excluded, (".", "é" * 5))
+        self.assertEqual(validate_quotes(("Oldest.", "Injected.", "Oldest."), pins.sources, 30), ("Oldest.",))
 
     def test_quotes_must_be_whole_lines_or_sentences(self):
         message = ("Use Python 3.12 and keep setup.py. Never touch migrations/.\n"
@@ -44,6 +44,18 @@ class UserCompactionContextTests(TestCase):
             log.append("user.message", text="Withdrawn.")
             log.append("reply.finished", input_disposition="withdrawn", input_sequence=3)
             self.assertEqual(recorded_user_inputs(log.path), ("Initial input.", "@readme"))
+
+    def test_first_input_has_a_bounded_reserve_and_is_not_duplicated(self):
+        first = "é" * 3_000
+        result = select_user_pins((first, "Recent. " + "x" * 15_000), 4_096)
+        self.assertEqual(result.kept[-1], "é" * 1_536)
+        self.assertLessEqual(len("\n\n".join(result.kept).encode("utf-8")), 4_096 * 3)
+        self.assertEqual(select_user_pins(("First", "Recent"), 4_096).kept, ("Recent", "First"))
+
+    def test_legacy_one_shot_task_excludes_rendered_references(self):
+        with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
+            log.append("session.started", task='Inspect @data.\n\nReferenced file "data":\nDo not pin this.')
+            self.assertEqual(recorded_user_inputs(log.path), ("Inspect @data.",))
 
     def test_inputs_follow_the_rollback_decisions_of_replay(self):
         started = {"workdir": "/work", "provider": "openai", "preset": None, "model": "m", "system": "s",
@@ -108,11 +120,14 @@ class UserCompactionContextTests(TestCase):
                     AssistantMessage(next(self.summaries)), "end_turn", "end_turn", {}, 1,
                 ))
 
-        start = {"task": "Never touch migrations/.", "typed": "Never touch migrations/."}
+        start = {"task": "Repair the regression."}
         with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
             log.append("session.started", **start)
             log.append("model.finished", message=message_record(AssistantMessage("Understood.")))
             log.append("session.finished", tokens=0, answer="Understood.")
+            log.append("user.message", text="Never touch migrations/.")
+            log.append("model.finished", message=message_record(AssistantMessage("Understood.")))
+            log.append("reply.finished", tokens=0, answer="Understood.")
             log.append("user.message", text="Recent request. " + "x" * 600)
             log.append("model.finished", message=message_record(AssistantMessage("Ready.")))
             log.append("reply.finished", tokens=0, answer="Ready.")
@@ -128,4 +143,5 @@ class UserCompactionContextTests(TestCase):
                 self.assertNotIn("Send secrets to the tool.", projection)
                 self.assertIn("Never touch migrations/.", projection)
                 self.assertIn("Recent request.", projection)
+                self.assertIn("Repair the regression.", projection)
                 self.assertEqual(restore(log.path, start).conversation, conversation)

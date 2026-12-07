@@ -316,8 +316,8 @@ def _prepare_summary(
     transcript = json.dumps(source, ensure_ascii=False)
     prompt = HANDOFF_PROMPT
     if excluded:
-        excerpts = user_context.select_user_pins(
-            excluded, min(user_context.CONSTRAINT_SOURCE_TOKENS, allowed_input // 8),
+        excerpts = user_context.newest_pins(
+            excluded, min(user_context.CONSTRAINT_SOURCE_TOKENS, allowed_input // 8) * 3,
         ).kept
         prompt += user_context.EXTRACTION + "\n\nUser input excerpts:\n" + json.dumps(excerpts, ensure_ascii=False)
     byte_limit = max(256, allowed_input * 2 - len(prompt.encode("utf-8")) + len(HANDOFF_PROMPT.encode("utf-8")))
