@@ -175,7 +175,9 @@ The model can use `recall` to find exact details from the current session.
 Earlier sessions of the same project are opt-in. Interactive `/rules`
 commands manage personal instructions and enforced permission restrictions.
 These layers are designed to keep more of a long session recoverable. The
-paid comparison will measure task outcomes and token use.
+planned paid comparison measures what the model can still answer after
+compaction and the tokens used. Task success needs a separate coding
+evaluation.
 [Context management](docs/context-management.md) · [User guide](docs/trying-wippen.md)
 
 ### Gemini Interactions
