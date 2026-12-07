@@ -148,6 +148,15 @@ class RecallTests(unittest.TestCase):
         mark, = [entry for entry in records if entry["event"] == "security.context_marked"]
         self.assertEqual(mark["data"]["source"], "recall")
 
+    def test_past_counts_a_non_object_record_as_one_unreadable_log(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
+        matching = self.older()
+        for name, first in (("array", "[]"), ("text-data", '{"event": "session.started", "data": "x"}')):
+            (self.log.path.parent / f"{name}.jsonl").write_text(first + "\n", encoding="utf-8")
+        result = self.ask(query="keyword", scope="past")
+        self.assertIn(matching, result)
+        self.assertIn("2 logs could not be read", result)
+
     def test_past_budgets_discard_unfinished_session(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
         matching = self.older(marked=True)

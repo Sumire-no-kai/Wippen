@@ -39,7 +39,12 @@ class ScanBudget:
             if self.bytes_left == 0:
                 raise ScanStopped
             raise ValueError("Incomplete session record.")
-        return json.loads(line)
+        record = json.loads(line)
+        # Valid JSON of another shape would fail later with an error outside
+        # the per-log handling, ending the whole search for one damaged log.
+        if not isinstance(record, dict) or not isinstance(record.get("data"), dict):
+            raise ValueError("Expected a session record object.")
+        return record
 
 
 def _project(started: dict) -> str | None:
