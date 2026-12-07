@@ -196,17 +196,20 @@ class RuleItemsTests(unittest.TestCase):
         retained = instruction("retained", "Keep this chat rule.")
         discarded = instruction("discarded", "Rewound chat rule.")
         events = [
-            {"event": "session.started", "data": {"rules": started, "chat_rules": [retained]}},
+            {"event": "session.started", "data": {"task": "Initial task.", "rules": started, "chat_rules": [retained]}},
             {"event": "user.message", "sequence": 2, "data": {"text": "Request."}},
             {"event": "rules.changed", "data": self.load().change_fields() | {"chat_rules": [discarded]}},
             {"event": "conversation.rewound", "data": {"input_sequence": 2}},
         ]
-        note = restated_rules(events)
-        self.assertIn("All projects:\n- [same] Current file rule.", note)
-        self.assertIn("[retained] Keep this chat rule.", note)
-        self.assertIn("[discarded]", note)
-        self.assertNotIn("Rewound chat rule.", note)
-        self.assertNotIn("Original file rule.", note)
+        for target in (1, 2):
+            with self.subTest(target=target):
+                events[-1]["data"]["input_sequence"] = target
+                note = restated_rules(events)
+                self.assertIn("All projects:\n- [same] Current file rule.", note)
+                self.assertIn("[retained] Keep this chat rule.", note)
+                self.assertIn("[discarded]", note)
+                self.assertNotIn("Rewound chat rule.", note)
+                self.assertNotIn("Original file rule.", note)
 
     def test_resume_keeps_prefix_and_replays_exact_notice_once(self):
         first = Item.parse(instruction("a", "Original"))
