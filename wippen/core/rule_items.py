@@ -327,9 +327,7 @@ def restated_rules(events: Iterable[dict]) -> str:
     before_input: dict[int, list] = {}
     for event in events:
         name, data = event["event"], event["data"]
-        if name == "session.started":
-            before_input[1] = chat
-        elif name == "user.message":
+        if name == "user.message":
             before_input[event["sequence"]] = chat
         elif name == "conversation.rewound":
             chat = before_input[data["input_sequence"]]
@@ -338,6 +336,8 @@ def restated_rules(events: Iterable[dict]) -> str:
         if "chat_rules" in data:
             chat = data["chat_rules"]
             seen.update(dict.fromkeys(record["id"] for record in chat))
+        if name == "session.started":
+            before_input[1] = chat
         if isinstance(snapshot := data.get("rules"), dict):
             files = snapshot
             active = {identifier for scope in FILE_SCOPES for identifier in snapshot.get(scope, {}).get("ids", ())}
