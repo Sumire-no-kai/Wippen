@@ -1,6 +1,6 @@
 # Stage 4: rules and recall
 
-Design for rules the author writes as items, and for `recall`. The direction is decided: the [decision record](plan.md#decision-record) rows of 2026-12-05 (rules as items), 2026-12-06 (`recall` over the current session's compacted history) and 2026-12-07 (stage 4 decisions). This page turns it into a buildable design. The few choices it adds are listed at the end for the author. Evidence about other harnesses is in [stage 4 research](stage-4-research.md#rules-and-memory); Claude Code's memory page was checked again on 2026-12-07.
+Design for rules the author writes as items, and for `recall`. The direction is decided: the [decision record](plan.md#decision-record) rows of 2026-12-05 (rules as items), 2026-12-06 (`recall` over the current session's compacted history) and 2026-12-07 (stage 4 decisions). This page turns it into a buildable design. The author accepted its five choices, listed at the end, on 2026-12-07. Evidence about other harnesses is in [stage 4 research](stage-4-research.md#rules-and-memory); Claude Code's memory page was checked again on 2026-12-07.
 
 ## Already decided
 
