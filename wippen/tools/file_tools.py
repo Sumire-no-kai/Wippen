@@ -70,7 +70,8 @@ def _version(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _copy_macos_xattrs(parent: int, name: str, destination: int, previous: os.stat_result) -> None:
+def _copy_macos_xattrs(parent: int, name: str, destination: int, previous: os.stat_result,
+                      *, allow_unreadable_source: bool) -> bool:
     """Use the checked source descriptor, keeping security and mode handling separate."""
     import ctypes
 
@@ -78,7 +79,12 @@ def _copy_macos_xattrs(parent: int, name: str, destination: int, previous: os.st
     fcopyfile.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
     fcopyfile.restype = ctypes.c_int
     copyfile_xattr = 1 << 2  # COPYFILE_XATTR from <copyfile.h>.
-    source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    try:
+        source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except PermissionError:
+        if allow_unreadable_source:
+            return False
+        raise
     try:
         if _version(os.fstat(source)) != _version(previous):
             raise ToolError("The file changed before writing. Read it again.")
@@ -88,6 +94,7 @@ def _copy_macos_xattrs(parent: int, name: str, destination: int, previous: os.st
                 raise OSError(code, os.strerror(code))
     finally:
         os.close(source)
+    return True
 
 
 def _opened_version(stream, path: Path) -> os.stat_result:
@@ -300,7 +307,9 @@ class FileTools:
             if tracking is not None and tracking.capture is not None:
                 tracking.capture(str(key), previous.st_size if previous is not None else None,
                                  lambda: read_snapshot(target, previous))
-            replace_file_bytes(self._workspace, target, encoded, previous)
+            metadata_preserved = replace_file_bytes(
+                self._workspace, target, encoded, previous, allow_unreadable_source=True,
+            )
             if tracking is not None:
                 tracking.report(FileVersion(str(key), sha256(encoded).hexdigest(), "created" if previous is None else "wrote"))
         except ReadError as exc:
@@ -309,6 +318,8 @@ class FileTools:
             raise ToolError("Replacement is not valid UTF-8 text.") from exc
         except OSError as exc:
             raise ToolError("Unable to write this file.") from exc
+        if not metadata_preserved:
+            return "Wrote the file. Existing extended attributes could not be read and were not copied."
         return "Wrote the file."
 
     def _check_bound_path(self, name: str, target: Path) -> None:
@@ -341,8 +352,9 @@ class FileTools:
         return target
 
 
-def replace_file_bytes(workspace: Workspace, target: Path, data: bytes | None, previous: os.stat_result | None) -> None:
-    """Write beside the destination and verify scope and version before replacement."""
+def replace_file_bytes(workspace: Workspace, target: Path, data: bytes | None, previous: os.stat_result | None,
+                       *, allow_unreadable_source: bool = False) -> bool:
+    """Replace atomically. Report whether extended attributes could be preserved."""
     if previous is not None and not stat.S_ISREG(previous.st_mode):
         raise ToolError("Path must name a regular file.")
     if data is None:
@@ -363,7 +375,7 @@ def replace_file_bytes(workspace: Workspace, target: Path, data: bytes | None, p
                         or _version(os.stat(target.name, dir_fd=parent, follow_symlinks=False)) != _version(previous)):
                     raise ToolError("The file changed before removal.")
                 os.unlink(target.name, dir_fd=parent)
-        return
+        return True
     if sys.platform == "win32":
         with windows_paths.open_directory(target.parent) as parent:
             with parent.stage(".wippen-write-" + token_hex(16)) as (stream, publish):
@@ -382,9 +394,10 @@ def replace_file_bytes(workspace: Workspace, target: Path, data: bytes | None, p
                         raise ToolError("The file changed before writing. Read it again.")
                 # A no-replace rename also refuses a concurrently created name.
                 publish(target.name, replace=previous is not None)
-        return
+        return True
     # Create, check, replace and clean up relative to one directory handle. A
     # change to a parent path must never redirect a temporary or its contents.
+    metadata_preserved = True
     with open_parent(target) as parent:
         temporary = ".wippen-write-" + token_hex(16)
         fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
@@ -393,7 +406,10 @@ def replace_file_bytes(workspace: Workspace, target: Path, data: bytes | None, p
                 stream.write(data)
                 if previous is not None:
                     if sys.platform == "darwin":
-                        _copy_macos_xattrs(parent, target.name, stream.fileno(), previous)
+                        metadata_preserved = _copy_macos_xattrs(
+                            parent, target.name, stream.fileno(), previous,
+                            allow_unreadable_source=allow_unreadable_source,
+                        )
                     os.fchmod(stream.fileno(), stat.S_IMODE(previous.st_mode))
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -417,6 +433,7 @@ def replace_file_bytes(workspace: Workspace, target: Path, data: bytes | None, p
                 os.unlink(temporary, dir_fd=parent)
             except FileNotFoundError:
                 pass
+    return metadata_preserved
 
 
 READ_FILE_DEFINITION = ToolDefinition(READ_FILE_NAME, READ_FILE_DESCRIPTION, READ_FILE_PARAMETERS)
