@@ -433,6 +433,9 @@ def _run_provider(
         rules = SessionRules(_user_directory(), workdir, config.policy)
     except (RuleError, OSError, RuntimeError) as exc:
         parser.error(str(exc))
+    if args.task is not None and (warning := rules.cap_warning()) is not None:
+        # The REPL shows this warning itself whenever it opens a session.
+        print(f"wippen: {warning}", file=sys.stderr)
 
     identity = str(project_identity(workdir))
 

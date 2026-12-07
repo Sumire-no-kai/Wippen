@@ -65,8 +65,12 @@ A built-in, read-only tool.
 ## Implementation status
 
 - The 10,000-character cap covers file and conversation instructions
-  together. An over-cap set fails closed at load so it cannot silently leave
-  out an item. The default command scope for instructions and restrictions
+  together, and each new instruction is checked against both caps. A set
+  already over a cap still loads in full, so no item is silently left out,
+  and the interface warns with the totals whenever a session opens. Until
+  removals bring the set within the caps, new instructions are refused in
+  every scope; restrictions, which are not counted, and removals stay
+  available. The default command scope for instructions and restrictions
   is the conversation.
 - A `rules.changed` record carries the latest file digests and, for a rule
   command, the full conversation item list. This avoids repeating a resume
