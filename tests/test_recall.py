@@ -3,6 +3,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -97,12 +98,14 @@ class RecallTests(unittest.TestCase):
         self.assertIsNone(matching_excerpt("progress", "pro.*"))
 
 
-    def older(self, *, workdir=None, child=False, marked=False):
+    def older(self, *, workdir=None, child=False, marked=False, header=0, body=0):
         workdir = workdir or self.root
         with EventLog(self.log.path.parent) as log:
             previous = {"parent_session_id": "fixture-parent"} if child else {}
+            if header:
+                previous["system"] = "s" * header
             log.append("session.started", task=None, workdir=str(workdir), **previous)
-            log.append("user.message", text=f"keyword {log.session_id}")
+            log.append("user.message", text=f"keyword {log.session_id}" + " b" * (body // 2))
             log.append("tool.finished", text="keyword tool-output-only")
             if marked:
                 log.mark_untrusted("mcp-call", "mcp")
@@ -157,10 +160,42 @@ class RecallTests(unittest.TestCase):
         self.assertIn(matching, result)
         self.assertIn("2 logs could not be read", result)
 
+    def test_past_bytes_count_only_this_project_and_skip_large_logs(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
+        other = self.root / "other-project"
+        other.mkdir()
+        matching = self.older()
+        others = [self.older(workdir=other, header=1_500) for _ in range(4)]
+        large = self.older(body=4_000)
+        # Newest first: one large log of this project, other projects, then the match.
+        for age, identifier in enumerate((large, *others, matching)):
+            moment = 1_700_000_000_000_000_000 - age * 1_000_000_000
+            os.utime(self.log.path.parent / f"{identifier}.jsonl", ns=(moment, moment))
+        with patch("wippen.tools.recall_past.PAST_BYTES", 3_000):
+            result = self.ask(query=matching, scope="past")
+        self.assertIn(f"Session {matching}, sequence 2", result)
+        self.assertIn("Searched 1 prior project sessions and skipped 1 ", result)
+        self.assertNotIn("scan budget was reached", result)
+
     def test_past_budgets_discard_unfinished_session(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
         matching = self.older(marked=True)
         with patch("wippen.tools.recall_past.PAST_BYTES", 500):
+            result = self.ask(query="keyword", scope="past")
+        self.assertIn("skipped 1 ", result)
+        self.assertNotIn(matching, result)
+        self.assertFalse(self.log.untrusted)
+        clock = [0.0]
+
+        def expire_after_match(text, query):
+            found = matching_excerpt(text, query)
+            if found is not None:
+                clock[0] = 10.0
+            return found
+
+        # The time limit passes after the match but before the marker record.
+        with (patch("wippen.tools.recall_past.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_past.matching_excerpt", expire_after_match)):
             result = self.ask(query="keyword", scope="past")
         self.assertIn("scan budget was reached", result)
         self.assertNotIn(matching, result)

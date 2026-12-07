@@ -374,7 +374,8 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
   limit is reached, only the captured prefix is available for lookup.
 - A `recall` result holds up to 10,000 bytes. Past-session search covers
   earlier user text, assistant text and summaries in the same project. It
-  stops after one second or 8 MiB of log reads. Linked child logs stay
+  stops after one second or 8 MiB of this project's log reads, and skips and
+  counts a log larger than the bytes that remain. Linked child logs stay
   separate. Long child answers can be searched in the parent's saved outputs.
 - File edits and overwrites check whether a previously read or written file has changed. Read the file again to continue after a stale-version error. If it was deleted, a read that reports it missing lets a later write recreate it.
 - For WSL projects on Windows drives such as `/mnt/c`, NTFS mounts are case-insensitive by default. The `case=dir` option uses each directory's setting. File observations use filesystem lookup, so existing aliases exposed by the mount share a version. Native Windows 8.3 short names and trailing dots or spaces are documented separately from DrvFs lookup. These variants were not tested on WSL. [WSL case sensitivity](https://learn.microsoft.com/en-us/windows/wsl/case-sensitivity) · [Windows file naming](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file) (checked 2026-12-05).

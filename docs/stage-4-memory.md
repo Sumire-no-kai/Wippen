@@ -77,10 +77,13 @@ A built-in, read-only tool.
 - Query mode returns the first excerpt per record or archive and skips earlier
   recall results to avoid repeated copies. A sequence lookup reads a longer
   excerpt within the result limit.
-- The past scan uses one second and 8 MiB. It withholds matches from a log
-  that it could not finish scanning, since an untrusted marker can appear
-  after the matching text. Logs without a stored project identity use the
-  recorded start directory when it still resolves.
+- The past scan uses one second and 8 MiB. Only logs of this project count
+  toward the 8 MiB, so the first records of other projects' and child logs do
+  not use it up. A project log larger than the remaining bytes is skipped
+  whole and counted in the result. The scan withholds matches from a log that
+  it could not finish, since an untrusted marker can appear after the matching
+  text. Logs without a stored project identity use the recorded start
+  directory when it still resolves.
 
 The [user guide](trying-wippen.md#personal-rules) covers the commands and the
 [past-session setting](trying-wippen.md#look-up-earlier-details).
