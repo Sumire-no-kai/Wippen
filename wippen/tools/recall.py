@@ -1,0 +1,176 @@
+"""Search text that belongs to the calling session's event log."""
+
+from bisect import bisect_left
+from collections import deque
+from collections.abc import Iterator
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from unicodedata import normalize
+
+from ..core.saved_outputs import OutputStore, SavedOutput
+from ..core.tool_registry import ToolDefinition, ToolError
+from .workspace import TEXT_LIMIT
+
+EXCERPT = 300
+
+
+def fold(text: str) -> str:
+    """Apply the same literal, script-independent transform to queries and records."""
+    return normalize("NFKC", text).casefold()
+
+
+def matching_excerpt(text: str, query: str) -> tuple[int, str] | None:
+    """Return an original-text excerpt so the model can see the exact spelling."""
+    index = fold(text).find(query)
+    if index < 0:
+        return None
+    # Prefix lengths map a case-fold expansion back to the original text.
+    # Surrounding context also keeps any combining characters with the hit.
+    position = bisect_left(range(len(text) + 1), index, key=lambda end: len(fold(text[:end])))
+    start = max(0, position - EXCERPT // 3)
+    end = min(len(text), position + max(EXCERPT, len(query) + 2))
+    return start, ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def record_text(record: dict, *, tool_output: bool = True) -> str:
+    """Select textual projections and avoid exposing raw provider state or arguments."""
+    name, data = record["event"], record["data"]
+    if name == "session.started":
+        return data.get("typed", data.get("task")) or ""
+    if name == "user.message":
+        return data.get("typed", data["text"])
+    if name == "model.finished":
+        message = data.get("message") or {}
+        return message.get("text", "") or data.get("partial_text") or ""
+    if name == "tool.finished" and tool_output:
+        return data["text"]
+    if name == "tool.result_replaced" and tool_output:
+        return data["result"]["text"]
+    if name == "context.compacted" and (window := data.get("window")) is not None:
+        texts = [message["text"] for message in window["messages"]
+                 if message.get("kind") == "compaction_resume"]
+        checkpoint = window.get("checkpoint") or {}
+        texts.extend(item["content"] for item in checkpoint.get("items", ())
+                     if item.get("type") == "compaction" and isinstance(item.get("content"), str))
+        return "\n\n".join(texts)
+    return ""
+
+
+def log_records(path: Path) -> Iterator[dict]:
+    """Read complete records while the owning writer may append new ones."""
+    with path.open("rb") as stream:
+        for line in stream:
+            if not line.endswith(b"\n"):
+                break
+            yield json.loads(line)
+
+
+def archived_excerpt(store: OutputStore, output: SavedOutput, query: str) -> tuple[int, str] | None:
+    """Match one archive at a time and keep enough prior lines for multiline queries."""
+    previous = deque(maxlen=query.count("\n"))
+    offset = 0
+    hit = None
+    for line in store.output_lines(output):
+        if hit is None:
+            data = b"".join(previous) + line if previous else line
+            decoded = data.decode("utf-8", errors="surrogateescape")
+            if excerpt := matching_excerpt(decoded, query):
+                start, text = excerpt
+                hit = (offset + len(line) - len(data) + len(decoded[:start].encode("utf-8", "surrogateescape")),
+                       text.encode("utf-8", "surrogateescape").decode("utf-8", "replace"))
+            previous.append(line)
+        offset += len(line)
+    return hit
+
+
+class Hits:
+    def __init__(self):
+        self.lines = []
+        self.size = 0
+        self.omitted = 0
+
+    def add(self, reference: str, text: str) -> None:
+        line = f"{reference}\n{text}\n\n"
+        size = len(line.encode("utf-8"))
+        if self.size + size > TEXT_LIMIT - 500:
+            self.omitted += 1
+            return
+        self.lines.append(line)
+        self.size += size
+
+    def result(self, status: str = "") -> str:
+        lines = self.lines or ["No matching text.\n"]
+        omitted = f"{self.omitted} additional hits omitted.\n" if self.omitted else ""
+        return "".join(lines) + omitted + status
+
+
+def sequence_result(records: Iterator[dict], sequence: int) -> str:
+    for record in records:
+        if record["sequence"] != sequence:
+            continue
+        text = record_text(record)
+        if not text:
+            raise ToolError("This record has no searchable text.")
+        header = f"Sequence {sequence}\n"
+        suffix = "\n[Record exceeds the text limit.]"
+        raw = text.encode("utf-8")
+        room = TEXT_LIMIT - len(header.encode("utf-8"))
+        if len(raw) <= room:
+            return header + text
+        return header + raw[:room - len(suffix)].decode("utf-8", "ignore") + suffix
+    raise ToolError("No record with that sequence belongs to this session.")
+
+
+@dataclass(frozen=True)
+class Recall:
+    parallel_safe = True
+    definition = ToolDefinition(
+        "recall",
+        "Search this session's history and saved tool output. Use recall when a summary lacks an exact detail, "
+        "such as an error message, a path, a number or a user requirement. Pass a sequence to read a record.",
+        {"type": "object", "additionalProperties": False, "properties": {
+            "query": {"type": "string", "minLength": 1, "maxLength": 1000},
+            "scope": {"enum": ["session"], "default": "session"},
+            "sequence": {"type": "integer", "minimum": 1},
+        }, "oneOf": [{"required": ["query"]}, {"required": ["sequence"]}]},
+    )
+
+    def invoke(self, call, context):
+        if context is None or context.output_store is None:
+            raise ToolError("Recall requires an active session.")
+        store = context.output_store
+        records = log_records(store.log_path)
+        try:
+            if "sequence" in call.arguments:
+                return sequence_result(records, call.arguments["sequence"])
+            return self.search(store, records, fold(call.arguments["query"]))
+        except (ValueError, KeyError, OSError) as exc:
+            raise ToolError("The session history could not be read.") from exc
+        finally:
+            records.close()
+
+    def search(self, store: OutputStore, records: Iterator[dict], query: str) -> str:
+        hits = Hits()
+        recall_calls = set()
+        unavailable = 0
+        for record in records:
+            name, data = record["event"], record["data"]
+            if name == "tool.started" and data.get("name") == "recall":
+                recall_calls.add(data["call_id"])
+            if name == "tool.finished" and data.get("call_id") in recall_calls:
+                continue
+            if excerpt := matching_excerpt(record_text(record), query):
+                hits.add(f"Sequence {record['sequence']}", excerpt[1])
+            if name == "tool.finished" and (reference := data.get("saved_output")) is not None:
+                try:
+                    output = SavedOutput.from_record(reference)
+                    excerpt = archived_excerpt(store, output, query)
+                except (OSError, ValueError):
+                    unavailable += 1
+                    continue
+                if excerpt is not None:
+                    offset, text = excerpt
+                    hits.add(f"Saved output {output.id}, byte {offset} (read_saved_output)", text)
+        status = f"{unavailable} saved outputs could not be read." if unavailable else ""
+        return hits.result(status)

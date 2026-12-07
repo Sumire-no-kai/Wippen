@@ -16,6 +16,7 @@ from .hooks import pre_tool_check
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, ShellTool
 from ..core.tool_registry import Capability, ReadOnlyResource, ResourceUnavailable, Tool, ToolDefinition, ToolError, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS, PermissionPolicy, Resource
+from .recall import Recall
 from .saved_output import ReadSavedOutput
 from .workspace import MissingPathError, ReadOnlyPath, ReadError, Workspace
 
@@ -140,6 +141,7 @@ def builtin_registry(
         *readers,
         search_tool,
         ReadSavedOutput(),
+        Recall(),
         *writes,
         Tool(todo, todos.update, parallel_safe=False),
         *extra_tools,

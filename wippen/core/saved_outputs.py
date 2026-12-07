@@ -6,7 +6,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BytesIO
@@ -128,7 +128,8 @@ class OutputStore(AttachmentStore):
                         return SavedOutput.from_record(output)
         raise ValueError("No saved output with that ID belongs to this session.")
 
-    def read_output(self, output: SavedOutput) -> bytes:
+    def output_lines(self, output: SavedOutput) -> Iterator[bytes]:
+        """Stream the referenced bytes and validate the size and digest at EOF."""
         with self._directory(create=False) as directory:
             fd = (directory.open_file(output.id) if sys.platform == "win32"
                   else os.open(output.id, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory))
@@ -136,10 +137,20 @@ class OutputStore(AttachmentStore):
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size != output.size_bytes:
                     raise ValueError("Saved output is damaged.")
-                data = stream.read(output.size_bytes + 1)
-        if len(data) != output.size_bytes or hashlib.sha256(data).hexdigest() != output.sha256:
-            raise ValueError("Saved output is damaged.")
-        return data
+                digest = hashlib.sha256()
+                remaining = output.size_bytes
+                while remaining and (line := stream.readline(remaining)):
+                    remaining -= len(line)
+                    digest.update(line)
+                    yield line
+                if remaining or stream.read(1) or digest.hexdigest() != output.sha256:
+                    raise ValueError("Saved output is damaged.")
+
+    def read_output(self, output: SavedOutput) -> bytes:
+        data = bytearray()
+        for line in self.output_lines(output):
+            data.extend(line)
+        return bytes(data)
 
 
 def begin_capture(resources, store: OutputStore | None) -> OutputCapture | None:
