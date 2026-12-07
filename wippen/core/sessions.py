@@ -82,6 +82,7 @@ class SessionSummary:
     title: str
     inputs: int
     workdir: str | None = None
+    forked_from: str | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +176,7 @@ def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = 
                     continue
                 inputs = {1: first["task"]} if first.get("task") is not None else {}
                 withdrawn = False
+                forked_from, _, forked_input = _fork_record(first)
                 targets = _rewind_targets(path, None)
                 before_input = {1: {}} if 1 in targets else {}
                 for last in records:
@@ -193,12 +195,13 @@ def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = 
                         withdrawn = True
         except ResumeError:
             continue
-        if (not inputs and not withdrawn) or log_in_use(path):
+        if (not inputs and not withdrawn and forked_from is None) or log_in_use(path):
             continue
         updated = last["time"].astimezone()
         sessions.append(SessionSummary(
-            path, opening["session_id"], updated, next(iter(inputs.values()), "[Withdrawn input]"),
-            len(inputs), first.get("workdir"),
+            path, opening["session_id"], updated,
+            next(iter(inputs.values()), (forked_input or {}).get("typed") or ("[Branch]" if forked_from else "[Withdrawn input]")),
+            len(inputs), first.get("workdir"), forked_from,
         ))
     return sorted(sessions, key=lambda session: session.updated, reverse=True)
 
@@ -297,6 +300,9 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     if record is None or record["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
     first = record["data"]
+    _, fork_sequence, forked_input = _fork_record(first)
+    fork_prefix = max(1, fork_sequence - 1) if fork_sequence else 0
+    forked_draft = _input_draft(forked_input) if forked_input is not None else None
     targets = _rewind_targets(path, through_sequence)
     boundaries: dict[int, InputBoundary] = {}
     if "workspace_roots" in first:
@@ -375,6 +381,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     for record in records:
         event, data = record["event"], record["data"]
         try:
+            if record["sequence"] == fork_prefix + 1:
+                draft = forked_draft
             costs, _ = costs.advance(event, data, record["time"])
             trust.advance(event, data)
             if event in {"model.finished", "subagent.linked", "context.compacted"} and data.get("trigger") != "user":
@@ -630,6 +638,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 exchanges[-1][1] = answer
         except (ResumeError, RuleError, ValueError) as exc:
             raise ResumeError(f"Cannot resume at record {record['sequence']}: {exc}") from exc
+    if record["sequence"] == fork_prefix:
+        draft = forked_draft
     if require_finished and record["event"] != "session.finished":
         raise ResumeError("The child session has not finished.")
     interrupted_batch = None
@@ -667,6 +677,18 @@ def instructions_message(instructions: str) -> UserMessage:
     """Append changed workspace instructions without invalidating the saved request prefix."""
     return UserMessage("Workspace instructions (AGENTS.md) have changed. Use these instructions going forward.\n\n"
                        + (instructions or "The workspace has no AGENTS.md instructions."))
+
+
+def _fork_record(first: dict) -> tuple[str | None, int | None, dict | None]:
+    source = first.get("forked_from_session_id")
+    if source is None:
+        return None, None, None
+    if not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{32}", source):
+        raise ResumeError("Invalid branch source.")
+    sequence = _field(first, "forked_from_sequence", int)
+    if sequence < 1:
+        raise ResumeError("Invalid branch input sequence.")
+    return source, sequence, _field(first, "forked_input", dict)
 
 
 def _input_draft(data: dict, *, task: bool = False) -> InputDraft:

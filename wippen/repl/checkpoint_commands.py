@@ -1,5 +1,7 @@
 """Interactive checkpoint selection and confirmation."""
 
+from pathlib import Path
+
 from prompt_toolkit import PromptSession
 
 from ..core.rewind import RestorePoint, restore_points
@@ -33,13 +35,13 @@ def choose_point(session, *, include_undo: bool = True) -> RestorePoint | None:
     return points[int(choice) - 1]
 
 
-def run_file_restore(session, workspace, point: RestorePoint) -> None:
+def run_file_restore(session, workspace, point: RestorePoint, *, source: Path | None = None) -> None:
     def confirm(message: str) -> bool:
         session.display.notice(message)
         return checkpoint_prompt(session, "Overwrite this file? [y/N] ").lower() in {"y", "yes"}
 
     restore_files(session.log, workspace, point, archive_allowed=session.private_archive_allowed,
-                  confirm=confirm, notice=session.display.notice)
+                  confirm=confirm, notice=session.display.notice, source=source)
 
 
 def connect_checkpoints(repl, workspace) -> None:
@@ -72,4 +74,21 @@ def connect_checkpoints(repl, workspace) -> None:
         except (ResumeError, OSError, ValueError, ToolError) as exc:
             session.display.error(str(exc))
 
+    def branch(session, args: str) -> None:
+        if args:
+            session.display.error("Use /branch without arguments.")
+            return
+        try:
+            point = choose_point(session, include_undo=False)
+            if point is None:
+                return
+            source = session.log.path
+            if session.branch(point.sequence):
+                session.display.notice(f"Branched from {source.stem[:8]}. Review the draft before sending.")
+                if checkpoint_prompt(session, "Restore files to that input too? [y/N] ").lower() in {"y", "yes"}:
+                    run_file_restore(session, workspace, point, source=source)
+        except (ResumeError, OSError, ValueError, ToolError) as exc:
+            session.display.error(str(exc))
+
+    repl.add_command(Command("branch", "start a new session from before an input", branch))
     repl.add_command(Command("rewind", "restore files or conversation before an input", rewind))

@@ -51,6 +51,7 @@ from ..core.messages import (
 from ..core.old_images import ImagePosition, old_images
 from ..core.session_open import CurrentLog, open_session
 from ..core.rule_items import RuleError, SessionRules
+from ..core.branching import fork_session
 from ..core.input_draft import InputDraft, input_draft
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore, restore_before_input
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
@@ -560,6 +561,18 @@ class Repl:
         except ResumeError as exc:
             self.display.error(str(exc))
             return
+        self._switch_session(restored)
+
+    def branch(self, sequence: int) -> bool:
+        """Publish a validated prefix and open it as a new session."""
+        if not self.private_archive_allowed():
+            raise ResumeError("Branching requires a private log directory outside the workspace.")
+        boundary = self.rewind_boundary(sequence)
+        assert boundary.draft is not None
+        path = fork_session(self.log, sequence, boundary.draft)
+        return self._switch_session(self._restore(path))
+
+    def _switch_session(self, restored: RestoredSession) -> bool:
         self._close_session()
         try:
             self._open_session(restored)
@@ -567,9 +580,10 @@ class Repl:
             self._open_session()
             self.display.error(f"{exc} Started a new session instead.")
             self._warn_rule_caps()
-            return
+            return False
         self.display.recap(restored.session_id, restored.exchanges)
         self._warn_rule_caps()
+        return True
 
     def _manual_compaction_budget(self) -> tuple[int, int]:
         prepared = self._model.prepare(self.conversation, allow_tools=True)
@@ -861,6 +875,8 @@ class Repl:
         for number, session in enumerate(sessions, 1):
             title = session.title.strip().splitlines()[0] if session.title.strip() else "(empty)"
             count = f"{session.inputs} message" + ("" if session.inputs == 1 else "s")
+            if session.forked_from:
+                count += f" · branch of {session.forked_from[:8]}"
             self.display.line([
                 ("", f"    {number:>2}  {session.updated:%m-%d %H:%M}  {_fit(title, 48)}"),
                 ("class:dim", "  · "), ("", count),

@@ -133,6 +133,11 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                         # Older logs contain the digest but have no pre-image.
                         writes.append(FileWrite(log_path, row["time"], sequence, root_input or active_input, observation, None))
             elif name == "subagent.linked":
+                fork_sequence = records[0]["data"].get("forked_from_sequence")
+                if type(fork_sequence) is int and sequence < fork_sequence:
+                    if not point.undo and (root_input or active_input) >= point.sequence:
+                        notices.append("A linked child in the copied history belongs to the source session.")
+                    continue
                 identifier = data.get("child_session_id")
                 if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
                     raise ResumeError("Invalid child session ID.")

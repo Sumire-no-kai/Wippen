@@ -93,7 +93,8 @@ def restore_files(log: EventLog, workspace: Workspace, point: RestorePoint, *,
     if not plan.files:
         notice("No built-in file writes were recorded for this restore point.")
         return
-    log.append("files.rewind_started", input_sequence=point.sequence)
+    lineage = {"source_session_id": source.stem} if source is not None else {}
+    log.append("files.rewind_started", input_sequence=point.sequence, **lineage)
     checkpoints = FileCheckpoints(log, log.sequence, archive_allowed)
     for item in plan.files:
         try:
