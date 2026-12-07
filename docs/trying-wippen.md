@@ -134,6 +134,12 @@ A host process that creates a repository under the same writable roots during th
 
 On macOS a child started with `posix_spawn` and `setsid=True` can continue running after the tool returns. It retains the Seatbelt restrictions and can still write in the granted workspace. Command completion therefore does not guarantee that every macOS descendant has exited.
 
+### Container-trusted benchmark runs
+
+Use `wippen --container-trusted "task"` or set `WIPPEN_CONTAINER_TRUSTED=1` only in a dedicated benchmark container. Wippen verifies a supported Linux runtime marker at startup. The container supplies shell and network isolation. Wippen grants tool requests automatically, including requests that ordinarily need human approval every time. Those grants and startup mode appear in the event and audit records.
+
+Wippen still applies explicit deny rules, hook vetoes and its built-in file, configuration and state boundaries. A tool that needs an answer from the user returns an actionable error. Interactive sessions refuse this mode. Keep credentials and host mounts outside the container's task scope. [Runtime evidence](container-trusted.md) · [Harbor runbook](../bench/harbor/README.md)
+
 ## Everyday commands and keys
 
 | Input | Effect |
@@ -147,6 +153,8 @@ On macOS a child started with `posix_spawn` and `setsid=True` can continue runni
 | `/help` | List commands and keys |
 | `/new` | Start a new session with an empty conversation and a new log |
 | `/resume [ID]` | Switch to an earlier session for this directory and model |
+| `/rewind` | Restore the conversation, recorded file changes, or both to before an input |
+| `/branch` | Start a new session from before an input |
 | `/compact` | Summarize the conversation so far to free context |
 | `/add-dir PATH` | Add a read-only directory to the session |
 | `/todo` | Show the model's task list |
@@ -158,7 +166,7 @@ On macOS a child started with `posix_spawn` and `setsid=True` can continue runni
 
 In the REPL, paste or drop a supported path from the workspace, or enter the path on its own. Add paths outside the primary workspace with `/add-dir` first. Press Ctrl+V to attach a clipboard image when the terminal delivers that key to Wippen and the clipboard backend supports images. On macOS, `/screenshot` starts the system's area or window selection. The status line shows the number attached. Add text or press Enter to send just the attachments. Ctrl+C clears a pending draft and its attachments.
 
-Wippen checks the 20 MB per-attachment limit and applies known image limits during intake. Providers still validate PDF limits and the full request size. Both one-shot and REPL intake resize and recompress new still images when needed. Ctrl+V has no effect when the clipboard contains no image. Resize oversized animated images yourself to preserve their frames. If the provider rejects the first request and cannot identify the attachment, the REPL asks whether to drop the new attachments and return to the text draft.
+Wippen checks the 20 MB per-attachment limit and applies known image limits during intake. Providers still validate PDF limits and the full request size. Both one-shot and REPL intake resize and recompress new still images when needed. Ctrl+V has no effect when the clipboard contains no image. Resize oversized animated images yourself to preserve their frames. If the provider rejects the first request and cannot identify the attachment, the REPL asks whether to return the input to the editor.
 
 On a one-shot task, repeat `--image PATH` to send images in the given order. Paths resolve relative to `--workdir` and must be inside the workspace or an added directory. Use an `@` reference for PDFs. A failed `--image` prints the normal JSON result with `input_refused` and exits with status 1. The CLI saves the resized bytes it actually sends.
 
@@ -171,6 +179,18 @@ The status line under the input shows the model, the context use (`ctx`), the se
 By default a message has no turn or token limit: the model works until it answers, you press Ctrl+C, or the context window runs out (automatic compaction helps with the last). To bound a message, use `--max-turns` and `--token-budget`, or the matching configuration keys. With a turn limit, the last turn has tools switched off and the model answers with what it has.
 
 Read-only children also have no extra turn, token or session deadline by default. Configure them with `--child-max-turns`, `--child-token-budget` or `--child-timeout` (seconds), or the matching underscore-separated configuration keys. Children always share a bounded parent's available token allowance.
+
+## Drafts and restore points
+
+When Wippen withdraws a rejected input, it puts your typed text back in the editor and keeps explicitly staged attachments. Sending it again rereads `@path` and uses the current custom command template. The draft survives reopening the session. If an older log has no recorded typed text, the editor stays empty and Wippen displays a notice.
+
+Run `/rewind`, pick a user input, and choose which state to restore.
+
+- **Conversation** rebuilds the window from immediately before the selected input, including the compaction and output masks active at that point. It puts that input back as a draft. The session keeps its incurred usage and untrusted marker.
+- **Files** uses the copy from before the first recorded write to each eligible file from that point onward. This includes linked children that started during that part of the session. A file changed since the last recorded write shows a diff or byte comparison and asks before overwriting. To undo a file restoration, open `/rewind` again and select its undo entry.
+- **Files and conversation** applies both operations. If a particular file cannot be restored, Wippen reports the path and reason.
+
+Run `/branch` and choose an input to open a new session with the conversation before that input and the input in the editor. Its model, protocol and recorded conversation rules carry over. Session approvals are requested again. The session picker names the source. Files stay as they are unless you accept the offer to restore them. That offer reads the source's linked child history. After branching, children in the copied history still belong to the source session. [Event log and file storage](session-format.md#file-copy-storage)
 
 ## Personal rules
 
@@ -368,7 +388,7 @@ Plainly written forced removes, hard Git resets, forced Git clean and forced Git
 
 Each session writes one JSONL file, named after its session ID, to `$XDG_STATE_HOME/wippen/` (by default `~/.local/state/wippen/`) or to `--log-dir`. All projects share this directory, and child sessions write their own files there. Each file is created readable only by you.
 
-A session can own sibling `<session_id>.attachments/` and `<session_id>.outputs/` directories. Close the session before deleting it, then delete the JSONL file followed by its archive directories. [Session format](session-format.md)
+A session can own sibling `<session_id>.attachments/`, `<session_id>.outputs/`, and `<session_id>.file-copies/` directories. Close the session before deleting it, then delete the JSONL file followed by its archive directories. [Session format](session-format.md)
 
 A log holds the system prompt with `AGENTS.md` and personal instructions, every message as sent (including the full text of `@` references), tool arguments and results (file contents and command output), and the model's replies, with usage and timings. Wippen does not write API keys to it. Treat a log like the repository it came from. `/usage` prints the current log's path, and a one-shot run returns it as `event_log` in its JSON.
 
@@ -403,6 +423,8 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
   stops after one second or 8 MiB of this project's log reads, and skips and
   counts a log larger than the bytes that remain. Linked child logs stay
   separate. Long child answers can be searched in the parent's saved outputs.
+- File restoration covers built-in writes with confirmed checkpoints. Shell-only changes, missing older copies, files above 16 MiB and copies omitted by the provisional 64 MiB session cap cannot be restored. A current file that cannot be copied for undo is left in place. The shell drift estimate covers only later observations. It cannot tell whether the shell, a user or another program made the change.
+- Branch creation and file restoration require a private state directory outside the workspace. Branches share the same on-disk checkout unless you restore its files.
 - File edits and overwrites check whether a previously read or written file has changed. Read the file again to continue after a stale-version error. If it was deleted, a read that reports it missing lets a later write recreate it.
 - For WSL projects on Windows drives such as `/mnt/c`, NTFS mounts are case-insensitive by default. The `case=dir` option uses each directory's setting. File observations use filesystem lookup, so existing aliases exposed by the mount share a version. Native Windows 8.3 short names and trailing dots or spaces are documented separately from DrvFs lookup. These variants were not tested on WSL. [WSL case sensitivity](https://learn.microsoft.com/en-us/windows/wsl/case-sensitivity) · [Windows file naming](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file) (checked 2026-12-05).
 - Native Windows file tools use local drive paths, resolve existing case and 8.3 aliases, and refuse UNC or device namespaces, alternate data streams, reserved device names, trailing dots or spaces, and links, junctions and other reparse points that stand for another name. Reparse points that keep the file in place, such as OneDrive placeholders and compressed files, are read through their filters. Reads and atomic writes use paths anchored to open directory handles. [Windows file naming](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file) · [Rename by handle](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) (checked 2026-12-05).
