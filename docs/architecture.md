@@ -132,6 +132,9 @@ The current code supports manually or automatically triggered compaction after a
 The CLI loads personal rule files after workspace instructions. User
 configuration holds the global file and the per-project file. The Git common
 directory supplies the project identity across worktrees and subdirectories.
+A `.git` file counts only when the Git directory it names links back to it,
+as Git records for linked worktrees and submodules, because the identity also
+selects the sessions past-session recall searches.
 The permission policy combines the active restriction items with configured
 rules and gives deny precedence. New children get a snapshot of their parent's
 active instructions and restrictions.

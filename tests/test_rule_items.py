@@ -53,8 +53,59 @@ class RuleItemsTests(unittest.TestCase):
         nested.mkdir(parents=True)
         (linked / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
         (admin / "commondir").write_text("../..\n", encoding="utf-8")
+        # Git records the worktree's .git file in the administrative directory.
+        (admin / "gitdir").write_text(f"{linked / '.git'}\n", encoding="utf-8")
         self.assertEqual(project_identity(nested), main_git)
         self.assertEqual(self.load(nested).project.path, self.load().project.path)
+
+    def test_git_pointers_must_link_back_to_their_work_tree(self):
+        # Layouts as Git 2.55 writes them, checked on 2026-12-07: a linked
+        # worktree's administrative directory names its .git file in gitdir
+        # (relative with worktree.useRelativePaths), and a submodule's Git
+        # directory names its work tree in core.worktree.
+        main_git = self.work / ".git"
+        relative = self.root / "relative"
+        relative.mkdir()
+        admin = main_git / "worktrees" / "relative"
+        admin.mkdir(parents=True)
+        (relative / ".git").write_text("gitdir: ../work/.git/worktrees/relative\n", encoding="utf-8")
+        (admin / "commondir").write_text("../..\n", encoding="utf-8")
+        (admin / "gitdir").write_text("../../../../relative/.git\n", encoding="utf-8")
+        self.assertEqual(project_identity(relative), main_git)
+        module = main_git / "modules" / "lib"
+        module.mkdir(parents=True)
+        (module / "config").write_text("[core]\n\tbare = false\n\tworktree = ../../../lib\n"
+                                       '[remote "origin"]\n\turl = https://example.invalid/lib\n', encoding="utf-8")
+        submodule = self.work / "lib"
+        submodule.mkdir()
+        (submodule / ".git").write_text("gitdir: ../.git/modules/lib\n", encoding="utf-8")
+        self.assertEqual(project_identity(submodule), module)
+
+        other = self.root / "other"
+        (other / ".git" / "worktrees" / "real").mkdir(parents=True)
+        (other / ".git" / "worktrees" / "real" / "commondir").write_text("../..\n", encoding="utf-8")
+        (other / ".git" / "worktrees" / "real" / "gitdir").write_text(f"{self.root / 'real' / '.git'}\n", encoding="utf-8")
+        fake = self.root / "download" / "fake-admin"
+        fake.mkdir(parents=True)
+        (fake / "commondir").write_text(f"{other / '.git'}\n", encoding="utf-8")
+        (fake / "gitdir").write_text("../.git\n", encoding="utf-8")
+        spoofed = self.root / "download"
+        for target, reason in (
+            (self.root / "missing", "missing Git directory"),
+            (other / ".git", "does not link back"),  # A hand-made pointer to another repository.
+            (other / ".git" / "worktrees" / "real", "does not link back"),  # Another worktree's directory.
+            (fake, "does not link back"),  # A self-consistent directory outside the common directory.
+            (module, "does not link back"),  # Another work tree's submodule directory.
+        ):
+            with self.subTest(target=target.name):
+                (spoofed / ".git").write_text(f"gitdir: {target}\n", encoding="utf-8")
+                with self.assertRaisesRegex(RuleError, f"{spoofed / '.git'}.*{reason}"):
+                    project_identity(spoofed)
+        (spoofed / ".git").unlink()
+        (spoofed / ".git").mkdir()
+        (spoofed / ".git" / "commondir").write_text(f"{other / '.git'}\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuleError, "commondir"):
+            project_identity(spoofed)
 
     def test_undecodable_git_pointers_are_reported_as_rule_errors(self):
         # The CLI reports rule errors at startup; any other exception is a traceback.

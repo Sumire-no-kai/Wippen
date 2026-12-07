@@ -177,9 +177,13 @@ Read-only children also have no extra turn, token or session deadline by default
 Use `/rules add` for instructions the model reads. Choose `chat` for this
 conversation, `project` for your own sessions in this repository, or `all`
 for every project. The default scope is `chat`. Project rules follow Git
-worktrees and subdirectories. Outside Git they apply to the session's start
-directory. Keep instructions shared with teammates in the project's
-`AGENTS.md`.
+worktrees, submodules and subdirectories. Outside Git they apply to the
+session's start directory. They are stored by the repository's location, so
+moving or renaming the repository leaves its project rules behind. Wippen
+refuses to start where a `.git` file names a Git directory that does not link
+back to it, such as a removed worktree, a hand-made pointer or a repository
+made with `git init --separate-git-dir`. Keep instructions shared with
+teammates in the project's `AGENTS.md`.
 
 ```text
 /rules add all Keep commit messages concise.

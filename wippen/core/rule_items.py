@@ -24,34 +24,89 @@ class RuleError(ValueError):
 
 
 def project_identity(start: Path) -> Path:
-    """Use the common Git directory so separate worktrees share personal rules."""
+    """Use the common Git directory so separate worktrees share personal rules.
+
+    The identity also selects the past sessions that recall may search, so a
+    `.git` file is trusted only when the Git directory it names links back to
+    it, as Git records for linked worktrees and submodules. A missing or
+    unlinked target fails closed instead of borrowing another identity.
+    """
     start = start.resolve()
     for directory in (start, *start.parents):
         marker = directory / ".git"
         if marker.is_dir():
-            gitdir = marker
-        elif marker.is_file():
-            # A decoding error is a ValueError the CLI does not report, so it
-            # would end startup with a traceback instead of naming the file.
-            try:
-                line = marker.read_text(encoding="utf-8").strip()
-            except UnicodeDecodeError as exc:
-                raise RuleError(f"Invalid Git directory pointer in {marker}.") from exc
-            if not line.startswith("gitdir: ") or "\n" in line or not line[8:]:
-                raise RuleError(f"Invalid Git directory pointer in {marker}.")
-            gitdir = directory / line[8:]
-        else:
-            continue
-        try:
-            common = (gitdir / "commondir").read_text(encoding="utf-8").strip()
-        except FileNotFoundError:
-            return gitdir.resolve()
-        except UnicodeDecodeError as exc:
-            raise RuleError(f"Invalid common Git directory pointer in {gitdir / 'commondir'}.") from exc
-        if not common or "\n" in common:
-            raise RuleError(f"Invalid common Git directory pointer in {gitdir / 'commondir'}.")
-        return (gitdir / common).resolve()
+            # Git writes commondir only into a linked worktree's directory,
+            # so here it could only point this work tree at another repository.
+            if (marker / "commondir").exists():
+                raise RuleError(f"{marker} contains a commondir file, which Git writes only for linked worktrees.")
+            return marker.resolve()
+        if marker.is_file():
+            return _linked_identity(marker)
     return start
+
+
+def _linked_identity(marker: Path) -> Path:
+    line = _pointer(marker, "Git directory pointer")
+    if not line.startswith("gitdir: ") or not line[8:]:
+        raise RuleError(f"Invalid Git directory pointer in {marker}.")
+    gitdir = (marker.parent / line[8:]).resolve()
+    if not gitdir.is_dir():
+        raise RuleError(f"{marker} names a missing Git directory, {gitdir}.")
+    unlinked = RuleError(f"{marker} names {gitdir}, which does not link back to it. "
+                         "Only linked worktrees and submodules are accepted.")
+    if (gitdir / "commondir").is_file():
+        # Git keeps a linked worktree's directory in <common>/worktrees and
+        # records the worktree's .git file in it, relative to that directory
+        # when worktree.useRelativePaths is set.
+        common = (gitdir / _pointer(gitdir / "commondir", "common Git directory pointer")).resolve()
+        link = gitdir / "gitdir"
+        if (gitdir.parent != common / "worktrees" or not link.is_file()
+                or (gitdir / _pointer(link, "worktree link")).resolve() != marker.resolve()):
+            raise unlinked
+        return common
+    # A submodule's Git directory records its work tree in core.worktree.
+    worktree = _core_worktree(gitdir / "config")
+    if worktree is None or (gitdir / worktree).resolve() != marker.parent:
+        raise unlinked
+    return gitdir
+
+
+def _pointer(path: Path, label: str) -> str:
+    """Read a one-line Git pointer file.
+
+    A decoding error is a ValueError the CLI does not report, so it would
+    end startup with a traceback instead of naming the file.
+    """
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise RuleError(f"Invalid {label} in {path}.") from exc
+    if not value or "\n" in value:
+        raise RuleError(f"Invalid {label} in {path}.")
+    return value
+
+
+def _core_worktree(config: Path) -> str | None:
+    """Read the plain `worktree = PATH` line Git writes in a submodule's [core] section.
+
+    Any other spelling reads as absent, which fails closed.
+    """
+    try:
+        lines = config.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError as exc:
+        raise RuleError(f"Invalid Git configuration in {config}.") from exc
+    section = worktree = None
+    for line in map(str.strip, lines):
+        if line.startswith("["):
+            section = line[1:].split("]", 1)[0].strip().lower()
+        elif section == "core":
+            key, separator, value = line.partition("=")
+            if separator and key.strip().lower() == "worktree":
+                value = value.strip()
+                worktree = value[1:-1] if len(value) > 1 and value[0] == value[-1] == '"' else value
+    return worktree or None
 
 
 @dataclass(frozen=True)
