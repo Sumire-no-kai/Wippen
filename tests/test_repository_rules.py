@@ -127,6 +127,19 @@ class EventDocumentationTests(unittest.TestCase):
         self.assertEqual(sorted(documented - events), [], "documented events the code no longer writes")
 
 
+    def test_log_versions_section_names_every_promotion(self):
+        from wippen.core.events import event_log_version
+
+        text = (ROOT / "docs" / "session-format.md").read_text(encoding="utf-8")
+        section = text.split("\n### Log versions and resume\n", 1)[1].split("\n#", 1)[0]
+        events = self.appended_events()
+        promoting = sorted(event for event in events if event_log_version(1, event, False) > 1)
+        self.assertEqual([event for event in promoting if f"`{event}`" not in section], [],
+                         "promoting events missing from the log version section")
+        newest = max(event_log_version(1, event, True) for event in events)
+        self.assertIn(f"accept v1 through v{newest}", section)
+
+
 class RepositoryTextTests(unittest.TestCase):
     def test_repository_text_is_english(self):
         # Test data and the frozen stage 0 sample workspace may use any language.

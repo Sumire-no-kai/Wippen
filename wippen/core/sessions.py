@@ -10,6 +10,7 @@ import re
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 from types import NoneType
 from typing import BinaryIO
@@ -22,6 +23,8 @@ from .file_versions import FileVersion
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
 )
+from .output_masking import OutputMask, apply_masks
+from .saved_outputs import SavedOutput
 from .tool_registry import MCP_TOOL_PREFIX, ToolDefinition
 
 # The request prefix is replayed from the log. Only the session identity
@@ -70,6 +73,9 @@ class RestoredSession:
     cost: SessionCost = SessionCost()
     version: int = LOG_VERSION
     retry_text: str | None = None
+    # What the user typed for the withdrawn input, so an unchanged resend of
+    # the expanded draft is still logged with the user's own words.
+    retry_typed: str | None = None
     interrupted_batch: tuple[ToolResult, ...] | None = None
     workspace_instructions: str | None = None
     deferred_tools: tuple[ToolDefinition, ...] | None = None
@@ -203,16 +209,22 @@ def restore_child(directory: Path, parent_id: str, child_id: str, started: dict,
 
 
 def restore(path: Path, started: dict, *, price: PriceCall | None = None,
-            require_finished: bool = False) -> RestoredSession:
-    """Rebuild a session's conversation and check that it can continue with `started`."""
+            require_finished: bool = False, through_sequence: int | None = None) -> RestoredSession:
+    """Replay a session or inspect its state at a fixed, inclusive event boundary."""
+    if through_sequence is not None and (type(through_sequence) is not int or through_sequence < 1):
+        raise ValueError("through_sequence must be a positive sequence number.")
     with path.open("rb") as stream:
-        return _restore(path, stream, started, price=price, require_finished=require_finished)
+        result = _restore(path, stream, started, price=price, require_finished=require_finished,
+                          through_sequence=through_sequence)
+    if through_sequence is not None and result.sequence != through_sequence:
+        raise ResumeError(f"The log ends before record {through_sequence}.")
+    return result
 
 
 def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | None,
-             require_finished: bool) -> RestoredSession:
+             require_finished: bool, through_sequence: int | None = None) -> RestoredSession:
     # Replay in order so only data still needed by the conversation stays live.
-    records = _records(stream, AttachmentStore(path))
+    records = _records(islice(stream, through_sequence), AttachmentStore(path))
     record = next(records, None)
     if record is None or record["event"] != "session.started":
         raise ResumeError("The log does not begin with session.started.")
@@ -232,7 +244,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         deferred_tools = tuple(_definition(item) for item in _field(first, "deferred_tools", list)) if "deferred_tools" in first else None
         for key, types in (
             ("system", (str,)), ("final_turn_prompt", (str,)), ("tools", (list,)),
-            ("request_options", (dict,)), ("clear_old_at", (int, NoneType)), ("prompt_cache", (bool,)),
+            ("request_options", (dict,)), ("clear_old_at", (int, NoneType)), ("prompt_cache", (bool,)), ("protect_clear_tools", (bool,)),
         ):
             if key in first or key in started and key in {"system", "tools", "final_turn_prompt"}:
                 _field(first, key, *types)
@@ -271,7 +283,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     # but do not advance this boundary for a compaction or a final reply.
     legacy_recovery = None
     reply_tokens = 0
-    retry_text = None
+    retry_text = retry_typed = None
     exchanges: list[list[str]] = [[task, ""]] if task is not None else []
     tokens = 0
     answer = ""
@@ -320,6 +332,9 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                         or withdrawable is None or data.get("input_sequence") != withdrawable or conversation is None):
                     raise ResumeError("Invalid input withdrawal.")
                 retry_text = conversation.messages[-1].text or None
+                # A one-shot exchange shows the expanded task; its typed text is in the start record.
+                typed = first.get("typed") if event == "session.finished" else exchanges[-1][0]
+                retry_typed = typed if isinstance(typed, str) else None
                 conversation, pending = before
                 tokens += _field(data, "tokens", int)
                 exchanges.pop()
@@ -341,7 +356,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 legacy_recovery = None
                 calls, results, loaded = (), {}, ()
             elif event == "user.message":
-                retry_text = None
+                retry_text = retry_typed = None
                 withdrawable = record["sequence"]
                 withdrawable_media = bool(data.get("content_blocks"))
                 reply_tokens, recovery, media_sequences = 0, None, {}
@@ -375,6 +390,23 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 last_turn, allow_tools = _field(data, "turn", int), _field(data, "allow_tools", bool)
                 calls, results, loaded = (), {}, ()
                 started_calls.clear()
+            elif event == "context.outputs_masked":
+                if conversation is None:
+                    raise ResumeError("Masked tool output has no preceding input.")
+                try:
+                    masks = tuple(OutputMask(**item) for item in _field(data, "masks", list))
+                    if not masks:
+                        raise ValueError("A masking batch must replace at least one result.")
+                    conversation = apply_masks(conversation, masks)
+                except (TypeError, ValueError) as exc:
+                    raise ResumeError("Invalid saved tool-output masking boundary.") from exc
+                meter.observe(conversation, _field(data, "input_tokens_after", int, NoneType, default=None))
+                # Masking is new in v5, so no historical boundary skips it. Move
+                # both recovery points, or a crash after a media replacement drops it.
+                if recovery is not None:
+                    recovery = conversation
+                if legacy_recovery is not None:
+                    legacy_recovery = conversation
             elif event == "context.compacted":
                 if _field(data, "status", str) != "ok":
                     # A /compact that failed after billing; replies count their own compaction.
@@ -390,6 +422,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     conversation.task, tuple(_message(item) for item in _field(window, "messages", list)),
                     _native(_field(window, "checkpoint", dict, NoneType)),
                     tuple(_definition(item) for item in _field(window, "restored_tools", list, default=[])),
+                    tuple(_quoted_constraint(item) for item in _field(window, "constraints", list, default=[])),
                 )
                 meter.compacted(conversation, _field(data, "input_tokens_after", int, NoneType, default=None))
                 if recovery is not None:
@@ -418,7 +451,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 withdrawable = None
                 result = ToolResult(
                     _field(data, "call_id", str), _field(data, "text", str), _field(data, "is_error", bool),
-                    data.get("content_blocks", ()),
+                    data.get("content_blocks", ()), _saved_output(data),
                 )
                 if "file_version" in data:
                     try:
@@ -544,6 +577,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         path, record["session_id"], first, conversation, last_turn, tokens, answer,
         tuple((user, reply) for user, reply in exchanges), record["sequence"], stream.tell(),
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], retry_text=retry_text,
+        retry_typed=retry_typed,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter,
         retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=untrusted,
@@ -667,13 +701,28 @@ def _message(record: object) -> Message:
             tuple(
                 ToolResult(
                     _field(item, "call_id", str), _field(item, "text", str), _field(item, "is_error", bool, default=False),
-                    item.get("content_blocks", ()),
+                    item.get("content_blocks", ()), _saved_output(item),
                 )
                 for item in _field(record, "results", list)
             ),
             tuple(_definition(item) for item in _field(record, "loaded_tools", list, default=[])),
         )
     raise ResumeError(f"The log contains a message with an unknown role: {role!r}.")
+
+
+def _quoted_constraint(item: object) -> str:
+    if not isinstance(item, str) or not item.strip():
+        raise ResumeError("Invalid quoted constraint.")
+    return item
+
+
+def _saved_output(record: dict) -> SavedOutput | None:
+    if "saved_output" in record:
+        try:
+            return SavedOutput.from_record(_field(record, "saved_output", dict))
+        except ValueError as exc:
+            raise ResumeError(str(exc)) from exc
+    return None
 
 
 def _native(record: dict | None) -> NativeContent | None:

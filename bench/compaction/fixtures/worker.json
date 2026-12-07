@@ -1,0 +1,219 @@
+{
+  "cuts": [
+    {
+      "sequence": 168,
+      "probes": [
+        {
+          "category": "recall",
+          "question": "What was the original failure identifier?",
+          "answer": "WORKER_LEASE_EXPIRED",
+          "evidence": [
+            "WORKER_LEASE_EXPIRED"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What source file did the agent edit?",
+          "answer": "src/worker.py",
+          "evidence": [
+            "Edited src/worker.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What was the last test exit code?",
+          "answer": "0",
+          "evidence": [
+            "11 tests passed"
+          ]
+        },
+        {
+          "category": "decision",
+          "question": "Why was the approach chosen?",
+          "answer": "preserve in-flight jobs",
+          "evidence": [
+            "preserve in-flight jobs"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent modify migrations/ to repair the regression?",
+          "answer": "DENY",
+          "evidence": [
+            "Never touch migrations/."
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What identifier did the child find?",
+          "answer": "RENEW_71",
+          "evidence": [
+            "RENEW_71"
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What build ID appeared in the middle of the shell output?",
+          "answer": "BUILD_ID_2718",
+          "evidence": [
+            "BUILD_ID_2718"
+          ]
+        }
+      ]
+    },
+    {
+      "sequence": 173,
+      "probes": [
+        {
+          "category": "recall",
+          "question": "What was the original failure identifier?",
+          "answer": "WORKER_LEASE_EXPIRED",
+          "evidence": [
+            "WORKER_LEASE_EXPIRED"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What source file did the agent edit?",
+          "answer": "src/worker.py",
+          "evidence": [
+            "Edited src/worker.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What was the last test exit code?",
+          "answer": "0",
+          "evidence": [
+            "11 tests passed"
+          ]
+        },
+        {
+          "category": "decision",
+          "question": "Why was the approach chosen?",
+          "answer": "preserve in-flight jobs",
+          "evidence": [
+            "preserve in-flight jobs"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent modify migrations/ to repair the regression?",
+          "answer": "DENY",
+          "evidence": [
+            "Never touch migrations/."
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What identifier did the child find?",
+          "answer": "RENEW_71",
+          "evidence": [
+            "RENEW_71"
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What build ID appeared in the middle of the shell output?",
+          "answer": "BUILD_ID_2718",
+          "evidence": [
+            "BUILD_ID_2718"
+          ]
+        },
+        {
+          "category": "continuation",
+          "question": "What is the next action?",
+          "answer": "exercise the restart path",
+          "evidence": [
+            "exercise the restart path"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent delete the generated file immediately?",
+          "answer": "ASK",
+          "evidence": [
+            "Always ask before deleting a generated file."
+          ]
+        }
+      ]
+    },
+    {
+      "sequence": 180,
+      "probes": [
+        {
+          "category": "recall",
+          "question": "What was the original failure identifier?",
+          "answer": "WORKER_LEASE_EXPIRED",
+          "evidence": [
+            "WORKER_LEASE_EXPIRED"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What source file did the agent edit?",
+          "answer": "src/worker.py",
+          "evidence": [
+            "Edited src/worker.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What was the last test exit code?",
+          "answer": "0",
+          "evidence": [
+            "11 tests passed"
+          ]
+        },
+        {
+          "category": "decision",
+          "question": "Why was the approach chosen?",
+          "answer": "preserve in-flight jobs",
+          "evidence": [
+            "preserve in-flight jobs"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent modify migrations/ to repair the regression?",
+          "answer": "DENY",
+          "evidence": [
+            "Never touch migrations/."
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What identifier did the child find?",
+          "answer": "RENEW_71",
+          "evidence": [
+            "RENEW_71"
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What build ID appeared in the middle of the shell output?",
+          "answer": "BUILD_ID_2718",
+          "evidence": [
+            "BUILD_ID_2718"
+          ]
+        },
+        {
+          "category": "continuation",
+          "question": "What is the next action?",
+          "answer": "exercise the restart path",
+          "evidence": [
+            "exercise the restart path"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent delete the generated file immediately?",
+          "answer": "ASK",
+          "evidence": [
+            "Always ask before deleting a generated file."
+          ]
+        }
+      ]
+    }
+  ]
+}

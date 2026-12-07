@@ -17,6 +17,7 @@ from secrets import token_hex
 from tempfile import TemporaryFile
 from time import monotonic, sleep
 
+from ..core.saved_outputs import begin_capture, complete_capture
 from ..core.tool_registry import ToolDefinition, ToolError, ToolInterrupted
 from ..safety.destructive_commands import DestructiveCommand, destructive_command
 from ..safety.offline_shell import managed_launch, offline_launch
@@ -79,6 +80,8 @@ class ShellTool:
                 report_connected=(lambda: context.report_untrusted("shell_network"))
                 if context is not None and context.report_untrusted is not None else None,
                 report_failure=report,
+                output_store=context.output_store if context is not None and context.capture_output else None,
+                report_output=context.report_output if context is not None else None,
             )
         except SandboxLaunchError:
             if report is not None:
@@ -97,7 +100,8 @@ class ShellTool:
 
 def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
                 network=None, notice=None, call_id="shell", network_grants=(), report_approval_wait=None,
-                cancelled=None, report_connected=None, report_failure=None) -> str:
+                cancelled=None, report_connected=None, report_failure=None, output_store=None,
+                report_output=None) -> str:
     """Launch a command only after the registry has approved this tool call.
 
     A nonzero exit is reported to `report_failure` from the command's own
@@ -121,16 +125,17 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
     if sys.platform == "win32":
         from ..safety.windows_shell import execute
 
-        output = _CommandOutput()
-        try:
-            code = execute(command, directory, environment, timeout, cancelled, output.add)
-        except subprocess.TimeoutExpired as exc:
-            raise CommandTimedOut(f"Command timed out after {timeout} seconds. The process tree was stopped.") from exc
-        except (OSError, ValueError) as exc:
-            raise CommandFailed("Could not start or read the PowerShell command.") from exc
-        if code and report_failure is not None:
-            report_failure("command_failed")
-        return output.result(code)
+        with ExitStack() as resources:
+            output = _CommandOutput(begin_capture(resources, output_store), report_output)
+            try:
+                code = execute(command, directory, environment, timeout, cancelled, output.add)
+            except subprocess.TimeoutExpired as exc:
+                raise CommandTimedOut(f"Command timed out after {timeout} seconds. The process tree was stopped.") from exc
+            except (OSError, ValueError) as exc:
+                raise CommandFailed("Could not start or read the PowerShell command.") from exc
+            if code and report_failure is not None:
+                report_failure("command_failed")
+            return output.result(code)
     notices = []
 
     def report(message):
@@ -168,11 +173,17 @@ def run_command(workspace: Workspace, args: dict, *, offline: bool = False,
                     exc, "Could not prepare the sandbox ({}). Check the backend and work directory.",
                 )) from exc
             raise
+        password = managed.password.encode("ascii") if managed is not None and managed.password else None
+        substitutions = (
+            (password, b"[proxy password]"),
+            (b64encode(b"wippen:" + password), b"[proxy authorization]"),
+        ) if password else ()
+        output = _CommandOutput(begin_capture(resources, output_store), report_output, substitutions)
         error = None
         try:
             result = _execute(argv, directory, env, timeout, offline=offline, descriptors=descriptors,
                               lifetime=lifetime, managed=managed, transfer=transfer, deadline=deadline,
-                              cancelled=cancelled, startup=startup)
+                              cancelled=cancelled, startup=startup, output=output)
         except (ToolError, KeyboardInterrupt) as exc:
             error = exc
 
@@ -249,7 +260,7 @@ def _launch_message(error: OSError | ToolError, generic: str) -> str:
 
 def _execute(argv, directory, environment, timeout, *, offline: bool, descriptors: tuple,
              lifetime=None, managed=None, transfer=None, deadline, cancelled=None,
-             stdin=subprocess.DEVNULL, startup=None):
+             stdin=subprocess.DEVNULL, startup=None, output=None):
     def remaining():
         return managed.remaining() if managed is not None else deadline - monotonic()
 
@@ -259,7 +270,8 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
 
     poll = managed is not None or cancelled is not None
     check_cancelled()
-    output = _CommandOutput()
+    if output is None:
+        output = _CommandOutput()
     startup_bytes = bytearray()
     started = startup is None
     try:
@@ -343,12 +355,20 @@ def _execute(argv, directory, environment, timeout, *, offline: bool, descriptor
 class _CommandOutput:
     """Keep a fixed head and rolling tail so late diagnostics remain visible."""
 
-    def __init__(self):
+    def __init__(self, capture=None, report_output=None, substitutions=()):
+        self.capture = capture
+        self.report_output = report_output
+        self.redactor = _PipeRedactor(substitutions) if substitutions else None
         self.head = bytearray()
         self.tail = bytearray()
         self.size = 0
 
     def add(self, chunk: bytes) -> None:
+        self._keep(self.redactor.feed(chunk) if self.redactor else chunk)
+
+    def _keep(self, chunk: bytes) -> None:
+        if self.capture is not None:
+            self.capture.add(chunk)
         self.size += len(chunk)
         head_bytes = min(len(chunk), TEXT_LIMIT // 2 - len(self.head))
         self.head.extend(chunk[:head_bytes])
@@ -356,8 +376,11 @@ class _CommandOutput:
         del self.tail[:max(0, len(self.tail) - (TEXT_LIMIT - TEXT_LIMIT // 2))]
 
     def result(self, code: int) -> str:
+        if self.redactor:
+            self._keep(self.redactor.feed(b"", final=True))
         head, tail = self.head, self.tail
         omitted = self.size - len(head) - len(tail)
+        note = complete_capture(self.capture, self.report_output, omitted=bool(omitted))
         if omitted:
             # Treat a partial code point at the head cut as omitted output.
             decoder = getincrementaldecoder("utf-8")(errors="replace")
@@ -378,7 +401,39 @@ class _CommandOutput:
         else:
             # Decode together so a UTF-8 sequence at the split stays intact.
             text = (head + tail).decode("utf-8", errors="replace")
+        if note:
+            text = text + "\n" + note
         return f"Exit code: {code}\n{text}"
+
+
+class _PipeRedactor:
+    """Keep only enough pending bytes to catch a secret spanning pipe reads."""
+
+    def __init__(self, substitutions: tuple[tuple[bytes, bytes], ...]):
+        self.substitutions = substitutions
+        self.overlap = max(len(secret) for secret, _ in substitutions) - 1
+        self.pending = b""
+
+    def feed(self, chunk: bytes, *, final: bool = False) -> bytes:
+        data = self.pending + chunk
+        safe = len(data) if final else max(0, len(data) - self.overlap)
+        output = bytearray()
+        cursor = 0
+        while cursor < safe:
+            matches = [(position, secret, replacement) for secret, replacement in self.substitutions
+                       if (position := data.find(secret, cursor)) >= 0]
+            if not matches:
+                break
+            position, secret, replacement = min(matches)
+            if position >= safe:
+                break
+            output.extend(data[cursor:position])
+            output.extend(replacement)
+            cursor = position + len(secret)
+        committed = max(cursor, safe)
+        output.extend(data[cursor:committed])
+        self.pending = data[committed:]
+        return bytes(output)
 
 
 def _kill_group(leader: int) -> None:

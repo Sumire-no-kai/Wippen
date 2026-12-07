@@ -100,6 +100,8 @@ class Workspace:
     ):
         self._roots = [WorkspaceRoot.from_path(primary, load_config=True, read_only=False)]
         self.protected_write: tuple[Path, ...] = ()
+        # Wippen's session logs and saved outputs. See check_root().
+        self.state_directory: Path | None = None
         self.private_paths = tuple(home / name for home in _credential_homes() for name in (
             ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config/gh/hosts.yml",
             "Library/Keychains", ".local/share/keyrings",
@@ -133,7 +135,18 @@ class Workspace:
         """Register a validated root without changing existing root permissions."""
         if any(entry.path == root.path for entry in self._roots):
             raise ReadError("That directory is already in the workspace.")
+        self.check_root(root)
         self._roots.append(root)
+
+    def check_root(self, root: WorkspaceRoot) -> None:
+        """Refuse a root inside the state directory.
+
+        Session logs and saved outputs, including those of earlier runs, must
+        stay hidden from confined commands. The CLI can hide the state
+        directory only when no root lies inside it.
+        """
+        if self.state_directory is not None and within(root.path, self.state_directory, restrictive=True):
+            raise ReadError("Wippen configuration and session state are protected.")
 
     def reset_additional_roots(self, roots: Iterable[WorkspaceRoot]) -> None:
         """Switch the file tools to the new session's directory grants in one step."""
@@ -144,6 +157,7 @@ class Workspace:
         """Keep a child workspace fixed if the parent switches sessions."""
         workspace = Workspace(self.primary)
         workspace.protected_write = self.protected_write
+        workspace.state_directory = self.state_directory
         workspace.private_paths = self.private_paths
         workspace._read_only_ceiling = self._read_only_ceiling
         workspace.reset_additional_roots(self.roots[1:])
