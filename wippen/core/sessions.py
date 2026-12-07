@@ -37,6 +37,35 @@ class ResumeError(Exception):
     """A session cannot be resumed; the message says why."""
 
 
+@dataclass
+class HistoryTrust:
+    """Apply explicit markers and infer provenance for older tool records."""
+
+    untrusted: bool = False
+    marked: bool = False
+    external_calls: set[str] = field(default_factory=set)
+    refused_calls: set[str] = field(default_factory=set)
+
+    def advance(self, event: str, data: dict) -> None:
+        call_id = data.get("call_id") if isinstance(data, dict) else None
+        if event == "security.context_marked":
+            _field(data, "call_id", str)
+            if self.marked or _field(data, "source", str) not in UNTRUSTED_SOURCES:
+                raise ResumeError("Invalid security context marker.")
+            self.untrusted = self.marked = True
+        elif isinstance(call_id, str):
+            # A field an older writer left out only means nothing is
+            # inferred. Replay validates tool.finished itself below.
+            if event == "tool.started" and str(data.get("name")).startswith(MCP_TOOL_PREFIX):
+                self.external_calls.add(call_id)
+            elif event == "network.connection" and data.get("outcome") == "allowed":
+                self.external_calls.add(call_id)
+            elif event == "tool.approval" and data.get("approved") is False:
+                self.refused_calls.add(call_id)
+            elif event == "tool.finished" and data.get("status") == "completed":
+                self.untrusted = self.untrusted or call_id in self.external_calls - self.refused_calls
+
+
 class SessionNotFound(ResumeError):
     """The explicit session ID has no selectable match."""
 
@@ -300,33 +329,12 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     loaded: tuple[ToolDefinition, ...] = ()
     costs = CostLedger(started=first, price=price)
     meter = ContextMeter()
-    untrusted = marked = False
-    # Logs written before security.context_marked existed have no marker.
-    # Infer it from the results that set it today: a completed MCP call that
-    # was not refused, or a call that made an allowed broker connection.
-    external_calls: set[str] = set()
-    refused_calls: set[str] = set()
+    trust = HistoryTrust()
     for record in records:
         event, data = record["event"], record["data"]
         try:
             costs, _ = costs.advance(event, data, record["time"])
-            call_id = data.get("call_id") if isinstance(data, dict) else None
-            if event == "security.context_marked":
-                _field(data, "call_id", str)
-                if marked or _field(data, "source", str) not in UNTRUSTED_SOURCES:
-                    raise ResumeError("Invalid security context marker.")
-                untrusted = marked = True
-            elif isinstance(call_id, str):
-                # A field an older writer left out only means nothing is
-                # inferred. Replay validates tool.finished itself below.
-                if event == "tool.started" and str(data.get("name")).startswith(MCP_TOOL_PREFIX):
-                    external_calls.add(call_id)
-                elif event == "network.connection" and data.get("outcome") == "allowed":
-                    external_calls.add(call_id)
-                elif event == "tool.approval" and data.get("approved") is False:
-                    refused_calls.add(call_id)
-                elif event == "tool.finished" and data.get("status") == "completed":
-                    untrusted = untrusted or call_id in external_calls - refused_calls
+            trust.advance(event, data)
             if event in {"model.finished", "subagent.linked", "context.compacted"} and data.get("trigger") != "user":
                 reply_tokens += _field(data, "tokens", int, NoneType, default=None) or 0
             if event in {"reply.finished", "session.finished"} and "input_disposition" in data:
@@ -590,7 +598,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         retry_typed=retry_typed,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter, rules=rules, chat_rules=chat,
-        retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=untrusted,
+        retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
     )
 
 

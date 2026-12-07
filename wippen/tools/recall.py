@@ -91,7 +91,9 @@ class Hits:
         self.omitted = 0
 
     def add(self, reference: str, text: str) -> None:
-        line = f"{reference}\n{text}\n\n"
+        self.add_line(f"{reference}\n{text}\n\n")
+
+    def add_line(self, line: str) -> None:
         size = len(line.encode("utf-8"))
         if self.size + size > TEXT_LIMIT - 500:
             self.omitted += 1
@@ -125,21 +127,34 @@ def sequence_result(records: Iterator[dict], sequence: int) -> str:
 @dataclass(frozen=True)
 class Recall:
     parallel_safe = True
-    definition = ToolDefinition(
-        "recall",
-        "Search this session's history and saved tool output. Use recall when a summary lacks an exact detail, "
-        "such as an error message, a path, a number or a user requirement. Pass a sequence to read a record.",
-        {"type": "object", "additionalProperties": False, "properties": {
-            "query": {"type": "string", "minLength": 1, "maxLength": 1000},
-            "scope": {"enum": ["session"], "default": "session"},
-            "sequence": {"type": "integer", "minimum": 1},
-        }, "oneOf": [{"required": ["query"]}, {"required": ["sequence"]}]},
-    )
+    past_sessions: bool = False
+
+    @property
+    def definition(self) -> ToolDefinition:
+        scopes = ["session", "past"] if self.past_sessions else ["session"]
+        return ToolDefinition(
+            "recall",
+            "Search this session's history and saved tool output. Use recall when a summary lacks an exact detail, "
+            "such as an error message, a path, a number or a user requirement. Pass a sequence to read a record."
+            + (" Use scope past to search earlier sessions of this project." if self.past_sessions else ""),
+            {"type": "object", "additionalProperties": False, "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 1000},
+                "scope": {"enum": scopes, "default": "session"},
+                "sequence": {"type": "integer", "minimum": 1},
+            }, "oneOf": [{"required": ["query"]}, {"required": ["sequence"],
+                                                  "properties": {"scope": {"const": "session"}}}]},
+        )
 
     def invoke(self, call, context):
         if context is None or context.output_store is None:
             raise ToolError("Recall requires an active session.")
         store = context.output_store
+        if call.arguments.get("scope") == "past":
+            if not self.past_sessions:
+                raise ToolError("Past-session recall is disabled in user settings.")
+            from .recall_past import search_past
+
+            return search_past(store.log_path, fold(call.arguments["query"]), context.report_untrusted)
         records = log_records(store.log_path)
         try:
             if "sequence" in call.arguments:

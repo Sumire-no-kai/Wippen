@@ -81,7 +81,7 @@ def builtin_registry(
     workspace: Workspace, log: EventLog | CurrentLog, *, extra_tools: Iterable[Capability] = (),
     policy: PermissionPolicy | Callable[[], PermissionPolicy] = PermissionPolicy(), offline_shell: bool = False,
     network=None, shell_notice=None, tree: ChildTree | None = None, backend_problem=None,
-    child_shell: bool = False, hooks=(),
+    child_shell: bool = False, hooks=(), recall_past_sessions: bool = False,
     resolve_skill: Callable[[str], Resource] | None = None,
     wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
@@ -141,7 +141,7 @@ def builtin_registry(
         *readers,
         search_tool,
         ReadSavedOutput(),
-        Recall(),
+        Recall(recall_past_sessions),
         *writes,
         Tool(todo, todos.update, parallel_safe=False),
         *extra_tools,

@@ -20,7 +20,7 @@ else:
     import fcntl
 
 LOG_VERSION = 1
-UNTRUSTED_SOURCES = frozenset({"mcp", "shell_network", "child", "parent"})
+UNTRUSTED_SOURCES = frozenset({"mcp", "shell_network", "child", "parent", "recall"})
 REPLAY_EVENTS_V3 = frozenset({"input.tool_progress_retained", "tool.batch_recovered", "workspace.instructions_updated"})
 
 

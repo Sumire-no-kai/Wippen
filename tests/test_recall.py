@@ -2,7 +2,9 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import unittest
+from unittest.mock import patch
 
 from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
@@ -77,3 +79,66 @@ class RecallTests(unittest.TestCase):
     def test_match_is_literal_and_returns_exact_text(self):
         self.assertEqual(matching_excerpt("Straße", "strasse"), (0, "Straße"))
         self.assertIsNone(matching_excerpt("progress", "pro.*"))
+
+
+    def older(self, *, workdir=None, child=False, marked=False):
+        workdir = workdir or self.root
+        with EventLog(self.log.path.parent) as log:
+            previous = {"parent_session_id": "fixture-parent"} if child else {}
+            log.append("session.started", task=None, workdir=str(workdir), **previous)
+            log.append("user.message", text=f"keyword {log.session_id}")
+            log.append("tool.finished", text="keyword tool-output-only")
+            if marked:
+                log.mark_untrusted("mcp-call", "mcp")
+        rows = [json.loads(line) for line in log.path.read_text().splitlines()]
+        for row in rows:
+            row["time"] = "2020-01-01T00:00:00+00:00"
+        log.path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return log.session_id
+
+    def test_past_gate_and_user_configuration(self):
+        from wippen.config import ConfigError, load_config
+
+        result, = execute_tool_batch(
+            (ToolCall("disabled", "recall", {"scope": "past", "query": "keyword"}),),
+            self.registry, self.log, 1, available_tokens=None,
+        ).results
+        self.assertTrue(result.is_error)
+        directory = self.root / "user-config"
+        directory.mkdir()
+        (directory / "config.json").write_text('{"memory":{"recall_past_sessions":true}}')
+        with patch("wippen.config._user_directory", return_value=directory):
+            self.assertTrue(load_config(self.root, {}).recall_past_sessions)
+            project = self.root / ".wippen"
+            project.mkdir()
+            (project / "config.json").write_text('{"memory":{"recall_past_sessions":true}}')
+            with self.assertRaisesRegex(ConfigError, "user configuration"):
+                load_config(self.root, {})
+
+    def test_past_scopes_project_and_propagates_a_late_marker(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
+        matching = self.older(marked=True)
+        child = self.older(child=True)
+        other = self.root / "other-project"
+        other.mkdir()
+        unrelated = self.older(workdir=other)
+        result = self.ask(query="keyword", scope="past")
+        self.assertIn(matching, result)
+        self.assertNotIn(child, result)
+        self.assertNotIn(unrelated, result)
+        self.assertNotIn("tool-output-only", result)
+        self.assertTrue(self.log.untrusted)
+        records = [json.loads(line) for line in self.log.path.read_text().splitlines()]
+        mark, = [entry for entry in records if entry["event"] == "security.context_marked"]
+        self.assertEqual(mark["data"]["source"], "recall")
+
+    def test_past_budgets_discard_unfinished_session(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
+        matching = self.older(marked=True)
+        with patch("wippen.tools.recall_past.PAST_BYTES", 500):
+            result = self.ask(query="keyword", scope="past")
+        self.assertIn("scan budget was reached", result)
+        self.assertNotIn(matching, result)
+        self.assertFalse(self.log.untrusted)
+        with patch("wippen.tools.recall_past.PAST_SECONDS", 0):
+            self.assertIn("scan budget was reached", self.ask(query="keyword", scope="past"))

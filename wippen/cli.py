@@ -25,7 +25,7 @@ from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .core.loop import run
 from .core.media_submission import UnreadyAttachmentInput, validate_user_media
 from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage
-from .core.rule_items import RuleError, SessionRules, chat_instructions
+from .core.rule_items import RuleError, SessionRules, chat_instructions, project_identity
 from .core.session_open import CurrentLog, open_session, startup_fields
 from .providers.limits import MODEL_LIMITS
 from .providers.pricing import (
@@ -433,6 +433,8 @@ def _run_provider(
     except (RuleError, OSError, RuntimeError) as exc:
         parser.error(str(exc))
 
+    identity = str(project_identity(workdir))
+
     def rule_fields() -> dict:
         return {"rules": rules.files.record(), "system": system + workspace_instructions + rules.files.prompt()}
 
@@ -441,7 +443,7 @@ def _run_provider(
 
     started = {
         "workdir": str(workdir), "provider": args.provider, "model": model, **rule_fields(),
-        "workspace_instructions": workspace_instructions, "compaction_artifacts": True,
+        "workspace_instructions": workspace_instructions, "compaction_artifacts": True, "project_identity": identity,
         "final_turn_prompt": FINAL_TURN, "preset": args.preset,
         "request_options": {
             **REQUEST_OPTIONS,
@@ -565,7 +567,7 @@ def _run_provider(
                     "preset", "child_limits", "compaction_artifacts")
             return {key: started[key] for key in keys} | session_options | {
                 "configuration": {"endpoint_origin": started["configuration"]["endpoint_origin"]},
-                "workspace_roots": [root.record() for root in parent_workspace.roots],
+                "workspace_roots": [root.record() for root in parent_workspace.roots], "project_identity": identity,
             }
 
         common = dict(
@@ -731,6 +733,7 @@ def _run_provider(
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(ask_user, *child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=active_policy, offline_shell=primary_shell_offline,
+                recall_past_sessions=config.recall_past_sessions,
                 network=network, tree=tree, backend_problem=backend_problem, hooks=hooks,
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
