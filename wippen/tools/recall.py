@@ -135,19 +135,26 @@ class Recall:
         return ToolDefinition(
             "recall",
             "Search this session's history and saved tool output. Use recall when a summary lacks an exact detail, "
-            "such as an error message, a path, a number or a user requirement. Pass a sequence to read a record."
+            "such as an error message, a path, a number or a user requirement. Pass either a query, "
+            "or a sequence to read one record of this session."
             + (" Use scope past to search earlier sessions of this project." if self.past_sessions else ""),
+            # A plain object schema: the Anthropic Messages API rejects oneOf,
+            # anyOf and allOf at the top level of input_schema, so invoke
+            # checks that exactly one of query and sequence is given.
             {"type": "object", "additionalProperties": False, "properties": {
                 "query": {"type": "string", "minLength": 1, "maxLength": 1000},
                 "scope": {"enum": scopes, "default": "session"},
                 "sequence": {"type": "integer", "minimum": 1},
-            }, "oneOf": [{"required": ["query"]}, {"required": ["sequence"],
-                                                  "properties": {"scope": {"const": "session"}}}]},
+            }},
         )
 
     def invoke(self, call, context):
         if context is None or context.output_store is None:
             raise ToolError("Recall requires an active session.")
+        if ("query" in call.arguments) == ("sequence" in call.arguments):
+            raise ToolError("Pass either query or sequence, not both.")
+        if "sequence" in call.arguments and call.arguments.get("scope", "session") != "session":
+            raise ToolError("A sequence reads a record of this session. Omit scope past.")
         store = context.output_store
         if call.arguments.get("scope") == "past":
             if not self.past_sessions:

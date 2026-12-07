@@ -76,6 +76,22 @@ class RecallTests(unittest.TestCase):
         self.assertEqual([item.is_error for item in batch.results], [False, False])
         self.assertTrue(all("Known detail" in item.text for item in batch.results))
 
+    def test_schemas_are_plain_objects_and_recall_checks_its_arguments(self):
+        # The Anthropic Messages API answers 400 to a tool whose input_schema
+        # has oneOf, anyOf or allOf at the top level, which would fail every
+        # request of a session that offers the tool.
+        registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
+        for definition in registry.definitions:
+            self.assertEqual(definition.parameters.get("type"), "object", definition.name)
+            self.assertFalse({"oneOf", "anyOf", "allOf"} & definition.parameters.keys(), definition.name)
+        self.log.append("user.message", text="Known detail")
+        for arguments in ({}, {"query": "Known", "sequence": 2}, {"sequence": 2, "scope": "past"}):
+            result, = execute_tool_batch(
+                (ToolCall("invalid", "recall", arguments),), registry, self.log, 1, available_tokens=None,
+            ).results
+            self.assertTrue(result.is_error, arguments)
+            self.assertNotIn("Known detail", result.text)
+
     def test_match_is_literal_and_returns_exact_text(self):
         self.assertEqual(matching_excerpt("Straße", "strasse"), (0, "Straße"))
         self.assertIsNone(matching_excerpt("progress", "pro.*"))
