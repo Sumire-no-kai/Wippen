@@ -237,8 +237,10 @@ a session that advertises the tool with past-session search enabled.
 }
 ```
 
-Then ask Wippen to use `recall` with `scope: "past"`. It reads earlier user
-and assistant text and summaries from the same project, newest first.
+Then ask Wippen to use `recall` with `scope: "past"`. It reads user and
+assistant text and summaries from the project's other sessions, most
+recently written first, including sessions opened after a resumed session
+first started.
 Matching excerpts become tool results in the current model request. A result
 from a marked session carries the untrusted marker into the current session.
 
@@ -390,7 +392,7 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
   limit is reached, only the captured prefix is available for lookup.
 - A `recall` query holds up to 1,000 characters and 20 lines, and a result
   up to 10,000 bytes. Past-session search covers
-  earlier user text, assistant text and summaries in the same project. It
+  user text, assistant text and summaries in the project's other sessions. It
   stops after one second or 8 MiB of this project's log reads, and skips and
   counts a log larger than the bytes that remain. Linked child logs stay
   separate. Long child answers can be searched in the parent's saved outputs.

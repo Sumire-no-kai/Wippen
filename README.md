@@ -172,7 +172,7 @@ automatic cache and its native compaction window to retire older history.
 Wippen pins earlier user input during compaction, reserves space for the
 first request, and keeps a bounded archive of tool output in private state.
 The model can use `recall` to find exact details from the current session.
-Earlier sessions of the same project are opt-in. Interactive `/rules`
+Searching the project's other sessions is opt-in. Interactive `/rules`
 commands manage personal instructions and enforced permission restrictions.
 These layers are designed to keep more of a long session recoverable. The
 planned paid comparison measures what the model can still answer after
