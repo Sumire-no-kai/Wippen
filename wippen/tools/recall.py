@@ -107,20 +107,26 @@ class Hits:
         return "".join(lines) + omitted + status
 
 
-def sequence_result(records: Iterator[dict], sequence: int) -> str:
+def sequence_result(records: Iterator[dict], sequence: int, offset: int = 0) -> str:
+    """Page through one record by character offset, as read_file does, within the result byte limit."""
     for record in records:
         if record["sequence"] != sequence:
             continue
         text = record_text(record)
         if not text:
             raise ToolError("This record has no searchable text.")
-        header = f"Sequence {sequence}\n"
-        suffix = "\n[Record exceeds the text limit.]"
-        raw = text.encode("utf-8")
+        if offset and offset >= len(text):
+            raise ToolError(f"The offset must be below the record's length ({len(text)} characters).")
+        header = f"Sequence {sequence} from character {offset}\n" if offset else f"Sequence {sequence}\n"
+        page = text[offset:]
         room = TEXT_LIMIT - len(header.encode("utf-8"))
-        if len(raw) <= room:
-            return header + text
-        return header + raw[:room - len(suffix)].decode("utf-8", "ignore") + suffix
+        if len(page.encode("utf-8")) <= room:
+            return header + page
+        note = "\n[Record exceeds the text limit. Continue with offset={} (next_offset).]"
+        # Size the note for the largest offset it can name.
+        room -= len(note.format(len(text)).encode("utf-8"))
+        shown = page.encode("utf-8")[:room].decode("utf-8", "ignore")
+        return header + shown + note.format(offset + len(shown))
     raise ToolError("No record with that sequence belongs to this session.")
 
 
@@ -136,7 +142,8 @@ class Recall:
             "recall",
             "Search this session's history and saved tool output. Use recall when a summary lacks an exact detail, "
             "such as an error message, a path, a number or a user requirement. Pass either a query, "
-            "or a sequence to read one record of this session."
+            "or a sequence to read one record of this session, with the returned next_offset as offset for the "
+            "next page."
             + (" Use scope past to search earlier sessions of this project." if self.past_sessions else ""),
             # A plain object schema: the Anthropic Messages API rejects oneOf,
             # anyOf and allOf at the top level of input_schema, so invoke
@@ -145,6 +152,7 @@ class Recall:
                 "query": {"type": "string", "minLength": 1, "maxLength": 1000},
                 "scope": {"enum": scopes, "default": "session"},
                 "sequence": {"type": "integer", "minimum": 1},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
             }},
         )
 
@@ -155,6 +163,8 @@ class Recall:
             raise ToolError("Pass either query or sequence, not both.")
         if "sequence" in call.arguments and call.arguments.get("scope", "session") != "session":
             raise ToolError("A sequence reads a record of this session. Omit scope past.")
+        if "offset" in call.arguments and "sequence" not in call.arguments:
+            raise ToolError("An offset pages through a record read by sequence.")
         store = context.output_store
         if call.arguments.get("scope") == "past":
             if not self.past_sessions:
@@ -165,7 +175,7 @@ class Recall:
         records = log_records(store.log_path)
         try:
             if "sequence" in call.arguments:
-                return sequence_result(records, call.arguments["sequence"])
+                return sequence_result(records, call.arguments["sequence"], call.arguments.get("offset", 0))
             return self.search(store, records, fold(call.arguments["query"]))
         except (ValueError, KeyError, OSError) as exc:
             raise ToolError("The session history could not be read.") from exc

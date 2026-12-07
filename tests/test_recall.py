@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import os
+import re
 import unittest
 from unittest.mock import patch
 
@@ -56,6 +57,29 @@ class RecallTests(unittest.TestCase):
         offset = int(result.split(", byte ")[1].split(" ")[0])
         self.assertLessEqual(offset, len(before))
         self.assertIn("中段診断".encode(), store.read_output(output)[offset:offset + 100])
+
+    def test_sequence_pages_through_a_long_record(self):
+        text = "漢" * TEXT_LIMIT + " Final requirement: keep 京都 offline."
+        self.log.append("user.message", text=text)
+        note = re.compile(r"\n\[Record exceeds the text limit\. Continue with offset=(\d+) \(next_offset\)\.\]$")
+        pages, offset = [], 0
+        while True:
+            result = self.ask(sequence=2, **({"offset": offset} if offset else {}))
+            self.assertLessEqual(len(result.encode()), TEXT_LIMIT)
+            header, body = result.split("\n", 1)
+            self.assertEqual(header, f"Sequence 2 from character {offset}" if offset else "Sequence 2")
+            if (continuation := note.search(body)) is None:
+                pages.append(body)
+                break
+            pages.append(body[:continuation.start()])
+            offset = int(continuation.group(1))
+        self.assertGreater(len(pages), 2)
+        self.assertEqual("".join(pages), text)
+        for arguments in ({"sequence": 2, "offset": len(text)}, {"query": "京都", "offset": 1}):
+            result, = execute_tool_batch(
+                (ToolCall("invalid", "recall", arguments),), self.registry, self.log, 1, available_tokens=None,
+            ).results
+            self.assertTrue(result.is_error, arguments)
 
     def test_results_and_sequence_stay_inside_byte_limit(self):
         self.log.append("user.message", text="漢" * (TEXT_LIMIT + 1))

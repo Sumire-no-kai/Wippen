@@ -213,8 +213,9 @@ this session, such as an error message, a file path or a requirement. It
 searches typed input, assistant text, recorded tool results, compaction notes
 and summaries, and saved text outputs. Search is case-insensitive and
 works inside text without spaces. Results include the record sequence or a
-saved-output ID and byte offset. The model can read a longer record with
-`recall` by sequence, or page through archived text with `read_saved_output`.
+saved-output ID and byte offset. The model can read a record with `recall`
+by sequence, in pages continued by offset, or page through archived text with
+`read_saved_output`.
 
 Earlier sessions are opt-in. Add this to your user `config.json` and start
 a session that advertises the tool with past-session search enabled.
