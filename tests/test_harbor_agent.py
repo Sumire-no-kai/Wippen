@@ -75,9 +75,15 @@ class HarborWiringTests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with EventLog(root, price=price) as main, EventLog(root, price=price) as child:
-                for event_log, fields in ((main, {}), (child, {"parent_session_id": main.session_id})):
-                    event_log.append("session.started", provider="openai", container_trusted="docker", **fields)
+            with EventLog(root, price=price) as main, EventLog(root, price=price) as child, \
+                 EventLog(root, price=price) as interrupted, EventLog(root, price=price) as unrelated:
+                main.append("session.started", provider="openai", container_trusted="docker")
+                main.append("tool.started", name="run_subagent", call_id="linked", turn=1)
+                main.append("tool.started", name="run_subagent", call_id="interrupted", turn=1)
+                for event_log, call in ((child, "linked"), (interrupted, "interrupted"), (unrelated, "missing")):
+                    event_log.append("session.started", provider="openai", parent_session_id=main.session_id,
+                                     parent_call_id=call, parent_turn=1)
+                for event_log in (main, child, interrupted, unrelated):
                     event_log.append("model.started")
                     event_log.append("model.finished", usage={"input_tokens": 20, "output_tokens": 8,
                                                             "input_tokens_details": {"cached_tokens": 6}})
@@ -87,7 +93,7 @@ class HarborWiringTests(unittest.TestCase):
             path, result = trial_metrics(root)
             self.assertEqual(path, main.path)
             self.assertEqual((result["n_input_tokens"], result["n_cache_tokens"], result["n_output_tokens"],
-                              result["cost_usd"]), (40, 12, 16, .02))
+                              result["cost_usd"]), (60, 18, 24, .03))
             self.assertIn("container-trusted mode (docker)", audit_rows(path, limit=None, allow_partial=True)[0])
 
     @unittest.skipUnless(find_spec("harbor"), "requires the pinned Harbor package")

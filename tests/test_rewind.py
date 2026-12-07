@@ -112,12 +112,14 @@ class RewindTests(unittest.TestCase):
         finally:
             repl._close_session()
 
-    def test_restore_reads_copy_from_linked_writing_child(self):
+    def test_restore_reads_each_invocation_of_a_linked_writing_child(self):
         self.path.write_bytes(b"original")
+        second_path = self.workspace.primary / "second"
+        child_steps = iter((self.write(), self.write("second")))
 
         @contextmanager
         def child_model(_):
-            yield Session(self.write(), reply("Child done."))
+            yield Session(next(child_steps), reply("Child done."))
 
         child = SubagentTool(
             child_model, lambda: self.registry, workdir=self.workspace.primary, log_dir=self.log_directory,
@@ -126,10 +128,23 @@ class RewindTests(unittest.TestCase):
         )
         self.registry = self.registry.with_tools((child,))
         delegate = ToolCall("delegate", "run_subagent", {"access": "write", "task": "Update the file."})
-        repl = self.repl(Session(reply(calls=(delegate,)), reply("Done.")))
+
+        def follow_up(*_callbacks):
+            link = next(row["data"] for row in events_of(repl.log.path) if row["event"] == "subagent.linked")
+            call = ToolCall("follow", "run_subagent", {
+                "access": "write", "task": "Update the other file.", "session_id": link["child_session_id"],
+            })
+            return reply(calls=(call,))
+
+        repl = self.repl(Session(reply(calls=(delegate,)), reply("Done."), follow_up, reply("Done again.")))
         repl._open_session()
         try:
             repl.send("Delegate the edit")
+            self.assertEqual(self.path.read_bytes(), b"agent")
+            repl.send("Use the same child for another edit")
+            self.assertEqual(second_path.read_bytes(), b"agent")
+            self.command(repl, "2", "3")
+            self.assertFalse(second_path.exists())
             self.assertEqual(self.path.read_bytes(), b"agent")
             self.command(repl, "1", "3")
             self.assertEqual(self.path.read_bytes(), b"original")

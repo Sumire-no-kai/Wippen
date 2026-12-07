@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from wippen.core.cost import CostLedger, SessionCost
+from wippen.tools.subagents import SPAWN_TOOL_NAMES
 
 IDENTIFIER = re.compile(r"[a-f0-9]{32}")
 
@@ -22,12 +23,17 @@ def records(path: Path):
 def _linked_logs(directory: Path):
     """Visit each real child once and exclude unrelated logs from trial metrics."""
     sessions = {}
+    children = {}
     for path in directory.glob("*.jsonl"):
-        if path.is_symlink() or not IDENTIFIER.fullmatch(path.stem):
+        if path.is_symlink() or not path.is_file() or not IDENTIFIER.fullmatch(path.stem):
             continue
         first = next(records(path), None)
         if first and first.get("event") == "session.started" and first.get("session_id") == path.stem:
-            sessions[path.stem] = (path, first)
+            entry = sessions[path.stem] = (path, first)
+            fields = first["data"]
+            parent, call, turn = (fields.get(key) for key in ("parent_session_id", "parent_call_id", "parent_turn"))
+            if isinstance(parent, str) and isinstance(call, str) and type(turn) is int:
+                children.setdefault((parent, call, turn), []).append(entry)
     roots = [item for item in sessions.values() if "parent_session_id" not in item[1]["data"]]
     if not roots:
         return
@@ -41,10 +47,15 @@ def _linked_logs(directory: Path):
         seen.add(path.stem)
         yield path, first
         for row in records(path):
+            data = row["data"]
             if row["event"] == "subagent.linked":
-                child = sessions.get(row["data"].get("child_session_id"))
+                child = sessions.get(data.get("child_session_id"))
                 if child and child[1]["data"].get("parent_session_id") == path.stem:
                     pending.append(child)
+            elif row["event"] == "tool.started" and data.get("name") in SPAWN_TOOL_NAMES:
+                # A trial can stop after the child writes usage and before the
+                # parent copies linkage and cost back to its own log.
+                pending.extend(children.get((path.stem, data.get("call_id"), data.get("turn")), ()))
 
 
 def measured_tokens(provider: str, usage: dict) -> tuple[int, int, int]:

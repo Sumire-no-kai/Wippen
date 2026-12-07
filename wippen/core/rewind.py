@@ -90,15 +90,37 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
     writes = []
     notices = []
     visited = set()
+    loaded = {}
 
-    def collect(log_path: Path, parent_id: str | None = None, root_input: int | None = None) -> None:
-        with log_path.open("rb") as stream:
-            records = list(_records(stream))
-        if not records or records[0]["event"] != "session.started" or records[0]["session_id"] != log_path.stem:
+    def collect(log_path: Path, parent_id: str | None = None, root_input: int | None = None,
+                parent_call: tuple[object, object] | None = None) -> None:
+        if log_path not in loaded:
+            with log_path.open("rb") as stream:
+                loaded[log_path] = list(_records(stream))
+        log_records = loaded[log_path]
+        if not log_records or log_records[0]["event"] != "session.started" or log_records[0]["session_id"] != log_path.stem:
             raise ResumeError("Invalid file checkpoint log.")
-        if parent_id is not None and records[0]["data"].get("parent_session_id") != parent_id:
-            raise ResumeError("The linked file checkpoint log does not belong to this session.")
-        visited.add(log_path.stem)
+        opening = log_records[0]["data"]
+        start, end = 0, len(log_records)
+        if parent_id is not None:
+            if opening.get("parent_session_id") != parent_id:
+                raise ResumeError("The linked file checkpoint log does not belong to this session.")
+            starts = [index for index, row in enumerate(log_records)
+                      if row["event"] in {"session.started", "session.resumed"}]
+            matches = [index for index, start in enumerate(starts)
+                       if (fields := log_records[start]["data"]).get("parent_session_id") == parent_id
+                       and (fields.get("parent_call_id"), fields.get("parent_turn")) == parent_call]
+            if len(matches) == 1:
+                match = matches[0]
+                start = starts[match]
+                end = starts[match + 1] if match + 1 < len(starts) else end
+            elif len(starts) != 1 or ("parent_call_id" in opening and "parent_turn" in opening):
+                raise ResumeError("The linked child invocation could not be identified.")
+        key = (log_path, start)
+        if key in visited:
+            return
+        visited.add(key)
+        records = log_records[start:end]
         copies = {}
         finished = set()
         calls = {}
@@ -133,7 +155,7 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                         # Older logs contain the digest but have no pre-image.
                         writes.append(FileWrite(log_path, row["time"], sequence, root_input or active_input, observation, None))
             elif name == "subagent.linked":
-                fork_sequence = records[0]["data"].get("forked_from_sequence")
+                fork_sequence = opening.get("forked_from_sequence")
                 if type(fork_sequence) is int and sequence < fork_sequence:
                     if not point.undo and (root_input or active_input) >= point.sequence:
                         notices.append("A linked child in the copied history belongs to the source session.")
@@ -141,13 +163,11 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                 identifier = data.get("child_session_id")
                 if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
                     raise ResumeError("Invalid child session ID.")
-                if identifier in visited:
-                    continue
                 child = log_path.with_name(identifier + ".jsonl")
                 try:
                     if log_in_use(child):
                         raise ResumeError("The child log is still open.")
-                    collect(child, log_path.stem, root_input or active_input)
+                    collect(child, log_path.stem, root_input or active_input, (data.get("call_id"), data.get("turn")))
                 except (ResumeError, OSError, ValueError) as exc:
                     notices.append(f"Child {identifier[:8]} could not be checked. {exc}")
         for sequence, before in copies.items():
