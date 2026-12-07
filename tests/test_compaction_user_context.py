@@ -30,16 +30,29 @@ class UserCompactionContextTests(TestCase):
         rejected = ("touch migrations/.", "Never touch migrations/", "a", "Use Python 3.", "keep setup.py.",
                     "ask before deleting files!", "\u4e0d\u8981\u6539")
         self.assertEqual(validate_quotes(accepted + rejected, (message,), 1_000), accepted)
-        wrapped = "Do not\nchange the report format.\n\n- Never\n  delete reports\n- Keep tests"
+        wrapped = ("Do not\nchange the report format.", "- Never\n  delete reports\n- Keep tests")
         complete = ("Do not change the report format.", "Never delete reports", "Keep tests")
         fragments = ("change the report format.", "delete reports", "Do not", "Never")
-        self.assertEqual(validate_quotes(complete + fragments, (wrapped,), 1_000), complete)
+        self.assertEqual(validate_quotes(complete + fragments, wrapped, 1_000), complete)
         # A clipped message is checked whole, so the cut cannot create a sentence.
         pins = select_user_pins(("Background. Never touch migrations/.", "Newest."), 5)
         self.assertEqual((pins.kept, pins.excluded), (("Newest.", "Backgr"), ("ound. Never touch migrations/.",)))
         self.assertEqual(pins.sources, ("Background. Never touch migrations/.",))
         self.assertEqual(validate_quotes(("Never touch migrations/.", "ound."), pins.sources, 100),
                          ("Never touch migrations/.",))
+
+    def test_list_quotes_preserve_governing_text(self):
+        fragment = "change the report format."
+        for text in (
+            "Do not:\n- change the report format.",
+            "Never make these edits.\n\n- change the report format.",
+            "- change the report format.\n\nThese are examples to avoid.",
+            "- Do not:\n  - change the report format.\n- Preserve spelling.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(validate_quotes((fragment, text), (text,), 100), (text,))
+        nested = "- Do not:\n  - change the report format.\n- Preserve spelling."
+        self.assertEqual(validate_quotes(("Preserve spelling.",), (nested,), 100), ("Preserve spelling.",))
 
     def test_records_use_typed_text_and_exclude_withdrawn_input(self):
         with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:

@@ -342,8 +342,9 @@ Shell results report no file paths changed. The measurement script counts unique
 
 A successful `context.compacted` window can end in a `compaction_resume` note
 that includes verbatim excerpts of prior user inputs and a bounded list of
-validated user quotations. Each quotation is a whole line or sentence of a
-recorded user input, compared with whitespace collapsed. The optional
+validated user quotations. Each quotation is a whole sentence, paragraph,
+standalone list item, or recorded user input, compared with whitespace
+collapsed. A list with governing prose is quoted with its source input. The optional
 `window.constraints` field carries
 that list into later compactions. The added text is already in
 `window.messages`, so replay sends the recorded bytes even when the old

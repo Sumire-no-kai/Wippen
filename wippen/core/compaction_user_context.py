@@ -16,9 +16,10 @@ CONSTRAINT_SOURCE_TOKENS = 2_048
 CONSTRAINT_HEADING = "Constraints and requirements"
 EXTRACTION = (
     "\nAdd a '## Constraints and requirements' section with explicit requirements from the "
-    "separate excerpts of user input below. Put one exact quotation of a whole sentence, paragraph or list item "
-    "per line, as a Markdown bullet containing a JSON string. Leave the section empty when there "
-    "are no quotations."
+    "separate excerpts of user input below. Put one exact quotation per line, as a Markdown bullet "
+    "containing a JSON string. Quote a whole sentence, paragraph, or standalone list item. "
+    "When a list depends on surrounding text, quote the source input as a whole. "
+    "Leave the section empty when there are no quotations."
 )
 
 
@@ -172,30 +173,48 @@ def split_constraint_section(summary: str) -> tuple[str, tuple[str, ...]]:
 
 
 def is_whole_statement(quote: str, text: str) -> bool:
-    """Accept a complete sentence, paragraph, or explicit list item.
+    """Accept a complete statement without separating a list from its context."""
 
-    A substring check would let a summary cut "Never touch migrations/." down to
-    "touch migrations/." and carry the reversed meaning as a requirement. Treat
-    line breaks within paragraphs and list items as whitespace.
-    """
     wanted = " ".join(quote.split())
     if not wanted:
         return False
-    blocks: list[str] = []
-    block: list[str] = []
-    for line in text.splitlines():
-        if block and (not line.strip() or _LIST_MARKER.match(line)):
-            blocks.append(" ".join(" ".join(block).split()))
-            block.clear()
-        if line.strip():
-            block.append(line)
-    if block:
-        blocks.append(" ".join(" ".join(block).split()))
-    for unit in blocks:
-        content = _LIST_MARKER.sub("", unit, count=1)
-        if wanted in (unit, content) or wanted in _SENTENCE_END.split(content):
+    if wanted == " ".join(text.split()):
+        return True
+
+    lines = text.strip("\r\n").splitlines()
+    first_list = next((index for index, line in enumerate(lines) if _LIST_MARKER.match(line)), len(lines))
+    prose = "\n".join(lines[:first_list])
+    for paragraph in re.split(r"\n[^\S\n]*\n", prose):
+        unit = " ".join(paragraph.split())
+        if wanted == unit or wanted in _SENTENCE_END.split(unit):
             return True
-    return False
+    # A list introduced by prose can depend on its meaning. Retain it only
+    # together with the source input, rather than guessing from the wording.
+    return not prose.strip() and first_list < len(lines) and any(
+        wanted in (item, _LIST_MARKER.sub("", item, count=1))
+        for item in _standalone_list_items(lines[first_list:])
+    )
+
+
+def _standalone_list_items(lines: list[str]) -> tuple[str, ...]:
+    """Keep subordinate list items with their enclosing top-level item."""
+    first_line = lines[0].expandtabs()
+    margin = len(first_line) - len(first_line.lstrip())
+    items: list[list[str]] = []
+    blank = False
+    for line in lines:
+        if not line.strip():
+            blank = True
+            continue
+        expanded = line.expandtabs()
+        depth = len(expanded) - len(expanded.lstrip())
+        if depth <= margin and _LIST_MARKER.match(line):
+            items.append([])
+        elif blank and depth <= margin:
+            return ()  # A following paragraph can qualify the list too.
+        items[-1].append(line)
+        blank = False
+    return tuple(" ".join(" ".join(item).split()) for item in items)
 
 
 def validate_quotes(candidates: tuple[str, ...], inputs: tuple[str, ...], tokens: int) -> tuple[str, ...]:
