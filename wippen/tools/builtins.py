@@ -82,6 +82,7 @@ def builtin_registry(
     policy: PermissionPolicy | Callable[[], PermissionPolicy] = PermissionPolicy(), offline_shell: bool = False,
     network=None, shell_notice=None, tree: ChildTree | None = None, backend_problem=None,
     child_shell: bool = False, hooks=(), recall_past_sessions: bool = False,
+    container_trusted: bool = False,
     resolve_skill: Callable[[str], Resource] | None = None,
     wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
@@ -104,7 +105,7 @@ def builtin_registry(
         (f"Run a Windows PowerShell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout."
          if sys.platform == "win32" else
          f"Run a shell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout.")
-        + (" The child shell is confined and offline." if child_shell else ""),
+        + (" The child shell is confined and offline." if child_shell and offline_shell else ""),
         {
             "command": {**text, "minLength": 1},
             "cwd": {"type": ["string", "null"], "description": "Defaults to the primary workspace"},
@@ -146,13 +147,13 @@ def builtin_registry(
         Tool(todo, todos.update, parallel_safe=False),
         *extra_tools,
     ), policy, resolve_skill=resolve_skill if any(tool.definition.name == "use_skill" for tool in readers) else None,
-       pre_tool=pre_tool_check(workspace, hooks, backend_problem)), todos
+       pre_tool=pre_tool_check(workspace, hooks, backend_problem), container_trusted=container_trusted), todos
 
 
 def workspace_registry(
     workspace: Workspace, tools: Iterable[Capability], policy: PermissionPolicy | Callable[[], PermissionPolicy], *,
     resolve_skill: Callable[[str], Resource] | None = None,
-    pre_tool=None,
+    pre_tool=None, container_trusted: bool = False,
 ) -> ToolRegistry:
     """Bind parent or child admission to the same workspace used by its handlers."""
     files = FileTools(workspace)
@@ -192,7 +193,7 @@ def workspace_registry(
         )
 
     return ToolRegistry(tools, policy=policy, bind_resource=bind_resource, scope_snapshot=lambda: workspace.roots,
-                        pre_tool=pre_tool, output_directory_allowed=private_output_directory)
+                        pre_tool=pre_tool, output_directory_allowed=private_output_directory, container_trusted=container_trusted)
 
 
 def _definition(

@@ -39,6 +39,7 @@ from .tools.attachments import read_attachment, resize_new_images
 from .tools.child_limits import ChildTree
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
+from .safety.container_trusted import container_requested, detect_container
 from .safety.hook_settings import choose_hooks
 from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructions, read_text
 
@@ -170,6 +171,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--load-dir-config", action="store_true", help="Allow configuration from added directories")
     parser.add_argument("--log-dir", type=Path, help="Directory for session JSONL files")
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
+    parser.add_argument("--container-trusted", action="store_true",
+                        help="Grant tool approvals in a detected Linux benchmark container")
     parser.add_argument("--max-turns", type=int, help="Stop each message after this many turns (default: no limit)")
     parser.add_argument("--token-budget", type=int,
                         help="Stop each message before another call after this many tokens (default: no limit)")
@@ -204,6 +207,15 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     args = parser.parse_args(argv)
     if relaunch is not None:
         _apply_relaunch(args, relaunch)
+    args.container_runtime = None
+    if container_requested(args.container_trusted, os.getenv("WIPPEN_CONTAINER_TRUSTED")):
+        if args.task is None:
+            parser.error("Container-trusted mode requires a one-shot task.")
+        args.container_runtime = detect_container()
+        if args.container_runtime is None:
+            parser.error("Container-trusted mode requires a detected Linux container.")
+        print(f"wippen: container-trusted mode ({args.container_runtime}). "
+              "Commands run without Wippen's shell sandbox or managed network.", file=sys.stderr, flush=True)
     if args.image and (args.task is None or args.fake):
         parser.error("--image requires a one-shot task with a model provider.")
     saved = None
@@ -261,6 +273,13 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
             _add_configured_folders(args, config, workspace)
             if all(not root.path.is_relative_to(state_directory) for root in workspace.roots):
                 workspace.private_paths += (state_directory,)
+            if args.container_runtime is not None and args.log_dir is not None:
+                log_directory = _session_directory(args.log_dir)
+                if any(root.path.is_relative_to(log_directory) or log_directory.is_relative_to(root.path)
+                       for root in workspace.roots):
+                    raise ConfigError("Container-trusted logs must be separate from the workspace.")
+                workspace.protected_write += (log_directory,)
+                workspace.private_paths += (log_directory,)
         except ConfigError as exc:
             parser.error(str(exc))
         except (ReadError, OSError, RuntimeError) as exc:
@@ -302,11 +321,17 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
 
     # A wheel install uses the process environment. An editable install can load the checkout's .env.
     project_root = Path(__file__).resolve().parents[1]
-    if (project_root / "pyproject.toml").is_file():
+    if args.container_runtime is None and (project_root / "pyproject.toml").is_file():
         load_dotenv(project_root / ".env", override=False)
 
     if args.fake:
-        print(json.dumps({"answer": _fake_adapter.complete(args.task)}))
+        result = {"answer": _fake_adapter.complete(args.task)}
+        if args.container_runtime is not None:
+            with EventLog(_session_directory(args.log_dir)) as log:
+                log.append("session.started", task=args.task, container_trusted=args.container_runtime)
+                log.append("session.finished", answer=result["answer"], tokens=0, stop_reason="end_turn")
+                result["event_log"] = str(log.path)
+        print(json.dumps(result))
         return 0
     original = saved.get("configuration") if saved is not None else None
     saved_origin = original.get("endpoint_origin") if isinstance(original, dict) else None
@@ -407,6 +432,8 @@ def _run_provider(
     workdir = workspace.primary
     directory = _session_directory(args.log_dir)
 
+    container_trusted = args.container_runtime is not None
+    container_fields = {"container_trusted": args.container_runtime} if container_trusted else {}
     system = SYSTEM
     instructions = "no AGENTS.md in this directory"
     workspace_instructions = ""
@@ -460,7 +487,7 @@ def _run_provider(
         "compact_after_turn": args.compact_after_turn, "compact_at": args.compact_at,
         "configuration": config.log_data(endpoint, args.allow_project_mcp),
         "workspace_roots": [root.record() for root in workspace.roots],
-        **session_options,
+        **session_options, **container_fields,
     }
 
     def open_client():
@@ -562,14 +589,15 @@ def _run_provider(
             snapshot = inherited or (active_policy(), inherited_rules())
             nested = child_capabilities(child_workspace, depth + 1, write, snapshot) if depth < tree.max_depth else ()
             registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
-                                           policy=snapshot[0], offline_shell=True, tree=tree,
+                                           policy=snapshot[0], offline_shell=not container_trusted, tree=tree,
+                                           container_trusted=container_trusted,
                                            child_shell=True, backend_problem=backend_problem, hooks=hooks)
             return registry
 
         def log_configuration():
             keys = ("request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
                     "preset", "child_limits", "compaction_artifacts")
-            return {key: started[key] for key in keys} | session_options | {
+            return {key: started[key] for key in keys} | session_options | container_fields | {
                 "configuration": {"endpoint_origin": started["configuration"]["endpoint_origin"]},
                 "workspace_roots": [root.record() for root in parent_workspace.roots], "project_identity": identity,
             }
@@ -676,9 +704,11 @@ def _run_provider(
     from .safety.offline_shell import sandbox_problem
 
     # The primary shell can opt out, but a child shell always needs confinement.
-    backend_problem = sandbox_problem()
+    backend_problem = None if container_trusted else sandbox_problem()
     native_windows = sys.platform == "win32"
-    primary_shell_offline = config.shell_sandbox and not native_windows
+    primary_shell_offline = config.shell_sandbox and not native_windows and not container_trusted
+    if container_trusted:
+        started["configuration"]["shell_sandbox"] = False
     if native_windows:
         notice = "wippen: Native Windows runs approved PowerShell commands with your account's permissions. Child agents have no shell tool."
         if config.shell_sandbox:
@@ -738,7 +768,7 @@ def _run_provider(
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(ask_user, *child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=active_policy, offline_shell=primary_shell_offline,
-                recall_past_sessions=config.recall_past_sessions,
+                recall_past_sessions=config.recall_past_sessions, container_trusted=container_trusted,
                 network=network, tree=tree, backend_problem=backend_problem, hooks=hooks,
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),

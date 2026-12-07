@@ -161,7 +161,7 @@ class ToolApproval:
     """The decision and who made it, including the default refusal."""
 
     approved: bool
-    by: Literal["--yes", "user", "policy", "hook"]
+    by: Literal["--yes", "user", "policy", "hook", "container_trusted"]
     reason: str | None = None
     scope: Literal["once", "session", "remembered_session"] | None = None
     # Why the approval interface itself failed, so a crash is not mistaken
@@ -173,6 +173,13 @@ class ToolApproval:
     operation: str | None = field(default=None, compare=False)
 
 
+def container_approval(admission: Decision, enabled: bool) -> ToolApproval | None:
+    """Grant requests for consent while leaving policy denials and allows intact."""
+    if enabled and admission.effect in ("ask", "human"):
+        return ToolApproval(True, "container_trusted")
+    return None
+
+
 class ToolRegistry:
     """A per-session snapshot of declarations, handlers and JSON Schema validators."""
 
@@ -182,6 +189,7 @@ class ToolRegistry:
         scope_snapshot: Callable[[], tuple] = tuple,
         pre_tool: Callable[[ToolCall, Resource | None, ToolContext | None], str | None] | None = None,
         output_directory_allowed: Callable[[Path], bool] | None = None,
+        container_trusted: bool = False,
     ):
         """Freeze the declaration order and check schemas before any request."""
         from jsonschema import Draft202012Validator
@@ -189,6 +197,7 @@ class ToolRegistry:
         from referencing import Registry
 
         self._policy = policy
+        self._container_trusted = container_trusted
         self._bind_resource = bind_resource
         self._scope_snapshot = scope_snapshot
         self._pre_tool = pre_tool
@@ -222,7 +231,7 @@ class ToolRegistry:
         return ToolRegistry(
             (tool for name, tool in self._tools.items() if name in names), policy=self._policy,
             bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot, pre_tool=self._pre_tool,
-            output_directory_allowed=self.output_directory_allowed,
+            output_directory_allowed=self.output_directory_allowed, container_trusted=self._container_trusted,
         )
 
     def with_tools(self, extra: Iterable[Capability]) -> "ToolRegistry":
@@ -230,7 +239,7 @@ class ToolRegistry:
         return ToolRegistry(
             (*self._tools.values(), *extra), policy=self._policy,
             bind_resource=self._bind_resource, scope_snapshot=self._scope_snapshot, pre_tool=self._pre_tool,
-            output_directory_allowed=self.output_directory_allowed,
+            output_directory_allowed=self.output_directory_allowed, container_trusted=self._container_trusted,
         )
 
     def is_read_only(self, name: str) -> bool:
@@ -354,8 +363,9 @@ class ToolRegistry:
                 record(ToolApproval(False, "policy", reason))
                 return ToolResult(call.id, reason, True)
         if admission.effect in ("ask", "human"):
-            decision = ToolApproval(False, "policy", explanation)
-            if approve is not None:
+            automatic = container_approval(admission, self._container_trusted)
+            decision = automatic or ToolApproval(False, "policy", explanation)
+            if automatic is None and approve is not None:
                 try:
                     request = (
                         MandatoryApproval(call.id, call.name, call.arguments, prompt)
@@ -378,7 +388,8 @@ class ToolRegistry:
                             error=f"The approval prompt returned an invalid decision ({type(proposed).__name__}).",
                         )
             if decision.approved:
-                if admission.effect == "human" and (decision.by != "user" or decision.scope != "once"):
+                if (admission.effect == "human" and automatic is None
+                        and (decision.by != "user" or decision.scope != "once")):
                     decision = ToolApproval(False, "policy", explanation or admission.reason)
                 else:
                     try:

@@ -54,7 +54,9 @@ def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | No
             shown[session_id] = row["sequence"]
             call = _text(data.get("call_id"), "unknown call")
             prefix = f"{label}#{row['sequence']} {call}"
-            if event == "turn.started":
+            if event == "session.started" and isinstance(data.get("container_trusted"), str):
+                entries.append(f"{label}#{row['sequence']} · container-trusted mode ({_text(data['container_trusted'])})")
+            elif event == "turn.started":
                 active.clear()
             elif event == "tool.started":
                 active[call] = _text(data.get("name"), "tool")
