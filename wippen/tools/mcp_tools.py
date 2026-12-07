@@ -27,7 +27,7 @@ from mcp.types import CONNECTION_CLOSED, PARSE_ERROR, REQUEST_TIMEOUT, CallToolR
 from ..config import MCPServerConfig
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock, text_projection
 from ..core.messages import ModelError
-from ..core.saved_outputs import begin_capture, complete_capture
+from ..core.saved_outputs import begin_capture, complete_capture, redact_text
 from ..core.tool_registry import MCP_TOOL_PREFIX, Tool, ToolDefinition, ToolError, ToolRegistry
 from ..safety.remote_endpoint import (
     ApprovedRemoteTransport, POLICY_DENIALS, RESPONSE_ENCODING_ERROR, RESPONSE_LIMIT_ERROR,
@@ -182,9 +182,7 @@ def _credential_redactor(password: str | None) -> Callable[[str], str]:
     secrets = (password, b64encode(f"wippen:{password}".encode("ascii")).decode("ascii")) if password else ()
 
     def redact(text: str) -> str:
-        for secret in secrets:
-            text = text.replace(secret, "[proxy credential]")
-        return text
+        return redact_text(text, secrets, "[proxy credential]")
 
     return redact
 

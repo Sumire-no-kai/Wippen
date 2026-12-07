@@ -12,7 +12,9 @@ from ..core.cost import PriceCall, SessionCost
 from ..core.events import LogUnavailable
 from ..core.loop import ModelSession, run
 from ..core.messages import FINAL_TURN, Conversation, ToolCall, UserMessage
+from ..core.rule_items import chat_instructions, chat_items
 from ..core.session_open import open_session
+from ..core.saved_outputs import begin_capture, complete_capture
 from ..core.sessions import ResumeError, restore_child
 from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry
 from .child_limits import ChildTree
@@ -76,7 +78,9 @@ class SubagentTool:
         write_tools: Callable[[], ToolRegistry] | None = None,
         allow_commands: bool = False,
         resume_registry=None,
+        rule_snapshot=None,
         resume_factory=None,
+        answer_redactor: Callable[[str], str] | None = None,
     ):
         """Keep local budgets and share execution capacity with the entire tree."""
         self.definition = CHILD_EXECUTION if select_access else CHILD_TOOL
@@ -86,7 +90,9 @@ class SubagentTool:
         self._depth = depth
         self._session_factory = session_factory
         self._resume_registry = resume_registry
+        self._rule_snapshot = rule_snapshot
         self._resume_factory = resume_factory
+        self._answer_redactor = answer_redactor
         self._read_tools = read_tools
         self._workdir = workdir
         self._log_dir = log_dir
@@ -182,6 +188,10 @@ class SubagentTool:
         )
         restored = None
         open_model = self._session_factory
+        if self._rule_snapshot is not None:
+            snapshot, file_instructions = self._rule_snapshot()
+            fields.update(snapshot)
+            open_model = lambda definitions: self._session_factory(definitions, prompt=fields["system"])
         if reference := call.arguments.get("session_id"):
             try:
                 restored = restore_child(self._log_dir, parent.session_id, reference, fields, price=self._price)
@@ -226,18 +236,33 @@ class SubagentTool:
             # the client's startup is blocked.
             if not parent.report_child(log.session_id, None):
                 raise ToolError("Child session was cancelled by its parent.")
+            updated_rules = None
+            if restored is not None and self._rule_snapshot is not None:
+                chat = fields["chat_rules"]
+                has_rules = restored.rules is not None or restored.chat_rules or any(row["ids"] for row in fields["rules"].values()) or chat
+                if has_rules and (restored.rules != fields["rules"] or [item.record for item in restored.chat_rules] != chat):
+                    sections = (file_instructions, chat_instructions(chat_items(chat)))
+                    text = "\n\n".join(filter(None, (
+                        "Inherited personal rules have changed. Use the current rules going forward.", *sections,
+                    )))
+                    updated_rules = UserMessage(text)
             message = UserMessage(task)
             turn = restored.last_turn + 1 if restored is not None else 1
             if restored is None:
                 opening.start(fields, message=message)
             else:
                 opening.start(fields)
+                if updated_rules is not None:
+                    log.append("rules.changed", rules=fields["rules"], chat_rules=fields["chat_rules"],
+                               message=updated_rules.text)
                 log.append("user.message", turn=turn, text=task)
             input_sequence = log.sequence
             if parent.untrusted:
                 log.mark_untrusted(call.id, "parent")
             conversation = (restored.conversation.append(message) if restored is not None and restored.conversation is not None
                             else Conversation.start(message))
+            if updated_rules is not None:
+                conversation = replace(conversation, messages=(*conversation.messages[:-1], updated_rules, message))
             result = run(
                 opening.model, log, self._workdir, conversation=conversation, first_turn=turn, input_sequence=input_sequence,
                 context_limits=self._context_limits,
@@ -246,7 +271,7 @@ class SubagentTool:
                 on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
                 final_turn_prompt=(restored.started if restored is not None else fields).get("final_turn_prompt", FINAL_TURN),
                 context_meter=restored.context_meter if restored is not None else None,
-                context_prefix=restored.started.get("system", self._system) if restored is not None else self._system,
+                context_prefix=restored.started.get("system", self._system) if restored is not None else fields["system"],
             )
             reply = {"answer": result.answer, "stop_reason": result.stop_reason, "tokens": result.tokens}
             if restored is not None:
@@ -268,6 +293,12 @@ class SubagentTool:
             raise ToolInterrupted("Run cancelled during child execution." + suffix)
         if result.stop_reason not in ("end_turn", "max_turns") or not result.answer:
             raise ToolError(f"Child session stopped with {result.stop_reason}." + suffix)
-        if len(result.answer) > 10_000:
-            return result.answer[:10_000] + "\n[Child answer shortened. Ask a narrower follow-up for more detail.]" + suffix
-        return result.answer + suffix
+        answer = self._answer_redactor(result.answer) if self._answer_redactor is not None else result.answer
+        if len(answer) <= 10_000:
+            return answer + suffix
+        with ExitStack() as resources:
+            capture = begin_capture(resources, parent.output_store if parent.capture_output else None)
+            if capture is not None:
+                capture.add(answer.encode("utf-8"))
+            note = complete_capture(capture, parent.report_output, omitted=True)
+        return answer[:10_000] + "\n" + (note or "[Child answer shortened. Saved output is unavailable.]") + suffix

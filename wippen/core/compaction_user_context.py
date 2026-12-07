@@ -10,6 +10,7 @@ from pathlib import Path
 from .context import _text_tokens
 
 PIN_TOKENS = 4_096
+FIRST_INPUT_TOKENS = 1_024
 CONSTRAINT_TOKENS = 1_024
 CONSTRAINT_SOURCE_TOKENS = 2_048
 CONSTRAINT_HEADING = "Constraints and requirements"
@@ -20,6 +21,10 @@ EXTRACTION = (
     "are no quotations."
 )
 
+
+# Old one-shot logs predate typed text. Their inline reference renderer
+# appends labeled blocks after a blank line.
+_LEGACY_REFERENCE = re.compile(r'\n\nReferenced (?:file|directory|path) "')
 
 # ASCII . ! ? end a sentence only before whitespace, so "3.12" or "setup.py"
 # stay whole. Full-width forms end one directly, as no space follows them.
@@ -60,8 +65,10 @@ def recorded_user_inputs(path: Path, through_sequence: int | None = None) -> tup
         if name == "session.started":
             if "parent_session_id" in data:
                 return ()  # Child requests come from the parent model.
-            if isinstance(data.get("typed"), str):
-                inputs[event["sequence"]] = data["typed"]
+            typed = data.get("typed", data.get("task"))
+            if isinstance(typed, str):
+                inputs[event["sequence"]] = (_LEGACY_REFERENCE.split(typed, maxsplit=1)[0]
+                                               if "typed" not in data else typed)
         elif name == "user.message":
             inputs[event["sequence"]] = data.get("typed", data["text"])
             open_input, replaced = event["sequence"], False
@@ -81,9 +88,26 @@ def recorded_user_inputs(path: Path, through_sequence: int | None = None) -> tup
 
 
 def select_user_pins(inputs: tuple[str, ...], tokens: int) -> UserPins:
-    """Prefer the newest request text and retain even a partial message at the budget edge."""
-    kept = []
+    """Reserve a quarter for the first request when the newest inputs would displace it."""
     remaining = tokens * 3
+    newest = newest_pins(inputs, remaining)
+    if not newest.excluded:
+        return newest
+    original = inputs[0]
+    allowance = min(FIRST_INPUT_TOKENS, tokens // 4) * 3
+    first = original.encode("utf-8")[:allowance].decode("utf-8", errors="ignore")
+    if not first or any(text.startswith(first) for text in newest.kept):
+        return newest
+
+    recent = newest_pins(inputs[1:], max(0, remaining - len(first.encode("utf-8")) - 2))
+    omitted_first = (original[len(first):],) if len(first) < len(original) else ()
+    original_source = (original,) if omitted_first else ()
+    return UserPins((*recent.kept, first), omitted_first + recent.excluded, original_source + recent.sources)
+
+
+def newest_pins(inputs: tuple[str, ...], remaining: int) -> UserPins:
+    """Clip newest input to the byte budget while keeping excluded source text."""
+    kept = []
     for index in range(len(inputs) - 1, -1, -1):
         if remaining <= 0:
             return UserPins(tuple(kept), inputs[:index + 1], inputs[:index + 1])

@@ -50,6 +50,7 @@ from ..core.messages import (
 )
 from ..core.old_images import ImagePosition, old_images
 from ..core.session_open import CurrentLog, open_session
+from ..core.rule_items import SessionRules
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS
@@ -99,6 +100,7 @@ class ReplSettings:
     resume_session: Callable[[RestoredSession], tuple[ModelSession, ToolRegistry, dict]] | None = None
     prepare_session: Callable[[RestoredSession | None], tuple[ModelSession, ToolRegistry, dict]] | None = None
     close_session_extensions: Callable[[], None] | None = None
+    rules: SessionRules | None = None
 
 
 class SlashCommands:
@@ -754,6 +756,11 @@ class Repl:
             if current != previous:
                 self.log.append("workspace.instructions_updated", instructions=current)
                 self.add_message(instructions_message(current))
+        if restored is not None and self.settings.rules is not None:
+            rules = self.settings.rules.files
+            if (change := rules.change_message(restored.rules)) is not None:
+                self.log.append("rules.changed", rules=rules.record(), message=change)
+                self.add_message(UserMessage(change))
         if self.settings.current_log is not None:
             self.settings.current_log.attach(self._log)
         if finish_state is not None:
@@ -839,6 +846,7 @@ class Repl:
         return BannerInfo(
             installed, self.settings.model, self.settings.protocol, _home(self.settings.workdir),
             self.settings.instructions, self._log.session_id[:8],
+            self.settings.rules.totals() if self.settings.rules is not None else None,
         )
 
     def _input_height(self) -> Dimension:

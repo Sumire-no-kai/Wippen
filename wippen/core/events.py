@@ -8,11 +8,13 @@ from datetime import datetime, timezone
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from functools import cached_property
 from typing import TextIO
 from uuid import uuid4
 
 from .attachments import AttachmentStore
 from .cost import CostLedger, PriceCall, SessionCost
+from .saved_outputs import OutputStore
 
 if sys.platform == "win32":
     import msvcrt
@@ -20,12 +22,16 @@ else:
     import fcntl
 
 LOG_VERSION = 1
-UNTRUSTED_SOURCES = frozenset({"mcp", "shell_network", "child", "parent"})
+UNTRUSTED_SOURCES = frozenset({"mcp", "shell_network", "child", "parent", "recall"})
 REPLAY_EVENTS_V3 = frozenset({"input.tool_progress_retained", "tool.batch_recovered", "workspace.instructions_updated"})
 
 
-def event_log_version(version: int, event: str, has_media: bool) -> int:
+def event_log_version(version: int, event: str, has_media: bool, data: dict | None = None) -> int:
     """Promote at the first record an older reader cannot safely replay."""
+    rules = data.get("rules") if event == "session.started" and data else None
+    has_items = isinstance(rules, dict) and any(isinstance(scope, dict) and scope.get("ids") for scope in rules.values())
+    if event == "rules.changed" or has_items or (event == "session.started" and data and data.get("chat_rules")):
+        return max(version, 6)
     if event == "context.outputs_masked":
         return max(version, 5)
     if event == "security.context_marked":
@@ -136,6 +142,11 @@ class EventLog:
     def attachments(self) -> AttachmentStore:
         return AttachmentStore(self.path)
 
+    @cached_property
+    def output_store(self) -> OutputStore:
+        """Share one quota lock across tool batches and their child workers."""
+        return OutputStore(self.path)
+
     @property
     def sequence(self) -> int:
         return self._sequence
@@ -196,7 +207,7 @@ class EventLog:
         """Flush one complete record and then advance the in-memory sequence."""
         if self._file is None:
             raise RuntimeError("Event log is not open")
-        version = event_log_version(self.version, event, next(block_locations(event, data), None) is not None)
+        version = event_log_version(self.version, event, next(block_locations(event, data), None) is not None, data)
         now = datetime.now(timezone.utc)
         costs, charge = self._costs.advance(event, data, now)
         if charge is not None:

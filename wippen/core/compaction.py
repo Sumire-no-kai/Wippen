@@ -8,6 +8,7 @@ from pathlib import Path
 from time import monotonic_ns
 from typing import TYPE_CHECKING
 
+from .rule_items import chat_instructions, chat_items
 from .context import CompactedTurn, ContextLimits, InputCount, PreparedTurn
 from .events import EventLog
 from . import compaction_artifacts as artifacts, compaction_user_context as user_context, manual_compaction, old_images
@@ -94,6 +95,11 @@ def compact_context(
     if not target.messages:
         return CompactionResult(conversation, 0, "unavailable")
 
+    rule_records = []
+    for event in user_context.recorded_events(*(source_log or (log.path,))):
+        if event["event"] in {"session.started", "rules.changed"} and "chat_rules" in event["data"]:
+            rule_records = event["data"]["chat_rules"]
+    rules_note = chat_instructions(chat_items(rule_records))
     inputs = user_context.recorded_user_inputs(*(source_log or (log.path,))) if carry_user else ()
     pins = user_context.select_user_pins(inputs, min(user_context.PIN_TOKENS, allowed_input // 8))
     quote_budget = min(user_context.CONSTRAINT_TOKENS, allowed_input // 20)
@@ -213,9 +219,9 @@ def compact_context(
     if continuation is not None:
         window = window.append(continuation)
         prepared_for_turn = False
-    if inputs:
+    if inputs or rules_note:
         carried = _carry_user_context(window, pins, inputs, target.constraints, quote_budget, retained_input,
-                                      session.checkpoint_user_texts(window))
+                                      session.checkpoint_user_texts(window), rules_note)
         prepared_for_turn = prepared_for_turn and carried is window
         window = carried
     if carry_artifacts is not False:
@@ -310,8 +316,8 @@ def _prepare_summary(
     transcript = json.dumps(source, ensure_ascii=False)
     prompt = HANDOFF_PROMPT
     if excluded:
-        excerpts = user_context.select_user_pins(
-            excluded, min(user_context.CONSTRAINT_SOURCE_TOKENS, allowed_input // 8),
+        excerpts = user_context.newest_pins(
+            excluded, min(user_context.CONSTRAINT_SOURCE_TOKENS, allowed_input // 8) * 3,
         ).kept
         prompt += user_context.EXTRACTION + "\n\nUser input excerpts:\n" + json.dumps(excerpts, ensure_ascii=False)
     byte_limit = max(256, allowed_input * 2 - len(prompt.encode("utf-8")) + len(HANDOFF_PROMPT.encode("utf-8")))
@@ -372,7 +378,7 @@ def _summarize(
 
 def _carry_user_context(
     window: Conversation, pins: user_context.UserPins, inputs: tuple[str, ...], old_quotes: tuple[str, ...],
-    quote_budget: int, retained_input: UserMessage | None, checkpoint_texts: tuple[str, ...],
+    quote_budget: int, retained_input: UserMessage | None, checkpoint_texts: tuple[str, ...], rules_note: str = "",
 ) -> Conversation:
     quotes = user_context.validate_quotes((*old_quotes, *window.constraints), inputs, quote_budget)
     already_present = {
@@ -392,6 +398,8 @@ def _carry_user_context(
         parts.append("Prior user inputs, newest first:\n\n" + "\n\n".join(excerpts))
     if quotes:
         parts.append(user_context.CONSTRAINT_HEADING + ":\n" + "\n".join(f"- {quote}" for quote in quotes))
+    if rules_note:
+        parts.append(rules_note)
     if not parts:
         return window
     return replace(_append_compaction_note(window, parts), constraints=quotes)

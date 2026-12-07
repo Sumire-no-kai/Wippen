@@ -25,6 +25,8 @@ from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .core.loop import run
 from .core.media_submission import UnreadyAttachmentInput, validate_user_media
 from .core.messages import FINAL_TURN, Conversation, ModelError, UserMessage
+from .core.rule_items import RuleError, SessionRules, chat_instructions, project_identity
+from .core.saved_outputs import redact_text
 from .core.session_open import CurrentLog, open_session, startup_fields
 from .providers.limits import MODEL_LIMITS
 from .providers.pricing import (
@@ -427,9 +429,22 @@ def _run_provider(
     except ReadError as exc:
         parser.error(f"Cannot load AGENTS.md: {exc}")
 
+    try:
+        rules = SessionRules(_user_directory(), workdir, config.policy)
+    except (RuleError, OSError, RuntimeError) as exc:
+        parser.error(str(exc))
+
+    identity = str(project_identity(workdir))
+
+    def rule_fields() -> dict:
+        return {"rules": rules.files.record(), "system": system + workspace_instructions + rules.files.prompt()}
+
+    def active_policy():
+        return rules.policy
+
     started = {
-        "workdir": str(workdir), "provider": args.provider, "model": model, "system": system + workspace_instructions,
-        "workspace_instructions": workspace_instructions, "compaction_artifacts": True,
+        "workdir": str(workdir), "provider": args.provider, "model": model, **rule_fields(),
+        "workspace_instructions": workspace_instructions, "compaction_artifacts": True, "project_identity": identity,
         "final_turn_prompt": FINAL_TURN, "preset": args.preset,
         "request_options": {
             **REQUEST_OPTIONS,
@@ -480,15 +495,16 @@ def _run_provider(
         # outside the ordinary tool admission path.
         try:
             target = workspace.resolve(path)
-            if config.policy.decide("read_file", read_only=True, resource=target).effect == "allow":
+            if active_policy().decide("read_file", read_only=True, resource=target).effect == "allow":
                 return read_text(workspace, str(target), preserve_newlines=True, expected=target)
         except ReadError:
             return None
         return None
 
-    def model_for(client, definitions, *, primary=False):
+    def model_for(client, definitions, *, primary=False, prompt=None):
         """Apply the resolved CLI configuration to an already owned client."""
-        session = Session(client, model, started["system"], args.max_output_tokens, tools=definitions, **session_options)
+        session = Session(client, model, started["system"] if prompt is None else prompt, args.max_output_tokens,
+                          tools=definitions, **session_options)
         if primary and args.compact_reread_files and not hooks:
             session.compaction_file_reader = reread_for_compaction
         return session
@@ -516,11 +532,11 @@ def _run_provider(
         return registry.restrict(names | {tool.name for tool in deferred})
 
     @contextmanager
-    def child_session(definitions, restored=None):
+    def child_session(definitions, restored=None, *, prompt=None):
         """Give each child an independent client with the parent's provider settings."""
         with open_client() as child_client:
             if restored is None:
-                yield model_for(child_client, definitions)
+                yield model_for(child_client, definitions, prompt=prompt)
             else:
                 resumed, _, _ = replay_model(child_client, definitions, restored)
                 yield resumed
@@ -529,12 +545,21 @@ def _run_provider(
     # already begun another session in the same workspace.
     tree = ChildTree(max_depth=args.child_depth, max_concurrent=args.child_concurrency)
 
-    def child_capabilities(parent_workspace: Workspace, depth: int, can_write: bool):
+    def inherited_rules():
+        fields = rule_fields()
+        chat = chat_instructions(rules.chat)
+        if chat:
+            fields["system"] += "\n\n" + chat
+        fields["chat_rules"] = [item.record for item in rules.chat]
+        return fields, rules.files.prompt().strip()
+
+    def child_capabilities(parent_workspace: Workspace, depth: int, can_write: bool, inherited=None):
         def child_registry(write: bool):
             child_workspace = parent_workspace.snapshot()
-            nested = child_capabilities(child_workspace, depth + 1, write) if depth < tree.max_depth else ()
+            snapshot = inherited or (active_policy(), inherited_rules())
+            nested = child_capabilities(child_workspace, depth + 1, write, snapshot) if depth < tree.max_depth else ()
             registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
-                                           policy=config.policy, offline_shell=True, tree=tree,
+                                           policy=snapshot[0], offline_shell=True, tree=tree,
                                            child_shell=True, backend_problem=backend_problem, hooks=hooks)
             return registry
 
@@ -543,7 +568,7 @@ def _run_provider(
                     "preset", "child_limits", "compaction_artifacts")
             return {key: started[key] for key in keys} | session_options | {
                 "configuration": {"endpoint_origin": started["configuration"]["endpoint_origin"]},
-                "workspace_roots": [root.record() for root in parent_workspace.roots],
+                "workspace_roots": [root.record() for root in parent_workspace.roots], "project_identity": identity,
             }
 
         common = dict(
@@ -551,6 +576,8 @@ def _run_provider(
             system=started["system"], context_limits=limits, price=price_call,
             max_turns=args.child_max_turns, token_budget=args.child_token_budget, timeout=args.child_timeout,
             log_configuration=log_configuration, tree=tree, depth=depth,
+            rule_snapshot=(lambda: inherited[1]) if inherited is not None else inherited_rules,
+            answer_redactor=lambda text: redact_text(text, (api_key,), "[API credential]"),
         )
         current = SubagentTool(child_session, lambda: child_registry(False), select_access=True,
                                write_tools=(lambda: child_registry(True)) if can_write else None,
@@ -606,6 +633,7 @@ def _run_provider(
 
     def confirm_project_network(project, destinations):
         from .repl.provider_dialog import confirm
+        from .repl.rules_commands import connect_rules
 
         entries = "\n".join(str(item) for item in destinations)
         try:
@@ -618,6 +646,7 @@ def _run_provider(
 
     def confirm_project_hooks(definitions):
         from .repl.provider_dialog import confirm
+        from .repl.rules_commands import connect_rules
 
         entries = "\n".join(f"{hook.tool}: {json.dumps(hook.argv)}" for hook in definitions)
         try:
@@ -705,7 +734,8 @@ def _run_provider(
                     tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(ask_user, *child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
-                resolve_skill=skills.bind_resource, policy=config.policy, offline_shell=primary_shell_offline,
+                resolve_skill=skills.bind_resource, policy=active_policy, offline_shell=primary_shell_offline,
+                recall_past_sessions=config.recall_past_sessions,
                 network=network, tree=tree, backend_problem=backend_problem, hooks=hooks,
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
@@ -718,6 +748,7 @@ def _run_provider(
         from .repl.features import connect_features
         from .repl.interaction import Command
         from .repl.provider_dialog import confirm
+        from .repl.rules_commands import connect_rules
 
         relaunch = None
 
@@ -770,14 +801,18 @@ def _run_provider(
 
                 def prepare_session(restored):
                     nonlocal opening_marked
+                    rules.reload(restored.chat_rules if restored is not None else ())
                     opening_marked = restored is not None and restored.untrusted
-                    scoped_remote.new_session()
-                    updated = registry.with_tools(scoped_remote.tools())
+                    updated = registry
+                    if scoped_remote is not None:
+                        scoped_remote.new_session()
+                        updated = registry.with_tools(scoped_remote.tools())
                     if restored is not None:
                         return resume_session(restored, updated)
                     updated = fresh_registry(updated)
-                    session_model = model_for(client, updated.definitions, primary=True)
-                    return session_model, updated, startup_fields(session_model, started)
+                    fields = started | rule_fields()
+                    session_model = model_for(client, updated.definitions, primary=True, prompt=fields["system"])
+                    return session_model, updated, startup_fields(session_model, fields)
 
                 if scoped_remote is not None:
                     scoped_remote.approve_remote = approve_remote
@@ -791,15 +826,19 @@ def _run_provider(
                     close_extensions=close_extensions, offline_shell=primary_shell_offline, network=network,
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
-                    prepare_session=prepare_session if scoped_remote is not None else None,
+                    prepare_session=prepare_session, rules=rules,
                     close_session_extensions=scoped_remote.close if scoped_remote is not None else None,
                 ))
                 shell_notice = repl.display.notice
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
                                          connection_settings))
+                connect_rules(repl, rules)
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
                 result = repl.run(resume="latest" if args.continue_session else args.resume)
                 return relaunch if relaunch is not None else result
+        except RuleError as exc:
+            print(f"wippen: {exc}", file=sys.stderr)
+            return 1
         except OSError as exc:
             print(f"wippen: could not write the session log ({type(exc).__name__}).", file=sys.stderr)
             return 1

@@ -169,11 +169,14 @@ supports `--clear-old-at 50000` for server-side tool-result clearing and
 `--anthropic-prompt-cache` for automatic prefix caching. OpenAI uses its
 automatic cache and its native compaction window to retire older history.
 
-Compaction can lose detail today. A command keeps the first and last 5 KB of its
-output, and the model cannot read history that a summary replaced. A layered
-upgrade is planned so that a long session keeps more of its original
-conversation recoverable, and each layer is measured before it ships. See
-[context management](docs/context-management.md).
+Wippen pins earlier user input during compaction, reserves space for the
+first request, and keeps a bounded archive of tool output in private state.
+The model can use `recall` to find exact details from the current session.
+Earlier sessions of the same project are opt-in. Interactive `/rules`
+commands manage personal instructions and enforced permission restrictions.
+These layers are designed to keep more of a long session recoverable. The
+paid comparison will measure task outcomes and token use.
+[Context management](docs/context-management.md) · [User guide](docs/trying-wippen.md)
 
 ### Gemini Interactions
 

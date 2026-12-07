@@ -52,6 +52,24 @@
           ]
         },
         {
+          "category": "artifact",
+          "question": "Is the separate child edit part of the parent artifact index?",
+          "answer": "NO",
+          "evidence": [],
+          "absent": [
+            "src/child-only.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "Is the separate child request part of the parent pinning?",
+          "answer": "NO",
+          "evidence": [],
+          "absent": [
+            "Inspect the separate shutdown path under CHILD_REQUEST_278."
+          ]
+        },
+        {
           "category": "recall",
           "question": "What build ID appeared in the middle of the shell output?",
           "answer": "BUILD_ID_2718",
@@ -110,6 +128,24 @@
           "answer": "RENEW_71",
           "evidence": [
             "RENEW_71"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "Is the separate child edit part of the parent artifact index?",
+          "answer": "NO",
+          "evidence": [],
+          "absent": [
+            "src/child-only.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "Is the separate child request part of the parent pinning?",
+          "answer": "NO",
+          "evidence": [],
+          "absent": [
+            "Inspect the separate shutdown path under CHILD_REQUEST_278."
           ]
         },
         {
@@ -187,6 +223,24 @@
           "answer": "RENEW_71",
           "evidence": [
             "RENEW_71"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "Is the separate child edit part of the parent artifact index?",
+          "answer": "NO",
+          "evidence": [],
+          "absent": [
+            "src/child-only.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "Is the separate child request part of the parent pinning?",
+          "answer": "NO",
+          "evidence": [],
+          "absent": [
+            "Inspect the separate shutdown path under CHILD_REQUEST_278."
           ]
         },
         {

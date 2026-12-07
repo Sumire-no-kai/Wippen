@@ -177,7 +177,7 @@ class ToolRegistry:
     """A per-session snapshot of declarations, handlers and JSON Schema validators."""
 
     def __init__(
-        self, tools: Iterable[Capability], *, policy: PermissionPolicy = PermissionPolicy(),
+        self, tools: Iterable[Capability], *, policy: PermissionPolicy | Callable[[], PermissionPolicy] = PermissionPolicy(),
         bind_resource: Callable[[ToolCall], Resource | None] | None = None,
         scope_snapshot: Callable[[], tuple] = tuple,
         pre_tool: Callable[[ToolCall, Resource | None, ToolContext | None], str | None] | None = None,
@@ -209,6 +209,10 @@ class ToolRegistry:
             self._definitions[definition.name] = definition
 
     @property
+    def policy(self) -> PermissionPolicy:
+        return self._policy() if callable(self._policy) else self._policy
+
+    @property
     def definitions(self) -> tuple[ToolDefinition, ...]:
         """Give the adapter an independent, consistently ordered declaration snapshot."""
         return tuple(deepcopy(item) for item in self._definitions.values())
@@ -238,7 +242,7 @@ class ToolRegistry:
         """Require both read-only behavior and safety across worker threads."""
         tool = self._tools.get(name)
         return (tool is not None and self._definitions[name].read_only and tool.parallel_safe
-                and not self._policy.may_need_approval(name))
+                and not self.policy.may_need_approval(name))
 
     def is_child_call(self, name: str) -> bool:
         definition = self._definitions.get(name)
@@ -314,7 +318,7 @@ class ToolRegistry:
         prompt = f"{explanation} Matched: {match.segment}" if match is not None else explanation
         if explanation is not None:
             needs_human = True
-        admission = self._policy.decide(
+        admission = self.policy.decide(
             call.name, read_only=self._definitions[call.name].read_only, resource=binding.path if binding else None,
             boundary=boundary, needs_human=needs_human,
         )

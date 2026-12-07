@@ -45,7 +45,7 @@ class CompactionBenchmarkTests(TestCase):
         with TemporaryDirectory() as tmp:
             scratch = Path(tmp)
             counts = Counter()
-            for path, manifest in cases(None, None, scratch):
+            for path, manifest in cases(None, None, scratch, selected=("cache", "parser", "worker")):
                 cut = cuts_from(manifest)[0]
                 raw = run_cut(path, cut, "uncompacted", scratch, 90_000)
                 handoff = run_cut(path, cut, "handoff", scratch, 90_000)
@@ -93,3 +93,39 @@ class CompactionBenchmarkTests(TestCase):
         rendered = table([masked, baseline])
         self.assertIn("| layer1 (hypothetical masking) |", rendered)
         self.assertIn("| current |", rendered)
+
+
+    def test_long_fixture_replays_four_compactions_per_strategy(self):
+        from bench.compaction.runner import STRATEGIES
+
+        with TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            path, manifest = next(cases(None, None, scratch, selected=("long-session",)))
+            cuts = cuts_from(manifest)
+            for strategy in STRATEGIES:
+                with self.subTest(strategy=strategy):
+                    chain = []
+                    rows = [run_cut(path, cut, strategy, scratch, 90_000, chain=chain) for cut in cuts]
+                    self.assertEqual([row["status"] for row in rows], ["ok"] * 4)
+                    if strategy == "uncompacted":
+                        self.assertEqual(chain, [])
+                    else:
+                        self.assertEqual(rows[-1]["chained_compactions"], 4)
+                    if strategy == "handoff-layer3":
+                        self.assertEqual(rows[-1]["verified_constraint_quotes"], 4)
+                        recall, = [probe for probe in rows[-1]["probes"] if probe["category"] == "recall"]
+                        self.assertEqual(recall["retention"], "recoverable")
+
+    def test_worker_has_a_real_child_fixture_with_excluded_content(self):
+        from bench.compaction.fixture_cases import CHILD_FILE, CHILD_INPUT
+
+        with TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            path, manifest = next(cases(None, None, scratch, selected=("worker",)))
+            child = (scratch / "synthetic-child.jsonl").read_text(encoding="utf-8")
+            self.assertIn(CHILD_FILE, child)
+            self.assertIn(CHILD_INPUT, child)
+            cut = cuts_from(manifest)[-1]
+            result = run_cut(path, cut, "layer3", scratch, 90_000)
+            exclusions = [probe for probe, score in zip(cut.probes, result["probes"]) if probe.absent and score["correct"]]
+            self.assertEqual(len(exclusions), 2)

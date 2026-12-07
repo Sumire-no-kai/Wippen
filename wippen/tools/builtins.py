@@ -16,6 +16,7 @@ from .hooks import pre_tool_check
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, ShellTool
 from ..core.tool_registry import Capability, ReadOnlyResource, ResourceUnavailable, Tool, ToolDefinition, ToolError, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS, PermissionPolicy, Resource
+from .recall import Recall
 from .saved_output import ReadSavedOutput
 from .workspace import MissingPathError, ReadOnlyPath, ReadError, Workspace
 
@@ -78,9 +79,9 @@ def workspace_read_tools(workspace: Workspace, *, bound_paths: bool = False) -> 
 
 def builtin_registry(
     workspace: Workspace, log: EventLog | CurrentLog, *, extra_tools: Iterable[Capability] = (),
-    policy: PermissionPolicy = PermissionPolicy(), offline_shell: bool = False,
+    policy: PermissionPolicy | Callable[[], PermissionPolicy] = PermissionPolicy(), offline_shell: bool = False,
     network=None, shell_notice=None, tree: ChildTree | None = None, backend_problem=None,
-    child_shell: bool = False, hooks=(),
+    child_shell: bool = False, hooks=(), recall_past_sessions: bool = False,
     resolve_skill: Callable[[str], Resource] | None = None,
     wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
@@ -140,6 +141,7 @@ def builtin_registry(
         *readers,
         search_tool,
         ReadSavedOutput(),
+        Recall(recall_past_sessions),
         *writes,
         Tool(todo, todos.update, parallel_safe=False),
         *extra_tools,
@@ -148,7 +150,7 @@ def builtin_registry(
 
 
 def workspace_registry(
-    workspace: Workspace, tools: Iterable[Capability], policy: PermissionPolicy, *,
+    workspace: Workspace, tools: Iterable[Capability], policy: PermissionPolicy | Callable[[], PermissionPolicy], *,
     resolve_skill: Callable[[str], Resource] | None = None,
     pre_tool=None,
 ) -> ToolRegistry:

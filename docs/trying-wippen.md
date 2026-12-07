@@ -150,6 +150,7 @@ On macOS a child started with `posix_spawn` and `setsid=True` can continue runni
 | `/compact` | Summarize the conversation so far to free context |
 | `/add-dir PATH` | Add a read-only directory to the session |
 | `/todo` | Show the model's task list |
+| `/rules` | List active personal rules and their remaining instruction space |
 | `/usage` | Session tokens, context use, the last reply's timings and the log path |
 | `/<name> text` | Run a custom command |
 
@@ -171,6 +172,64 @@ By default a message has no turn or token limit: the model works until it answer
 
 Read-only children also have no extra turn, token or session deadline by default. Configure them with `--child-max-turns`, `--child-token-budget` or `--child-timeout` (seconds), or the matching underscore-separated configuration keys. Children always share a bounded parent's available token allowance.
 
+## Personal rules
+
+Use `/rules add` for instructions the model reads. Choose `chat` for this
+conversation, `project` for your own sessions in this repository, or `all`
+for every project. The default scope is `chat`. Project rules follow Git
+worktrees and subdirectories. Outside Git they apply to the session's start
+directory. Keep instructions shared with teammates in the project's
+`AGENTS.md`.
+
+```text
+/rules add all Keep commit messages concise.
+/rules add project Preserve the public API.
+/rules add chat Use the fixture database for this task.
+/rules deny edit_file migrations/ project
+/rules ask run_command chat
+/rules
+/rules remove ITEM_ID
+```
+
+`/rules ask ACTION [PATH] [SCOPE]` and `/rules deny ACTION [PATH] [SCOPE]`
+use the permission policy. They take effect immediately, and a deny
+overrides an allow. For the shell the path is its working directory. Resolve
+relative paths from the session's start directory and quote paths containing
+spaces or matching a scope name. The default scope is `chat`.
+
+`/rules` shows each item's scope, ID, size and text. An instruction can have
+up to 1,000 characters. All active instructions together can have up to
+10,000. Use the listed ID to remove a rule. When you remove an instruction,
+Wippen adds a notice for the model. Earlier copies can still appear in the
+current session's history or system prompt. `/new` starts with the current
+file rules. Conversation rules persist through compaction and resume, and
+new children receive the parent's active items.
+
+## Look up earlier details
+
+`recall` is available by default in a new primary session. A resumed
+session keeps its original tool declarations. Ask Wippen to use it when it needs a literal detail from earlier in
+this session, such as an error message, a file path or a requirement. It
+searches typed input, assistant text, recorded tool results, compaction notes
+and summaries, and saved text outputs. Search is case-insensitive and
+works inside text without spaces. Results include the record sequence or a
+saved-output ID and byte offset. The model can read a longer record with
+`recall` by sequence, or page through archived text with `read_saved_output`.
+
+Earlier sessions are opt-in. Add this to your user `config.json` and start
+a session that advertises the tool with past-session search enabled.
+
+```json
+{
+  "memory": {"recall_past_sessions": true}
+}
+```
+
+Then ask Wippen to use `recall` with `scope: "past"`. It reads earlier user
+and assistant text and summaries from the same project, newest first.
+Matching excerpts become tool results in the current model request. A result
+from a marked session carries the untrusted marker into the current session.
+
 ## Configuration
 
 Wippen reads two JSON files:
@@ -180,7 +239,7 @@ Wippen reads two JSON files:
 
 From lowest to highest precedence: built-in defaults, the user file, added directories (only with `--load-dir-config`, in `--add-dir` order), the project file, command-line flags.
 
-The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, `hooks`, and `mcp_servers`. An unknown or repeated key stops Wippen with an error.
+The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, `hooks`, `mcp_servers`, and user-only `memory.recall_past_sessions`. An unknown or repeated key stops Wippen with an error.
 
 Choose `default`, `auto-accept-edits`, or `plan` with `permission_mode` in the user file. Auto-accept applies to in-scope `edit_file` and `write_file`. Plan mode refuses side-effecting tools, including the host shell and MCP tools. It still permits the agent's session todo list.
 
@@ -288,9 +347,9 @@ Plainly written forced removes, hard Git resets, forced Git clean and forced Git
 
 Each session writes one JSONL file, named after its session ID, to `$XDG_STATE_HOME/wippen/` (by default `~/.local/state/wippen/`) or to `--log-dir`. All projects share this directory, and child sessions write their own files there. Each file is created readable only by you.
 
-A session that archives media also owns a sibling `<session_id>.attachments/` directory. Delete the two together, and only when no Wippen process has the session open: the JSONL file first, then the directory. [Session format](session-format.md)
+A session can own sibling `<session_id>.attachments/` and `<session_id>.outputs/` directories. Close the session before deleting it, then delete the JSONL file followed by its archive directories. [Session format](session-format.md)
 
-A log holds the system prompt with `AGENTS.md`, every message as sent (including the full text of `@` references), tool arguments and results (file contents and command output), and the model's replies, with usage and timings. Wippen does not write API keys to it. Treat a log like the repository it came from. `/usage` prints the current log's path, and a one-shot run returns it as `event_log` in its JSON.
+A log holds the system prompt with `AGENTS.md` and personal instructions, every message as sent (including the full text of `@` references), tool arguments and results (file contents and command output), and the model's replies, with usage and timings. Wippen does not write API keys to it. Treat a log like the repository it came from. `/usage` prints the current log's path, and a one-shot run returns it as `event_log` in its JSON.
 
 Use `--child-depth` and `--child-concurrency`, or `child_depth` and `child_concurrency` in user configuration, to adjust the defaults of depth two and six active descendants across the tree. A child can only receive access its parent has. `run_subagent` returns the child session ID. A parent can pass that ID with another task to continue a finished child it started, including after resuming the parent. The primary agent and all children share one workspace writer. A busy lease returns a paired tool error, so the model can continue with reads or retry after the writer finishes.
 
@@ -306,13 +365,17 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
 
 - A local handoff can replace retained images with text placeholders when the new window would still exceed the input budget after the summary. It starts with the oldest retained images and keeps the originals in the session archive.
 - Chat Completions and Gemini use a same-model handoff for compaction. Their input estimates are approximate, and very large attachments can trigger provider limits that the local estimate cannot predict.
-- Compaction can lose detail:
-  - A shell command keeps the first and last 5 KB of its output; the middle is not stored anywhere.
-  - Old tool output stays in context until compaction, except on Anthropic with `--clear-old-at`.
-  - A local handoff leaves the middle of a very long transcript out of its summary request.
-  - After compaction the model can read only the summary and the messages kept verbatim, not the history the summary replaced.
-
-  A layered upgrade addressing these points is planned and will be measured before it ships. See [context management](context-management.md).
+- A handoff can omit the middle of a very long transcript. The first-input
+  reserve keeps up to 1,024 estimated tokens, and the remaining pinned budget
+  favors newer inputs. Use `recall` for exact details that fell out of the
+  window. [Context management](context-management.md)
+- Saved text output depends on a private state directory outside all workspace
+  roots. Archives keep up to 2 MiB per output and 64 MiB per session. Once a
+  limit is reached, only the captured prefix is available for lookup.
+- A `recall` result holds up to 10,000 bytes. Past-session search covers
+  earlier user text, assistant text and summaries in the same project. It
+  stops after one second or 8 MiB of log reads. Linked child logs stay
+  separate. Long child answers can be searched in the parent's saved outputs.
 - File edits and overwrites check whether a previously read or written file has changed. Read the file again to continue after a stale-version error. If it was deleted, a read that reports it missing lets a later write recreate it.
 - For WSL projects on Windows drives such as `/mnt/c`, NTFS mounts are case-insensitive by default. The `case=dir` option uses each directory's setting. File observations use filesystem lookup, so existing aliases exposed by the mount share a version. Native Windows 8.3 short names and trailing dots or spaces are documented separately from DrvFs lookup. These variants were not tested on WSL. [WSL case sensitivity](https://learn.microsoft.com/en-us/windows/wsl/case-sensitivity) · [Windows file naming](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file) (checked 2026-12-05).
 - Native Windows file tools use local drive paths, resolve existing case and 8.3 aliases, and refuse UNC or device namespaces, alternate data streams, reserved device names, trailing dots or spaces, and links, junctions and other reparse points that stand for another name. Reparse points that keep the file in place, such as OneDrive placeholders and compressed files, are read through their filters. Reads and atomic writes use paths anchored to open directory handles. [Windows file naming](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file) · [Rename by handle](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) (checked 2026-12-05).
