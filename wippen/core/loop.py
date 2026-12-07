@@ -20,6 +20,7 @@ from .messages import (
     Message, RetryableModelError, ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
 )
 from .retries import billing_failure, retry_delay, wait_for_retry
+from .file_checkpoints import FileCheckpoints
 from .tool_batches import execute_tool_batch, record_skipped
 from .tool_registry import ToolApproval, ToolDefinition, ToolRegistry
 
@@ -156,6 +157,10 @@ def run(
     overflow_retried = False
     overflow_turn = None
     start_cost = log.cost
+    checkpoints = FileCheckpoints(
+        log, input_sequence,
+        lambda: bool(registry.output_directory_allowed and registry.output_directory_allowed(log.path.parent)),
+    ) if input_sequence is not None else None
     # Attempts that failed before any output and were retried. Their charge is
     # recorded as unknown, but they do not stop a cost-limited message.
     retried_unpriced = 0
@@ -451,7 +456,7 @@ def run(
                     message.calls, registry, log, turn, approve=approve_tool, resolve=resolve,
                     normalize_result=normalize,
                     available_tokens=None if token_budget is None else token_budget - tokens,
-                    cost_allowance=allowance, should_cancel=should_cancel,
+                    cost_allowance=allowance, should_cancel=should_cancel, checkpoints=checkpoints,
                 )
                 new_results = batch.media_sequences
                 tool_ns = batch.elapsed_ns

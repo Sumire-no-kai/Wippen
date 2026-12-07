@@ -222,6 +222,8 @@ class EventLog:
         }
         self._file.write(json.dumps(record, allow_nan=False) + "\n")
         self._file.flush()
+        if event in {"file.before_write", "file.written"}:
+            os.fsync(self._file.fileno())
         self._sequence += 1
         self.version = version
         self._costs = costs

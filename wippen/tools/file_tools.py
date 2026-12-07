@@ -9,6 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from secrets import token_hex
 
+from ..core.file_checkpoints import FILE_COPY_LIMIT
 from ..core.file_versions import FileTracking, FileVersion
 from ..core.tool_registry import ResourceUnavailable, Tool, ToolDefinition, ToolError
 from .file_observations import observation_path
@@ -23,7 +24,7 @@ if sys.platform == "win32":
 # A CRLF is one newline, even when searching for an overlapping second match.
 _NEWLINE = re.compile(r"\r\n|\r(?!\n)|(?<!\r)\n")
 # An exact replacement keeps the whole decoded file and its edited copy alive.
-_EDIT_BYTE_LIMIT = 16 * 1024 * 1024
+_EDIT_BYTE_LIMIT = FILE_COPY_LIMIT
 
 
 def _edit_text(content: str, old: str, new: str) -> str:
@@ -85,6 +86,17 @@ def _file_digest(path: Path, expected: os.stat_result) -> str:
         if _version(_opened_version(stream, path)) != _version(expected):
             raise ToolError("The file changed while checking its version. Read it again.")
     return digest.hexdigest()
+
+
+def read_snapshot(path: Path, expected: os.stat_result) -> bytes:
+    """Read a bounded pre-image from the same file identity the writer will check."""
+    with open_text(path, newline="") as stream:
+        if _version(_opened_version(stream, path)) != _version(expected):
+            raise ToolError("The file changed while checking its version. Read it again.")
+        raw = stream.buffer.read(expected.st_size + 1)
+        if len(raw) != expected.st_size or _version(_opened_version(stream, path)) != _version(expected):
+            raise ToolError("The file changed while reading it. Read it again.")
+    return raw
 
 
 def record_read_version(path: Path, initial: os.stat_result, tracking: FileTracking | None) -> None:
@@ -219,7 +231,6 @@ class FileTools:
                     raise ToolError("The file changed while reading it. Read it again.")
             content = raw.decode("utf-8")
             current = sha256(raw).hexdigest() if tracking is not None else None
-            del raw
             key = observation_path(target) if tracking is not None else target
             observed = _previous_version(tracking, key) if tracking is not None else None
             _require_version(observed, current)
@@ -233,9 +244,12 @@ class FileTools:
                     return ("No changes were made: edit_file keeps the file's line endings and byte order mark. "
                             "Use write_file to change them.")
                 return "No changes were needed."
-            _replace_file(self._workspace, target, updated, version)
+            encoded = updated.encode("utf-8")
+            if tracking is not None and tracking.capture is not None:
+                tracking.capture(str(key), version.st_size, lambda: raw)
+            _replace_file(self._workspace, target, encoded, version)
             if tracking is not None:
-                tracking.report(FileVersion(str(observation_path(target)), sha256(updated.encode("utf-8")).hexdigest()))
+                tracking.report(FileVersion(str(key), sha256(encoded).hexdigest(), "wrote"))
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
         except UnicodeError as exc:
@@ -253,16 +267,21 @@ class FileTools:
                 previous = target.stat()
             except FileNotFoundError:
                 previous = None
+            if previous is not None and not stat.S_ISREG(previous.st_mode):
+                raise ToolError("Path must name a regular file.")
+            key = observation_path(target) if tracking is not None else target
             if tracking is not None:
-                observed = _previous_version(tracking, observation_path(target))
+                observed = _previous_version(tracking, key)
                 if observed is not None:
                     current = _file_digest(target, previous) if previous is not None else None
                     _require_version(observed, current)
-            text = args["text"]
-            _replace_file(self._workspace, target, text, previous)
+            encoded = args["text"].encode("utf-8")
+            if tracking is not None and tracking.capture is not None:
+                tracking.capture(str(key), previous.st_size if previous is not None else None,
+                                 lambda: read_snapshot(target, previous))
+            _replace_file(self._workspace, target, encoded, previous)
             if tracking is not None:
-                tracking.report(FileVersion(str(observation_path(target)), sha256(text.encode("utf-8")).hexdigest(),
-                                            "created" if previous is None else "wrote"))
+                tracking.report(FileVersion(str(key), sha256(encoded).hexdigest(), "created" if previous is None else "wrote"))
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
         except UnicodeError as exc:
@@ -301,14 +320,14 @@ class FileTools:
         return target
 
 
-def _replace_file(workspace: Workspace, target: Path, text: str, previous: os.stat_result | None) -> None:
+def _replace_file(workspace: Workspace, target: Path, data: bytes, previous: os.stat_result | None) -> None:
     """Write beside the destination and verify scope and version before replacement."""
     if previous is not None and not stat.S_ISREG(previous.st_mode):
         raise ToolError("Path must name a regular file.")
     if sys.platform == "win32":
         with windows_paths.open_directory(target.parent) as parent:
             with parent.stage(".wippen-write-" + token_hex(16)) as (stream, publish):
-                stream.write(text.encode("utf-8"))
+                stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
                 checked = workspace.resolve(str(target), allow_missing=True, write=True)
@@ -331,7 +350,7 @@ def _replace_file(workspace: Workspace, target: Path, text: str, previous: os.st
         fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
         try:
             with os.fdopen(fd, "wb") as stream:
-                stream.write(text.encode("utf-8"))
+                stream.write(data)
                 if previous is not None:
                     os.fchmod(stream.fileno(), stat.S_IMODE(previous.st_mode))
                 stream.flush()
