@@ -8,7 +8,7 @@ from pathlib import Path
 from time import monotonic_ns
 from typing import TYPE_CHECKING
 
-from .rule_items import chat_instructions, chat_items
+from .rule_items import restated_rules
 from .context import CompactedTurn, ContextLimits, InputCount, PreparedTurn
 from .events import EventLog
 from . import compaction_artifacts as artifacts, compaction_user_context as user_context, manual_compaction, old_images
@@ -95,11 +95,7 @@ def compact_context(
     if not target.messages:
         return CompactionResult(conversation, 0, "unavailable")
 
-    rule_records = []
-    for event in user_context.recorded_events(*(source_log or (log.path,))):
-        if event["event"] in {"session.started", "rules.changed"} and "chat_rules" in event["data"]:
-            rule_records = event["data"]["chat_rules"]
-    rules_note = chat_instructions(chat_items(rule_records))
+    rules_note = restated_rules(user_context.recorded_events(*(source_log or (log.path,))))
     inputs = user_context.recorded_user_inputs(*(source_log or (log.path,))) if carry_user else ()
     pins = user_context.select_user_pins(inputs, min(user_context.PIN_TOKENS, allowed_input // 8))
     quote_budget = min(user_context.CONSTRAINT_TOKENS, allowed_input // 20)

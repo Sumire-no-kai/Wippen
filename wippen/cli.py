@@ -551,7 +551,7 @@ def _run_provider(
         if chat:
             fields["system"] += "\n\n" + chat
         fields["chat_rules"] = [item.record for item in rules.chat]
-        return fields, rules.files.prompt().strip()
+        return fields, rules.files
 
     def child_capabilities(parent_workspace: Workspace, depth: int, can_write: bool, inherited=None):
         def child_registry(write: bool):

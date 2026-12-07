@@ -177,9 +177,13 @@ Read-only children also have no extra turn, token or session deadline by default
 Use `/rules add` for instructions the model reads. Choose `chat` for this
 conversation, `project` for your own sessions in this repository, or `all`
 for every project. The default scope is `chat`. Project rules follow Git
-worktrees and subdirectories. Outside Git they apply to the session's start
-directory. Keep instructions shared with teammates in the project's
-`AGENTS.md`.
+worktrees, submodules and subdirectories. Outside Git they apply to the
+session's start directory. They are stored by the repository's location, so
+moving or renaming the repository leaves its project rules behind. Wippen
+refuses to start where a `.git` file names a Git directory that does not link
+back to it, such as a removed worktree, a hand-made pointer or a repository
+made with `git init --separate-git-dir`. Keep instructions shared with
+teammates in the project's `AGENTS.md`.
 
 ```text
 /rules add all Keep commit messages concise.
@@ -192,18 +196,25 @@ directory. Keep instructions shared with teammates in the project's
 ```
 
 `/rules ask ACTION [PATH] [SCOPE]` and `/rules deny ACTION [PATH] [SCOPE]`
-use the permission policy. They take effect immediately, and a deny
-overrides an allow. For the shell the path is its working directory. Resolve
-relative paths from the session's start directory and quote paths containing
-spaces or matching a scope name. The default scope is `chat`.
+use the permission policy. ACTION is a tool name. Wippen refuses a name no
+tool has, and keeps an MCP tool name that is not loaded yet with a warning.
+They take effect immediately, and a deny overrides an allow. For the shell
+the path is its working directory. Resolve relative paths from the session's
+start directory and quote paths containing spaces or matching a scope name.
+The default scope is `chat`. In the same way, `/rules add` reads a first word
+that is a scope name as the scope: `/rules add all tests must pass` adds
+"tests must pass" for all projects. Write
+`/rules add chat all tests must pass` to keep that text in this conversation.
 
 `/rules` shows each item's scope, ID, size and text. An instruction can have
 up to 1,000 characters. All active instructions together can have up to
-10,000. Use the listed ID to remove a rule. When you remove an instruction,
-Wippen adds a notice for the model. Earlier copies can still appear in the
-current session's history or system prompt. `/new` starts with the current
-file rules. Conversation rules persist through compaction and resume, and
-new children receive the parent's active items.
+10,000, and an `all` instruction is refused if any project's rules would
+then exceed that. Use the listed ID to remove a rule. When you remove an
+instruction, Wippen adds a notice for the model. Earlier copies can still
+appear in the current session's history or system prompt. `/new` starts with
+the current file rules. Conversation rules, and file rules added or removed
+during the session, persist through compaction and resume, and new children
+receive the parent's active items.
 
 ## Look up earlier details
 

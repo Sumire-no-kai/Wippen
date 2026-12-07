@@ -132,6 +132,9 @@ The current code supports manually or automatically triggered compaction after a
 The CLI loads personal rule files after workspace instructions. User
 configuration holds the global file and the per-project file. The Git common
 directory supplies the project identity across worktrees and subdirectories.
+A `.git` file counts only when the Git directory it names links back to it,
+as Git records for linked worktrees and submodules, because the identity also
+selects the sessions past-session recall searches.
 The permission policy combines the active restriction items with configured
 rules and gives deny precedence. New children get a snapshot of their parent's
 active instructions and restrictions.
@@ -140,8 +143,10 @@ The REPL owns `/rules`. It publishes file edits atomically and appends a
 `rules.changed` message. Conversation items live in that event stream.
 Resume uses the recorded system prompt and last file digests, appends a notice
 on a file change, and enforces the current file restrictions. Active
-conversation instructions join verified requirements and pinned user input in
-the recorded compaction note. When the first input would be displaced, it
+conversation instructions, file instructions added since the start and the
+IDs of removed items join verified requirements and pinned user input in the
+recorded compaction note, since the system prompt keeps the start's file
+instructions. When the first input would be displaced, it
 gets up to 1,024 estimated tokens of the 4,096-token pin budget.
 [Session format](session-format.md)
 

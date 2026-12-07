@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -23,27 +24,89 @@ class RuleError(ValueError):
 
 
 def project_identity(start: Path) -> Path:
-    """Use the common Git directory so separate worktrees share personal rules."""
+    """Use the common Git directory so separate worktrees share personal rules.
+
+    The identity also selects the past sessions that recall may search, so a
+    `.git` file is trusted only when the Git directory it names links back to
+    it, as Git records for linked worktrees and submodules. A missing or
+    unlinked target fails closed instead of borrowing another identity.
+    """
     start = start.resolve()
     for directory in (start, *start.parents):
         marker = directory / ".git"
         if marker.is_dir():
-            gitdir = marker
-        elif marker.is_file():
-            line = marker.read_text(encoding="utf-8").strip()
-            if not line.startswith("gitdir: ") or "\n" in line or not line[8:]:
-                raise RuleError(f"Invalid Git directory pointer in {marker}.")
-            gitdir = directory / line[8:]
-        else:
-            continue
-        try:
-            common = (gitdir / "commondir").read_text(encoding="utf-8").strip()
-        except FileNotFoundError:
-            return gitdir.resolve()
-        if not common or "\n" in common:
-            raise RuleError(f"Invalid common Git directory pointer in {gitdir / 'commondir'}.")
-        return (gitdir / common).resolve()
+            # Git writes commondir only into a linked worktree's directory,
+            # so here it could only point this work tree at another repository.
+            if (marker / "commondir").exists():
+                raise RuleError(f"{marker} contains a commondir file, which Git writes only for linked worktrees.")
+            return marker.resolve()
+        if marker.is_file():
+            return _linked_identity(marker)
     return start
+
+
+def _linked_identity(marker: Path) -> Path:
+    line = _pointer(marker, "Git directory pointer")
+    if not line.startswith("gitdir: ") or not line[8:]:
+        raise RuleError(f"Invalid Git directory pointer in {marker}.")
+    gitdir = (marker.parent / line[8:]).resolve()
+    if not gitdir.is_dir():
+        raise RuleError(f"{marker} names a missing Git directory, {gitdir}.")
+    unlinked = RuleError(f"{marker} names {gitdir}, which does not link back to it. "
+                         "Only linked worktrees and submodules are accepted.")
+    if (gitdir / "commondir").is_file():
+        # Git keeps a linked worktree's directory in <common>/worktrees and
+        # records the worktree's .git file in it, relative to that directory
+        # when worktree.useRelativePaths is set.
+        common = (gitdir / _pointer(gitdir / "commondir", "common Git directory pointer")).resolve()
+        link = gitdir / "gitdir"
+        if (gitdir.parent != common / "worktrees" or not link.is_file()
+                or (gitdir / _pointer(link, "worktree link")).resolve() != marker.resolve()):
+            raise unlinked
+        return common
+    # A submodule's Git directory records its work tree in core.worktree.
+    worktree = _core_worktree(gitdir / "config")
+    if worktree is None or (gitdir / worktree).resolve() != marker.parent:
+        raise unlinked
+    return gitdir
+
+
+def _pointer(path: Path, label: str) -> str:
+    """Read a one-line Git pointer file.
+
+    A decoding error is a ValueError the CLI does not report, so it would
+    end startup with a traceback instead of naming the file.
+    """
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise RuleError(f"Invalid {label} in {path}.") from exc
+    if not value or "\n" in value:
+        raise RuleError(f"Invalid {label} in {path}.")
+    return value
+
+
+def _core_worktree(config: Path) -> str | None:
+    """Read the plain `worktree = PATH` line Git writes in a submodule's [core] section.
+
+    Any other spelling reads as absent, which fails closed.
+    """
+    try:
+        lines = config.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError as exc:
+        raise RuleError(f"Invalid Git configuration in {config}.") from exc
+    section = worktree = None
+    for line in map(str.strip, lines):
+        if line.startswith("["):
+            section = line[1:].split("]", 1)[0].strip().lower()
+        elif section == "core":
+            key, separator, value = line.partition("=")
+            if separator and key.strip().lower() == "worktree":
+                value = value.strip()
+                worktree = value[1:-1] if len(value) > 1 and value[0] == value[-1] == '"' else value
+    return worktree or None
 
 
 @dataclass(frozen=True)
@@ -192,6 +255,12 @@ class FileRules:
     def record(self) -> dict:
         return {scope: getattr(self, scope).record() for scope in FILE_SCOPES}
 
+    def change_fields(self) -> dict:
+        """Fields of a rules.changed record, with the instruction text a later compaction restates."""
+        instructions = {scope: [item.record for item in getattr(self, scope).items if item.text]
+                        for scope in FILE_SCOPES}
+        return {"rules": self.record(), "file_instructions": instructions}
+
     def prompt(self) -> str:
         sections = []
         for scope in FILE_SCOPES:
@@ -229,6 +298,55 @@ def chat_instructions(items: tuple[Item, ...]) -> str:
     return "Active conversation rules:\n" + "\n".join(lines) if lines else ""
 
 
+def restated_rules(events: Iterable[dict]) -> str:
+    """Restate from the log the rules that a compaction summary could drop.
+
+    The system prompt keeps the file instructions loaded at session start,
+    and every later change is an ordinary message that a summary can lose.
+    The note lists the active conversation instructions, the file
+    instructions added since the start, and the IDs removed since then, so a
+    removed instruction still shown in the system prompt is not followed
+    again. It is rebuilt from the log alone, so a resumed session writes the
+    same note. The restated instructions are part of the active set and are
+    checked against the same caps.
+    """
+    loaded: set[str] = set()
+    seen: dict[str, None] = {}
+    active: set[str] = set()
+    chat: list = []
+    added: dict | None = None
+    for event in events:
+        name, data = event["event"], event["data"]
+        if name not in ("session.started", "rules.changed"):
+            continue
+        if "chat_rules" in data:
+            chat = data["chat_rules"]
+            seen.update(dict.fromkeys(record["id"] for record in chat))
+        if isinstance(snapshot := data.get("rules"), dict):
+            active = {identifier for scope in FILE_SCOPES for identifier in snapshot.get(scope, {}).get("ids", ())}
+            seen.update(dict.fromkeys(active))
+            if name == "session.started":
+                loaded = set(active)
+        if name == "rules.changed":
+            # A record without the field cannot say which texts were added.
+            added = data.get("file_instructions")
+    current = chat_items(chat)
+    new = {scope: tuple(item for item in map(Item.parse, (added or {}).get(scope, ())) if item.id not in loaded)
+           for scope in FILE_SCOPES}
+    check_caps(current + new["all"] + new["project"])
+    sections = [f"{SCOPE_NAMES[scope]}:\n" + "\n".join(f"- [{item.id}] {item.text}" for item in items)
+                for scope, items in new.items() if items]
+    parts = [chat_instructions(current)]
+    if sections:
+        parts.append("Personal rules added since this session started:\n" + "\n\n".join(sections))
+    kept = active | {item.id for item in current}
+    if removed := [identifier for identifier in seen if identifier not in kept]:
+        listed = ", ".join(f"[{identifier}]" for identifier in removed)
+        parts.append("Personal rules removed since this session started no longer apply, even where the system "
+                     f"prompt or earlier messages show them: {listed}.")
+    return "\n\n".join(part for part in parts if part)
+
+
 class SessionRules:
     """The active rules for one session, backed by personal files and its log."""
 
@@ -240,6 +358,10 @@ class SessionRules:
 
     def reload(self, chat: tuple[Item, ...] = ()) -> None:
         self.set_items(FileRules.load(self.config, self.workdir), chat)
+
+    def check(self, chat: tuple[Item, ...]) -> None:
+        """Validate a session's conversation items beside the current files without applying them."""
+        self.validated_policy(FileRules.load(self.config, self.workdir), chat)
 
     def set_items(self, files: FileRules, chat: tuple[Item, ...]) -> None:
         self.policy = self.validated_policy(files, chat)
