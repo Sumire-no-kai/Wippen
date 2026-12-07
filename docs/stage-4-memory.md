@@ -75,7 +75,9 @@ A built-in, read-only tool.
   tool declarations. Children keep their narrower tool allowlist, and the
   parent can search its stored copy of a shortened child answer.
 - Query mode returns the first excerpt per record or archive and skips earlier
-  recall results to avoid repeated copies. A sequence lookup reads a record
+  recall results to avoid repeated copies. A query has at most 1,000
+  characters and 20 lines after normalization, since each archive line is
+  matched together with the lines a query can span. A sequence lookup reads a record
   in pages within the result limit, continued by character offset as with
   `read_file`.
 - The past scan uses one second and 8 MiB. Only logs of this project count

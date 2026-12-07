@@ -117,6 +117,18 @@ class RecallTests(unittest.TestCase):
             self.assertTrue(result.is_error, arguments)
             self.assertNotIn("Known detail", result.text)
 
+    def test_query_is_limited_in_lines_and_normalized_length(self):
+        self.log.append("user.message", text="\n".join(f"step {n}" for n in range(30)))
+        self.assertIn("Sequence 2", self.ask(query="\n".join(f"step {n}" for n in range(20))))
+        # Each archive line is matched with the lines a query can span, and
+        # NFKC can expand one character into many.
+        for query in ("\n".join(f"step {n}" for n in range(21)), "\ufdfa" * 100):
+            result, = execute_tool_batch(
+                (ToolCall("long", "recall", {"query": query}),), self.registry, self.log, 1, available_tokens=None,
+            ).results
+            self.assertTrue(result.is_error)
+            self.assertIn("1,000 characters and 20 lines", result.text)
+
     def test_match_is_literal_and_returns_exact_text(self):
         self.assertEqual(matching_excerpt("Straße", "strasse"), (0, "Straße"))
         self.assertIsNone(matching_excerpt("progress", "pro.*"))

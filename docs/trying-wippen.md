@@ -373,7 +373,8 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
 - Saved text output depends on a private state directory outside all workspace
   roots. Archives keep up to 2 MiB per output and 64 MiB per session. Once a
   limit is reached, only the captured prefix is available for lookup.
-- A `recall` result holds up to 10,000 bytes. Past-session search covers
+- A `recall` query holds up to 1,000 characters and 20 lines, and a result
+  up to 10,000 bytes. Past-session search covers
   earlier user text, assistant text and summaries in the same project. It
   stops after one second or 8 MiB of this project's log reads, and skips and
   counts a log larger than the bytes that remain. Linked child logs stay

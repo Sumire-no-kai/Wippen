@@ -13,6 +13,10 @@ from ..core.tool_registry import ToolDefinition, ToolError
 from .workspace import TEXT_LIMIT
 
 EXCERPT = 300
+# An archive line is matched together with the lines before it that a
+# multiline query can span, so the cost grows with the query's lines.
+QUERY_CHARACTERS = 1_000
+QUERY_LINES = 20
 
 
 def fold(text: str) -> str:
@@ -149,7 +153,7 @@ class Recall:
             # anyOf and allOf at the top level of input_schema, so invoke
             # checks that exactly one of query and sequence is given.
             {"type": "object", "additionalProperties": False, "properties": {
-                "query": {"type": "string", "minLength": 1, "maxLength": 1000},
+                "query": {"type": "string", "minLength": 1, "maxLength": QUERY_CHARACTERS},
                 "scope": {"enum": scopes, "default": "session"},
                 "sequence": {"type": "integer", "minimum": 1},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -165,18 +169,24 @@ class Recall:
             raise ToolError("A sequence reads a record of this session. Omit scope past.")
         if "offset" in call.arguments and "sequence" not in call.arguments:
             raise ToolError("An offset pages through a record read by sequence.")
+        query = fold(call.arguments["query"]) if "query" in call.arguments else None
+        # The schema bounds the typed query. NFKC can expand one character
+        # into many, so the normalized query is checked as well.
+        if query is not None and (len(query) > QUERY_CHARACTERS or query.count("\n") >= QUERY_LINES):
+            raise ToolError(f"A query is limited to {QUERY_CHARACTERS:,} characters and {QUERY_LINES} lines "
+                            "after normalization. Search for a shorter, distinctive part.")
         store = context.output_store
         if call.arguments.get("scope") == "past":
             if not self.past_sessions:
                 raise ToolError("Past-session recall is disabled in user settings.")
             from .recall_past import search_past
 
-            return search_past(store.log_path, fold(call.arguments["query"]), context.report_untrusted)
+            return search_past(store.log_path, query, context.report_untrusted)
         records = log_records(store.log_path)
         try:
-            if "sequence" in call.arguments:
+            if query is None:
                 return sequence_result(records, call.arguments["sequence"], call.arguments.get("offset", 0))
-            return self.search(store, records, fold(call.arguments["query"]))
+            return self.search(store, records, query)
         except (ValueError, KeyError, OSError) as exc:
             raise ToolError("The session history could not be read.") from exc
         finally:
