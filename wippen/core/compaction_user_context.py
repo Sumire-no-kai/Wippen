@@ -52,8 +52,15 @@ def recorded_user_inputs(path: Path, through_sequence: int | None = None) -> tup
     when a later process resumed the session are rolled back. A durable media
     replacement during the input keeps it, as replay does. The input still open
     at the end of the read is the one being worked on, so it counts.
+
+    The REPL offers a withdrawn input again as a draft of its expanded text.
+    Before 0.1.0b4, sending that draft unchanged logged it without `typed`, so
+    such a resend takes the withdrawn input's own words, which a start record
+    without `typed` does not have.
     """
     inputs = {}
+    sent = {}  # The expanded text each input recorded, to recognize a resent draft.
+    draft = None  # (expanded text, own words) of a withdrawn input, until the next input.
     open_input = None
     replaced = False
     for event in recorded_events(path, through_sequence):
@@ -64,15 +71,24 @@ def recorded_user_inputs(path: Path, through_sequence: int | None = None) -> tup
             # Without `typed`, an older one-shot log has only the expanded task,
             # which can be a custom command's template or referenced file
             # content. None of it may come back as the user's own words.
+            sent[event["sequence"]] = data.get("task")
             if isinstance(data.get("typed"), str):
                 inputs[event["sequence"]] = data["typed"]
         elif name == "user.message":
-            inputs[event["sequence"]] = data.get("typed", data["text"])
+            text = data["text"]
+            if "typed" in data:
+                inputs[event["sequence"]] = data["typed"]
+            elif draft is not None and text == draft[0]:
+                inputs[event["sequence"]] = draft[1]
+            else:
+                inputs[event["sequence"]] = text
+            sent[event["sequence"]], draft = text, None
             open_input, replaced = event["sequence"], False
         elif name == "tool.result_replaced":
             replaced = True
         elif name in {"session.finished", "reply.finished"} and data.get("input_disposition") == "withdrawn":
-            inputs.pop(data["input_sequence"], None)
+            sequence = data["input_sequence"]
+            draft = (sent.get(sequence), inputs.pop(sequence, None))
             open_input = None
         elif name in {"reply.finished", "session.resumed"}:
             rolled_back = name == "session.resumed" or data.get("answer") is None and data.get("tokens") is None

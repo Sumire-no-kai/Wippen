@@ -319,7 +319,13 @@ from typed text, so they supply no excerpts or quotations. Interactive
 excerpts use `user.message.typed` when
 expansion was recorded, or the input text when no expansion occurred. An
 unchanged resend of a withdrawn draft sends the expanded text again and
-records the withdrawn input's `typed` text. The
+records the withdrawn input's `typed` text. Before 0.1.0b4 that resend
+had no `typed`, as it still has after a withdrawn startup record without
+`typed`. A `user.message` without `typed` whose `text` equals the input
+withdrawn just before therefore counts as that input's own words, or as
+none after such a startup record. An edited draft is a new
+submission, so its text counts as typed, including any expanded content
+left in it. The
 selection ignores requests the parent model sent to a child and every input
 that replay rolls back: a withdrawn input, an interrupted input whose
 `reply.finished` has neither an answer nor tokens, and an input still open
