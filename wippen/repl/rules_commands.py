@@ -4,14 +4,13 @@ import os
 import shlex
 from dataclasses import replace
 from datetime import datetime, timezone
-from pathlib import Path
 from uuid import uuid4
 
 from ..core.events import _lock_writer
 from ..core.messages import UserMessage
 from ..core.tool_registry import MCP_TOOL_PREFIX
 from ..core.rule_items import (
-    FILE_SCOPES, ITEM_LIMIT, SCOPE_NAMES, FileRules, Item, RuleError, RuleFile, SessionRules, check_caps,
+    FILE_SCOPES, ITEM_LIMIT, SCOPE_NAMES, FileRules, Item, RuleError, SessionRules, check_caps,
 )
 from ..safety.policy import PATH_ACTIONS
 from .interaction import Command
@@ -26,6 +25,8 @@ def connect_rules(repl, state: SessionRules) -> None:
                     text = item.text or _describe_rule(item)
                     session.display.notice(f"{SCOPE_NAMES[scope]} · {item.id} · {len(item.text):,} chars · {text}")
             session.display.notice(f"{state.totals()} · {ITEM_LIMIT:,} characters per instruction")
+            if (warning := state.cap_warning()) is not None:
+                session.display.error(warning)
             return
         try:
             message, warning = _change(state, verb, arguments.strip(), session.tool_names)
@@ -78,7 +79,7 @@ def _change(state: SessionRules, verb: str, arguments: str, tools: frozenset[str
     if verb == "remove":
         for scope, active in state.by_scope():
             if any(item.id == arguments for item in active):
-                return _update(state, scope, remove=arguments), None
+                return _update(state, scope, remove=arguments), state.cap_warning()
         raise RuleError(f"No active rule has ID {arguments}.")
     if verb not in {"add", "deny", "ask"}:
         raise RuleError("Use /rules, /rules add, /rules deny, /rules ask or /rules remove.")
@@ -125,6 +126,10 @@ def _update(state: SessionRules, scope: str, *, add: Item | None = None, remove:
 def _apply(state, scope, files, add, remove) -> str:
     current = state.chat if scope == "chat" else getattr(files, scope).items
     if add is not None:
+        if add.text:
+            # Rules over a cap still load, so an instruction is checked against
+            # the whole set it would join and waits until removals make room.
+            check_caps((*files.items, *state.chat, add))
         items = (*current, add)
         detail = add.text or _describe_rule(add)
         message = f"Added rule {add.id} ({SCOPE_NAMES[scope]}): {detail}"
@@ -142,8 +147,6 @@ def _apply(state, scope, files, add, remove) -> str:
         file = getattr(files, scope)
         updated = replace(files, **{scope: replace(file, items=items)})
         policy = state.validated_policy(updated, state.chat)
-        if scope == "all" and add is not None:
-            _check_stored_projects(state, items, files.project.path)
         if not file.path.resolve().is_relative_to(state.config.resolve()):
             raise RuleError(f"Rules must stay inside the user configuration directory: {file.path}.")
         written = file.write(items, project=state.workdir if scope == "project" else None)
@@ -153,21 +156,3 @@ def _apply(state, scope, files, add, remove) -> str:
             message += "\n\n" + (new_files.prompt().strip() or "There are no active personal instructions in the files.")
         state.files, state.policy = new_files, policy
     return message
-
-
-def _check_stored_projects(state: SessionRules, items: tuple[Item, ...], current: Path) -> None:
-    """Refuse an all-projects set that would put another project over the cap.
-
-    Every project loads the all-projects items, and a set over the cap stops
-    Wippen from starting there, so checking only this project's file would
-    let an add made here lock the user out of another project.
-    """
-    for path in sorted((state.config / "projects").glob("*/rules.json")):
-        if path == current:
-            continue
-        stored = RuleFile.load(path)
-        try:
-            check_caps(items + stored.items)
-        except RuleError as exc:
-            project = stored.data.get("project", path)
-            raise RuleError(f"With the personal rules of {project}: {exc}") from exc

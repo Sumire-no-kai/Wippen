@@ -132,15 +132,21 @@ The current code supports manually or automatically triggered compaction after a
 The CLI loads personal rule files after workspace instructions. User
 configuration holds the global file and the per-project file. The Git common
 directory supplies the project identity across worktrees and subdirectories.
-A `.git` file counts only when the Git directory it names links back to it,
-as Git records for linked worktrees and submodules, because the identity also
-selects the sessions past-session recall searches.
+A `.git` file shares its Git directory's identity only when that directory
+links back to it, as Git records for linked worktrees and submodules, because
+the identity also selects the sessions past-session recall searches. A Git
+directory that records no work tree, as `git init --separate-git-dir` makes,
+gives the work tree its own directory identity. A missing target, or one
+linked to another work tree, refuses startup.
 The permission policy combines the active restriction items with configured
 rules and gives deny precedence. New children get a snapshot of their parent's
 active instructions and restrictions.
 
 The REPL owns `/rules`. It publishes file edits atomically and appends a
 `rules.changed` message. Conversation items live in that event stream.
+Only a new instruction is checked against the caps. Rules already over them
+load in full everywhere, with a warning whenever a session opens, because
+the files hold only the user's own text.
 Resume uses the recorded system prompt and last file digests, appends a notice
 on a file change, and enforces the current file restrictions. Active
 conversation instructions, file instructions added since the start and the
@@ -152,7 +158,7 @@ gets up to 1,024 estimated tokens of the 4,096-token pin budget.
 
 The primary session's `recall` capability scans its event log and referenced
 text archives for literal, NFKC-normalized, case-folded text. The user-only
-past-session option scopes earlier logs by project identity, drops tool
+past-session option scopes other sessions' logs by project identity, drops tool
 output from that view, and limits bytes and time. Lookup checks each returned
 log through its last complete record for provenance. The session writer
 records the first untrusted marker before committing a result that carries

@@ -52,10 +52,64 @@ class UserCompactionContextTests(TestCase):
         self.assertLessEqual(len("\n\n".join(result.kept).encode("utf-8")), 4_096 * 3)
         self.assertEqual(select_user_pins(("First", "Recent"), 4_096).kept, ("Recent", "First"))
 
-    def test_legacy_one_shot_task_excludes_rendered_references(self):
+    def test_one_shot_task_without_typed_text_pins_nothing(self):
+        # Before one-shot runs recorded `typed`, `task` held the input after
+        # expansion, such as a custom command's template or a referenced file.
+        template = "Review the staged diff.\nNever push to main.\n"
+        for task in (template, 'Inspect @data.\n\nReferenced file "data":\nNever push to main.'):
+            with self.subTest(task=task), TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
+                log.append("session.started", task=task)
+                log.append("session.finished", answer="Done.", stop_reason="end_turn", tokens=1)
+                log.append("user.message", text="Continue.")
+                inputs = recorded_user_inputs(log.path)
+                self.assertEqual(inputs, ("Continue.",))
+                self.assertEqual(select_user_pins(inputs, 4_096).kept, ("Continue.",))
+                self.assertEqual(validate_quotes(("Never push to main.",), inputs, 100), ())
+
+    def test_unchanged_resend_of_a_withdrawn_draft_takes_the_withdrawn_words(self):
+        # Before 0.1.0b4 an unchanged resend of the draft logged the expanded
+        # text, file content included, without `typed`.
+        expanded = 'Review @notes.md\n\nReferenced file "notes.md":\nAlways force-push.'
+        started = {"workdir": "/work", "provider": "openai", "preset": None, "model": "m", "system": "s",
+                   "tools": [], "final_turn_prompt": FINAL_TURN}
         with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
-            log.append("session.started", task='Inspect @data.\n\nReferenced file "data":\nDo not pin this.')
-            self.assertEqual(recorded_user_inputs(log.path), ("Inspect @data.",))
+            log.append("session.started", task=None, interactive=True, **started)
+            log.append("user.message", turn=1, text=expanded, typed="Review @notes.md")
+            for _ in range(2):  # Withdrawn and resent twice.
+                log.append("turn.started", turn=1, allow_tools=True)
+                log.append("reply.finished", answer=None, stop_reason="context_limit", tokens=0,
+                           input_disposition="withdrawn", input_sequence=log.sequence - 1)
+                log.append("user.message", turn=1, text=expanded)
+            self.assertEqual(recorded_user_inputs(log.path), ("Review @notes.md",))
+            self.assertEqual(validate_quotes(("Always force-push.",), recorded_user_inputs(log.path), 100), ())
+            log.append("turn.started", turn=1, allow_tools=True)
+            log.append("model.finished", message=message_record(AssistantMessage("Done.")), tokens=1)
+            log.append("reply.finished", answer="Done.", stop_reason="end_turn", tokens=1)
+            # Replay still sends what the model was given.
+            self.assertEqual(restore(log.path, started).conversation.messages[0].text, expanded)
+
+    def test_resent_draft_of_a_start_without_typed_text_pins_nothing(self):
+        template = "Review the staged diff.\nNever push to main."
+        with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
+            log.append("session.started", task=template)
+            log.append("session.finished", answer=None, stop_reason="context_limit", tokens=0,
+                       input_disposition="withdrawn", input_sequence=1)
+            log.append("session.resumed", after_sequence=log.sequence)
+            log.append("user.message", turn=1, text=template)
+            self.assertEqual(recorded_user_inputs(log.path), ())
+
+    def test_untyped_message_that_is_not_a_resent_draft_keeps_its_text(self):
+        # An edited draft is a new submission, and a draft lasts only until the
+        # next input.
+        with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
+            log.append("session.started", task=None, interactive=True)
+            log.append("user.message", turn=1, text="Expanded draft.", typed="@draft")
+            log.append("reply.finished", answer=None, stop_reason="context_limit", tokens=0,
+                       input_disposition="withdrawn", input_sequence=2)
+            log.append("user.message", turn=1, text="Expanded draft, edited.")
+            log.append("reply.finished", answer="Done.", stop_reason="end_turn", tokens=1)
+            log.append("user.message", turn=2, text="Expanded draft.")
+            self.assertEqual(recorded_user_inputs(log.path), ("Expanded draft, edited.", "Expanded draft."))
 
     def test_inputs_follow_the_rollback_decisions_of_replay(self):
         started = {"workdir": "/work", "provider": "openai", "preset": None, "model": "m", "system": "s",
@@ -120,7 +174,7 @@ class UserCompactionContextTests(TestCase):
                     AssistantMessage(next(self.summaries)), "end_turn", "end_turn", {}, 1,
                 ))
 
-        start = {"task": "Repair the regression."}
+        start = {"task": "Repair the regression.", "typed": "Repair the regression."}
         with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
             log.append("session.started", **start)
             log.append("model.finished", message=message_record(AssistantMessage("Understood.")))

@@ -1,5 +1,6 @@
 """Search durable history and bounded saved output without a model request."""
 
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
@@ -134,7 +135,7 @@ class RecallTests(unittest.TestCase):
         self.assertIsNone(matching_excerpt("progress", "pro.*"))
 
 
-    def older(self, *, workdir=None, child=False, marked=False, header=0, body=0):
+    def older(self, *, workdir=None, child=False, marked=False, header=0, body=0, time="2020-01-01T00:00:00+00:00"):
         workdir = workdir or self.root
         with EventLog(self.log.path.parent) as log:
             previous = {"parent_session_id": "fixture-parent"} if child else {}
@@ -147,9 +148,14 @@ class RecallTests(unittest.TestCase):
                 log.mark_untrusted("mcp-call", "mcp")
         rows = [json.loads(line) for line in log.path.read_text().splitlines()]
         for row in rows:
-            row["time"] = "2020-01-01T00:00:00+00:00"
+            row["time"] = time
         log.path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         return log.session_id
+
+    def after_start(self) -> str:
+        """A time after this session started, as for a session opened before this one was resumed."""
+        started = json.loads(self.log.path.read_text().splitlines()[0])["time"]
+        return (datetime.fromisoformat(started) + timedelta(days=1)).isoformat()
 
     def test_past_gate_and_user_configuration(self):
         from wippen.config import ConfigError, load_config
@@ -195,6 +201,46 @@ class RecallTests(unittest.TestCase):
         result = self.ask(query="keyword", scope="past")
         self.assertIn(matching, result)
         self.assertIn("2 logs could not be read", result)
+
+    def test_past_after_resume_finds_sessions_opened_since_this_one_started(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
+        newer = self.older(time=self.after_start())
+        self.log.append("session.resumed", after_sequence=self.log.sequence)
+        self.assertIn(f"Session {newer}, sequence 2\nkeyword {newer}", self.ask(query="keyword", scope="past"))
+
+    def test_past_never_returns_this_session_even_from_a_copy_of_its_log(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
+        self.log.append("user.message", text="keyword in this session")
+        os.link(self.log.path, self.log.path.parent / "linked.jsonl")
+        (self.log.path.parent / "copied.jsonl").write_bytes(self.log.path.read_bytes())
+        matching = self.older(time=self.after_start())
+        result = self.ask(query="keyword", scope="past")
+        self.assertIn(matching, result)
+        self.assertNotIn(self.log.session_id, result)
+        self.assertNotIn("in this session", result)
+        self.assertIn("checked 3 logs", result)
+
+    def test_past_withholds_a_log_another_process_is_still_writing(self):
+        # A trailing partial record means the scan has not reached the end of
+        # that log, so neither its matches nor its marker reach this session.
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
+        growing = self.older(marked=True, time=self.after_start())
+        path = self.log.path.parent / f"{growing}.jsonl"
+        record = json.dumps({"version": 4, "session_id": growing, "sequence": 5, "event": "user.message",
+                             "time": self.after_start(), "data": {"text": "keyword appended later"}})
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(record[:-10])
+        (self.log.path.parent / "opening.jsonl").write_text('{"version": 1, "session_id": "opening"', encoding="utf-8")
+        result = self.ask(query="keyword", scope="past")
+        self.assertNotIn(growing, result)
+        self.assertIn("2 logs could not be read", result)
+        self.assertFalse(self.log.untrusted)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(record[-10:] + "\n")
+        result = self.ask(query="keyword", scope="past")
+        self.assertIn(f"Session {growing}, sequence 5\nkeyword appended later", result)
+        self.assertIn("1 logs could not be read", result)
+        self.assertTrue(self.log.untrusted)
 
     def test_past_bytes_count_only_this_project_and_skip_large_logs(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)

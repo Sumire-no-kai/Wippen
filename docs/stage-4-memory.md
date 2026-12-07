@@ -58,15 +58,19 @@ A built-in, read-only tool.
 
 **This session.** It scans the session's own log: the user's typed text, assistant text, tool results, compaction summaries and notes. It also scans the session's saved outputs, so text from the part of a command's output the model never saw can be found. Each hit is a short excerpt with its sequence number, or with a saved output ID and byte offset to continue with `read_saved_output`. All hits together fit in one tool result of at most 10,000 bytes. Linked child sessions are not searched.
 
-**Past sessions.** It scans logs of earlier sessions of the same project, newest first, over user and assistant text and summaries only. A scan stops after a fixed budget of time and bytes and says how far it got.
+**Past sessions.** It scans the logs of the project's other sessions, most recently written first, over user and assistant text and summaries only. A scan stops after a fixed budget of time and bytes and says how far it got.
 
 **Logging.** A `recall` call and its result use the ordinary tool events. Hits from a marked past session can set the existing `security.context_marked` event with source `recall`.
 
 ## Implementation status
 
 - The 10,000-character cap covers file and conversation instructions
-  together. An over-cap set fails closed at load so it cannot silently leave
-  out an item. The default command scope for instructions and restrictions
+  together, and each new instruction is checked against both caps. A set
+  already over a cap still loads in full, so no item is silently left out,
+  and the interface warns with the totals whenever a session opens. Until
+  removals bring the set within the caps, new instructions are refused in
+  every scope; restrictions, which are not counted, and removals stay
+  available. The default command scope for instructions and restrictions
   is the conversation.
 - A `rules.changed` record carries the latest file digests and, for a rule
   command, the full conversation item list. This avoids repeating a resume
@@ -87,6 +91,11 @@ A built-in, read-only tool.
   it could not finish, since an untrusted marker can appear after the matching
   text. Logs without a stored project identity use the recorded start
   directory when it still resolves.
+- Apart from child logs, the scan skips only this session, matched by its
+  session ID so that a copy of its log is skipped too. A resumed session
+  therefore also finds sessions opened after it first started. A log that
+  another process is still writing can end in a partial record. It then
+  counts as unreadable and gives no matches.
 
 The [user guide](trying-wippen.md#personal-rules) covers the commands and the
 [past-session setting](trying-wippen.md#look-up-earlier-details).

@@ -277,6 +277,7 @@ class Repl:
             self.display.banner(self._banner(), self._columns())
             if restored is not None:
                 self.display.recap(restored.session_id, restored.exchanges)
+            self._warn_rule_caps()
             while True:
                 try:
                     draft, draft_typed = self._retry_text, self._retry_typed
@@ -530,8 +531,10 @@ class Repl:
         except LogUnavailable as exc:
             self._open_session()
             self.display.error(f"{exc} Started a new session instead.")
+            self._warn_rule_caps()
             return
         self.display.recap(restored.session_id, restored.exchanges)
+        self._warn_rule_caps()
 
     def _manual_compaction_budget(self) -> tuple[int, int]:
         prepared = self._model.prepare(self.conversation, allow_tools=True)
@@ -580,7 +583,13 @@ class Repl:
         self._close_session()
         self._open_session()
         self.display.notice(f"new session · log {_home(self._log.path)}")
+        self._warn_rule_caps()
         self.display.line()
+
+    def _warn_rule_caps(self) -> None:
+        """Repeat the warning each time a session loads personal rules over their caps."""
+        if self.settings.rules is not None and (warning := self.settings.rules.cap_warning()) is not None:
+            self.display.error(warning)
 
     def approve(self, request: ApprovalRequest, *, human_only=False) -> Approval:
         """Ask before a tool with side effects runs. Raises KeyboardInterrupt to stop the turn."""
@@ -795,10 +804,11 @@ class Repl:
             try:
                 self.settings.rules.check(restored.chat_rules)
             except RuleError as exc:
-                # The personal files may have grown since its conversation rules
-                # were added. Opening it would fail only after this session closed.
+                # A personal file may have changed since its conversation rules
+                # were added, for example to reuse one of their IDs. Opening it
+                # would fail only after this session closed.
                 raise ResumeError(
-                    f"Its conversation rules no longer fit beside the personal rule files. {exc}",
+                    f"Its conversation rules cannot be applied beside the personal rule files. {exc}",
                 ) from exc
         return restored
 
