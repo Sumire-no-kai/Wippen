@@ -158,7 +158,7 @@ gets up to 1,024 estimated tokens of the 4,096-token pin budget.
 
 The primary session's `recall` capability scans its event log and referenced
 text archives for literal, NFKC-normalized, case-folded text. The user-only
-past-session option scopes earlier logs by project identity, drops tool
+past-session option scopes other sessions' logs by project identity, drops tool
 output from that view, and limits bytes and time. Lookup checks each returned
 log through its last complete record for provenance. The session writer
 records the first untrusted marker before committing a result that carries

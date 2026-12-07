@@ -3,7 +3,6 @@
 import json
 import os
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 import stat
 from time import monotonic
@@ -73,6 +72,11 @@ def _project(started: dict) -> str | None:
 
 
 def _candidates(path: Path, budget: ScanBudget) -> list[Path]:
+    """Other logs, most recently written first, so the budget reaches recent work first.
+
+    Start time does not order or limit them: a resumed session must also see
+    sessions opened after it first started.
+    """
     entries = []
     with os.scandir(path.parent) as directory:
         for entry in directory:
@@ -117,17 +121,20 @@ def search_past(path: Path, query: str, report_untrusted) -> str:
             first = budget.read_record(current, charge=False)
         if first is None or first.get("event") != "session.started" or (project := _project(first["data"])) is None:
             return hits.result("Project history is unavailable for this session.")
-        started = datetime.fromisoformat(first["time"])
+        own = first["session_id"]
         for candidate in _candidates(path, budget):
             checked += 1
             try:
+                # A session still being written can end in a partial record.
+                # It counts as unreadable like any other incomplete log.
                 with _open_history(candidate) as stream:
                     row = budget.read_record(stream, charge=False)
                     if row is None or row.get("event") != "session.started":
                         continue
                     data = row["data"]
-                    if (data.get("parent_session_id") or _project(data) != project
-                            or datetime.fromisoformat(row["time"]) >= started):
+                    # A copy or link of this session's log under another name
+                    # is still this session.
+                    if row["session_id"] == own or data.get("parent_session_id") or _project(data) != project:
                         continue
                     # Skip a log that cannot fit as a whole. Its matches would
                     # be withheld after a partial scan anyway, and reading it

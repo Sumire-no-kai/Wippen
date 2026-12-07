@@ -58,7 +58,7 @@ A built-in, read-only tool.
 
 **This session.** It scans the session's own log: the user's typed text, assistant text, tool results, compaction summaries and notes. It also scans the session's saved outputs, so text from the part of a command's output the model never saw can be found. Each hit is a short excerpt with its sequence number, or with a saved output ID and byte offset to continue with `read_saved_output`. All hits together fit in one tool result of at most 10,000 bytes. Linked child sessions are not searched.
 
-**Past sessions.** It scans logs of earlier sessions of the same project, newest first, over user and assistant text and summaries only. A scan stops after a fixed budget of time and bytes and says how far it got.
+**Past sessions.** It scans the logs of the project's other sessions, most recently written first, over user and assistant text and summaries only. A scan stops after a fixed budget of time and bytes and says how far it got.
 
 **Logging.** A `recall` call and its result use the ordinary tool events. Hits from a marked past session can set the existing `security.context_marked` event with source `recall`.
 
@@ -91,6 +91,11 @@ A built-in, read-only tool.
   it could not finish, since an untrusted marker can appear after the matching
   text. Logs without a stored project identity use the recorded start
   directory when it still resolves.
+- Apart from child logs, the scan skips only this session, matched by its
+  session ID so that a copy of its log is skipped too. A resumed session
+  therefore also finds sessions opened after it first started. A log that
+  another process is still writing can end in a partial record. It then
+  counts as unreadable and gives no matches.
 
 The [user guide](trying-wippen.md#personal-rules) covers the commands and the
 [past-session setting](trying-wippen.md#look-up-earlier-details).
