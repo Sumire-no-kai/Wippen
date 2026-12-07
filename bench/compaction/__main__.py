@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from wippen.core.messages import ModelError
 from wippen.core.sessions import ResumeError
 
+from .fixture_cases import CASES, LONG_CASE
 from .live import PROVIDERS, LiveRun
 from .runner import STRATEGIES, cases, cuts_from, run_cut, table
 
@@ -19,6 +20,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", type=Path, help="Replay a local JSONL without copying it")
     parser.add_argument("--manifest", type=Path, help="Cut and probe definitions for a local log")
+    parser.add_argument("--case", choices=(*CASES, LONG_CASE), action="append", help="Run only the named synthetic cases")
     parser.add_argument("--strategy", choices=STRATEGIES, action="append")
     parser.add_argument("--allowed-input", type=int, default=90_000)
     parser.add_argument("--json", type=Path, help="Write measurements as JSON (stdout by default)")
@@ -28,6 +30,8 @@ def main() -> int:
     args = parser.parse_args()
     if (args.log is None) != (args.manifest is None):
         parser.error("--log and --manifest must be supplied together")
+    if args.case and args.log:
+        parser.error("--case selects bundled fixtures only.")
     if args.allowed_input < 1:
         parser.error("--allowed-input must be positive")
     if any(value is not None for value in (args.provider, args.model, args.max_cost)) and (
@@ -43,10 +47,13 @@ def main() -> int:
         with ExitStack() as resources:
             scratch = Path(resources.enter_context(TemporaryDirectory()))
             live = LiveRun(args.provider, args.model, args.max_cost, resources) if args.provider else None
-            for log, manifest in cases(args.log, args.manifest, scratch, live.protocol if live else None):
+            for log, manifest in cases(args.log, args.manifest, scratch, live.protocol if live else None,
+                                       selected=args.case or ()):
+                chains = {} if args.log is None and log.stem == LONG_CASE else None
                 for cut in cuts_from(manifest):
                     for strategy in args.strategy or STRATEGIES:
-                        if row := run_cut(log, cut, strategy, scratch, args.allowed_input, live=live):
+                        chain = chains.setdefault(strategy, []) if chains is not None else None
+                        if row := run_cut(log, cut, strategy, scratch, args.allowed_input, live=live, chain=chain):
                             rows.append(row)
     except (OSError, ValueError, ModelError, ResumeError, InvalidOperation, KeyError) as exc:
         error = str(exc)

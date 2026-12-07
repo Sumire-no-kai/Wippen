@@ -93,6 +93,63 @@ class SubagentTests(unittest.TestCase):
             self.assertEqual(tuple(data[key] for key in ("max_turns", "token_budget", "session_timeout_seconds")),
                              (None, None, None))
 
+    def test_parallel_long_child_answers_are_archived_and_recalled(self):
+        from wippen.core.saved_outputs import redact_text
+        from wippen.tools.recall import Recall
+        from wippen.tools.saved_output import ReadSavedOutput
+
+        class MarkingRead:
+            parallel_safe = True
+            definition = ToolDefinition("read_file", "Read the fixture.", {"type": "object"})
+
+            def invoke(self, call, context):
+                context.report_untrusted("mcp")
+                return "Fixture with a recorded provenance marker."
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            shared_prefix = "x" * 10_002
+            secret = "fixture-do-not-archive"
+            answer = shared_prefix + f" Final diagnostic CHILD_ARCHIVE_279. {secret}"
+
+            @contextmanager
+            def factory(_):
+                yield Session(reply(calls=(ToolCall("read", "read_file", {}),)), reply(answer))
+
+            tool = SubagentTool(
+                factory, lambda: (MarkingRead(),), workdir=root, log_dir=root / "logs",
+                provider="openai", model="fixture", system="Fixture", context_limits=ContextLimits(8_192),
+                answer_redactor=lambda text: redact_text(text, (secret,), "[API credential]"),
+            )
+            registry = ToolRegistry((tool, Recall(), ReadSavedOutput()), output_directory_allowed=lambda _: True)
+
+            def calls(log, *requested):
+                return execute_tool_batch(requested, registry, log, 1, available_tokens=None).results
+
+            with EventLog(root / "logs") as log:
+                log.append("session.started", task="Inspect the archive.")
+                children = calls(log, *(ToolCall(f"child-{n}", tool.definition.name, {"task": "Inspect."}) for n in range(2)))
+                self.assertTrue(log.untrusted)
+                self.assertEqual(len({item.saved_output.id for item in children}), 2)
+                for item in children:
+                    self.assertFalse(item.is_error, item.text)
+                    self.assertNotIn("CHILD_ARCHIVE_279", item.text)
+                    identifier = item.saved_output.id
+                    self.assertIn(identifier, item.text)
+                    saved, = calls(log, ToolCall("read-result", "read_saved_output", {"id": identifier, "offset": 10_000}))
+                    self.assertIn("CHILD_ARCHIVE_279. [API credential]", saved.text)
+                    self.assertNotIn(secret, saved.text)
+                recalled, = calls(log, ToolCall("recall", "recall", {"query": "CHILD_ARCHIVE_279"}))
+                self.assertFalse(recalled.is_error, recalled.text)
+                self.assertTrue(all(item.saved_output.id in recalled.text for item in children))
+
+            with patch("wippen.core.saved_outputs.SESSION_LIMIT", 15_000), EventLog(root / "logs") as log:
+                log.append("session.started", task="Check the shared quota.")
+                results = calls(log, *(ToolCall(f"child-{n}", tool.definition.name, {"task": "Inspect."}) for n in range(2)))
+                outputs = [item.saved_output for item in results if item.saved_output is not None]
+                self.assertEqual(sum(output.size_bytes for output in outputs), 15_000)
+                self.assertEqual(sum(output.capped for output in outputs), 1)
+
     def test_noninteractive_cli_routes_children_through_fresh_clients(self):
         usage = chat_fixtures.USAGE
         call = {
@@ -122,6 +179,10 @@ class SubagentTests(unittest.TestCase):
             (settings / "config.json").write_text(json.dumps({
                 "child_max_turns": 2, "child_token_budget": 400, "child_timeout": 30,
             }))
+            (settings / "rules.json").write_text(json.dumps({"items": [{
+                "id": "fixture-rule", "kind": "instruction", "text": "Keep the child answer brief.",
+                "added_at": "2026-12-07T00:00:00Z",
+            }]}))
             stdout = io.StringIO()
             with (
                 patch.dict(os.environ, {"WIPPEN_CHAT_API_KEY": "fixture-key", "XDG_CONFIG_HOME": str(settings.parent)}, clear=True),
@@ -142,6 +203,7 @@ class SubagentTests(unittest.TestCase):
             self.assertNotIn("run_readonly_subagent", exposed)
             child_request = requests[1]
             self.assertEqual(child_request["model"], requests[0]["model"])
+            self.assertIn("Keep the child answer brief.", child_request["messages"][0]["content"])
             self.assertEqual(child_request["messages"][-2]["content"], "Inspect the fixture.")
             self.assertEqual([item["function"]["name"] for item in child_request["tools"]], ["read_file", "search_files"])
             self.assertEqual(requests[-1]["messages"][-1]["content"].splitlines()[0], "Child result")

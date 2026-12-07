@@ -101,9 +101,10 @@ Provider notes, checked on 2026-12-06:
 
 The handoff notes include up to 4,096 estimated tokens of the newest user input,
 with a smaller allowance on small windows. The newest input goes first and the
-budget edge may cut an excerpt. This follows the pinned Codex selection [c14],
-with Wippen's own starting budget. Tool output and expanded file references are
-excluded. Where Wippen writes the handoff, it can ask for explicit requirements
+budget edge may cut an excerpt. When that selection would displace the first
+input, it gets up to a quarter of the budget, capped at 1,024 estimated tokens.
+The remaining space goes to newer input in the same order. Tool output and
+expanded file references are excluded. Where Wippen writes the handoff, it can ask for explicit requirements
 from user text outside the budget. It only saves a candidate quote if that
 exact text appears in recorded user input. The durable list can carry up to
 1,024 estimated tokens. Compaction using a provider-written checkpoint can pin

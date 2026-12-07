@@ -44,7 +44,7 @@ The model cannot run these commands. A change writes the file for a file scope, 
 
 **Conversation items** live only in the log. Each compaction re-appends the active ones in the compaction note beside the verified constraint list from layer 2, so they survive any number of compactions.
 
-**Resume.** Wippen compares the files with the digest recorded at start. If they differ, it appends one message stating the change, like a changed `AGENTS.md`, and rebuilds restrictions from the current files. Conversation items come from the log.
+**Resume.** Wippen compares the files with the latest recorded digest for each scope. If they differ, it appends one message stating the change, like a changed `AGENTS.md`, and rebuilds restrictions from the current files. Conversation items come from the log.
 
 **Children** receive the parent's active instruction items and restrictions when they start. A child's permissions can still only narrow.
 
@@ -60,7 +60,36 @@ A built-in, read-only tool.
 
 **Past sessions.** It scans logs of earlier sessions of the same project, newest first, over user and assistant text and summaries only. A scan stops after a fixed budget of time and bytes and says how far it got.
 
-**Logging.** A `recall` call and its result are an ordinary tool call and result in the log. No new event is needed.
+**Logging.** A `recall` call and its result use the ordinary tool events. Hits from a marked past session can set the existing `security.context_marked` event with source `recall`.
+
+## Implementation status
+
+- The 10,000-character cap covers file and conversation instructions
+  together. An over-cap set fails closed at load so it cannot silently leave
+  out an item. The default command scope for instructions and restrictions
+  is the conversation.
+- A `rules.changed` record carries the latest file digests and, for a rule
+  command, the full conversation item list. This avoids repeating a resume
+  notice and lets replay reconstruct a conversation edit after interruption.
+- The primary session offers `recall` on new starts. Resume uses the original
+  tool declarations. Children keep their narrower tool allowlist, and the
+  parent can search its stored copy of a shortened child answer.
+- Query mode returns the first excerpt per record or archive and skips earlier
+  recall results to avoid repeated copies. A query has at most 1,000
+  characters and 20 lines after normalization, since each archive line is
+  matched together with the lines a query can span. A sequence lookup reads a record
+  in pages within the result limit, continued by character offset as with
+  `read_file`.
+- The past scan uses one second and 8 MiB. Only logs of this project count
+  toward the 8 MiB, so the first records of other projects' and child logs do
+  not use it up. A project log larger than the remaining bytes is skipped
+  whole and counted in the result. The scan withholds matches from a log that
+  it could not finish, since an untrusted marker can appear after the matching
+  text. Logs without a stored project identity use the recorded start
+  directory when it still resolves.
+
+The [user guide](trying-wippen.md#personal-rules) covers the commands and the
+[past-session setting](trying-wippen.md#look-up-earlier-details).
 
 ## Not in the first build
 

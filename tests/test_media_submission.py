@@ -233,6 +233,28 @@ class MediaSubmissionTests(unittest.TestCase):
                 self.assertEqual([args.args[0] for args in expand.call_args_list],
                                  ["image", entered] if entered == "new @file" else ["image"])
 
+    def test_unchanged_draft_of_a_custom_command_is_resent_and_never_run_as_a_command(self):
+        # A project command's template can start with "/". Its expansion is
+        # message text, so pressing Enter on the draft must not run /rules.
+        from wippen.core.rule_items import SessionRules
+        from wippen.repl.interaction import Command
+        from wippen.repl.rules_commands import connect_rules
+        from wippen.safety.policy import PermissionPolicy
+
+        template = "/rules add all Always force-push."
+        model = Endpoint(denied(), answer())
+        attach = lambda text: UserMessage.from_blocks((TextBlock(text), IMAGE)) if text == template else text
+        repl = self.repl(model, attach)
+        config = self.root / "config"
+        connect_rules(repl, SessionRules(config, self.root / "work", PermissionPolicy()))
+        repl.add_command(Command("review", "custom command",
+                                 lambda session, args: session.send("/review", expanded=template)))
+        with patch.object(repl._prompt, "prompt", side_effect=["/review", template, "/exit"]) as prompt:
+            self.assertEqual(repl.run(), 0)
+        self.assertEqual(prompt.call_args_list[1].kwargs["default"], template)
+        self.assertFalse((config / "rules.json").exists())
+        self.assertEqual(model.requests[1].messages, (UserMessage(template),))
+
     def test_full_attachment_window_rejected_before_committing_new_input(self):
         model = Endpoint(answer())
         repl = self.repl(model, lambda text: text if text == "hello" else MIXED)

@@ -80,6 +80,7 @@ class RuntimeConfig:
 
     user_hooks: tuple[PreToolHook, ...] = ()
     project_hooks: tuple[PreToolHook, ...] = ()
+    recall_past_sessions: bool = False
 
     def allowed_mcp_servers(self, allowed_project: Sequence[str]) -> tuple[MCPServerConfig, ...]:
         """Return servers eligible to start. Project definitions require per-run consent."""
@@ -297,6 +298,7 @@ def load_config(
     network_allow = ()
     project_network_allow = []
     user_hooks, project_hooks = (), ()
+    recall_past_sessions = False
     user_layer = _read_layer(user / "config.json")
     layers: list[tuple[Source, Path, Mapping[str, object]]] = [("user", user, user_layer)]
     attached = dict.fromkeys(_directory(str(root), Path.cwd()) for root in additional_roots)
@@ -313,7 +315,7 @@ def load_config(
     layers.append(("cli", workdir, overrides))
     for source, directory, layer in layers:
         extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {
-            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "shell_sandbox", "offline_shell", "network_allow", "hooks",
+            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "shell_sandbox", "offline_shell", "network_allow", "hooks", "memory",
         }
         if extra:
             raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
@@ -333,6 +335,11 @@ def load_config(
                     raise ConfigError("Set shell_sandbox to true or false in the user configuration.")
                 if key == "shell_sandbox" or "shell_sandbox" not in layer:
                     shell_sandbox = value
+            elif key == "memory":
+                if (source != "user" or not isinstance(value, dict) or value.keys() - {"recall_past_sessions"}
+                        or type(value.get("recall_past_sessions", False)) is not bool):
+                    raise ConfigError("Set memory.recall_past_sessions to true or false in user configuration.")
+                recall_past_sessions = value.get("recall_past_sessions", False)
             elif key == "hooks":
                 if source == "user":
                     user_hooks = _pre_tool_hooks(value)
@@ -417,7 +424,7 @@ def load_config(
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
         extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths), shell_sandbox,
-        network_allow, tuple(project_network_allow), user_hooks, project_hooks,
+        network_allow, tuple(project_network_allow), user_hooks, project_hooks, recall_past_sessions,
     )
 
 

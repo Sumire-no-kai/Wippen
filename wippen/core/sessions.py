@@ -18,6 +18,7 @@ from typing import BinaryIO
 from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
 from .context import ContextMeter
 from .cost import CostLedger, PriceCall, SessionCost
+from .rule_items import Item, RuleError, chat_items
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, block_locations, event_log_version, log_in_use
 from .file_versions import FileVersion
 from .messages import (
@@ -34,6 +35,35 @@ MATCHING_FIELDS = ("workdir", "provider", "preset", "model")
 
 class ResumeError(Exception):
     """A session cannot be resumed; the message says why."""
+
+
+@dataclass
+class HistoryTrust:
+    """Apply explicit markers and infer provenance for older tool records."""
+
+    untrusted: bool = False
+    marked: bool = False
+    external_calls: set[str] = field(default_factory=set)
+    refused_calls: set[str] = field(default_factory=set)
+
+    def advance(self, event: str, data: dict) -> None:
+        call_id = data.get("call_id") if isinstance(data, dict) else None
+        if event == "security.context_marked":
+            _field(data, "call_id", str)
+            if self.marked or _field(data, "source", str) not in UNTRUSTED_SOURCES:
+                raise ResumeError("Invalid security context marker.")
+            self.untrusted = self.marked = True
+        elif isinstance(call_id, str):
+            # A field an older writer left out only means nothing is
+            # inferred. Replay validates tool.finished itself below.
+            if event == "tool.started" and str(data.get("name")).startswith(MCP_TOOL_PREFIX):
+                self.external_calls.add(call_id)
+            elif event == "network.connection" and data.get("outcome") == "allowed":
+                self.external_calls.add(call_id)
+            elif event == "tool.approval" and data.get("approved") is False:
+                self.refused_calls.add(call_id)
+            elif event == "tool.finished" and data.get("status") == "completed":
+                self.untrusted = self.untrusted or call_id in self.external_calls - self.refused_calls
 
 
 class SessionNotFound(ResumeError):
@@ -78,6 +108,8 @@ class RestoredSession:
     retry_typed: str | None = None
     interrupted_batch: tuple[ToolResult, ...] | None = None
     workspace_instructions: str | None = None
+    rules: dict | None = None
+    chat_rules: tuple[Item, ...] = ()
     deferred_tools: tuple[ToolDefinition, ...] | None = None
     context_meter: ContextMeter = field(default_factory=ContextMeter)
     retained_tool_turn: int | None = None
@@ -241,6 +273,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             raise ResumeError(f"The {name} differs from the saved session. Restore it or start a new session.")
     try:
         instructions = _field(first, "workspace_instructions", str, NoneType, default=None)
+        rules = _field(first, "rules", dict, NoneType, default=None)
+        chat = chat_items(_field(first, "chat_rules", list, default=[]))
         deferred_tools = tuple(_definition(item) for item in _field(first, "deferred_tools", list)) if "deferred_tools" in first else None
         for key, types in (
             ("system", (str,)), ("final_turn_prompt", (str,)), ("tools", (list,)),
@@ -260,7 +294,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         recorded_origin = _field(first, "configuration", dict, default={}).get("endpoint_origin")
         if recorded_origin is not None and recorded_origin != started.get("configuration", {}).get("endpoint_origin"):
             raise ResumeError("The API origin differs from the saved session. Restore it or start a new session.")
-    except ResumeError as exc:
+    except (ResumeError, RuleError) as exc:
         raise ResumeError(f"Cannot resume at record 1: {exc}") from exc
 
     task = first.get("task")
@@ -295,33 +329,12 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     loaded: tuple[ToolDefinition, ...] = ()
     costs = CostLedger(started=first, price=price)
     meter = ContextMeter()
-    untrusted = marked = False
-    # Logs written before security.context_marked existed have no marker.
-    # Infer it from the results that set it today: a completed MCP call that
-    # was not refused, or a call that made an allowed broker connection.
-    external_calls: set[str] = set()
-    refused_calls: set[str] = set()
+    trust = HistoryTrust()
     for record in records:
         event, data = record["event"], record["data"]
         try:
             costs, _ = costs.advance(event, data, record["time"])
-            call_id = data.get("call_id") if isinstance(data, dict) else None
-            if event == "security.context_marked":
-                _field(data, "call_id", str)
-                if marked or _field(data, "source", str) not in UNTRUSTED_SOURCES:
-                    raise ResumeError("Invalid security context marker.")
-                untrusted = marked = True
-            elif isinstance(call_id, str):
-                # A field an older writer left out only means nothing is
-                # inferred. Replay validates tool.finished itself below.
-                if event == "tool.started" and str(data.get("name")).startswith(MCP_TOOL_PREFIX):
-                    external_calls.add(call_id)
-                elif event == "network.connection" and data.get("outcome") == "allowed":
-                    external_calls.add(call_id)
-                elif event == "tool.approval" and data.get("approved") is False:
-                    refused_calls.add(call_id)
-                elif event == "tool.finished" and data.get("status") == "completed":
-                    untrusted = untrusted or call_id in external_calls - refused_calls
+            trust.advance(event, data)
             if event in {"model.finished", "subagent.linked", "context.compacted"} and data.get("trigger") != "user":
                 reply_tokens += _field(data, "tokens", int, NoneType, default=None) or 0
             if event in {"reply.finished", "session.finished"} and "input_disposition" in data:
@@ -371,10 +384,15 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     conversation = conversation.append(user)
                 exchanges.append([_field(data, "typed", str, default=text), ""])
                 open_input = True
-            elif event in {"workspace.directory_added", "workspace.instructions_updated"}:
+            elif event in {"workspace.directory_added", "workspace.instructions_updated", "rules.changed"}:
                 if event == "workspace.directory_added":
                     roots.append(_workspace_root(_field(data, "root", dict)))
                     message = _message(_field(data, "message", dict))
+                elif event == "rules.changed":
+                    rules = _field(data, "rules", dict)
+                    if "chat_rules" in data:
+                        chat = chat_items(_field(data, "chat_rules", list))
+                    message = UserMessage(_field(data, "message", str))
                 else:
                     instructions = _field(data, "instructions", str)
                     message = instructions_message(instructions)
@@ -548,7 +566,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 legacy_recovery = None
                 tokens, answer = _field(data, "tokens", int), _field(data, "answer", str, NoneType) or ""
                 exchanges[-1][1] = answer
-        except ResumeError as exc:
+        except (ResumeError, RuleError) as exc:
             raise ResumeError(f"Cannot resume at record {record['sequence']}: {exc}") from exc
     if require_finished and record["event"] != "session.finished":
         raise ResumeError("The child session has not finished.")
@@ -579,8 +597,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], retry_text=retry_text,
         retry_typed=retry_typed,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
-        context_meter=meter,
-        retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=untrusted,
+        context_meter=meter, rules=rules, chat_rules=chat,
+        retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
     )
 
 
@@ -621,7 +639,7 @@ def _records(lines: Iterable[bytes], store: AttachmentStore | None = None) -> It
             locations = tuple(block_locations(record["event"], data))
         except (KeyError, TypeError, ValueError) as exc:
             raise ResumeError(f"Cannot decode record {index}: {exc}") from exc
-        version = event_log_version(version, record["event"], bool(locations))
+        version = event_log_version(version, record["event"], bool(locations), data)
         recorded = record.get("version")
         if type(recorded) is not int or recorded != version:
             label = f" {recorded}" if type(recorded) is int else ""

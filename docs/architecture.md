@@ -118,7 +118,7 @@ In a normal continuation, the initial tool definitions and the input items alrea
 1. **Content already sent stays unchanged.**
    - The top-level system prompt, the tool list and earlier messages stay unchanged for the whole conversation. The primary directory's instructions and the tool definitions are built in a fixed order, so the prompt cache keeps hitting.
    - New reminders, permission changes and tool results are all appended at the end.
-   - Shell and MCP text can be archived in the session's private state. Wippen keeps a bounded preview and reports a saved output ID when it cuts the preview. The read-back tool only reads its own session's saved outputs. See [saved text output](session-format.md#saved-text-output).
+   - Shell and MCP text and shortened child answers can be archived in the session's private state. Wippen keeps a bounded preview and reports a saved output ID when it cuts the preview. The read-back tool only reads its own session's saved outputs. See [saved text output](session-format.md#saved-text-output).
 2. **The full history stays in the event log.**
    - When clearing old results, compacting history, or switching to a model that cannot see old images, context management decides what to keep, and the adapter builds the following requests in the way the protocol's documentation describes for leaving the prefix unchanged.
    - The log records from which step a summary or a placeholder replaces the original text.
@@ -126,6 +126,38 @@ In a normal continuation, the initial tool definitions and the input items alrea
    - Summaries should keep the task and the unfinished items. Anthropic places the latest batch of tool calls and their results unchanged after the signed summary, and old-result clearing may still remove that original text later. Responses uses the complete window the service returns, and the API decides how much original text is kept. The raw records of each batch can still be reviewed in the log. [Design principles](plan.md#design-principles)
 
 The current code supports manually or automatically triggered compaction after a complete tool batch. Where the adapter admits a local replacement, preflight can mask a single batch of old recoverable text results before considering a summary. The event commits exact placeholders and estimated size changes before the next request. See [provider and replay boundaries](context-management.md#tool-output-masking). When the last turn can fit the input and the reserved output, it wraps up directly. An explicitly requested manual compaction is still subject to the hard input limit. The effective input count after Anthropic's server-side clearing of old results is used first in the threshold check, and later generations can carry both the signed summary and the clearing rules. After compaction, the core counts again, records usage and continuation data, and uses the remaining task budget to decide whether to continue. Cache reads and writes are taken directly from the usage the API returns. [Implementation and measurements](core-walkthrough.md#context-management)
+
+### Personal rules and history lookup
+
+The CLI loads personal rule files after workspace instructions. User
+configuration holds the global file and the per-project file. The Git common
+directory supplies the project identity across worktrees and subdirectories.
+A `.git` file counts only when the Git directory it names links back to it,
+as Git records for linked worktrees and submodules, because the identity also
+selects the sessions past-session recall searches.
+The permission policy combines the active restriction items with configured
+rules and gives deny precedence. New children get a snapshot of their parent's
+active instructions and restrictions.
+
+The REPL owns `/rules`. It publishes file edits atomically and appends a
+`rules.changed` message. Conversation items live in that event stream.
+Resume uses the recorded system prompt and last file digests, appends a notice
+on a file change, and enforces the current file restrictions. Active
+conversation instructions, file instructions added since the start and the
+IDs of removed items join verified requirements and pinned user input in the
+recorded compaction note, since the system prompt keeps the start's file
+instructions. When the first input would be displaced, it
+gets up to 1,024 estimated tokens of the 4,096-token pin budget.
+[Session format](session-format.md)
+
+The primary session's `recall` capability scans its event log and referenced
+text archives for literal, NFKC-normalized, case-folded text. The user-only
+past-session option scopes earlier logs by project identity, drops tool
+output from that view, and limits bytes and time. Lookup checks each returned
+log through its last complete record for provenance. The session writer
+records the first untrusted marker before committing a result that carries
+it. Recall results follow the ordinary tool-result replay path.
+[Rules and recall design](stage-4-memory.md)
 
 ## How the event log supports replay and evaluation
 

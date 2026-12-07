@@ -6,10 +6,12 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BytesIO
+from pathlib import Path
+from threading import Lock
 from typing import BinaryIO
 from uuid import uuid4
 
@@ -17,6 +19,14 @@ from .attachments import AttachmentStore
 
 OUTPUT_LIMIT = 2 * 1024**2
 SESSION_LIMIT = 64 * 1024**2
+
+
+def redact_text(text: str, secrets: tuple[str, ...], replacement: str) -> str:
+    """Scrub known credentials before writing a text preview or archive."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, replacement)
+    return text
 
 
 @dataclass(frozen=True)
@@ -88,11 +98,15 @@ class OutputStore(AttachmentStore):
     suffix = ".outputs"
     subdirectories = ()
 
+    def __init__(self, log_path: Path):
+        super().__init__(log_path)
+        self._capture_lock = Lock()
+
     @contextmanager
     def capture(self):
-        with self._directory(create=True) as directory:
-            # Shell and MCP run serially within a session. Counting staged
-            # files here also keeps stale files from bypassing the disk quota.
+        with self._capture_lock, self._directory(create=True) as directory:
+            # Parallel child completions share this store. Reserve space until
+            # each capture is published, counting staged files toward the cap.
             with os.scandir(directory.path if sys.platform == "win32" else directory) as entries:
                 used = sum(entry.stat(follow_symlinks=False).st_size for entry in entries)
             remaining = min(OUTPUT_LIMIT, SESSION_LIMIT - used)
@@ -128,7 +142,8 @@ class OutputStore(AttachmentStore):
                         return SavedOutput.from_record(output)
         raise ValueError("No saved output with that ID belongs to this session.")
 
-    def read_output(self, output: SavedOutput) -> bytes:
+    def output_lines(self, output: SavedOutput) -> Iterator[bytes]:
+        """Stream the referenced bytes and validate the size and digest at EOF."""
         with self._directory(create=False) as directory:
             fd = (directory.open_file(output.id) if sys.platform == "win32"
                   else os.open(output.id, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory))
@@ -136,10 +151,20 @@ class OutputStore(AttachmentStore):
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size != output.size_bytes:
                     raise ValueError("Saved output is damaged.")
-                data = stream.read(output.size_bytes + 1)
-        if len(data) != output.size_bytes or hashlib.sha256(data).hexdigest() != output.sha256:
-            raise ValueError("Saved output is damaged.")
-        return data
+                digest = hashlib.sha256()
+                remaining = output.size_bytes
+                while remaining and (line := stream.readline(remaining)):
+                    remaining -= len(line)
+                    digest.update(line)
+                    yield line
+                if remaining or stream.read(1) or digest.hexdigest() != output.sha256:
+                    raise ValueError("Saved output is damaged.")
+
+    def read_output(self, output: SavedOutput) -> bytes:
+        data = bytearray()
+        for line in self.output_lines(output):
+            data.extend(line)
+        return bytes(data)
 
 
 def begin_capture(resources, store: OutputStore | None) -> OutputCapture | None:

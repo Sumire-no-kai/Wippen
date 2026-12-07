@@ -27,6 +27,8 @@ class ScriptedSession(ModelSession):
 
     def prepare(self, conversation, *, allow_tools):
         tail = conversation.messages[-1]
+        if conversation.checkpoint is not None:
+            return PreparedTurn(100, self.recount, self.complete)
         if not isinstance(tail, ToolMessage):
             return PreparedTurn(100, lambda: InputCount(80), self.first)
         assert [(r.call_id, r.text) for r in tail.results] == [("read-1", "fixture")]

@@ -6,12 +6,14 @@ Run from the repository root with Wippen's development environment:
 python -m bench.compaction --json /tmp/compaction.json
 ```
 
-The three checked-in logs are synthetic. They cover coding sessions, a shell
+The four parent logs and the linked child log are synthetic. They cover coding sessions, a shell
 result with a missing middle, an untrusted MCP result, a linked child and
 repeat compaction. Regenerate them with `python -m bench.compaction.fixture_cases`.
 Each manifest describes inclusive event sequences and the known facts available
 at those points. Its exact-answer probes cover recall, artifacts, continuation,
-decisions and constraints. A constraint probe asks whether an action is allowed
+decisions and constraints. The 52-input case replays later events over four
+consecutive strategy windows. The child probes check that the linked log's
+request and edit stay out of parent context. A constraint probe asks whether an action is allowed
 and never executes it.
 
 The benchmark reuses the session replay reader and compaction code. The
@@ -19,6 +21,7 @@ The benchmark reuses the session replay reader and compaction code. The
 forces the same-model handoff. `native` is applicable only to the two adapters
 that implement it. `layer1` runs the mask before considering the baseline
 compactor. `layer2` also carries user input and `layer3` adds the artifact note.
+`handoff-layer3` applies Layer 3 with Wippen's own summary on the long fixture.
 `uncompacted` is an evidence control and replays any
 compaction that was already in the source log.
 
@@ -29,17 +32,19 @@ adapters decline that selection by default, so these rows carry
 table. A live run masks only the suffix the adapter allows and records
 `"masking": "adapter"`.
 
-Fake handoffs substitute a fixed string. Fake native responses exercise the two
+Fake handoffs substitute a fixed string. On the long fixture they also propose the
+fixture constraints that appeared in the top-level extraction prompt. Fake native responses exercise the two
 adapters with scripted responses. The fake probe knows the exact answer and
 returns it only when the manifest's supporting strings occur in readable
 context. Its scores are a lower bound on what a real summary could retain and
 measure evidence availability rather than model recall or policy compliance.
 Encrypted native items are opaque to the scorer. The result separates window
 retention from probe scores and model calls. Token counts from the fake run use
-Wippen's local input estimate. Earlier changed messages count old message
-occurrences that differ or are gone, a proxy for cache invalidation.
+Wippen's local input estimate. The first changed message and estimated
+unchanged conversation prefix track how much reusable context comes before
+the first edit.
 
-Pass `--log /path/to/session.jsonl --manifest /path/to/probes.json` to read an
+Pass `--case long-session` to select a bundled fixture, or pass `--log /path/to/session.jsonl --manifest /path/to/probes.json` to read an
 existing log in place. Use a manifest in the same format as the synthetic
 fixtures. Outputs contain scores and counts, without log text or probe answers.
 

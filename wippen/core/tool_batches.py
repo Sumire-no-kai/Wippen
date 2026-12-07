@@ -168,6 +168,8 @@ def execute_tool_batch(
     approval_ns = 0
     budget = ToolBudget(available_tokens) if available_tokens is not None else None
     child_calls = max(1, sum(registry.is_child_call(call.name) for call in calls))
+    capture_output = bool(registry.is_read_only("read_saved_output") and registry.output_directory_allowed
+                          and registry.output_directory_allowed(log.path.parent))
     cancelled_by_parent = should_cancel if should_cancel is not None else lambda: False
     for group in groups:
         if cancelled_by_parent():
@@ -198,10 +200,8 @@ def execute_tool_batch(
                                   file_tracking=FileTracking(log.file_versions, invocation.report_file_version),
                                   report_execution_failure=invocation.report_execution_failure,
                                   untrusted=log.untrusted, report_untrusted=invocation.report_untrusted,
-                                  report_hook=invocation.hooks.append, output_store=OutputStore(log.path),
-                                  capture_output=bool(registry.is_read_only("read_saved_output")
-                                                      and registry.output_directory_allowed
-                                                      and registry.output_directory_allowed(log.path.parent)),
+                                  report_hook=invocation.hooks.append, output_store=log.output_store,
+                                  capture_output=capture_output,
                                   report_output=invocation.report_output)
             try:
                 intercepted = resolve(call) if resolve is not None else None
@@ -222,6 +222,7 @@ def execute_tool_batch(
             invocations, cancelled = _run_read_group(
                 [calls[index] for index in group], registry, log.session_id, turn, budget, resolve, cost_allowance,
                 approve, should_cancel, child_calls, file_versions=log.file_versions.copy(), untrusted=log.untrusted,
+                output_store=log.output_store, capture_output=capture_output,
             )
             # Workers can only perform eligible reads and never write the log.
             for invocation in sorted(invocations, key=lambda item: item.started_ns or 0):
@@ -255,7 +256,7 @@ def _run_read_group(
     should_cancel: Callable[[], bool] | None,
     child_calls: int,
     *,
-    file_versions: dict[str, str | None], untrusted: bool,
+    file_versions: dict[str, str | None], untrusted: bool, output_store: OutputStore, capture_output: bool,
 ) -> tuple[list[_Invocation], bool]:
     """Collect read outcomes and freeze the exact started set when interrupted."""
     stop = Event()
@@ -293,6 +294,11 @@ def _run_read_group(
                 if not stop.is_set():
                     invocation.hooks.append(decision)
 
+        def report_output(output: SavedOutput) -> None:
+            with lock:
+                if not stop.is_set():
+                    invocation.report_output(output)
+
         def report_child_cost(cost: SessionCost) -> None:
             with lock:
                 if not stop.is_set():
@@ -310,7 +316,8 @@ def _run_read_group(
                                   file_tracking=FileTracking(file_versions, invocation.report_file_version),
                                   report_execution_failure=invocation.report_execution_failure,
                                   untrusted=untrusted, report_untrusted=invocation.report_untrusted,
-                                  report_hook=report_hook)
+                                  report_hook=report_hook, output_store=output_store, capture_output=capture_output,
+                                  report_output=report_output)
             intercepted = resolve(invocation.call) if resolve is not None else None
             decisions = []
             result = intercepted if intercepted is not None else registry.execute(

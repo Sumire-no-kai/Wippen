@@ -86,6 +86,7 @@ class BannerInfo:
     workdir: str
     instructions: str
     session: str
+    rules: str | None = None
 
 
 @dataclass
@@ -171,6 +172,8 @@ class TerminalDisplay:
             for detail in details:
                 self.line([("", "  "), *detail])
         self.line()
+        if info.rules is not None:
+            self.line([("", "  " + info.rules)])
         self.line([("class:dim", "  /help lists commands · ctrl+c stops a turn · ctrl+c twice or /exit quits")])
         self.line()
 

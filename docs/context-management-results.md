@@ -78,113 +78,177 @@ task within the ceiling the report states. This run establishes differences
 in readable evidence. It does not yet establish better overall task
 performance or cost.
 
+### First-input reserve
+
+On 2026-12-07, rerunning `python -m bench.compaction` before and after
+adding the reserve reproduced every row above. The original fixtures had
+at most three short user inputs per cut, so the first input already fit
+whenever pinning ran. Layer 3 remained at 4/24 recall, 17/18 artifact,
+5/6 continuation, 6/9 decision, and 15/15 constraint probes. Its mean
+window stayed at 33,665 estimated tokens. A separate regression test
+uses enough pasted text to displace the first request and verifies
+retention across repeated compaction and replay.
+
+### Four consecutive compactions
+
+On 2026-12-07 the expanded offline suite kept the original nine cuts and
+added a 52-input fixture with cuts after inputs 6, 21, 36 and 52. Each
+compacting strategy writes its window at one cut and replays later source
+events onto it before applying that strategy again. The uncompacted control
+keeps the full long session. The worker case also has a real linked child
+log. Both child-exclusion probes pass at all three worker cuts.
+
+| Strategy | Recall | Artifact | Continuation | Decision | Constraint | Verbatim / recoverable / lost | Mean window tokens (est.) | Calls | Tokens spent | Mean unchanged prefix tokens (est.) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| current | 0/25 | 6/24 | 8/10 | 2/10 | 5/19 | 21/1/66 | 825 | 101 | 482396 | 17 |
+| handoff | 0/25 | 6/24 | 10/10 | 3/10 | 3/19 | 22/1/65 | 836 | 101 | 463709 | 33 |
+| native | 0/16 | 0/12 | 6/8 | 1/7 | 4/14 | 11/1/45 | 1000 | 67 | 352743 | 10 |
+| uncompacted | 11/25 | 18/24 | 10/10 | 7/10 | 13/19 | 59/6/23 | 40629 | 88 | 3810726 | 40613 |
+| layer1 (hypothetical masking) | 4/25 | 18/24 | 9/10 | 6/10 | 9/19 | 46/13/29 | 23842 | 95 | 2597106 | 85 |
+| layer2 (hypothetical masking) | 4/25 | 18/24 | 9/10 | 7/10 | 15/19 | 53/13/22 | 24534 | 95 | 2631047 | 85 |
+| layer3 (hypothetical masking) | 4/25 | 23/24 | 9/10 | 7/10 | 15/19 | 58/13/17 | 24655 | 95 | 2645802 | 85 |
+| handoff-layer3 (hypothetical masking) | 0/1 | — | 4/4 | 1/1 | 4/4 | 9/1/0 | 4435 | 14 | 119102 | 17 |
+
+On the long fixture by itself:
+
+| Strategy | Recall | Artifact | Continuation | Decision | Constraint | Verbatim / recoverable / lost | Mean window tokens (est.) | Calls | Tokens spent | Mean unchanged prefix tokens (est.) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| current | 0/1 | — | 4/4 | 0/1 | 0/4 | 4/1/5 | 2170 | 14 | 78694 | 25 |
+| handoff | 0/1 | — | 4/4 | 0/1 | 0/4 | 4/1/5 | 2160 | 14 | 78840 | 17 |
+| native | 0/1 | — | 4/4 | 0/1 | 0/4 | 4/1/5 | 2170 | 14 | 78694 | 25 |
+| uncompacted | 1/1 | — | 4/4 | 1/1 | 4/4 | 10/0/0 | 33119 | 10 | 505958 | 33110 |
+| layer1 (hypothetical masking) | 0/1 | — | 4/4 | 0/1 | 0/4 | 4/1/5 | 2170 | 14 | 78694 | 25 |
+| layer2 (hypothetical masking) | 0/1 | — | 4/4 | 1/1 | 0/4 | 5/1/4 | 4382 | 14 | 111216 | 25 |
+| layer3 (hypothetical masking) | 0/1 | — | 4/4 | 1/1 | 0/4 | 5/1/4 | 4382 | 14 | 111216 | 25 |
+| handoff-layer3 (hypothetical masking) | 0/1 | — | 4/4 | 1/1 | 4/4 | 9/1/0 | 4435 | 14 | 119102 | 17 |
+
+The long fixture's first task is visible at the final cut under Layer 3 and
+the forced Wippen handoff with Layer 3. Replaying both with the earlier
+newest-first-only selection changes that probe from 1/1 to 0/1. The forced
+handoff's 4/4 side constraints in both runs start from the scripted handoff,
+which quotes all four rules at the first cut, the only cut whose extraction
+excerpts still contain them. Wippen verifies those quotes against recorded
+input and carries the list through the three later compactions. The native
+Layer 3 arm gets 0/4 on the fixed fake native summary.
+Its pinned first-input result comes from user input, independent of summary
+wording. The first retry trace is outside every compacted window and
+recoverable with the real `recall` search. The exact probe scores still
+measure first answers from the supplied window.
+
+The fake Wippen handoff is a fixture response. In the long fixture it
+proposes the known constraints that appear in the extraction prompt. The
+fake native summary omits them. Constraint scores that depend on those
+summaries are measurements of the scripted responses. In a paid run, actual
+summary wording also affects window size, prefix reuse and all probes whose
+evidence depends on the summary. Pinned text, child exclusions and direct
+read-back from the source log are independently observable.
+
+The JSON includes the first changed message and the estimated unchanged
+conversation prefix. On all six original cuts where hypothetical masking
+applies, it first edits message 3 and leaves 136–165 estimated conversation
+tokens unchanged. This prefix measure excludes system and tool declarations.
+It measures reusable context, not provider-billed cache hits.
+
 ## Proposed paid run
 
-Run only after the author approves the amount. Use synthetic histories and
-an approved account. Nothing in the experiment runs the fixture's commands or
-grants tools that can change files or contact another service.
+The approved ceiling is USD 14. The matrix below uses synthetic histories,
+an approved account and probes that cannot execute actions. Pause before
+each request whose maximum planned charge would exceed the remaining budget.
+The runner's measured-spend stop operates between requests, so it also
+needs this admission check before a live run. No paid requests were made for
+this report.
 
 ### Phase A. Probe comparison
 
-- Start with `claude-haiku-5-5` and the DeepSeek Chat Completions preset
-  `deepseek-flash`. Use all three synthetic cases and their nine cuts. The
-  benchmark prepares the same conversation facts in the chosen protocol's
-  wire format. The runner turns DeepSeek thinking off with its
-  `thinking: {"type": "disabled"}` switch. Thinking is on by default, and
-  with tools present DeepSeek requires every earlier `reasoning_content`
-  back, which these synthetic histories do not have.
-  [DeepSeek thinking mode, checked 2026-12-06](https://api-docs.deepseek.com/guides/thinking_mode/)
-- Run two repetitions. For Haiku, compare `uncompacted`, `native`, `handoff`
-  and `layer3`. The native arm is also the current summary baseline for that
-  protocol. For DeepSeek, compare `uncompacted`, `current` and `layer3`.
-  Use the live adapters' default eligibility rules. This phase measures
-  the shipped safe default, with the separately qualified masking variants
-  reserved for Phase B.
-- Record exact first-answer scores and per-call input, output, cache reads,
-  and cache writes when reported. Report readable and retrievable evidence
-  separately. The live probe requests do not execute tools, so they measure
-  recall from the supplied window. Record provider failures as failures, and
-  number every repeat and cut before reading the results.
+Run the original nine cuts once. On Haiku use `uncompacted`, `native`,
+`handoff` and `layer3`. On DeepSeek use `uncompacted`, `current` and
+`layer3`. For the 52-input fixture run four chained cuts per arm. Use
+`uncompacted`, `native` and `handoff-layer3` on Haiku. Use `current` and
+`layer3` on DeepSeek. Use `native` and `handoff-layer3` on OpenAI Responses.
+The original cases have 78 probes per arm after the two child-exclusion
+checks at each worker cut. The long case has ten probes per arm.
 
-Per repetition, the Haiku matrix has 288 probes and at most 27 compaction
-calls. The DeepSeek matrix has 216 probes and at most 18 compaction calls.
-Probes allow 512 output tokens. Compaction requests use Wippen's default
-output limit of 4,096 tokens, so a summary is not cut short. The runner's
-default `--allowed-input` of 90,000 estimated tokens caps the handoff
-transcript at about 180,000 bytes. At the six cuts before each fixture's own
-compaction the transcript is larger, so the Haiku `handoff` arm and both
-DeepSeek compaction arms summarise it with its middle omitted. A session
-using the model's full catalog window would send it whole. Native
-compaction receives the whole window. The commands below run one
-repetition. Compare like-for-like output files.
+Use default adapter rules for history and masking. Synthetic DeepSeek
+requests use the runner's thinking-disabled lane. Its reasoning-enabled
+trial in Phase B starts from real provider output.
+[DeepSeek thinking mode, checked 2026-12-06](https://api-docs.deepseek.com/guides/thinking_mode/)
 
-```sh
-python -m bench.compaction --provider anthropic --model claude-haiku-5-5 \
-  --max-cost 3.00 --strategy uncompacted --strategy native --strategy handoff \
-  --strategy layer3 --json /tmp/wippen-haiku-repetition-1.json
+For each long-session arm, score how many of the four injected constraints
+are recoverable in the final compacted request. Record three quantities:
 
-python -m bench.compaction --provider deepseek --model deepseek-flash \
-  --max-cost 3.30 --strategy uncompacted --strategy current --strategy layer3 \
-  --json /tmp/wippen-deepseek-repetition-1.json
-```
+1. Exact first answers to the four constraint decisions with tool calls
+   disabled.
+2. The number of exact constraint strings in each readable handoff, in
+   Wippen's verified constraint list and in verbatim retained inputs.
+3. For OpenAI Responses, give the native checkpoint and a control made
+   from its retained user messages one identical four-constraint extraction
+   probe each. The scorer cannot inspect the encrypted item. Report
+   recoverability with the checkpoint and with the retained inputs as
+   separate results.
+   [OpenAI compaction documentation, checked 2026-12-06](https://developers.openai.com/api/docs/guides/compaction)
+
+Record output usage, reported cache reads and writes, and failure reasons
+per call. Score the child exclusions structurally from the replayed parent
+window. Report retrieval separately from first-answer scores because the
+probing lane does not execute `recall`.
+
+Use `--case cache --case parser --case worker` for the original fixture
+matrix and `--case long-session --allowed-input 80000` for the chains.
+Provider measurements must fit the allowances below. Check them before
+authorizing each paid operation.
 
 ### Phase B. Qualify preserved reasoning
 
-Use a short synthetic task that makes local deterministic tool calls. Capture
-real provider-native reasoning on the setup turns. For each protocol, run two
-paired trials from the exact same captured history. Use up to three setup
-requests per trial, including a native checkpoint when needed. Send one
-unchanged control continuation and one with the candidate tool-result
-replacement. Preserve call IDs, tool declarations, all native items and
-message order. Only the identified tool-result text may differ. Record
-whether each request is accepted, whether the expected continuation succeeds,
-and reported metering or evidence that reasoning was dropped. Acceptance
-alone does not establish equivalent reasoning or cache reuse.
+Create authentic reasoning using short synthetic tasks and deterministic
+local tool responses. For each protocol run two paired trials from the same
+captured histories, with up to three setup requests per trial and two
+continuations. In each pair keep IDs, tool declarations, order and signed
+items fixed. Compare an unchanged continuation with one candidate change.
+Record request acceptance, the continuation answer and all reported usage.
 
-| Protocol | Candidate and control |
-| --- | --- |
-| Anthropic Messages | Use preserved thinking. Compare original history with a local placeholder before a later signed thinking block. Keep service-side clearing as the supported treatment. If the local form is rejected or loses behavior, keep it disabled. [Prefix checks, checked 2026-12-06](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) |
-| OpenAI Responses | Replay the full canonical native checkpoint. Edit only a tool result in the appended unified suffix after the last reasoning item. In a later experiment, test a result before a retained reasoning item as an independent control for the conservative boundary. [Compaction, checked 2026-12-06](https://developers.openai.com/api/docs/guides/compaction) |
-| Gemini Interactions | Use stateless replay with the original thought steps and signatures. Compare the same response with one older tool output locally cleared. Keep local masking disabled unless it reliably preserves the continuation. [Thought signatures, checked 2026-12-06](https://aistudio.google.com/docs/thought-signatures) |
-| Chat Completions | Use DeepSeek with thinking enabled and replay every original `reasoning_content` field. Change one earlier tool output. Keep the default off pending comparable results on the specific endpoints tested. [DeepSeek thinking mode, checked 2026-12-06](https://api-docs.deepseek.com/guides/thinking_mode/) |
+| Protocol | Checks from [#278](https://github.com/Sumire-no-kai/Wippen/issues/278) | Requests budgeted |
+| --- | --- | ---: |
+| Anthropic Messages | Exercise the signed-prefix control. Add two three-turn `--clear-old-at` runs from the same history, one using the legacy rule and one using `protect_clear_tools`. Record `cache_creation_input_tokens` on each turn as the protected boundary moves. Check acceptance when `exclude_tools` names only declared tools. [Preserved thinking, checked 2026-12-06](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) | 16 |
+| OpenAI Responses | Record whether each default-reasoning `gpt-6.2-sol` reply contains a reasoning item. Use two extra requests for a paired continuation after a tool output eligible for masking, following the last retained reasoning item. Inspect whether `input_transformations` is empty. If no eligible output occurs, record the missing coverage. [OpenAI compaction documentation, checked 2026-12-06](https://developers.openai.com/api/docs/guides/compaction) | 12 |
+| Gemini Interactions | Use an independent Gemini lane. Compare continuation with the original thought steps and signatures, then run Wippen's local handoff, whose replacement omits earlier summarized thoughts. Record acceptance and exact continuation in each arm. [Gemini thought signatures, checked 2026-12-06](https://aistudio.google.com/docs/thought-signatures) | 10 |
+| DeepSeek Chat Completions | Include one request on the synthetic lane with thinking disabled. Capture real `reasoning_content` with thinking enabled, replay it and change one earlier tool output in the paired trial. [DeepSeek thinking mode, checked 2026-12-06](https://api-docs.deepseek.com/guides/thinking_mode/) | 11 |
 
-This phase budgets up to ten requests per protocol. Run it independently
-from Phase A so that authentic reasoning is never confused with synthesized
-fixture records. For product acceptance, add a subsequent paired task-success
-evaluation on runnable coding fixtures with known test outcomes and report
-total tokens per completed task. That evaluation is outside this probe
-budget.
+The standalone probe runner covers Phase A's main matrix. The additional
+Responses control and Phase B need separate harnesses or recorded request
+scripts. Implement and review those scripts before running the experiment.
 
 ### Cost estimate
 
-Wippen's bundled pricing snapshot is dated **2026-12-02**. The table uses the
-standard, uncached rates selected by [Wippen's pricing code](../wippen/providers/pricing.py).
-The estimate assumes 90,000 input tokens per Phase A request, with 512
-output tokens per probe and 4,096 per compaction request, and 24,000 input
-and 512 output tokens per Phase B request. These are planning allowances.
-Check the actual metered sizes before repeating an arm.
-The Haiku input allowance stays under the 100,000-token price boundary.
-[Claude pricing, checked 2026-12-06](https://platform.claude.com/docs/en/about-claude/pricing)
+Calculated with `price_call` from Wippen's bundled **2026-12-02** snapshot
+at standard service and the model's official endpoint. The allowance per
+request is **90,000 input tokens** on original cases, **80,000** on the long
+fixture and **24,000** for live qualification. Probes and qualification use
+512 output tokens, and compaction requests use 4,096. The six Anthropic
+clearing requests are priced with all 24,000 input tokens written to the
+standard cache. Other requests use the uncached rates.
 
-| Model | Phase A requests | Phase B requests | Input / output USD per million under these assumptions | Estimated USD |
+| Model | Original probes + compactions | Long probes + compactions | Phase B requests | Estimated USD |
 | --- | ---: | ---: | ---: | ---: |
-| `claude-haiku-5-5` | 630 | 10 | 0.10 / 0.50 | 5.95461 |
-| `deepseek-flash` | 468 | 10 | 0.15 / 0.60 | 6.57826 |
-| `gpt-6.2-sol` | 0 | 10 | 2.00 / 10.00 | 0.53120 |
-| `gemini-3.8-flash` | 0 | 10 | 0.75 / 3.75 | 0.19920 |
-| **Total** | **1,098** | **40** | | **13.26** |
+| `claude-haiku-5-5` | 312 + 27 | 30 + 8 | 16 | 3.560328 |
+| `deepseek-flash` | 234 + 18 | 20 + 8 | 11 | 3.922906 |
+| `gpt-6.2-sol` | 0 | 22 + 8 | 12 | 5.877760 |
+| `gemini-3.8-flash` | 0 | 0 | 10 | 0.199200 |
+| **Total** | **546 + 45** | **72 + 24** | **49** | **13.56** |
 
-Per request, a Haiku probe costs USD 0.009256, a Haiku compaction USD
-0.011048 and a Phase B request USD 0.002656. Haiku comes to
-2 × (288 × 0.009256 + 27 × 0.011048) + 10 × 0.002656 = 5.95461. For
-DeepSeek the same terms are USD 0.0138072, 0.0159576 and 0.0039072, so
-2 × (216 × 0.0138072 + 18 × 0.0159576) + 10 × 0.0039072 = 6.57826. One
-repetition costs at most USD 2.96402 for Haiku and USD 3.26959 for DeepSeek,
-under the `--max-cost` values above. The subtotal is **USD 12.47** for the
-probe matrix and **USD 0.80** for preserved-reasoning qualification. Those
-limits and Phase B add up to USD 13.40. Propose **USD 14** for author approval.
-The live runner stops before the next operation when measured spend reaches
-its limit, and fails closed if pricing is missing. An in-flight call can
-overshoot the local limit. Check usage after each repeat and stop if the
-remaining author-approved budget cannot cover the next request. Reprice if
-the catalog snapshot, model, service tier or routing changes.
+Keeping the former second repetition of the original matrix, with a 90,000
+input allowance on the new long chains, gives **USD 20.94**, **USD 6.94**
+over the ceiling. The proposed cut removes the second repetition of the
+original matrix and brings the long-chain allowance to 80,000. The observed
+largest offline long input was about 62,200 estimated tokens. The proposed
+estimate leaves about USD 0.44 of headroom. Record actual charges against
+the single USD 14 ceiling across all arms.
+
+### Decision for the author
+
+For the third [condition for calling a strategy better](context-management.md#expected-position-against-existing-harnesses),
+propose a ceiling of **300,000 metered tokens per completed coding task**
+and **110% of the same-model current baseline**. Use the stricter bound.
+Count aggregate input, including cached input, and all output, including
+reported reasoning and compaction. Apply this in a paired runnable coding
+evaluation with fixed tests and a matched stop policy. The read-only
+probe matrix above supplies evidence about retention.
