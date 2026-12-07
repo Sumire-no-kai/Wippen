@@ -22,10 +22,6 @@ EXTRACTION = (
 )
 
 
-# Old one-shot logs predate typed text. Their inline reference renderer
-# appends labeled blocks after a blank line.
-_LEGACY_REFERENCE = re.compile(r'\n\nReferenced (?:file|directory|path) "')
-
 # ASCII . ! ? end a sentence only before whitespace, so "3.12" or "setup.py"
 # stay whole. Full-width forms end one directly, as no space follows them.
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[\u3002\uff0e\uff01\uff1f])")
@@ -65,10 +61,11 @@ def recorded_user_inputs(path: Path, through_sequence: int | None = None) -> tup
         if name == "session.started":
             if "parent_session_id" in data:
                 return ()  # Child requests come from the parent model.
-            typed = data.get("typed", data.get("task"))
-            if isinstance(typed, str):
-                inputs[event["sequence"]] = (_LEGACY_REFERENCE.split(typed, maxsplit=1)[0]
-                                               if "typed" not in data else typed)
+            # Without `typed`, an older one-shot log has only the expanded task,
+            # which can be a custom command's template or referenced file
+            # content. None of it may come back as the user's own words.
+            if isinstance(data.get("typed"), str):
+                inputs[event["sequence"]] = data["typed"]
         elif name == "user.message":
             inputs[event["sequence"]] = data.get("typed", data["text"])
             open_input, replaced = event["sequence"], False

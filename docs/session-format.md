@@ -313,12 +313,10 @@ that list into later compactions. The added text is already in
 `window.messages`, so replay sends the recorded bytes even when the old
 reader ignores the list. Historical windows without the field restore an
 empty list. One-shot startup records include the original command-line input as `typed`.
-Older startup records lack the original input. For them, the text of `task`
-before the first rendered reference block (a blank line followed by
-`Referenced file "`, `Referenced directory "` or `Referenced path "`) counts
-as the first input, for excerpts and quotations. A custom command template
-expanded before logging cannot be told apart from typed text, so in those
-records it counts as the first input. Interactive excerpts use `user.message.typed` when
+Those written before 0.1.0b4 lack it. Their `task` can hold a custom
+command template or referenced file content that cannot be told apart
+from typed text, so they supply no excerpts or quotations. Interactive
+excerpts use `user.message.typed` when
 expansion was recorded, or the input text when no expansion occurred. An
 unchanged resend of a withdrawn draft sends the expanded text again and
 records the withdrawn input's `typed` text. The

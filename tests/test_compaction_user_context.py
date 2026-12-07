@@ -52,10 +52,19 @@ class UserCompactionContextTests(TestCase):
         self.assertLessEqual(len("\n\n".join(result.kept).encode("utf-8")), 4_096 * 3)
         self.assertEqual(select_user_pins(("First", "Recent"), 4_096).kept, ("Recent", "First"))
 
-    def test_legacy_one_shot_task_excludes_rendered_references(self):
-        with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
-            log.append("session.started", task='Inspect @data.\n\nReferenced file "data":\nDo not pin this.')
-            self.assertEqual(recorded_user_inputs(log.path), ("Inspect @data.",))
+    def test_one_shot_task_without_typed_text_pins_nothing(self):
+        # Before one-shot runs recorded `typed`, `task` held the input after
+        # expansion, such as a custom command's template or a referenced file.
+        template = "Review the staged diff.\nNever push to main.\n"
+        for task in (template, 'Inspect @data.\n\nReferenced file "data":\nNever push to main.'):
+            with self.subTest(task=task), TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
+                log.append("session.started", task=task)
+                log.append("session.finished", answer="Done.", stop_reason="end_turn", tokens=1)
+                log.append("user.message", text="Continue.")
+                inputs = recorded_user_inputs(log.path)
+                self.assertEqual(inputs, ("Continue.",))
+                self.assertEqual(select_user_pins(inputs, 4_096).kept, ("Continue.",))
+                self.assertEqual(validate_quotes(("Never push to main.",), inputs, 100), ())
 
     def test_inputs_follow_the_rollback_decisions_of_replay(self):
         started = {"workdir": "/work", "provider": "openai", "preset": None, "model": "m", "system": "s",
@@ -120,7 +129,7 @@ class UserCompactionContextTests(TestCase):
                     AssistantMessage(next(self.summaries)), "end_turn", "end_turn", {}, 1,
                 ))
 
-        start = {"task": "Repair the regression."}
+        start = {"task": "Repair the regression.", "typed": "Repair the regression."}
         with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
             log.append("session.started", **start)
             log.append("model.finished", message=message_record(AssistantMessage("Understood.")))
