@@ -79,6 +79,8 @@ class SessionOpening:
             # Write the whole recovery as one record before announcing the
             # resume. A process that stops here will not repeat the repair.
             self._restored.record_recovery(self.log)
+            if self._restored.torn_tail is not None:
+                data["discarded_tail_bytes"] = self._restored.read_size - self._restored.torn_tail.offset
             self.log.append("session.resumed", after_sequence=self._restored.sequence, **data)
         else:
             if interactive:

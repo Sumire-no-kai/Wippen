@@ -187,11 +187,19 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(recovered.conversation, restored.conversation)
         self.assertEqual(path.read_bytes(), prefix + b'{"version": 1')
         self.assertEqual(list_sessions(self.root / "logs", original.settings.started)[0].path, path)
+        path.write_bytes(prefix + b'{"version": 2')
+        changed = path.stat()
+        os.utime(path, ns=(changed.st_atime_ns, changed.st_mtime_ns + 2_000_000_000))
+        with self.assertRaisesRegex(LogUnavailable, "changed after it was read"):
+            with EventLog.reopen(path, recovered.session_id, recovered.sequence, recovered.read_size,
+                                 version=recovered.version, torn_tail=recovered.torn_tail):
+                self.fail("The reopened log must reject a changed tail.")
         self.repl(MockAnthropic(), "/exit\r", resume="latest")
         self.assertEqual(self.logs(), [path])
         self.assertTrue(path.read_bytes().startswith(prefix))
         self.assertIsNone(restore(path, original.settings.started).torn_tail)
-        self.assertIn("session.resumed", [event["event"] for event in events_of(path)])
+        resumed, = [event["data"] for event in events_of(path) if event["event"] == "session.resumed"]
+        self.assertEqual(resumed["discarded_tail_bytes"], len(b'{"version": 2'))
 
     def test_picker_matches_resume_and_full_id_reads_only_one_log(self):
         directory = self.root / "logs"
