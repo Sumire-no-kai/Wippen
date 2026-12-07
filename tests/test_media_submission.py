@@ -20,13 +20,14 @@ from catalog_fixture import cli_main
 from wippen import cli
 from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.core.compaction_user_context import recorded_user_inputs
-from wippen.core.context import InputCount, PreparedTurn
+from wippen.core.context import ContextLimits, InputCount, PreparedTurn
 from wippen.core.events import EventLog
-from wippen.core.loop import ModelSession
+from wippen.core.loop import ModelSession, run
 from wippen.providers.media import INLINE_INPUTS, SessionMedia
 from wippen.core.media_submission import omit_unhandled_tool_media, validate_user_media
 from wippen.core.messages import (
-    AssistantMessage, ContextWindowError, Conversation, MediaRejected, ModelError, ModelReply, ToolCall, ToolResult, UserMessage,
+    AssistantMessage, ContextWindowError, Conversation, MediaRejected, ModelError, ModelReply, ToolCall, ToolMessage,
+    ToolResult, UserMessage,
 )
 from wippen.providers.presets import CHAT_PRESETS
 from wippen.repl.session import Repl
@@ -365,6 +366,29 @@ class MediaSubmissionTests(unittest.TestCase):
             self.assertEqual(cli_main(["--provider", "openai", "--workdir", str(self.root / "work"),
                                        "--log-dir", str(directory), "describe"]), 0)
         self.assertEqual(json.loads(stdout.getvalue()).keys(), json.loads(success.getvalue()).keys())
+
+    def test_one_shot_crash_after_media_retry_recovers_the_completed_turn(self):
+        started = {"task": "Review the preview."}
+        call = ToolCall("p", "preview", {})
+        tool = Tool(ToolDefinition("preview", "Preview", {"type": "object"}), lambda _: (IMAGE,))
+        model = Endpoint(answer("", (call,)), denied(2, 0, "p"), answer("Completed report."))
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", **started)
+            result = run(model, log, self.root / "work", conversation=Conversation.start(started["task"]),
+                         context_limits=ContextLimits(100_000), max_turns=3, token_budget=None,
+                         registry=ToolRegistry((tool,)), on_text=self.fail)
+        rows = events_of(log.path)
+        self.assertEqual(rows[-1]["event"], "turn.finished")
+        self.assertIn("tool.result_replaced", [row["event"] for row in rows])
+        before_commit = restore(log.path, started, through_sequence=rows[-2]["sequence"])
+        self.assertIsInstance(before_commit.conversation.messages[-1], ToolMessage)
+        for _ in range(2):
+            restored = restore(log.path, started)
+            self.assertEqual((restored.answer, restored.tokens, restored.conversation),
+                             ("Completed report.", 14, result.conversation))
+            with EventLog.reopen(restored.path, restored.session_id, restored.sequence, restored.read_size,
+                                 version=restored.version) as reopened:
+                reopened.append("session.resumed", after_sequence=restored.sequence)
 
     def test_rejected_tool_part_is_replaced_and_durable_before_retry(self):
         calls = (ToolCall("p", "preview", {}), ToolCall("s", "sibling", {}))

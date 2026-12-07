@@ -413,11 +413,11 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     file_versions: dict[str, str | None] = {}
     recovery = None
     completed_tool_turn = None
-    # Historical logs keep the media correction and later finished tools,
-    # but do not advance this boundary for a compaction or a final reply.
+    # Keep a media-corrected batch until the log commits later progress.
     legacy_recovery = None
     reply_tokens = 0
     one_shot_answer = ""
+    media_retry_answer: str | None = None
     draft = None
     exchanges: list[list[str]] = [[task, ""]] if task is not None else []
     tokens = 0
@@ -539,6 +539,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             elif event == "turn.started":
                 last_turn, allow_tools = _field(data, "turn", int), _field(data, "allow_tools", bool)
                 calls, results, loaded = (), {}, ()
+                media_retry_answer = None
                 started_calls.clear()
             elif event == "context.outputs_masked":
                 if conversation is None:
@@ -595,8 +596,11 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 message = _message(saved_message)
                 if not isinstance(message, AssistantMessage):
                     raise ResumeError("Expected an assistant message for a model reply.")
-                if one_shot_open and legacy_recovery is None:
-                    one_shot_answer = message.text or one_shot_answer
+                if one_shot_open:
+                    if legacy_recovery is None:
+                        one_shot_answer = message.text or one_shot_answer
+                    elif not message.calls and data.get("normalized_stop_reason") in {"end_turn", "max_tokens", "refusal"}:
+                        media_retry_answer = message.text
                 conversation = conversation.append(message)
                 calls = message.calls
             elif event == "tool.started":
@@ -645,6 +649,10 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 recovery, completed_tool_turn = conversation, last_turn
                 if legacy_recovery is not None:
                     legacy_recovery = conversation
+            elif event == "turn.finished" and media_retry_answer is not None and data.get("turn") == last_turn:
+                one_shot_answer = media_retry_answer or one_shot_answer
+                media_retry_answer = None
+                legacy_recovery = None
             elif event == "tool.result_replaced":
                 item = _field(data, "result", dict)
                 call_id = _field(item, "call_id", str)
