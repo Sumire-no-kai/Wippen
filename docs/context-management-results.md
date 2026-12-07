@@ -69,7 +69,8 @@ Limits of these measurements:
   changes the third message, leaving 155–184 of about 50,000 estimated
   tokens unchanged.
 - The third condition for calling a strategy better needs a per-task token
-  ceiling stated before the paid run. Setting it is an author decision.
+  ceiling stated before the paid run. It is set
+  [below](#token-ceiling-per-task).
 
 The [criteria for calling a strategy better](context-management.md#expected-position-against-existing-harnesses)
 need a same-model comparison against both current behavior and native
@@ -151,7 +152,7 @@ It measures reusable context, not provider-billed cache hits.
 
 ## Proposed paid run
 
-The approved ceiling is USD 14. The matrix below uses synthetic histories,
+The approved ceiling is USD 21. The matrix below uses synthetic histories,
 an approved account and probes that cannot execute actions. Pause before
 each request whose maximum planned charge would exceed the remaining budget.
 The runner's measured-spend stop operates between requests, so it also
@@ -160,7 +161,7 @@ this report.
 
 ### Phase A. Probe comparison
 
-Run the original nine cuts once. On Haiku use `uncompacted`, `native`,
+Run the original nine cuts twice. On Haiku use `uncompacted`, `native`,
 `handoff` and `layer3`. On DeepSeek use `uncompacted`, `current` and
 `layer3`. For the 52-input fixture run four chained cuts per arm. Use
 `uncompacted`, `native` and `handoff-layer3` on Haiku. Use `current` and
@@ -193,7 +194,7 @@ window. Report retrieval separately from first-answer scores because the
 probing lane does not execute `recall`.
 
 Use `--case cache --case parser --case worker` for the original fixture
-matrix and `--case long-session --allowed-input 80000` for the chains.
+matrix and `--case long-session --allowed-input 90000` for the chains.
 Provider measurements must fit the allowances below. Check them before
 authorizing each paid operation.
 
@@ -221,34 +222,39 @@ scripts. Implement and review those scripts before running the experiment.
 
 Calculated with `price_call` from Wippen's bundled **2026-12-02** snapshot
 at standard service and the model's official endpoint. The allowance per
-request is **90,000 input tokens** on original cases, **80,000** on the long
-fixture and **24,000** for live qualification. Probes and qualification use
+request is **90,000 input tokens** on original cases and on the long
+fixture, and **24,000** for live qualification. Probes and qualification use
 512 output tokens, and compaction requests use 4,096. The six Anthropic
 clearing requests are priced with all 24,000 input tokens written to the
 standard cache. Other requests use the uncached rates.
 
 | Model | Original probes + compactions | Long probes + compactions | Phase B requests | Estimated USD |
 | --- | ---: | ---: | ---: | ---: |
-| `claude-haiku-5-5` | 312 + 27 | 30 + 8 | 16 | 3.560328 |
-| `deepseek-flash` | 234 + 18 | 20 + 8 | 11 | 3.922906 |
-| `gpt-6.2-sol` | 0 | 22 + 8 | 12 | 5.877760 |
+| `claude-haiku-5-5` | 624 + 54 | 30 + 8 | 16 | 6.784496 |
+| `deepseek-flash` | 468 + 36 | 20 + 8 | 11 | 7.483027 |
+| `gpt-6.2-sol` | 0 | 22 + 8 | 12 | 6.477760 |
 | `gemini-3.8-flash` | 0 | 0 | 10 | 0.199200 |
-| **Total** | **546 + 45** | **72 + 24** | **49** | **13.56** |
+| **Total** | **1,092 + 90** | **72 + 24** | **49** | **20.94** |
 
-Keeping the former second repetition of the original matrix, with a 90,000
-input allowance on the new long chains, gives **USD 20.94**, **USD 6.94**
-over the ceiling. The proposed cut removes the second repetition of the
-original matrix and brings the long-chain allowance to 80,000. The observed
-largest offline long input was about 62,200 estimated tokens. The proposed
-estimate leaves about USD 0.44 of headroom. Record actual charges against
-the single USD 14 ceiling across all arms.
+The observed largest offline long input was about 62,200 estimated tokens.
+The estimate leaves about USD 0.06 of headroom, so the admission check
+above decides when to pause. Record actual charges against the single USD 21
+ceiling across all arms. The proposal in
+[#291](https://github.com/Sumire-no-kai/Wippen/pull/291) ran the original
+matrix once with an 80,000 allowance on the long chains, for USD 13.56. The
+author kept the second repetition on 2026-12-07, because a single run cannot
+separate a strategy's effect from the variation between runs of the same
+model.
 
-### Decision for the author
+### Token ceiling per task
 
 For the third [condition for calling a strategy better](context-management.md#expected-position-against-existing-harnesses),
-propose a ceiling of **300,000 metered tokens per completed coding task**
-and **110% of the same-model current baseline**. Use the stricter bound.
-Count aggregate input, including cached input, and all output, including
-reported reasoning and compaction. Apply this in a paired runnable coding
-evaluation with fixed tests and a matched stop policy. The read-only
-probe matrix above supplies evidence about retention.
+a strategy's tokens per completed coding task must stay within **110% of
+the same-model current baseline**, decided on 2026-12-07. This is a criterion
+for the comparison, not a limit Wippen enforces while it runs. It keeps a
+strategy from scoring better only by spending more. Count aggregate input, including cached
+input, and all output, including reported reasoning and compaction. Apply
+this in a paired runnable coding evaluation with fixed tests and a matched
+stop policy. The read-only probe matrix above supplies evidence about
+retention. The proposal in #291 also set an absolute bound of 300,000
+tokens; it was dropped because no measurement supports that number.
