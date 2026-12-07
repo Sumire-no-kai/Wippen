@@ -3,6 +3,8 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
+import os
+import re
 import unittest
 from unittest.mock import patch
 
@@ -56,6 +58,29 @@ class RecallTests(unittest.TestCase):
         self.assertLessEqual(offset, len(before))
         self.assertIn("中段診断".encode(), store.read_output(output)[offset:offset + 100])
 
+    def test_sequence_pages_through_a_long_record(self):
+        text = "漢" * TEXT_LIMIT + " Final requirement: keep 京都 offline."
+        self.log.append("user.message", text=text)
+        note = re.compile(r"\n\[Record exceeds the text limit\. Continue with offset=(\d+) \(next_offset\)\.\]$")
+        pages, offset = [], 0
+        while True:
+            result = self.ask(sequence=2, **({"offset": offset} if offset else {}))
+            self.assertLessEqual(len(result.encode()), TEXT_LIMIT)
+            header, body = result.split("\n", 1)
+            self.assertEqual(header, f"Sequence 2 from character {offset}" if offset else "Sequence 2")
+            if (continuation := note.search(body)) is None:
+                pages.append(body)
+                break
+            pages.append(body[:continuation.start()])
+            offset = int(continuation.group(1))
+        self.assertGreater(len(pages), 2)
+        self.assertEqual("".join(pages), text)
+        for arguments in ({"sequence": 2, "offset": len(text)}, {"query": "京都", "offset": 1}):
+            result, = execute_tool_batch(
+                (ToolCall("invalid", "recall", arguments),), self.registry, self.log, 1, available_tokens=None,
+            ).results
+            self.assertTrue(result.is_error, arguments)
+
     def test_results_and_sequence_stay_inside_byte_limit(self):
         self.log.append("user.message", text="漢" * (TEXT_LIMIT + 1))
         result = self.ask(sequence=2)
@@ -76,17 +101,47 @@ class RecallTests(unittest.TestCase):
         self.assertEqual([item.is_error for item in batch.results], [False, False])
         self.assertTrue(all("Known detail" in item.text for item in batch.results))
 
+    def test_schemas_are_plain_objects_and_recall_checks_its_arguments(self):
+        # The Anthropic Messages API answers 400 to a tool whose input_schema
+        # has oneOf, anyOf or allOf at the top level, which would fail every
+        # request of a session that offers the tool.
+        registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
+        for definition in registry.definitions:
+            self.assertEqual(definition.parameters.get("type"), "object", definition.name)
+            self.assertFalse({"oneOf", "anyOf", "allOf"} & definition.parameters.keys(), definition.name)
+        self.log.append("user.message", text="Known detail")
+        for arguments in ({}, {"query": "Known", "sequence": 2}, {"sequence": 2, "scope": "past"}):
+            result, = execute_tool_batch(
+                (ToolCall("invalid", "recall", arguments),), registry, self.log, 1, available_tokens=None,
+            ).results
+            self.assertTrue(result.is_error, arguments)
+            self.assertNotIn("Known detail", result.text)
+
+    def test_query_is_limited_in_lines_and_normalized_length(self):
+        self.log.append("user.message", text="\n".join(f"step {n}" for n in range(30)))
+        self.assertIn("Sequence 2", self.ask(query="\n".join(f"step {n}" for n in range(20))))
+        # Each archive line is matched with the lines a query can span, and
+        # NFKC can expand one character into many.
+        for query in ("\n".join(f"step {n}" for n in range(21)), "\ufdfa" * 100):
+            result, = execute_tool_batch(
+                (ToolCall("long", "recall", {"query": query}),), self.registry, self.log, 1, available_tokens=None,
+            ).results
+            self.assertTrue(result.is_error)
+            self.assertIn("1,000 characters and 20 lines", result.text)
+
     def test_match_is_literal_and_returns_exact_text(self):
         self.assertEqual(matching_excerpt("Straße", "strasse"), (0, "Straße"))
         self.assertIsNone(matching_excerpt("progress", "pro.*"))
 
 
-    def older(self, *, workdir=None, child=False, marked=False):
+    def older(self, *, workdir=None, child=False, marked=False, header=0, body=0):
         workdir = workdir or self.root
         with EventLog(self.log.path.parent) as log:
             previous = {"parent_session_id": "fixture-parent"} if child else {}
+            if header:
+                previous["system"] = "s" * header
             log.append("session.started", task=None, workdir=str(workdir), **previous)
-            log.append("user.message", text=f"keyword {log.session_id}")
+            log.append("user.message", text=f"keyword {log.session_id}" + " b" * (body // 2))
             log.append("tool.finished", text="keyword tool-output-only")
             if marked:
                 log.mark_untrusted("mcp-call", "mcp")
@@ -132,10 +187,51 @@ class RecallTests(unittest.TestCase):
         mark, = [entry for entry in records if entry["event"] == "security.context_marked"]
         self.assertEqual(mark["data"]["source"], "recall")
 
+    def test_past_counts_a_non_object_record_as_one_unreadable_log(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
+        matching = self.older()
+        for name, first in (("array", "[]"), ("text-data", '{"event": "session.started", "data": "x"}')):
+            (self.log.path.parent / f"{name}.jsonl").write_text(first + "\n", encoding="utf-8")
+        result = self.ask(query="keyword", scope="past")
+        self.assertIn(matching, result)
+        self.assertIn("2 logs could not be read", result)
+
+    def test_past_bytes_count_only_this_project_and_skip_large_logs(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
+        other = self.root / "other-project"
+        other.mkdir()
+        matching = self.older()
+        others = [self.older(workdir=other, header=1_500) for _ in range(4)]
+        large = self.older(body=4_000)
+        # Newest first: one large log of this project, other projects, then the match.
+        for age, identifier in enumerate((large, *others, matching)):
+            moment = 1_700_000_000_000_000_000 - age * 1_000_000_000
+            os.utime(self.log.path.parent / f"{identifier}.jsonl", ns=(moment, moment))
+        with patch("wippen.tools.recall_past.PAST_BYTES", 3_000):
+            result = self.ask(query=matching, scope="past")
+        self.assertIn(f"Session {matching}, sequence 2", result)
+        self.assertIn("Searched 1 prior project sessions and skipped 1 ", result)
+        self.assertNotIn("scan budget was reached", result)
+
     def test_past_budgets_discard_unfinished_session(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_past_sessions=True)
         matching = self.older(marked=True)
         with patch("wippen.tools.recall_past.PAST_BYTES", 500):
+            result = self.ask(query="keyword", scope="past")
+        self.assertIn("skipped 1 ", result)
+        self.assertNotIn(matching, result)
+        self.assertFalse(self.log.untrusted)
+        clock = [0.0]
+
+        def expire_after_match(text, query):
+            found = matching_excerpt(text, query)
+            if found is not None:
+                clock[0] = 10.0
+            return found
+
+        # The time limit passes after the match but before the marker record.
+        with (patch("wippen.tools.recall_past.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_past.matching_excerpt", expire_after_match)):
             result = self.ask(query="keyword", scope="past")
         self.assertIn("scan budget was reached", result)
         self.assertNotIn(matching, result)

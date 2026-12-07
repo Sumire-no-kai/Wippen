@@ -22,24 +22,44 @@ class ScanStopped(Exception):
 
 @dataclass
 class ScanBudget:
+    """The time limit covers the whole scan. Bytes count only this project's logs.
+
+    Every log's first record must be read to learn its project. Charging those
+    records would let other projects' and child sessions' logs in the shared
+    state directory use up the budget before an older log of this project.
+    """
+
     deadline: float
     bytes_left: int
 
     def check(self):
-        if monotonic() >= self.deadline or self.bytes_left <= 0:
+        if monotonic() >= self.deadline:
             raise ScanStopped
 
-    def read_record(self, stream) -> dict | None:
+    def read_record(self, stream, *, charge: bool = True) -> dict | None:
         self.check()
-        line = stream.readline(self.bytes_left)
-        self.bytes_left -= len(line)
+        # An uncharged first record is still bounded by the whole byte budget.
+        limit = self.bytes_left if charge else PAST_BYTES
+        if limit <= 0:
+            # A spent budget proves a complete scan only at the end of the file.
+            if stream.read(1):
+                raise ScanStopped
+            return None
+        line = stream.readline(limit)
+        if charge:
+            self.bytes_left -= len(line)
         if not line:
             return None
         if not line.endswith(b"\n"):
-            if self.bytes_left == 0:
+            if charge and self.bytes_left == 0:
                 raise ScanStopped
             raise ValueError("Incomplete session record.")
-        return json.loads(line)
+        record = json.loads(line)
+        # Valid JSON of another shape would fail later with an error outside
+        # the per-log handling, ending the whole search for one damaged log.
+        if not isinstance(record, dict) or not isinstance(record.get("data"), dict):
+            raise ValueError("Expected a session record object.")
+        return record
 
 
 def _project(started: dict) -> str | None:
@@ -90,11 +110,11 @@ def search_past(path: Path, query: str, report_untrusted) -> str:
     """Return only sessions checked through EOF, so a late marker cannot be missed."""
     budget = ScanBudget(monotonic() + PAST_SECONDS, PAST_BYTES)
     hits = Hits()
-    checked = searched = unreadable = 0
+    checked = searched = skipped = unreadable = 0
     stopped = False
     try:
         with _open_history(path) as current:
-            first = budget.read_record(current)
+            first = budget.read_record(current, charge=False)
         if first is None or first.get("event") != "session.started" or (project := _project(first["data"])) is None:
             return hits.result("Project history is unavailable for this session.")
         started = datetime.fromisoformat(first["time"])
@@ -102,13 +122,20 @@ def search_past(path: Path, query: str, report_untrusted) -> str:
             checked += 1
             try:
                 with _open_history(candidate) as stream:
-                    row = budget.read_record(stream)
+                    row = budget.read_record(stream, charge=False)
                     if row is None or row.get("event") != "session.started":
                         continue
                     data = row["data"]
                     if (data.get("parent_session_id") or _project(data) != project
                             or datetime.fromisoformat(row["time"]) >= started):
                         continue
+                    # Skip a log that cannot fit as a whole. Its matches would
+                    # be withheld after a partial scan anyway, and reading it
+                    # would leave nothing for the older logs behind it.
+                    if os.fstat(stream.fileno()).st_size > budget.bytes_left:
+                        skipped += 1
+                        continue
+                    budget.bytes_left -= stream.tell()
                     results, marked = _scan_one(stream, row, query, budget)
                     searched += 1
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, ResumeError):
@@ -124,7 +151,8 @@ def search_past(path: Path, query: str, report_untrusted) -> str:
         stopped = True
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return hits.result("Project history could not be read.")
-    progress = f"Searched {searched} prior project sessions, checked {checked} logs, read {PAST_BYTES - budget.bytes_left:,} bytes."
+    progress = (f"Searched {searched} prior project sessions and skipped {skipped} larger than the remaining byte "
+                f"budget; checked {checked} logs and read {PAST_BYTES - budget.bytes_left:,} bytes of project logs.")
     if unreadable:
         progress += f" {unreadable} logs could not be read."
     if stopped:
