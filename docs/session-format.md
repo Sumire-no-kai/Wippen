@@ -56,7 +56,7 @@ The outer fields are `version: 1`, `session_id`, `sequence`, `event`, UTC `time`
 | `input.tool_progress_retained` (v3) | `turn` identifies the last fully paired tool batch in an interrupted interactive input. | Restore the active window at that boundary, including any later completed compaction, and close the input with its known usage. A historical cancellation or resume without this marker keeps its original replay behavior. |
 | `tool.batch_recovered` (v3) | `turn` and synthesized `results` for a batch left open by an interrupted process. Existing results stay in their original tool events. Replaying the event uses each stored result’s text and error flag. | Append the ordered tool results and close the interrupted input while retaining its usage. |
 | `tool.result_replaced` (v2) | `turn`, `tool_sequence` pointing to the original `tool.finished`, and the complete corrected `result` with its call ID. Replace that result in the active batch in place. Preserve its siblings, call order and loaded tool definitions. The durable replacement is a recovery boundary even if the process stops before the retry | Replace the identified result and retain this completed batch across interruption. |
-| `tool.loaded` | `turn`, and the `definitions` persisted in declaration order. Recorded only after every `tool.finished` of the same batch; on continuation, native tool declarations are appended from this position. `session.started.tools` keeps the native tool list of the first turn, and `tool_loading: "inline"` means deferred loading is enabled | Collect declarations to append at the end of the batch. |
+| `tool.loaded` | `turn`, and the `definitions` persisted in declaration order. Recorded only after every `tool.finished` of the same batch; on continuation, native tool declarations are appended from this position. `session.started.tools` keeps the native tool list of the first turn, and `tool_loading: "inline"` means deferred loading is enabled | Collect declarations for the batch. Messages encodes an unconsumed addition after the last contiguous new user input before the next assistant turn. The original batch and logged native messages stay unchanged. |
 | `todo.updated` | The new list `items` accepted by the session todo tool. Each item has `text` and `status`. The log appends the full list each time, and an empty list means the list was cleared | Replace the restored todo list. |
 | `mcp.server` | Server name, transport and status. Connection events are `starting`, `ready` and `failed`; a failed request uses `request_failed`; shutdown uses `exited` or `exit_failed` | Ignore for replay. |
 | `network.connection` | Records a confined command's normalized `host`, numeric `port` and connection `outcome`, linked by `call_id`. Modern records include `by` (`preapproved`, `user`, `policy` or `broker`) and optional interactive grant `scope`. An allowed connection has one record: closing or resetting it later adds none, though expiry of its grant is still recorded as `expired`. Earlier writers could add `cancelled` or `upstream_failed` for that teardown. Records exclude URLs, proxy credentials, headers and payloads. | Ignore for replay. Live destination grants are requested again. |
@@ -281,6 +281,23 @@ Protocol references were checked on 2026-12-01. For PDF inputs on Responses and 
 | Gemini Interactions | A mixed `user_input.content` contains ordered text, image and document parts. Inline images and PDFs use their MIME type and base64 data. | A mixed `function_result.result` holds ordered parts, with `name`, `call_id` and `is_error` on the step. Gemini 3.8 Flash accepts PNG, JPEG, WebP and PDF here. Text-only results keep their original string. [Interactions schema](https://aistudio.google.com/api-reference/interactions-api#Resource:FunctionResultStep) · [Gemini 3.8 Flash inputs](https://aistudio.google.com/docs/models/gemini-3.8-flash) · [Multimodal function results](https://aistudio.google.com/docs/function-calling#multimodal) |
 
 Checked 2026-12-01. OpenAI's API reference documents `auto` as the default image detail and the installed OpenAI 3.60.0 SDK declares the field required. Wippen always encodes that value for user and tool images. The archive stores the original bytes. [Responses create reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+
+Tool addition ordering was checked on 2026-12-07. Messages requires system
+tool additions after the newest user message before an assistant reply. For
+a batch followed by an input after interruption or a retained unsent input,
+the encoder emits the addition after that input. A reminder alone keeps its
+existing location inside the tool-result group. Replay reads the same
+`tool.loaded` records and preserves earlier native assistant content.
+[Claude tool and instruction changes](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions)
+
+Responses places `additional_tools` in its ordered item array and replays the
+item in that position. Gemini Interactions uses the request's tools and
+system instruction plus paired function-result steps, with no late inline
+declarations in Wippen. Chat Completions pairs tools by call ID, with no
+documented Messages-style adjacency constraint in the reviewed reference.
+[Responses prefix rules](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged) ·
+[Gemini Interactions](https://aistudio.google.com/docs/interactions-overview) ·
+[Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
 
 ### Compaction and old images
 
