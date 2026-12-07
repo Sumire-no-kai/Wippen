@@ -30,7 +30,12 @@ def project_identity(start: Path) -> Path:
         if marker.is_dir():
             gitdir = marker
         elif marker.is_file():
-            line = marker.read_text(encoding="utf-8").strip()
+            # A decoding error is a ValueError the CLI does not report, so it
+            # would end startup with a traceback instead of naming the file.
+            try:
+                line = marker.read_text(encoding="utf-8").strip()
+            except UnicodeDecodeError as exc:
+                raise RuleError(f"Invalid Git directory pointer in {marker}.") from exc
             if not line.startswith("gitdir: ") or "\n" in line or not line[8:]:
                 raise RuleError(f"Invalid Git directory pointer in {marker}.")
             gitdir = directory / line[8:]
@@ -40,6 +45,8 @@ def project_identity(start: Path) -> Path:
             common = (gitdir / "commondir").read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             return gitdir.resolve()
+        except UnicodeDecodeError as exc:
+            raise RuleError(f"Invalid common Git directory pointer in {gitdir / 'commondir'}.") from exc
         if not common or "\n" in common:
             raise RuleError(f"Invalid common Git directory pointer in {gitdir / 'commondir'}.")
         return (gitdir / common).resolve()

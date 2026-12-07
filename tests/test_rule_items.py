@@ -56,6 +56,18 @@ class RuleItemsTests(unittest.TestCase):
         self.assertEqual(project_identity(nested), main_git)
         self.assertEqual(self.load(nested).project.path, self.load().project.path)
 
+    def test_undecodable_git_pointers_are_reported_as_rule_errors(self):
+        # The CLI reports rule errors at startup; any other exception is a traceback.
+        (self.work / ".git").write_bytes(b"gitdir: \xff\n")
+        with self.assertRaisesRegex(RuleError, "Invalid Git directory pointer"):
+            project_identity(self.work)
+        admin = self.root / "admin"
+        admin.mkdir()
+        (admin / "commondir").write_bytes(b"\xff\n")
+        (self.work / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuleError, "Invalid common Git directory pointer"):
+            project_identity(self.work)
+
     def test_caps_and_malformed_files(self):
         items = tuple(Item.parse(instruction(f"r{i}", "a" * 1000)) for i in range(10))
         check_caps(items)
