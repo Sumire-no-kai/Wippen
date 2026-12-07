@@ -188,6 +188,26 @@ class RuleItemsTests(unittest.TestCase):
         decision = policy.decide("write_file", read_only=False, resource=self.work / "migrations" / "schema.sql")
         self.assertEqual(decision.effect, "deny")
 
+    def test_compaction_restates_edited_file_rules_and_rewinds_chat_rules(self):
+        files = self.load()
+        files.all.write((Item.parse(instruction("same", "Original file rule.")),))
+        started = self.load().record()
+        files.all.write((Item.parse(instruction("same", "Current file rule.")),))
+        retained = instruction("retained", "Keep this chat rule.")
+        discarded = instruction("discarded", "Rewound chat rule.")
+        events = [
+            {"event": "session.started", "data": {"rules": started, "chat_rules": [retained]}},
+            {"event": "user.message", "sequence": 2, "data": {"text": "Request."}},
+            {"event": "rules.changed", "data": self.load().change_fields() | {"chat_rules": [discarded]}},
+            {"event": "conversation.rewound", "data": {"input_sequence": 2}},
+        ]
+        note = restated_rules(events)
+        self.assertIn("All projects:\n- [same] Current file rule.", note)
+        self.assertIn("[retained] Keep this chat rule.", note)
+        self.assertIn("[discarded]", note)
+        self.assertNotIn("Rewound chat rule.", note)
+        self.assertNotIn("Original file rule.", note)
+
     def test_resume_keeps_prefix_and_replays_exact_notice_once(self):
         first = Item.parse(instruction("a", "Original"))
         self.load().all.write((first,))

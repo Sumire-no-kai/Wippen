@@ -16,7 +16,7 @@ CONSTRAINT_SOURCE_TOKENS = 2_048
 CONSTRAINT_HEADING = "Constraints and requirements"
 EXTRACTION = (
     "\nAdd a '## Constraints and requirements' section with explicit requirements from the "
-    "separate excerpts of user input below. Put one exact quotation of a whole sentence or line "
+    "separate excerpts of user input below. Put one exact quotation of a whole sentence, paragraph or list item "
     "per line, as a Markdown bullet containing a JSON string. Leave the section empty when there "
     "are no quotations."
 )
@@ -25,6 +25,7 @@ EXTRACTION = (
 # ASCII . ! ? end a sentence only before whitespace, so "3.12" or "setup.py"
 # stay whole. Full-width forms end one directly, as no space follows them.
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[\u3002\uff0e\uff01\uff1f])")
+_LIST_MARKER = re.compile(r"\s*(?:[-*+]|\d+[.)])\s+")
 
 
 @dataclass(frozen=True)
@@ -171,19 +172,30 @@ def split_constraint_section(summary: str) -> tuple[str, tuple[str, ...]]:
 
 
 def is_whole_statement(quote: str, text: str) -> bool:
-    """Accept a quotation only as a whole line or a whole sentence of the user's text.
+    """Accept a complete sentence, paragraph, or explicit list item.
 
     A substring check would let a summary cut "Never touch migrations/." down to
-    "touch migrations/." and carry the reversed meaning as a requirement. Lines
-    and sentences are compared with whitespace runs collapsed, because a summary
-    reflows text and a sentence can be wrapped across lines.
+    "touch migrations/." and carry the reversed meaning as a requirement. Treat
+    line breaks within paragraphs and list items as whitespace.
     """
     wanted = " ".join(quote.split())
     if not wanted:
         return False
-    lines = text.splitlines()
-    units = (*lines, *(part for unit in (*lines, " ".join(text.split())) for part in _SENTENCE_END.split(unit)))
-    return any(" ".join(unit.split()) == wanted for unit in units)
+    blocks: list[str] = []
+    block: list[str] = []
+    for line in text.splitlines():
+        if block and (not line.strip() or _LIST_MARKER.match(line)):
+            blocks.append(" ".join(" ".join(block).split()))
+            block.clear()
+        if line.strip():
+            block.append(line)
+    if block:
+        blocks.append(" ".join(" ".join(block).split()))
+    for unit in blocks:
+        content = _LIST_MARKER.sub("", unit, count=1)
+        if wanted in (unit, content) or wanted in _SENTENCE_END.split(content):
+            return True
+    return False
 
 
 def validate_quotes(candidates: tuple[str, ...], inputs: tuple[str, ...], tokens: int) -> tuple[str, ...]:

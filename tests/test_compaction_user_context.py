@@ -21,15 +21,19 @@ class UserCompactionContextTests(TestCase):
         self.assertEqual(pins.excluded, (".", "é" * 5))
         self.assertEqual(validate_quotes(("Oldest.", "Injected.", "Oldest."), pins.sources, 30), ("Oldest.",))
 
-    def test_quotes_must_be_whole_lines_or_sentences(self):
+    def test_quotes_must_be_whole_sentences_paragraphs_or_list_items(self):
         message = ("Use Python 3.12 and keep setup.py. Never touch migrations/.\n"
-                   "Always ask\nbefore deleting files!\n  Keep   the API stable  \n"
+                   "Always ask\nbefore deleting files!\n\n  Keep   the API stable  \n\n"
                    "\u4e0d\u8981\u6539\u6d4b\u8bd5\u3002\u5148\u95ee\u6211\uff1f")
         accepted = ("Never touch migrations/.", "Use Python 3.12 and keep setup.py.", "Always ask before deleting files!",
                     "Keep the API stable", "\u4e0d\u8981\u6539\u6d4b\u8bd5\u3002", "\u5148\u95ee\u6211\uff1f")
         rejected = ("touch migrations/.", "Never touch migrations/", "a", "Use Python 3.", "keep setup.py.",
                     "ask before deleting files!", "\u4e0d\u8981\u6539")
         self.assertEqual(validate_quotes(accepted + rejected, (message,), 1_000), accepted)
+        wrapped = "Do not\nchange the report format.\n\n- Never\n  delete reports\n- Keep tests"
+        complete = ("Do not change the report format.", "Never delete reports", "Keep tests")
+        fragments = ("change the report format.", "delete reports", "Do not", "Never")
+        self.assertEqual(validate_quotes(complete + fragments, (wrapped,), 1_000), complete)
         # A clipped message is checked whole, so the cut cannot create a sentence.
         pins = select_user_pins(("Background. Never touch migrations/.", "Newest."), 5)
         self.assertEqual((pins.kept, pins.excluded), (("Newest.", "Backgr"), ("ound. Never touch migrations/.",)))
