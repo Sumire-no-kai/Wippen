@@ -402,7 +402,8 @@ def run(
                 input_tokens=reply.input_tokens,
                 **({"service_tier": reply.service_tier} if reply.service_tier is not None else {}),
                 tokens=reported_tokens,
-                message=None if rejected else message_record(message),
+                message=message_record(message) if reply.replayable and not rejected else None,
+                **({"partial_text": message.text} if not reply.replayable and message.text else {}),
                 context_edits=reply.context_edits,
                 elapsed_ns=monotonic_ns() - attempt_started - display_ns,
                 first_output_ns=first_output_ns - (attempt_started - model_started) if first_output_ns is not None else None,
@@ -430,11 +431,12 @@ def run(
                 stop = "usage_unavailable"
             if should_cancel is not None and should_cancel():
                 stop = "cancelled"
-            if last_turn:
-                # The note preceded this reply in the request. Keep it in the
-                # conversation so a later request repeats the same prefix.
-                conversation = conversation.append(UserMessage(final_turn_prompt, kind="final_turn"))
-            conversation = conversation.append(message)
+            if reply.replayable:
+                if last_turn:
+                    # The note preceded this reply in the request. Keep it in the
+                    # conversation so a later request repeats the same prefix.
+                    conversation = conversation.append(UserMessage(final_turn_prompt, kind="final_turn"))
+                conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
             # A finished answer keeps its own stop reason, as with the token budget.
             if stop == "tool_use":

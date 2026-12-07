@@ -16,7 +16,7 @@ from wippen import cli
 from wippen.core.tool_registry import ToolRegistry
 from wippen.tools.file_tools import read_file_tool
 from wippen.tools import file_tools
-from wippen.core.messages import UserMessage, message_record, FINAL_TURN, CompactionError, Conversation, ModelError, ToolMessage, ToolResult
+from wippen.core.messages import AssistantMessage, NativeContent, UserMessage, message_record, FINAL_TURN, CompactionError, Conversation, ModelError, ToolMessage, ToolResult
 from wippen.providers.openai_responses import ResponsesSession
 
 
@@ -169,6 +169,45 @@ class OpenAIResponsesTests(unittest.TestCase):
             (result.stop_reason, result.provider_detail, result.message.calls, result.usage),
             ("error", "invalid_function_calls", (), USAGE),
         )
+
+    def test_invalid_function_call_cannot_enter_live_or_saved_history(self):
+        from wippen.core.context import ContextLimits
+        from wippen.core.events import EventLog
+        from wippen.core.loop import run
+        from wippen.core.sessions import restore
+
+        bad = {**CALL, "status": "incomplete"}
+        session, requests, _ = self.create_session(
+            sse(terminal([bad])), *(sse(terminal([ANSWER])) for _ in range(3)),
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            started = {"task": "Read scores.csv."}
+            conversation = Conversation.start(started["task"])
+            with EventLog(root) as log:
+                log.append("session.started", **started)
+                result = run(session, log, root, conversation=conversation, registry=ToolRegistry(()),
+                             max_turns=1, token_budget=None, on_text=self.fail,
+                             context_limits=ContextLimits(100_000))
+                log.append("session.finished", answer=result.answer, tokens=result.tokens,
+                           stop_reason=result.stop_reason)
+            restored = restore(log.path, started)
+            with EventLog(root) as legacy:
+                legacy.append("session.started", **started)
+                legacy.append("turn.started", turn=1, allow_tools=False)
+                legacy.append("model.finished", tokens=38,
+                              message=message_record(AssistantMessage("", native=NativeContent("openai", (bad,)))))
+                legacy.append("session.finished", answer="", tokens=38, stop_reason="error")
+            restored_legacy = restore(legacy.path, started)
+        self.assertEqual((result.stop_reason, result.tokens), ("error", 38))
+        self.assertEqual(result.conversation, conversation)
+        self.assertEqual(restored.conversation, conversation)
+        self.assertEqual(restored.tokens, 38)
+        self.assertEqual(restored_legacy.conversation, conversation)
+        for history in (result.conversation, restored.conversation, restored_legacy.conversation):
+            reply(session, history.append(UserMessage("Try again.")), allow_tools=True,
+                  on_output=lambda: None, on_text=self.fail)
+            self.assertTrue(all(item.get("type") != "function_call" for item in requests[-1]["input"]))
 
     def test_native_compaction_preserves_the_returned_window_and_appends_final_reminder(self):
         retained = {

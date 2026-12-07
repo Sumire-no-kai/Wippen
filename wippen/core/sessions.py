@@ -518,7 +518,15 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             elif event == "model.finished":
                 saved_message = _field(data, "message", dict, NoneType)
                 if saved_message is None:
-                    continue  # An incomplete model stream has no reply to append.
+                    continue  # This model attempt supplied no replayable reply.
+                message = _message(saved_message)
+                if not isinstance(message, AssistantMessage):
+                    raise ResumeError("Expected an assistant message for a model reply.")
+                # Older Responses logs retained rejected native function items
+                # without corresponding normalized calls or tool results.
+                if (not message.calls and message.native is not None and message.native.protocol == "openai"
+                        and any(item.get("type") == "function_call" for item in message.native.items)):
+                    continue
                 withdrawable, media_sequences = None, {}
                 if conversation is None:
                     raise ResumeError("A model reply has no preceding input.")
@@ -528,9 +536,6 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     if not isinstance(first.get("final_turn_prompt"), str):
                         raise ResumeError("The log does not record the last-turn note it sent.")
                     conversation = conversation.append(UserMessage(first["final_turn_prompt"], kind="final_turn"))
-                message = _message(saved_message)
-                if not isinstance(message, AssistantMessage):
-                    raise ResumeError("Expected an assistant message for a model reply.")
                 conversation = conversation.append(message)
                 calls = message.calls
             elif event == "tool.started":

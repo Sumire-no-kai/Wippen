@@ -350,6 +350,7 @@ class ResponsesSession(SessionMedia):
             usage=usage.to_dict() if usage is not None else None,
             tokens=usage.total_tokens if usage is not None else None,
             input_tokens=usage.input_tokens if usage is not None else None,
+            replayable=not invalid_calls,
         )
 
 
