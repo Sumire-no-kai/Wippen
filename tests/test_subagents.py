@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Thread
+from time import monotonic
 from unittest.mock import patch
 
 import httpx2
@@ -22,6 +23,7 @@ from wippen import cli
 from wippen.core.context import ContextLimits, InputCount, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession, run
+from wippen.providers.deadline import child_deadline, child_request_scope
 from wippen.providers.pricing import price_call
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolCall
 from wippen.tools.subagents import SubagentTool
@@ -215,6 +217,27 @@ class SubagentTests(unittest.TestCase):
             ]
             self.assertEqual(tuple(child_started[key] for key in ("max_turns", "token_budget", "session_timeout_seconds")),
                              (1, 400, 30))
+
+    def test_parallel_children_inherit_the_outer_session_deadline(self):
+        outer_deadline = monotonic() + 30
+        seen = []
+
+        @contextmanager
+        def factory(_definitions):
+            seen.append(child_deadline.get())
+            yield Session(reply("Done."))
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tool = make_tool(root, factory, timeout=60, request_scope=child_request_scope)
+            calls = tuple(ToolCall(key, tool.definition.name, {"task": key}) for key in ("first", "second"))
+            with EventLog(root / "logs") as log, child_request_scope(outer_deadline):
+                batch = execute_tool_batch(calls, ToolRegistry((tool,)), log, 1)
+
+        self.assertEqual(seen, [outer_deadline, outer_deadline])
+        self.assertEqual(len(batch.results), 2)
+        self.assertFalse(any(result.is_error for result in batch.results))
+        self.assertIsNone(child_deadline.get())
 
     def test_cli_child_deadline_interrupts_delayed_headers_and_a_slow_stream(self):
         step, response = chat_fixtures.chunk, chat_fixtures.stream

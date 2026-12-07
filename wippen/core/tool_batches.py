@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
+from contextvars import copy_context
 from dataclasses import asdict, dataclass, field, replace
 from queue import Empty, SimpleQueue
 from threading import Event, Lock
@@ -348,7 +349,9 @@ def _run_read_group(
 
     executor = ThreadPoolExecutor(max_workers=min(registry.worker_limit(calls, MAX_READ_WORKERS), len(calls)))
     try:
-        pending = {executor.submit(read, invocation) for invocation in invocations}
+        # Each worker inherits the invoking session's settings, including its
+        # provider deadline. A context cannot run in two threads at once.
+        pending = {executor.submit(copy_context().run, read, invocation) for invocation in invocations}
         if approve is None and should_cancel is None:
             for future in as_completed(pending):
                 future.result()
