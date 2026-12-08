@@ -71,15 +71,22 @@ def forget_index(path: Path) -> None:
             _forget(db, name)
 
 
-def _read_source(path, stream, budget, scrub):
-    row = budget.read_record(stream, charge=False)
-    if row is None or row.get("event") != "session.started":
+def _searchable_project(path: Path, first: dict | None) -> str | None:
+    """Return the project of a log that past recall covers, or None for any other log."""
+    if first is None or first.get("event") != "session.started":
         return None
-    data = row["data"]
-    project = _project(data)
-    if (project is None or is_hidden(path, row["session_id"]) or data.get("parent_session_id")
+    data = first["data"]
+    if (is_hidden(path, first["session_id"]) or data.get("parent_session_id")
             or data.get("memory_temporary") or data.get("memory_dream")):
         return None
+    return _project(data)
+
+
+def _read_source(stream, row, project, budget, scrub):
+    """Check every value the index stores, so a damaged log fails before any write.
+
+    A revision in the sessions table then always has all of its records.
+    """
     budget.bytes_left -= stream.tell()
     trust = HistoryTrust()
     identifier = row["session_id"]
@@ -88,7 +95,13 @@ def _read_source(path, stream, budget, scrub):
     while row is not None:
         trust.advance(row["event"], row["data"])
         if text := past_text(row, scrub):
-            rows.append((fold(text), position, row["sequence"]))
+            sequence = row["sequence"]
+            if type(sequence) is not int or not 0 < sequence < 2**63:
+                raise ValueError("Expected a positive record sequence.")
+            # SQLite stores UTF-8, so a lone surrogate, as from undecodable
+            # terminal input, is stored as "?". Hits are checked against the
+            # original record.
+            rows.append((fold(text).encode(errors="replace").decode(), position, sequence))
         position = stream.tell()
         row = budget.read_record(stream)
     return identifier, scrub(project), trust.untrusted, rows
@@ -121,10 +134,13 @@ def _refresh(db, path, scrub):
                         stamp = revision(opened)
                         if snapshots.get(source.name) == stamp:
                             continue
-                        if opened.st_size > min(PAST_BYTES, budget.bytes_left):
+                        first = budget.read_record(stream, charge=False)
+                        project = _searchable_project(source, first)
+                        # Count only logs past recall covers, as the scan does.
+                        if project is not None and opened.st_size > min(PAST_BYTES, budget.bytes_left):
                             skipped += 1
                             continue
-                        parsed = _read_source(source, stream, budget, scrub)
+                        parsed = None if project is None else _read_source(stream, first, project, budget, scrub)
                         if revision(os.fstat(stream.fileno())) != stamp:
                             continue
                     if source.name in snapshots:

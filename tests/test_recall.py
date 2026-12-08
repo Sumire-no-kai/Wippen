@@ -264,6 +264,25 @@ class RecallTests(unittest.TestCase):
                 self.assertIn(f"Session {matching}, sequence 2", result)
                 self.assertIn(unreadable, result)
 
+    def test_index_stores_all_of_a_log_or_none_of_it(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        # Typed input decoded with surrogateescape can hold a lone surrogate,
+        # which SQLite cannot store as UTF-8.
+        with EventLog(self.log.path.parent) as escaped:
+            escaped.append("session.started", task=None, workdir=str(self.root))
+            for text in ("keyword alpha", "undecodable \udc80 input", "keyword omega"):
+                escaped.append("user.message", text=text)
+        damaged = self.older()
+        path = self.log.path.parent / f"{damaged}.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[1]["sequence"] = [2]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        for _ in range(2):
+            result = self.ask(query="keyword omega", scope="past")
+            self.assertIn(f"Session {escaped.session_id}, sequence 4", result)
+            self.assertIn("index candidates", result)
+            self.assertIn("1 unreadable logs", result)
+
     def test_missing_trigram_support_falls_back_and_keeps_lifecycle_working(self):
         from wippen.core.memory_items import MemoryStore
         from wippen.core.session_lifecycle import archive, delete
@@ -279,6 +298,16 @@ class RecallTests(unittest.TestCase):
             archive(self.log.path.parent / f"{archived}.jsonl")
             delete(self.log.path.parent / f"{deleted}.jsonl", MemoryStore(self.root / "memory"), (), frozenset())
         self.assertFalse((self.log.path.parent / f"{deleted}.jsonl").exists())
+
+    def test_index_reports_only_skipped_logs_in_scope(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        matching = self.older()
+        self.older(child=True, body=4_000)
+        self.older(body=4_000)
+        with patch("wippen.tools.recall_index.PAST_BYTES", 3_000):
+            result = self.ask(query="keyword", scope="past")
+        self.assertIn(f"Session {matching}, sequence 2", result)
+        self.assertIn("Skipped 1 over budget", result)
 
     def test_past_scopes_project_and_propagates_a_late_marker(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="project")
