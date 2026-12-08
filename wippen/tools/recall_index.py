@@ -19,6 +19,12 @@ MAX_CANDIDATES = 256
 # SQLite 3.34.0 added the trigram tokenizer. Python on Linux uses the system
 # library, so an older one, or a build without FTS5, uses the bounded scan.
 TOKENIZER = "trigram case_sensitive 1"
+# Recall waits briefly and falls back to the scan. Archive and delete wait out
+# a refresh in another session, which holds the write lock for at most
+# BUILD_SECONDS plus the one log it is storing, and hit verification, which
+# reads for about a second. Both are writers, so WAL would not remove the wait.
+RECALL_WAIT = 0.15
+LIFECYCLE_WAIT = 10.0
 BAD_HISTORY = (OSError, ValueError, TypeError, KeyError, RuntimeError, ResumeError)
 
 
@@ -27,7 +33,7 @@ def revision(info: os.stat_result) -> str:
     return ":".join(str(part) for part in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
 
 
-def _connect(directory: Path) -> sqlite3.Connection:
+def _connect(directory: Path, wait: float = RECALL_WAIT) -> sqlite3.Connection:
     path = directory / INDEX_NAME
     try:
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -36,7 +42,7 @@ def _connect(directory: Path) -> sqlite3.Connection:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or os.name != "nt" and info.st_mode & 0o077:
         raise OSError("Recall index is not a private regular file.")
-    return sqlite3.connect(path, timeout=0.15)
+    return sqlite3.connect(path, timeout=wait)
 
 
 def _database(directory: Path) -> sqlite3.Connection:
@@ -61,14 +67,22 @@ def forget_index(path: Path) -> None:
     """Remove a session from the derived index if one exists."""
     if not (path.parent / INDEX_NAME).exists():
         return
-    with closing(_connect(path.parent)) as db, db:
-        # Without FTS5 trigram support, the file was created but its text
-        # table was not, so it holds nothing to forget.
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'searchable'").fetchone() is None:
-            return
-        names = db.execute("SELECT name FROM sessions WHERE session_id = ?", (path.stem,)).fetchall()
-        for (name,) in names:
-            _forget(db, name)
+    try:
+        with closing(_connect(path.parent, LIFECYCLE_WAIT)) as db, db:
+            # Without FTS5 trigram support, the file was created but its text
+            # table was not, so it holds nothing to forget.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'searchable'").fetchone() is None:
+                return
+            names = db.execute("SELECT name FROM sessions WHERE session_id = ?", (path.stem,)).fetchall()
+            for (name,) in names:
+                _forget(db, name)
+    except sqlite3.OperationalError as exc:
+        if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY:
+            raise
+        from ..core.session_lifecycle import LifecycleError
+
+        raise LifecycleError("Another Wippen session is updating the recall index. "
+                             "Retry the command in a moment.") from exc
 
 
 def _searchable_project(path: Path, first: dict | None) -> str | None:
@@ -117,6 +131,9 @@ def _refresh(db, path, scrub):
             paths = _candidates(path, budget)
             present = {source.name for source in paths}
             for name in snapshots.keys() - present:
+                # Each removal scans the text table, so the deadline bounds
+                # how long this transaction holds the write lock.
+                budget.check()
                 if name != path.name:
                     _forget(db, name)
             for source in paths:

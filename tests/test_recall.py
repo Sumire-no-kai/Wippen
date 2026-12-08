@@ -299,6 +299,30 @@ class RecallTests(unittest.TestCase):
             delete(self.log.path.parent / f"{deleted}.jsonl", MemoryStore(self.root / "memory"), (), frozenset())
         self.assertFalse((self.log.path.parent / f"{deleted}.jsonl").exists())
 
+    def test_lifecycle_waits_for_an_index_refresh_and_reports_a_busy_index(self):
+        import sqlite3
+        import threading
+        from wippen.core.session_lifecycle import LifecycleError, archive
+
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        first, second = self.older(), self.older()
+        self.ask(query="keyword", scope="past")
+        holder = sqlite3.connect(self.log.path.parent / "recall.sqlite3", isolation_level=None,
+                                 check_same_thread=False)
+        self.addCleanup(holder.close)
+        # A refresh in another session holds the write lock for its transaction.
+        holder.execute("BEGIN IMMEDIATE")
+        release = threading.Timer(0.5, holder.execute, ("COMMIT",))
+        release.start()
+        self.addCleanup(release.join)
+        archive(self.log.path.parent / f"{first}.jsonl")
+        release.join()
+        holder.execute("BEGIN IMMEDIATE")
+        with (patch("wippen.tools.recall_index.LIFECYCLE_WAIT", 0.2),
+              self.assertRaisesRegex(LifecycleError, "updating the recall index")):
+            archive(self.log.path.parent / f"{second}.jsonl")
+        holder.execute("COMMIT")
+
     def test_index_reports_only_skipped_logs_in_scope(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
         matching = self.older()
