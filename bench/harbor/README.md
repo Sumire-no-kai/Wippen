@@ -95,11 +95,13 @@ harbor version show "$TB_DATASET" --tasks --json > dataset-4.1.0.json
 The leaderboard publishes only overall metrics, but each row lists its
 trials on Harbor Hub. Confirm with Harbor's own commands that each trial's
 task and reward can be read. The Hub job and download commands need an
-account (`harbor auth login`). The first comparison is the Claude Code row
-with `claude-haiku-5-5` at `max` effort: 330 trials from job
-`7c0a5496-b45a-56f9-bd0a-b6e13bbd4485` and Claude Code 2.1.311. The second
-is the Codex row with `gpt-6.2-sol` at `max` effort: 330 trials from job
-`599de402-853f-5d2a-ba01-99dd7095987f` and Codex 0.169.0.
+account (`harbor auth login`). The Haiku pilot compares two Software tasks,
+`mvcc-lsm-compaction` and `nextjs-performance`, with the Claude Code row for
+`claude-haiku-5-5` at `max` effort: 330 trials from job
+`7c0a5496-b45a-56f9-bd0a-b6e13bbd4485` and Claude Code 2.1.311. The full
+32-task comparison is with the Codex row for `gpt-6.2-sol` at `max` effort:
+330 trials from job `599de402-853f-5d2a-ba01-99dd7095987f` and Codex 0.169.0
+([decision of 2026-12-08](../../docs/plan.md)).
 [Claude Code submission](https://github.com/harbor-framework/terminal-bench/blob/b0864e7b4f619a2cbb293d5fe05d1c3e459fe796/leaderboard/submissions/2026-11-12-4-1-0-haiku-5-5-max-claude-code-regrade.json) ·
 [Codex submission](https://github.com/harbor-framework/terminal-bench/blob/e96212a4585c24aaf0fad2f4b6018e9864d16fdf/leaderboard/submissions/2026-11-17-4-1-0-gpt-6-2-sol-max-codex.json) ·
 [Leaderboard commands](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/hub_leaderboards.py) ·
@@ -339,7 +341,20 @@ finished trials and runs the rest. It refuses a changed configuration, and
 by default it first removes trials that stopped with `CancelledError`, such
 as those interrupted with Ctrl+C. An interrupted trial starts again from the
 beginning, so its spend so far is lost; stop between jobs where possible.
-For Sol, change the model, effort, key and job names as in section 6.
+The commands above show the Haiku model. The full 32-task run uses Sol:
+change the model, effort, key and job names as in section 6. The Haiku pilot
+runs only its two tasks:
+
+```sh
+harbor run -d "$TB_DATASET" --env docker \
+  -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
+  -m anthropic/claude-haiku-5-5 --effort max --ae 'ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}' \
+  -i terminal-bench/mvcc-lsm-compaction -i terminal-bench/nextjs-performance \
+  -k 5 -n "${HARBOR_CONCURRENCY:-1}" --job-name wippen-haiku-pilot
+```
+
+Report the pilot per task against the same tasks' trials in the Claude
+Code row, and only as a two-task pilot.
 [Job resume](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/jobs.py#L2481-L2700) ·
 [Existing trials](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/job.py#L296-L428)
 
