@@ -91,6 +91,24 @@ class MemoryItemsTests(TestCase):
         item = store.propose("No control\x1b characters.", "project", self.project, "source", sequence=2)
         self.assertNotIn("\x1b", item.text)
 
+    def test_common_credential_formats_are_removed_before_storage(self):
+        # Assembled at runtime so that secret scanners do not flag the fixtures.
+        value = "Fx7" * 20
+        aws = "ASIA" + "FIXTURE0" * 2
+        texts = (
+            "sk_" + "live_" + value, "rk_" + "test_" + value, "glpat-" + value, "hf_" + value, "npm_" + value,
+            "pypi-" + value, aws, f"eyJ{value}.eyJ{value}.{value}",
+            f"postgres://admin:{value}@db.example/app", f"GITLAB_TOKEN={value}", f'{{"auth_token": "{value}"}}',
+            f"passwd={value}", f"Authorization: Basic {value}",
+        )
+        for index, text in enumerate(texts):
+            item = self.store.propose(f"Fixture {index}: {text}", "project", self.project, "source", sequence=index + 1)
+            self.assertNotIn(value, item.text)
+            self.assertNotIn(aws, item.text)
+        kept = self.store.propose("Keep max_tokens: 4096 and token_budget=50000.", "project", self.project, "source",
+                                  sequence=len(texts) + 1)
+        self.assertEqual(kept.text, "Keep max_tokens: 4096 and token_budget=50000.")
+
     def test_interactive_notice_review_and_cold_resume_keep_original_system(self):
         approved = self.store.propose("Keep the original instruction.", "project", self.project, "source", sequence=2)
         self.store.change("approve", approved.id)
