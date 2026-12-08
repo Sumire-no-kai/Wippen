@@ -67,8 +67,14 @@ def connect_checkpoints(repl, workspace) -> None:
             if mode in {"1", "3"}:
                 try:
                     run_file_restore(session, workspace, point)
-                except ToolError as exc:
-                    session.display.error(str(exc))
+                except (ResumeError, OSError, ValueError, ToolError) as exc:
+                    # These leave every file untouched. Rewinding only the conversation
+                    # would split a choice made for both, so that needs its own choice.
+                    if boundary is None:
+                        raise
+                    session.display.error(f"{exc} Neither the files nor the conversation were restored. "
+                                          "Choose 2 to rewind only the conversation.")
+                    return
             if boundary is not None:
                 session.rewind_conversation(point.sequence, boundary)
         except (ResumeError, OSError, ValueError, ToolError) as exc:

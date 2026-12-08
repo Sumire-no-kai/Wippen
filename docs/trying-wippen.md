@@ -188,7 +188,7 @@ Run `/rewind`, pick a user input, and choose which state to restore.
 
 - **Conversation** rebuilds the window from immediately before the selected input, including the compaction and output masks active at that point. It puts that input back as a draft. The session keeps its incurred usage and untrusted marker.
 - **Files** uses the copy from before the first recorded write to each eligible file from that point onward. This includes linked children that started during that part of the session. A file changed since the last recorded write shows a diff or byte comparison and asks before overwriting. To undo a file restoration, open `/rewind` again and select its undo entry.
-- **Files and conversation** applies both operations. If a particular file cannot be restored, Wippen reports the path and reason.
+- **Files and conversation** applies both operations. If a particular file cannot be restored, Wippen reports the path and reason and still rewinds the conversation. If the file restore cannot run at all, for example without a private state directory, Wippen restores neither and says so. Choose **Conversation** to rewind only the conversation.
 
 Run `/branch` and choose an input to open a new session with the conversation before that input and the input in the editor. Its model, protocol and recorded conversation rules carry over. Session approvals are requested again. The session picker names the source. Files stay as they are unless you accept the offer to restore them. That offer reads the source's linked child history. After branching, children in the copied history still belong to the source session. [Event log and file storage](session-format.md#file-copy-storage)
 

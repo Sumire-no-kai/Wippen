@@ -19,7 +19,7 @@ from wippen.core.events import EventLog
 from wippen.core.messages import Conversation, NativeContent, ToolCall, UserMessage, message_record
 from wippen.core.rewind import RestorePoint, file_restore_plan, restore_points
 from wippen.core.session_open import CurrentLog
-from wippen.core.sessions import restore
+from wippen.core.sessions import ResumeError, restore
 from wippen.core.tool_registry import ToolApproval
 from wippen.repl.checkpoint_commands import connect_checkpoints
 from wippen.repl.session import Repl
@@ -83,6 +83,49 @@ class RewindTests(unittest.TestCase):
                     self.assertEqual(recorded_user_inputs(repl.log.path), expected)
                 finally:
                     repl._close_session()
+
+    def test_combined_rewind_does_neither_when_the_file_restore_cannot_run(self):
+        failures = {
+            "archive": lambda repl: patch.object(repl, "private_archive_allowed", return_value=False),
+            "plan": lambda _: patch("wippen.tools.rewind_files.file_restore_plan",
+                                    side_effect=ResumeError("A file write does not match its pre-write record.")),
+        }
+        for cause, failure in failures.items():
+            with self.subTest(cause=cause):
+                self.path.write_bytes(b"before")
+                repl = self.repl(Session(reply("First."), self.write(), reply("Second.")))
+                repl._open_session()
+                try:
+                    repl.send("First question")
+                    repl.send("Second question")
+                    conversation = repl.conversation
+                    with failure(repl), patch.object(repl.display, "error") as error:
+                        self.command(repl, "2", "1")
+                    self.assertEqual(repl.conversation, conversation)
+                    self.assertIsNone(repl._draft)
+                    self.assertEqual(self.path.read_bytes(), b"agent")
+                    events = [row["event"] for row in events_of(repl.log.path)]
+                    self.assertNotIn("conversation.rewound", events)
+                    self.assertNotIn("files.rewind_started", events)
+                    self.assertIn("Choose 2 to rewind only the conversation.", error.call_args.args[0])
+                finally:
+                    repl._close_session()
+
+    def test_combined_rewind_keeps_the_conversation_part_when_a_file_is_declined(self):
+        self.path.write_bytes(b"before")
+        repl = self.repl(Session(reply("First."), self.write(), reply("Second.")))
+        repl._open_session()
+        try:
+            repl.send("First question")
+            prefix = repl.conversation
+            repl.send("Second question")
+            self.path.write_bytes(b"human change")
+            self.command(repl, "2", "1", "no")
+            self.assertEqual(self.path.read_bytes(), b"human change")
+            self.assertEqual(repl.conversation, prefix)
+            self.assertEqual(repl._draft.text, "Second question")
+        finally:
+            repl._close_session()
 
     def test_undo_restores_bytes_of_created_file(self):
         repl = self.repl(Session(self.write(), reply("Done.")))
