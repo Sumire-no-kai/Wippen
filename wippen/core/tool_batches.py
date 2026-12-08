@@ -1,5 +1,6 @@
 """Run a tool batch while the session remains the sole event writer."""
 
+import json
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from contextvars import copy_context
@@ -19,6 +20,28 @@ from .tool_registry import ExecutionFailure, HookDecision, ToolApproval, ToolBud
 MAX_READ_WORKERS = 8
 ToolSchedule = tuple[tuple[int, ...], ...]
 Planner = Callable[[Sequence[ToolCall], Sequence[bool]], ToolSchedule]
+REPEATED_TOOL_FAILURE = "repeated_tool_failure"
+REPEATED_FAILURE_LIMIT = 3
+
+
+@dataclass
+class ToolFailureStreak:
+    """Carry one consecutive failure count across tool batches in this input."""
+
+    key: tuple[str, str] | None = None
+    count: int = 0
+
+    @staticmethod
+    def identity(call: ToolCall) -> tuple[str, str]:
+        return call.name, json.dumps(call.arguments, sort_keys=True, separators=(",", ":"))
+
+    def observe(self, key: tuple[str, str], failed: bool) -> bool:
+        if failed:
+            self.count = self.count + 1 if self.key == key else 1
+            self.key = key
+        else:
+            self.key, self.count = None, 0
+        return self.count == REPEATED_FAILURE_LIMIT
 
 
 def plan_tool_groups(calls: Sequence[ToolCall], read_only: Sequence[bool]) -> ToolSchedule:
@@ -87,6 +110,7 @@ class ToolBatchResult:
     child_tokens: int = 0
     approval_ns: int = 0
     media_sequences: dict[str, int] = field(default_factory=dict)
+    stopped_after_repetition: bool = False
 
 
 @dataclass
@@ -151,9 +175,18 @@ def execute_tool_batch(
     cost_stop: Callable[[], str | None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     checkpoints: FileCheckpoints | None = None,
+    failure_streak: ToolFailureStreak | None = None,
+    continue_after_failure: Callable[[str, int], bool] | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
     eligible = tuple(registry.can_run_concurrently(call.name) for call in calls)
+    if failure_streak is not None:
+        keys = tuple(failure_streak.identity(call) for call in calls)
+        previous = (failure_streak.key, *keys[:-1])
+        # Repeated neighbours must complete serially so the threshold can
+        # stop dispatch before a fourth invocation. Independent reads still overlap.
+        eligible = tuple(can_overlap and key != before
+                         for can_overlap, key, before in zip(eligible, keys, previous))
     try:
         groups = planner(calls, eligible)
     except NotImplementedError:
@@ -170,6 +203,8 @@ def execute_tool_batch(
     intervals = []
     child_tokens = 0
     approval_ns = 0
+    failure_prompt_ns = 0
+    stopped_after_repetition = False
     budget = ToolBudget(available_tokens) if available_tokens is not None else None
     child_calls = max(1, sum(registry.is_child_call(call.name) for call in calls))
     capture_output = bool(registry.is_read_only("read_saved_output") and registry.output_directory_allowed
@@ -179,7 +214,7 @@ def execute_tool_batch(
         if cancelled_by_parent():
             outcomes.extend(record_skipped(log, turn, calls[group[0]:], "Run cancelled before execution."))
             return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns,
-                                   True, child_tokens, approval_ns, media_sequences)
+                                   True, child_tokens, approval_ns + failure_prompt_ns, media_sequences)
         # The preceding group has published its child charges. Apply them
         # before dispatching another group whose results need a model turn.
         limit = cost_stop() if cost_stop is not None else None
@@ -246,7 +281,7 @@ def execute_tool_batch(
                     if invocation.decision is not None:
                         _record_approval(log, turn, invocation.call, invocation.decision)
 
-        for invocation in invocations:
+        for index, invocation in zip(group, invocations):
             result, interval = _finished(log, turn, invocation, outcomes, normalize_result)
             if result.content_blocks:
                 media_sequences[result.call_id] = log.sequence
@@ -255,12 +290,36 @@ def execute_tool_batch(
                 intervals.append(interval)
             child_tokens += invocation.child_tokens or 0
             approval_ns += invocation.approval_ns
+            failed = result.is_error and invocation.result is not None and (
+                invocation.decision is None or invocation.decision.approved
+            )
+            if not cancelled and failure_streak is not None and failure_streak.observe(keys[index], failed):
+                # The scheduler puts every call that can reach the limit in a group of one.
+                prompt_started = monotonic_ns()
+                try:
+                    continued = continue_after_failure is not None and continue_after_failure(
+                        invocation.call.name, failure_streak.count,
+                    )
+                except (KeyboardInterrupt, EOFError):
+                    continued = False
+                failure_prompt_ns += monotonic_ns() - prompt_started
+                if not continued:
+                    outcomes.extend(record_skipped(log, turn, calls[index + 1:], f"Tool skipped: {REPEATED_TOOL_FAILURE}."))
+                    stopped_after_repetition = True
+                log.append("tool.repeat_failure", turn=turn, call_id=invocation.call.id, name=invocation.call.name,
+                           failures=failure_streak.count, decision="continue" if continued else "stop",
+                           source="user" if continue_after_failure is not None else "unattended")
+                failure_streak.key, failure_streak.count = None, 0
         if cancelled:
             outcomes.extend(record_skipped(log, turn, calls[group[-1] + 1:], "Run cancelled before execution."))
             return ToolBatchResult(
-                tuple(outcomes), _interval_union_ns(intervals) - approval_ns, True, child_tokens, approval_ns, media_sequences,
+                tuple(outcomes), _interval_union_ns(intervals) - approval_ns, True, child_tokens,
+                approval_ns + failure_prompt_ns, media_sequences,
             )
-    return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns, False, child_tokens, approval_ns, media_sequences)
+        if stopped_after_repetition:
+            break
+    return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns, False, child_tokens,
+                           approval_ns + failure_prompt_ns, media_sequences, stopped_after_repetition)
 
 
 def _run_read_group(

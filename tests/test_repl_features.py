@@ -130,6 +130,31 @@ class FeatureRepl(unittest.TestCase):
                 self.assertEqual(dream.abandon.called, not wait or interrupted)
                 self.assertEqual("Press Ctrl+C to abandon" in shown, wait)
 
+    def test_interactive_repeated_failures_stop_or_continue_and_replay_on_resume(self):
+        for continues in (False, True):
+            with self.subTest(continues=continues):
+                replies = [sse("tool_use", tool=(f"read-{number}", "read_file", {"path": "missing.txt"}))
+                           for number in range(1, 4)]
+                if continues:
+                    replies.append(sse("end_turn", text="Continuing after the error."))
+                with patch("wippen.repl.provider_dialog.confirm", return_value=continues) as confirm:
+                    repl, _, requests, shown = self.run_repl("Read a missing file.\r/quit\r", *replies)
+                    confirm.assert_called_once()
+                    self.assertEqual(len(requests), 4 if continues else 3)
+                    self.assertEqual("stopped after repeated tool failures" in shown, not continues)
+                    path = self.logs()[-1]
+                    self.assertEqual(restore(path, repl.settings.started).conversation, repl.conversation)
+                    _, _, resumed, _ = self.run_repl("Continue from the recorded results.\r/quit\r",
+                                                     sse("end_turn", text="Resumed."), resume=path.stem)
+                    confirm.assert_called_once()
+                self.assertEqual(len(resumed), 1)
+                blocks = [block for message in resumed[0]["messages"] for block in message["content"]
+                          if isinstance(block, dict) and block.get("type") == "tool_result"]
+                self.assertEqual([block["tool_use_id"] for block in blocks], ["read-1", "read-2", "read-3"])
+                event, = [row["data"] for row in events_of(path) if row["event"] == "tool.repeat_failure"]
+                self.assertEqual((event["failures"], event["decision"], event["source"]),
+                                 (3, "continue" if continues else "stop", "user"))
+
     def test_audit_reads_a_log_written_before_the_audit_fields_after_resume(self):
         seed, *_ = self.run_repl("/exit\r")
         write = ToolCall("legacy-write", "write_file", {"path": "notes.txt", "text": "hi\n"})

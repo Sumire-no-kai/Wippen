@@ -21,7 +21,7 @@ from .messages import (
 )
 from .retries import billing_failure, retry_delay, wait_for_retry
 from .file_checkpoints import FileCheckpoints
-from .tool_batches import execute_tool_batch, record_skipped
+from .tool_batches import REPEATED_TOOL_FAILURE, ToolFailureStreak, execute_tool_batch, record_skipped
 from .tool_registry import ToolApproval, ToolDefinition, ToolRegistry
 
 
@@ -127,6 +127,7 @@ def run(
     context_policy: ContextPolicy = ContextPolicy(),
     registry: ToolRegistry,
     approve_tool: Callable[[ToolCall], ToolApproval] | None = None,
+    continue_after_failure: Callable[[str, int], bool] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     on_usage: Callable[[int], None] | None = None,
     final_turn_prompt: str = FINAL_TURN,
@@ -164,6 +165,7 @@ def run(
     # Attempts that failed before any output and were retried. Their charge is
     # recorded as unknown, but they do not stop a cost-limited message.
     retried_unpriced = 0
+    failure_streak = ToolFailureStreak()
 
     def over_budget() -> bool:
         return token_budget is not None and tokens >= token_budget
@@ -463,7 +465,8 @@ def run(
                     normalize_result=normalize,
                     available_tokens=None if token_budget is None else token_budget - tokens,
                     cost_allowance=allowance, cost_stop=cost_stop if max_cost is not None else None,
-                    should_cancel=should_cancel, checkpoints=checkpoints,
+                    should_cancel=should_cancel, checkpoints=checkpoints, failure_streak=failure_streak,
+                    continue_after_failure=continue_after_failure,
                 )
                 new_results = batch.media_sequences
                 tool_ns = batch.elapsed_ns
@@ -473,6 +476,8 @@ def run(
                     on_usage(tokens)
                 if batch.cancelled:
                     stop = "cancelled"
+                elif batch.stopped_after_repetition:
+                    stop = REPEATED_TOOL_FAILURE
                 else:
                     stop = cost_stop() or ("token_budget" if over_budget() else stop)
                 # Results include interrupted and skipped calls even when a

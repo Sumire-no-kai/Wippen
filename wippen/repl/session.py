@@ -388,6 +388,7 @@ class Repl:
                 max_turns=self.settings.max_turns, token_budget=self.settings.token_budget,
                 on_text=self.display.text, context_policy=self.settings.policy,
                 registry=self._registry, approve_tool=self._approve_or_ask,
+                continue_after_failure=self._continue_after_failure,
                 final_turn_prompt=self._final_turn_prompt,
                 context_meter=self._context_meter, context_prefix=self._context_prefix,
                 max_cost=self.settings.max_cost,
@@ -446,6 +447,12 @@ class Repl:
         elif recovery:
             self.display.notice(recovery.strip())
         self.display.reply_end(result.stop_reason, result.tokens, self._timing)
+
+    def _continue_after_failure(self, name: str, failures: int) -> bool:
+        from .provider_dialog import confirm
+
+        return confirm("Repeated tool failure", f"The same {name} call failed {failures} times. Continue this message?",
+                       "Continue", "Stop", default_no=True)
 
     def _image_recovery_hint(self, rejection: MediaRejected | None) -> str:
         """Offer handoff only when it would remove every possible rejected image."""

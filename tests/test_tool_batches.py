@@ -10,8 +10,8 @@ from wippen.core.context import ContextLimits, InputCount, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession, run
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall
-from wippen.core.tool_batches import _interval_union_ns, execute_tool_batch, plan_tool_groups
-from wippen.core.tool_registry import ToolInterrupted, Tool, ToolApproval, ToolDefinition, ToolRegistry
+from wippen.core.tool_batches import ToolFailureStreak, _interval_union_ns, execute_tool_batch, plan_tool_groups
+from wippen.core.tool_registry import ToolError, ToolInterrupted, Tool, ToolApproval, ToolDefinition, ToolRegistry
 
 
 def tool(name, handler, *, read_only=True, parallel_safe=True):
@@ -106,6 +106,28 @@ class ToolBatchTests(unittest.TestCase):
             result = execute_tool_batch(calls, ToolRegistry(definitions), log, 1, **options)
             events = [json.loads(line) for line in log.path.read_text().splitlines()]
         return result, events
+
+    def test_repeat_guard_stops_before_dispatching_more_reads_and_pairs_skipped_calls(self):
+        calls_run = []
+
+        def fail(arguments):
+            calls_run.append(arguments)
+            raise ToolError("fixture error")
+
+        specs = [{"a": 1, "b": 2}, {"a": 2}, {"b": 2, "a": 1}, {"a": 1, "b": 2},
+                 {"b": 2, "a": 1}, {"a": 1, "b": 2}, {"a": 3}]
+        calls = [ToolCall(str(index), "read", args) for index, args in enumerate(specs)]
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            registry = ToolRegistry((tool("read", fail),))
+            streak = ToolFailureStreak()
+            execute_tool_batch(calls[:4], registry, log, 1, failure_streak=streak)
+            result = execute_tool_batch(calls[4:], registry, log, 2, failure_streak=streak)
+            events = [json.loads(line) for line in log.path.read_text().splitlines()]
+        self.assertTrue(result.stopped_after_repetition)
+        self.assertEqual(len(calls_run), 5)
+        self.assertEqual([item.call_id for item in result.results], ["4", "5", "6"])
+        self.assertEqual([row["data"]["status"] for row in events if row["event"] == "tool.finished"],
+                         ["completed"] * 5 + ["skipped", "skipped"])
 
     def test_unimplemented_planner_falls_back_to_serial_original_order(self):
         def read(arguments):

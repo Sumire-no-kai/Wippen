@@ -57,6 +57,17 @@ def stream(block, stop_reason, *, finished=True, path="scores.csv", partial_json
 
 
 class AnthropicRunTests(unittest.TestCase):
+    def test_one_shot_stops_after_three_identical_tool_failures(self):
+        replies = [stream({"type": "tool_use", "id": f"read-{number}", "name": "read_file", "input": {}},
+                          "tool_use", path="missing.txt") for number in range(1, 4)]
+        code, output, requests, events, _ = self.run_cli(replies, max_turns=4)
+        self.assertEqual((code, output["stop_reason"], len(requests)), (1, "repeated_tool_failure", 3))
+        failures = [row["data"] for row in events if row["event"] == "tool.finished"]
+        self.assertEqual([row["is_error"] for row in failures], [True] * 3)
+        decision, = [row["data"] for row in events if row["event"] == "tool.repeat_failure"]
+        self.assertEqual((decision["failures"], decision["decision"], decision["source"]), (3, "stop", "unattended"))
+        self.assertGreater(output["tokens"], 0)
+
     def test_transient_errors_reuse_the_exact_request_and_record_each_retry(self):
         failures = [
             httpx2.Response(429, headers={"Retry-After": "3"}, json={"error": {"message": "Throttled"}}),
