@@ -106,7 +106,7 @@ def trial_metrics(directory: Path) -> tuple[Path | None, dict]:
         ledger = CostLedger()
         for row in records(path):
             event, data = row["event"], row["data"]
-            if event == "context.compacted":
+            if event == "context.compacted" and data.get("status") == "ok":
                 compactions["primary" if path == root else "children"] += 1
             if event in ("subagent.linked", "session.finished"):
                 continue

@@ -91,7 +91,12 @@ class HarborWiringTests(unittest.TestCase):
                     event_log.append("model.finished", usage={"input_tokens": 20, "output_tokens": 8,
                                                             "input_tokens_details": {"cached_tokens": 6}})
                 for event_log in (main, main, child, unrelated):
-                    event_log.append("context.compacted", trigger="automatic", request_sent=False)
+                    event_log.append("context.compacted", trigger="automatic", status="ok",
+                                     window={"checkpoint": None, "messages": []}, cost={"currency": "USD", "known_usd": "0", "priced_calls": 1, "unpriced_calls": 0},
+                                     usage={"input_tokens": 0, "output_tokens": 0})
+                for event_log in (main, child):
+                    event_log.append("context.compacted", trigger="automatic", status="compaction_error",
+                                     billing="http_rejected")
                 main.append("subagent.linked", child_session_id=child.session_id, cost=child.cost.record())
             with main.path.open("ab") as stream:
                 stream.write(b'{"partial":')
