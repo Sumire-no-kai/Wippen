@@ -57,8 +57,9 @@ checks you skipped in the pull request.
 
 ## Using AI tools
 
-AI tools are allowed. Review and verify any AI-assisted contribution before
-submitting it. Unreviewed AI-generated issues and pull requests are prohibited,
-as are bulk AI-generated submissions.
+AI tools are allowed, including for generating commit messages and pull request
+titles and descriptions. Check that the text accurately describes your
+contribution. Mass submission of AI-generated issues or pull requests is
+prohibited.
 
 Wippen is licensed under [Apache License 2.0](LICENSE).
