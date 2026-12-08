@@ -33,6 +33,10 @@ from .providers.pricing import (
     catalog_refresh_error, configure_model_catalog, model_limits, price_call, price_is_known,
 )
 from .core.sessions import ResumeError, SessionNotFound, find_session, session_start
+from .providers.reasoning import (
+    OPENROUTER_BENCHMARK_MODELS, OPENROUTER_BENCHMARK_OUTPUT, OPENROUTER_BENCHMARK_WINDOW,
+    OPENROUTER_MESSAGES_URL, supports_gemini_effort,
+)
 from .providers.presets import CHAT_BASE_URL_ENV, CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.attachments import read_attachment, resize_new_images
@@ -160,7 +164,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     mode.add_argument("--preset", choices=CHAT_PRESETS, help="Chat Completions platform preset")
     parser.add_argument("--model", help="Model ID. Defaults to the selected provider's learning model.")
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max"),
-                        help="Request a reasoning effort for a one-shot Messages or Responses run")
+                        help="Request a reasoning effort for a supported one-shot model")
     parser.add_argument("--base-url", help="Model API base URL, including a local proxy if selected")
     parser.add_argument("--workdir", type=Path, default=Path.cwd())
     parser.add_argument("--add-dir", type=Path, action="append", default=[], help="Add a read-only workspace directory")
@@ -315,8 +319,15 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
         parser.error("--compact-after-turn must leave a subsequent generation turn.")
     if args.provider != "anthropic" and (args.clear_old_at is not None or args.anthropic_prompt_cache):
         parser.error("--clear-old-at and --anthropic-prompt-cache require --provider anthropic.")
-    if args.reasoning_effort and (args.task is None or args.provider not in ("anthropic", "openai")):
-        parser.error("--reasoning-effort requires a one-shot Anthropic or OpenAI task.")
+    if args.reasoning_effort:
+        if args.task is None:
+            parser.error("--reasoning-effort requires a one-shot task.")
+        if args.provider == "gemini":
+            if not supports_gemini_effort(args.model, args.reasoning_effort):
+                parser.error("Gemini reasoning effort supports high for Gemini 4 Carbon, Hydrogen and Argon, "
+                             "and xhigh for Gemini 4 Neon.")
+        elif args.provider not in ("anthropic", "openai"):
+            parser.error("--reasoning-effort requires a supported Messages, Responses or Gemini route.")
     if args.provider == "chat-completions":
         if not args.model:
             parser.error("Chat Completions requires --model.")
@@ -359,6 +370,15 @@ def _run_provider(
         parser.error(str(exc))
     if saved_origin is not None and saved_origin != endpoint_origin(endpoint):
         parser.error("The saved session uses a different API origin. Configure the original endpoint before resuming.")
+    openrouter = args.provider == "anthropic" and endpoint.rstrip("/") == OPENROUTER_MESSAGES_URL
+    openrouter_benchmark = openrouter and model in OPENROUTER_BENCHMARK_MODELS
+    if openrouter:
+        key_name = "OPENROUTER_API_KEY"
+        if args.reasoning_effort is not None and (not openrouter_benchmark or args.reasoning_effort != "max"):
+            parser.error(f"OpenRouter Messages does not support reasoning effort {args.reasoning_effort!r} "
+                         f"for {model!r}. Use max with a verified benchmark model.")
+    if openrouter_benchmark and (args.clear_old_at is not None or args.anthropic_prompt_cache):
+        parser.error("The OpenRouter benchmark route does not support --clear-old-at or --anthropic-prompt-cache.")
     project_servers = {server.name for server in config.mcp_servers if server.source == "project"}
     if set(args.allow_project_mcp) - project_servers:
         parser.error("--allow-project-mcp must name a server in the effective project configuration.")
@@ -392,11 +412,14 @@ def _run_provider(
         print(f"wippen: the last models.dev price refresh failed ({refresh_error}).", file=sys.stderr)
     origin = endpoint_origin(endpoint)
     known = model_limits(args.provider, origin, model) or MODEL_LIMITS.get((args.provider, model))
+    if openrouter_benchmark:
+        known = ContextLimits(OPENROUTER_BENCHMARK_WINDOW)
     limits = _resolve_limits(known, args.context_window)
     if limits is None:
         parser.error("Use --context-window for a model whose context limit is unknown.")
     if args.max_output_tokens is None:
-        args.max_output_tokens = min(limits.max_output_tokens or UNKNOWN_MODEL_OUTPUT, MAX_DEFAULT_OUTPUT)
+        args.max_output_tokens = (OPENROUTER_BENCHMARK_OUTPUT if openrouter_benchmark else
+                                  min(limits.max_output_tokens or UNKNOWN_MODEL_OUTPUT, MAX_DEFAULT_OUTPUT))
     if limits.window_tokens < 2:
         parser.error("The context window must leave room for input and output.")
     if limits.max_output_tokens is not None and args.max_output_tokens > limits.max_output_tokens:
@@ -406,7 +429,9 @@ def _run_provider(
     if args.provider == "anthropic":
         from anthropic import Anthropic as Client, DefaultHttpxClient
 
-        from .providers.anthropic_messages import REQUEST_OPTIONS, AnthropicSession as Session
+        from .providers.anthropic_messages import (
+            OPENROUTER_REASONING_OPTIONS, REQUEST_OPTIONS, AnthropicSession as Session,
+        )
 
         session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": args.anthropic_prompt_cache,
                            "protect_clear_tools": args.clear_old_at is not None}
@@ -475,8 +500,12 @@ def _run_provider(
     if args.reasoning_effort is not None:
         if args.provider == "anthropic":
             request_options["output_config"] = {"effort": args.reasoning_effort}
-        else:
+            if openrouter_benchmark:
+                request_options.update(OPENROUTER_REASONING_OPTIONS)
+        elif args.provider == "openai":
             request_options["reasoning"] = REQUEST_OPTIONS["reasoning"] | {"effort": args.reasoning_effort}
+        else:
+            request_options["generation_config"] = {"thinking_level": args.reasoning_effort}
 
     def rule_fields() -> dict:
         return {"rules": rules.files.record(), "system": system + workspace_instructions + rules.files.prompt()}
@@ -508,6 +537,9 @@ def _run_provider(
                 base_url=endpoint, headers={"x-goog-api-key": api_key},
                 follow_redirects=False, timeout=60, transport=httpx2.HTTPTransport(retries=0),
             )
+        if openrouter:
+            return Client(base_url=endpoint, auth_token=api_key, max_retries=0, timeout=60,
+                          http_client=DefaultHttpxClient(follow_redirects=False))
         # A saved credential belongs to the official origin. Redirects must
         # not carry it beyond the origin checked above.
         client_options = {}
@@ -543,7 +575,7 @@ def _run_provider(
     def model_for(client, definitions, *, primary=False, prompt=None):
         """Apply the resolved CLI configuration to an already owned client."""
         options = session_options.copy()
-        if args.provider in ("anthropic", "openai"):
+        if args.provider in ("anthropic", "openai", "gemini"):
             options["request_options"] = started["request_options"]
         session = Session(client, model, started["system"] if prompt is None else prompt, args.max_output_tokens,
                           tools=definitions, **options)
@@ -558,8 +590,7 @@ def _run_provider(
         output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
         options = {key: saved.get(key, False if key == "protect_clear_tools" else default)
                    for key, default in session_options.items()}
-        if args.provider in ("anthropic", "openai", "chat-completions"):
-            options["request_options"] = request_options
+        options["request_options"] = request_options
         resumed = Session(client, model, saved["system"], request_options[output_key],
                           final_turn_prompt=saved["final_turn_prompt"], tools=definitions, **options)
         resumed.tools = tuple(saved["tools"])
