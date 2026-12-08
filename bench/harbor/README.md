@@ -349,6 +349,14 @@ the row side by side per task, per category and over the 32 tasks, each with
 its number of trials. Publish the comparison alongside the leaderboard,
 naming the 32 tasks, and never as a Terminal-Bench 4.1 score.
 
+Each harness keeps its own output and compaction policies
+([decision of 2026-12-08](../../docs/plan.md)). List the known request
+differences beside the results, as captured in
+[#330](https://github.com/Sumire-no-kai/Wippen/issues/330):
+- the compaction threshold and output reservation of each harness;
+- Claude Code's `thinking.display: "updates"`, its context editing and its betas;
+- Wippen's explicit `reasoning.context: "all_turns"` on Responses.
+
 Report how many of Wippen's trials compacted their context, and the success
 rate of trials with and without a compaction, from `wippen_compactions`.
 This is a diagnostic of Wippen's context management on long tasks, not part
