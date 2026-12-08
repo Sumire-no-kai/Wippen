@@ -121,6 +121,19 @@ class MemoryItemsTests(TestCase):
                                   sequence=len(texts) + 1)
         self.assertEqual(kept.text, "Keep max_tokens: 4096 and token_budget=50000.")
 
+    def test_scrubbing_a_long_hyphenated_run_takes_linear_time(self):
+        from time import perf_counter
+
+        from wippen.core.memory_privacy import redact_memory
+
+        # Recall and dreaming scrub whole past records. A pasted base64url blob
+        # or joined IDs once cost a scan to the end of the run at each hyphen.
+        text = "a-" * 10_000 + " api_key=" + "Fx7" * 8
+        started = perf_counter()
+        scrubbed = redact_memory(text)
+        self.assertLess(perf_counter() - started, 1)
+        self.assertNotIn("Fx7", scrubbed)
+
     def test_review_list_shows_each_item_on_one_line(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

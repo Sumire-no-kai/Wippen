@@ -9,6 +9,10 @@ REDACTED = "[credential removed]"
 # Recognizable prefixes of provider tokens, JWTs, the password in a URL's
 # user information, and assignments to credential-like names. A name must end
 # in `token` to count, so `max_tokens: 4096` and `token_budget` stay readable.
+# A name is matched only from the start of its run of word characters and
+# hyphens, and the run is consumed possessively. Otherwise every hyphen in a
+# long run, such as a base64url blob, restarts a scan to the end of the run,
+# and scrubbing 100 KB took seconds.
 _SECRET = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
     r"|\b(?:sk-[\w-]{16,}|[rs]k_(?:live|test)_\w{16,}|gh(?:p|o|u|s|r)_[\w]{16,}|github_pat_[\w]{16,}|"
@@ -17,7 +21,8 @@ _SECRET = re.compile(
     r"|(?<=://)[^\s/:@]+:[^\s/@]+(?=@)"
     r"|(?i:\bbearer[ \t]+[\w.~+/=-]{8,})"
     r"|(?i:\bauthorization[\"']?\s*[:=]\s*[\"']?basic[ \t]+[\w+/=]{8,})"
-    r"|(?i:\b[\w-]*(?:(?:api[-_]?key|pass(?:word|wd)|secret|access[-_]?token)[\w-]*|token)[\"']?\s*[:=]\s*)"
+    r"|(?i:(?<![\w-])(?:(?=[\w-]*?(?:api[-_]?key|pass(?:word|wd)|secret|access[-_]?token))[\w-]++"
+    r"|[\w-]*+(?<=token))[\"']?\s*[:=]\s*)"
     r"(?:\"[^\"\n]+\"|'[^'\n]+'|[^\s,;\]}]{4,})"
 )
 
