@@ -62,6 +62,18 @@ class ScanBudget:
         return record
 
 
+def past_text(record: dict, scrub) -> str:
+    """Project a record for past recall. A damaged log fails here as unreadable.
+
+    The scrub replaces configured credentials with str.replace, which would
+    otherwise raise an error the per-log handling does not expect.
+    """
+    text = record_text(record, tool_output=False)
+    if not isinstance(text, str):
+        raise ValueError("Expected text in a session record.")
+    return scrub(text)
+
+
 def _project(started: dict) -> str | None:
     if isinstance(identity := started.get("project_identity"), str):
         return identity
@@ -106,7 +118,7 @@ def _scan_one(stream, first: dict, query: str, budget: ScanBudget, project: str,
     record = first
     while record is not None:
         trust.advance(record["event"], record["data"])
-        if excerpt := matching_excerpt(scrub(record_text(record, tool_output=False)), query):
+        if excerpt := matching_excerpt(past_text(record, scrub), query):
             hits.add(f"Project {scrub(project)}\nSession {identifier}, sequence {record['sequence']}", excerpt[1])
         record = budget.read_record(stream)
     return hits, trust.untrusted

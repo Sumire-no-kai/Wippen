@@ -9,8 +9,8 @@ from time import monotonic
 
 from ..core.sessions import HistoryTrust, ResumeError
 from ..core.session_visibility import is_hidden
-from .recall import Hits, fold, matching_excerpt, record_text
-from .recall_past import PAST_BYTES, ScanBudget, ScanStopped, _candidates, _open_history, _project
+from .recall import Hits, fold, matching_excerpt
+from .recall_past import PAST_BYTES, ScanBudget, ScanStopped, _candidates, _open_history, _project, past_text
 
 INDEX_NAME = "recall.sqlite3"
 BUILD_SECONDS = 3.0
@@ -87,7 +87,7 @@ def _read_source(path, stream, budget, scrub):
     position = 0
     while row is not None:
         trust.advance(row["event"], row["data"])
-        if text := scrub(record_text(row, tool_output=False)):
+        if text := past_text(row, scrub):
             rows.append((fold(text), position, row["sequence"]))
         position = stream.tell()
         row = budget.read_record(stream)
@@ -182,7 +182,7 @@ def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | No
                             row = budget.read_record(stream)
                             if row is None or row["session_id"] != identifier or row["sequence"] != sequence:
                                 continue
-                            excerpt = matching_excerpt(scrub(record_text(row, tool_output=False)), query)
+                            excerpt = matching_excerpt(past_text(row, scrub), query)
                             if (excerpt is None or revision(os.fstat(stream.fileno())) != stamp
                                     or is_hidden(path.parent / name, identifier)):
                                 continue

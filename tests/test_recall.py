@@ -249,6 +249,21 @@ class RecallTests(unittest.TestCase):
         with patch.object(Path, "lstat", path_metadata):
             self.assertIn(f"Session {source}, sequence 2", self.ask(query="keyword", scope="past"))
 
+    def test_past_counts_a_record_without_text_as_one_unreadable_log(self):
+        # The CLI always configures the API key as a secret to scrub, and
+        # scrubbing a damaged record's non-string text must not end the search.
+        matching = self.older()
+        with EventLog(self.log.path.parent) as damaged:
+            damaged.append("session.started", task=None, workdir=str(self.root))
+            damaged.append("user.message", text=5)
+        for scope, unreadable in (("project", "1 logs could not be read"), ("all", "1 unreadable logs")):
+            with self.subTest(scope=scope):
+                self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope=scope,
+                                                    memory_secrets=("fixture-credential",))
+                result = self.ask(query="keyword", scope="past")
+                self.assertIn(f"Session {matching}, sequence 2", result)
+                self.assertIn(unreadable, result)
+
     def test_missing_trigram_support_falls_back_and_keeps_lifecycle_working(self):
         from wippen.core.memory_items import MemoryStore
         from wippen.core.session_lifecycle import archive, delete
