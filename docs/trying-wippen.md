@@ -304,6 +304,19 @@ proposals. `/usage` shows the run and its log, and `/audit dream` shows the
 recorded charge. Set `memory.write` to `off` to disable both proposals
 and dreaming.
 
+## Archive or delete a session
+
+Use `/archive ID` to hide a closed session from the picker, recall and
+dreaming while keeping its files. `/restore ID` makes it available again.
+Neither command rewrites the log.
+
+`/delete ID` asks before removing the session log, attachments, saved
+outputs, file copies and pending candidates drawn from that session.
+Child logs and independent branches are kept. If the session contributed
+approved memory, choose whether to keep or delete each item. The command
+refuses an open session, even in another process. A partially deleted
+session stays hidden and `/delete ID` can finish its cleanup.
+
 ## Configuration
 
 Wippen reads two JSON files:

@@ -23,6 +23,7 @@ from .cost import CostLedger, PriceCall, SessionCost
 from .rule_items import Item, RuleError, chat_items
 from .input_draft import InputDraft, input_draft
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, TornLogTail, block_locations, event_log_version, log_in_use
+from .session_visibility import is_hidden
 from .file_versions import UNREAD_VERSION, FileVersion, earlier_file_versions
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
@@ -185,7 +186,7 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
                      reference: str = "") -> SessionSummary | None:
     """Project just the first kept input and count, without decoding stored media."""
     try:
-        if not path.is_file():
+        if not path.is_file() or is_hidden(path):
             return None
         with path.open("rb") as stream:
             records = _records(_complete_lines(stream))

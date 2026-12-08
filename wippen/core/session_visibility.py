@@ -1,5 +1,6 @@
 """Names and local visibility markers for sessions in one log directory."""
 
+import os
 import re
 from pathlib import Path
 
@@ -11,4 +12,12 @@ def archive_marker(path: Path) -> Path:
 
 
 def is_archived(path: Path) -> bool:
-    return archive_marker(path).exists()
+    return os.path.lexists(archive_marker(path))
+
+
+def deletion_marker(path: Path) -> Path:
+    return path.parent / ".deleting" / path.name
+
+
+def is_hidden(path: Path) -> bool:
+    return is_archived(path) or os.path.lexists(deletion_marker(path))

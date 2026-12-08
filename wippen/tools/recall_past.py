@@ -8,6 +8,7 @@ import stat
 from time import monotonic
 
 from ..core.rule_items import project_identity
+from ..core.session_visibility import is_hidden
 from ..core.sessions import HistoryTrust, ResumeError
 from .recall import Hits, matching_excerpt, record_text
 
@@ -81,7 +82,8 @@ def _candidates(path: Path, budget: ScanBudget) -> list[Path]:
     with os.scandir(path.parent) as directory:
         for entry in directory:
             budget.check()
-            if entry.name != path.name and entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False):
+            if (entry.name != path.name and entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False)
+                    and not is_hidden(path.parent / entry.name)):
                 entries.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.name))
     return [path.parent / name for _, name in sorted(entries, reverse=True)]
 
@@ -150,6 +152,8 @@ def search_past(path: Path, query: str, report_untrusted, *, scope="project", sc
                         continue
                     budget.bytes_left -= stream.tell()
                     results, marked = _scan_one(stream, row, query, budget, source, scrub)
+                    if is_hidden(candidate):
+                        continue
                     searched += 1
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, ResumeError):
                 unreadable += 1

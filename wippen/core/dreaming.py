@@ -14,7 +14,7 @@ from .events import EventLog, _lock_writer, log_in_use
 from .memory_items import ITEM_LIMIT, MemoryItemError, MemoryStore, project_key
 from .memory_privacy import redact_memory
 from .messages import Conversation, ModelError, UserMessage
-from .session_visibility import SESSION_ID, is_archived
+from .session_visibility import SESSION_ID, is_hidden
 from .sessions import HistoryTrust, ResumeError, _records
 from ..tools.recall import record_text
 from ..tools.recall_index import revision
@@ -114,7 +114,7 @@ def select_sources(directory: Path, store: MemoryStore, scope: str, project: str
         if len(selected) == MAX_SOURCES or monotonic() >= deadline:
             break
         try:
-            if not is_archived(path) and not log_in_use(path):
+            if not is_hidden(path) and not log_in_use(path):
                 source = _read_source(path, store, scope, project, stamp, deadline)
                 if source is not None:
                     selected.append(source)
@@ -192,7 +192,7 @@ class DreamRun:
                 try:
                     stream = resources.enter_context(_open_history(source.path))
                     _lock_writer(stream.fileno())
-                    if (source.revision == revision(os.fstat(stream.fileno())) and not is_archived(source.path)
+                    if (source.revision == revision(os.fstat(stream.fileno())) and not is_hidden(source.path)
                             and revisions.get(source.identifier) != source.revision):
                         claimed.append(source)
                 except OSError:

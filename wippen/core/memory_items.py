@@ -176,6 +176,21 @@ class MemoryStore:
         except FileNotFoundError:
             return {}
 
+    def remove_source(self, source: str, reviewed: tuple[MemoryItem, ...], delete_ids: frozenset[str]) -> None:
+        """Remove pending proposals, keeping every approved item the author chose to retain."""
+        if not self.path.exists():
+            if reviewed:
+                raise MemoryItemError("Approved memory changed. Review the deletion again.")
+            return
+        with self._connect(write=True) as db:
+            approved = tuple(MemoryItem(*row) for row in db.execute(
+                f"SELECT {_FIELDS} FROM approved WHERE session_id = ? ORDER BY added_at DESC, id", (source,)))
+            if approved != reviewed or not delete_ids <= {item.id for item in approved}:
+                raise MemoryItemError("Approved memory changed. Review the deletion again.")
+            db.execute("DELETE FROM pending WHERE session_id = ?", (source,))
+            db.executemany("DELETE FROM approved WHERE id = ?", ((identifier,) for identifier in delete_ids))
+            db.execute("DELETE FROM consolidated WHERE session_id = ?", (source,))
+
     def commit_dream(self, dream_id: str, sources: dict[str, tuple[str, str]],
                      proposals: list[tuple[str, str, str]]) -> tuple[str, ...]:
         """Save the batch's deduplicated candidates and consolidation stamps together."""

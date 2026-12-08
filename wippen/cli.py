@@ -864,6 +864,7 @@ def _run_provider(
         from .repl.provider_dialog import confirm
         from .repl.rules_commands import connect_rules
         from .repl.memory_commands import connect_memory, memory_notice
+        from .repl.lifecycle_commands import connect_lifecycle
         from .core.dreaming import DreamRun, OUTPUT_TOKENS, plan_dream, select_sources
         from .providers.pricing import estimate_request_cost
 
@@ -993,6 +994,7 @@ def _run_provider(
                                          connection_settings))
                 connect_rules(repl, rules)
                 connect_memory(repl, memory)
+                connect_lifecycle(repl, memory)
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
                 result = repl.run(resume="latest" if args.continue_session else args.resume)
                 return relaunch if relaunch is not None else result

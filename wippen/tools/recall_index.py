@@ -8,6 +8,7 @@ from pathlib import Path
 from time import monotonic
 
 from ..core.sessions import HistoryTrust, ResumeError
+from ..core.session_visibility import is_hidden
 from .recall import Hits, fold, matching_excerpt, record_text
 from .recall_past import PAST_BYTES, ScanBudget, ScanStopped, _candidates, _open_history, _project
 
@@ -152,7 +153,7 @@ def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | No
                         hits.omitted += 1
                         break
                     checked += 1
-                    if Path(name).name != name or name == path.name:
+                    if Path(name).name != name or name == path.name or is_hidden(path.parent / name):
                         continue
                     try:
                         with _open_history(path.parent / name) as stream:
@@ -163,7 +164,8 @@ def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | No
                             if row is None or row["session_id"] != identifier or row["sequence"] != sequence:
                                 continue
                             excerpt = matching_excerpt(scrub(record_text(row, tool_output=False)), query)
-                            if excerpt is None or revision(os.fstat(stream.fileno())) != stamp:
+                            if (excerpt is None or revision(os.fstat(stream.fileno())) != stamp
+                                    or is_hidden(path.parent / name)):
                                 continue
                         before = hits.size
                         hits.add(f"Project {scrub(project)}\nSession {identifier}, sequence {sequence}", excerpt[1])
