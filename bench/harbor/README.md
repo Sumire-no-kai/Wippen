@@ -95,10 +95,13 @@ harbor version show "$TB_DATASET" --tasks --json > dataset-4.1.0.json
 The leaderboard publishes only overall metrics, but each row lists its
 trials on Harbor Hub. Confirm with Harbor's own commands that each trial's
 task and reward can be read. The Hub job and download commands need an
-account (`harbor auth login`). The Codex row with `gpt-6.2-sol` at `max`
-effort lists 330 trials from job `599de402-853f-5d2a-ba01-99dd7095987f`
-and Codex 0.169.0.
-[Submission](https://github.com/harbor-framework/terminal-bench/blob/e96212a4585c24aaf0fad2f4b6018e9864d16fdf/leaderboard/submissions/2026-11-17-4-1-0-gpt-6-2-sol-max-codex.json) ·
+account (`harbor auth login`). The first comparison is the Claude Code row
+with `claude-haiku-5-5` at `max` effort: 330 trials from job
+`7c0a5496-b45a-56f9-bd0a-b6e13bbd4485` and Claude Code 2.1.311. The second
+is the Codex row with `gpt-6.2-sol` at `max` effort: 330 trials from job
+`599de402-853f-5d2a-ba01-99dd7095987f` and Codex 0.169.0.
+[Claude Code submission](https://github.com/harbor-framework/terminal-bench/blob/b0864e7b4f619a2cbb293d5fe05d1c3e459fe796/leaderboard/submissions/2026-11-12-4-1-0-haiku-5-5-max-claude-code-regrade.json) ·
+[Codex submission](https://github.com/harbor-framework/terminal-bench/blob/e96212a4585c24aaf0fad2f4b6018e9864d16fdf/leaderboard/submissions/2026-11-17-4-1-0-gpt-6-2-sol-max-codex.json) ·
 [Leaderboard commands](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/hub_leaderboards.py) ·
 [Hub commands](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/hub.py) ·
 [Trial result](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/models/trial/result.py)
@@ -106,16 +109,19 @@ and Codex 0.169.0.
 ```sh
 harbor auth login
 harbor hub leaderboard row list terminal-bench/terminal-bench/4-1-0 --limit 100 > rows.tsv
-export CODEX_ROW='<Row ID of Codex with GPT-6.2 Sol at max effort>'
-harbor hub leaderboard row trial list "$CODEX_ROW" -q > codex-row-trials.txt
-export CODEX_JOB=599de402-853f-5d2a-ba01-99dd7095987f
-harbor hub job trials "$CODEX_JOB" --columns id,task,agent,agent_version,model,reward,error \
-  --limit 500 > codex-job-trials.tsv
-harbor hub job download "$CODEX_JOB" -o leaderboard-jobs
+export ROW_ID='<Row ID of Claude Code with Haiku 5.5 at max effort>'
+export ROW_JOB=7c0a5496-b45a-56f9-bd0a-b6e13bbd4485
+harbor hub leaderboard row trial list "$ROW_ID" -q > row-trials.txt
+harbor hub job trials "$ROW_JOB" --columns id,task,agent,agent_version,model,reward,error \
+  --limit 500 > job-trials.tsv
+harbor hub job download "$ROW_JOB" -o leaderboard-jobs
 ```
 
+For the Codex row, set `ROW_ID` to its row and
+`ROW_JOB=599de402-853f-5d2a-ba01-99dd7095987f`, and keep its files apart.
+
 Piped output is tab-separated and covers every page. Keep the rows of
-`codex-job-trials.tsv` whose ID is in `codex-row-trials.txt`, and match the
+`job-trials.tsv` whose ID is in `row-trials.txt`, and match the
 32 task names with or without the `terminal-bench/` prefix. The data is
 readable when each of the 32 tasks has at least 5 such trials and every
 trial has a reward or an error. An errored trial counts as reward 0, as on
@@ -123,20 +129,20 @@ the leaderboard. Each trial directory of the download has a `result.json`
 with `task_name` and `verifier_result.rewards`; check a few against the
 table.
 
-If the trials cannot be read this way, run Codex on the 32 tasks under the
-same rules, after its own budget approval. Harbor's Codex agent takes
-`OPENAI_API_KEY` from the host environment; `harbor agent auth codex` shows
-how it resolves credentials.
+If the trials cannot be read this way, run the row's own agent on the 32
+tasks under the same rules, after its own budget approval. Harbor's agents
+take the provider key from the host environment; `harbor agent auth
+claude-code` and `harbor agent auth codex` show how each resolves
+credentials.
 
 ```sh
+harbor run -d "$TB_DATASET" --env docker -a claude-code --ak version=2.1.311 \
+  -m anthropic/claude-haiku-5-5 --effort max "${SUBSET[@]}" -k 5 \
+  -n "${HARBOR_CONCURRENCY:-1}" --job-name claude-code-subset-haiku
 harbor run -d "$TB_DATASET" --env docker -a codex --ak version=0.169.0 \
   -m openai/gpt-6.2-sol --effort max "${SUBSET[@]}" -k 5 \
   -n "${HARBOR_CONCURRENCY:-1}" --job-name codex-subset-sol
 ```
-
-For the second comparison, repeat this step with the Claude Code row for
-`claude-haiku-5-5`, taking its agent version from that row's file in the
-leaderboard's `submissions` directory.
 
 ## 4. Run the oracle on three of the tasks
 
@@ -170,9 +176,11 @@ harbor run -d "$TB_DATASET" --env docker \
 
 ## 6. Qualify one model trial and measure its spend
 
-Set `OPENAI_API_KEY` in the host environment. The literal template below
-keeps the key value out of the command line. For an endpoint override, export
-`OPENAI_BASE_URL` and add `--ae 'OPENAI_BASE_URL=${OPENAI_BASE_URL}'`.
+Set the provider's key in the host environment: `ANTHROPIC_API_KEY` for
+Haiku, `OPENAI_API_KEY` for Sol. The literal template below keeps the key
+value out of the command line. For an endpoint override, export
+`ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL` and add it the same way with
+`--ae`.
 Harbor passes these values in the agent environment, and afterwards replaces
 the key's value wherever it appears in the trial directory.
 [Harbor environment template resolver](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/utils/env.py#L162-L194) ·
@@ -181,9 +189,12 @@ the key's value wherever it appears in the trial directory.
 ```sh
 harbor run -d "$TB_DATASET" --env docker \
   -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
-  -m openai/gpt-6.2-sol --effort max --ae 'OPENAI_API_KEY=${OPENAI_API_KEY}' \
-  -i terminal-bench/bun-sourcemap-leak --job-name wippen-one-sol
+  -m anthropic/claude-haiku-5-5 --effort max --ae 'ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}' \
+  -i terminal-bench/bun-sourcemap-leak --job-name wippen-one-haiku
 ```
+
+For Sol, use `-m openai/gpt-6.2-sol --effort max`,
+`--ae 'OPENAI_API_KEY=${OPENAI_API_KEY}'` and `--job-name wippen-one-sol`.
 
 Read the trial result for `agent_result.n_input_tokens`,
 `agent_result.n_cache_tokens`, `agent_result.n_output_tokens` and
@@ -225,17 +236,34 @@ build timeout multiplier, or `--override-cpus`, `--override-memory-mb`,
 [Submission rules](https://github.com/harbor-framework/terminal-bench/blob/v4.1.0/leaderboard/SUBMIT.md) ·
 [Checked settings](https://github.com/harbor-framework/terminal-bench/blob/e96212a4585c24aaf0fad2f4b6018e9864d16fdf/leaderboard/src/leaderboard/ci/static_analysis.py#L47-L70)
 
+Run each category as its own job, so a finished category can be copied
+off the host before the next starts, and an interrupted one is resumed
+alone. Keep one Wippen commit for all 160 trials of a comparison.
+
 ```sh
-harbor run -d "$TB_DATASET" --env docker \
-  -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
-  -m openai/gpt-6.2-sol --effort max --ae 'OPENAI_API_KEY=${OPENAI_API_KEY}' \
-  "${SUBSET[@]}" -k 5 -n "${HARBOR_CONCURRENCY:-1}" --job-name wippen-subset-sol
+run_category() {
+  name=$1; shift
+  filter=()
+  for task in "$@"; do filter+=(-i "terminal-bench/$task"); done
+  harbor run -d "$TB_DATASET" --env docker \
+    -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
+    -m anthropic/claude-haiku-5-5 --effort max --ae 'ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}' \
+    "${filter[@]}" -k 5 -n "${HARBOR_CONCURRENCY:-1}" --job-name "wippen-haiku-$name"
+}
+run_category software "${SOFTWARE[@]}"
+run_category operations "${OPERATIONS[@]}"
+run_category security "${SECURITY[@]}"
 ```
 
-For the Haiku comparison, first qualify one task with
-`-m anthropic/claude-haiku-5-5 --effort max` and
-`--ae 'ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}'`, then run the same 32 tasks
-after its budget approval.
+Each trial writes its `result.json` under `jobs/<job-name>/` when it ends.
+After an interruption, `harbor jobs resume -p jobs/<job-name>` keeps the
+finished trials and runs the rest. It refuses a changed configuration, and
+by default it first removes trials that stopped with `CancelledError`, such
+as those interrupted with Ctrl+C. An interrupted trial starts again from the
+beginning, so its spend so far is lost; stop between jobs where possible.
+For Sol, change the model, effort, key and job names as in section 6.
+[Job resume](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/jobs.py#L2481-L2700) ·
+[Existing trials](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/job.py#L296-L428)
 
 ## 8. Compare
 
