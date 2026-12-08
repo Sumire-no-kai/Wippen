@@ -302,8 +302,9 @@ sessions influenced by untrusted content and logs over 2 MiB are
 excluded. A run takes up to four sessions and sends the last 6,000
 characters of each one's typed input, replies and summaries, after
 removing recognizable credentials. It is not offered while the approval
-list is nearly full. Wippen shows a token and USD estimate before any
-request. After you decline, it asks again only once the eligible sessions
+list is nearly full. Before any request, Wippen lists each session it
+would send, with its first input, project and age, and an upper-bound
+token and USD estimate. After you decline, it asks again only once the eligible sessions
 change, and a connection change through `/settings` does not ask again. If you confirm, one bounded request runs in the background at
 the lowest reasoning effort the model documents. Its candidates await
 review like other proposals. A candidate that is malformed, names another

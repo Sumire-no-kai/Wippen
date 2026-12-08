@@ -17,7 +17,7 @@ from .events import EventLog, _lock_writer, log_in_use
 from .memory_items import MemoryItemError, MemoryStore, project_key
 from .memory_privacy import redact_memory
 from .messages import Conversation, ModelError, UserMessage
-from .session_visibility import SESSION_ID, is_hidden
+from .session_visibility import SESSION_ID, is_hidden, project_label, shorten
 from .sessions import HistoryTrust, ResumeError, _complete_lines, _records
 from ..tools.recall import record_text
 from ..tools.recall_index import revision
@@ -55,6 +55,10 @@ class DreamSource:
     revision: str
     text: str
     content: str
+    # What the offer shows: the first typed input, the project and the last write.
+    title: str
+    location: str
+    updated: float
 
     @property
     def stamp(self) -> str:
@@ -110,6 +114,7 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
         item = record_text(first, tool_output=False)
         _hash_text(content, item)
         text = redact_memory(item, store.secrets)[-SOURCE_CHARACTERS:]
+        title = item
         for row in rows:
             if monotonic() >= deadline:
                 return None
@@ -120,9 +125,18 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
                 _hash_text(content, item)
                 clean = redact_memory(item, store.secrets)
                 text = (text + "\n" + clean)[-SOURCE_CHARACTERS:]
+                if not title.strip() and row["event"] == "user.message":
+                    title = item
         if not text.strip() or revision(os.fstat(stream.fileno())) != stamp:
             return None
-    return DreamSource(path, path.stem, project_key(identity), stamp, text, content.hexdigest())
+    return DreamSource(path, path.stem, project_key(identity), stamp, text, content.hexdigest(),
+                       shorten(redact_memory(title, store.secrets)) or "[no typed input]", project_label(identity),
+                       info.st_mtime)
+
+
+def age(seconds: float) -> str:
+    hours = max(0, int(seconds // 3600))
+    return f"{hours} hours ago" if hours < 48 else f"{hours // 24} days ago"
 
 
 def _hash_text(digest, text: str) -> None:

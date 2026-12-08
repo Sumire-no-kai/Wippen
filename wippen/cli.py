@@ -882,11 +882,12 @@ def _run_provider(
         from .repl.memory_commands import connect_memory, memory_notice
         from .repl.lifecycle_commands import connect_lifecycle
         from .core.dreaming import (
-            DreamRun, MAX_PROPOSALS, OUTPUT_TOKENS, offer_key, plan_dream, remember_declined, select_sources,
+            DreamRun, MAX_PROPOSALS, OUTPUT_TOKENS, age, offer_key, plan_dream, remember_declined, select_sources,
             was_declined,
         )
         from .core.memory_items import PENDING_LIMIT
         from .providers.pricing import estimate_request_cost
+        from time import time as current_time
 
         relaunch = None
 
@@ -925,9 +926,12 @@ def _run_provider(
             if plan is None:
                 session.display.notice("Dreaming was skipped because known pricing and sufficient budget are required.")
                 return
-            question = (f"Consolidate {len(plan.sources)} closed sessions with {model}? "
+            now = current_time()
+            listed = "\n".join(f"- {source.title} · {source.location} · {age(now - source.updated)}"
+                               for source in plan.sources)
+            question = (f"Send excerpts of {len(plan.sources)} closed sessions to {model}?\n{listed}\n"
                         f"Estimated input {plan.input_tokens:,} tokens, output cap {plan.output_tokens:,} tokens. "
-                        f"Estimated cost ${plan.cost:.6f}. Candidates will wait for approval.")
+                        f"Estimated cost ${plan.cost:.6f}, an upper bound. Candidates will wait for approval.")
             try:
                 accepted = confirm("Run memory consolidation?", question, "Start dreaming", "Skip", default_no=True)
             except (KeyboardInterrupt, EOFError):

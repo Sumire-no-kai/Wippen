@@ -304,6 +304,16 @@ class DreamStartupTests(TestCase):
         self.assertEqual(code, 0)
         return confirm, shown.getvalue()
 
+    def test_the_offer_names_each_session_its_project_and_age(self):
+        self.source(task="Check the signed manifest before every release. " * 4)
+        confirm, _ = self.start()
+        question = confirm.call_args.args[1]
+        self.assertIn("Check the signed manifest before every release.", question)
+        self.assertIn("…", question)
+        self.assertIn(self.work.name, question)
+        self.assertIn("hours ago", question)
+        self.assertIn("Estimated cost", question)
+
     def test_a_declined_offer_waits_until_the_eligible_sessions_change(self):
         self.source()
         self.assertEqual(self.start()[0].call_count, 1)
