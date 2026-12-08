@@ -55,7 +55,8 @@ Rules:
 | Font | Where to use it |
 |---|---|
 | [Silkscreen](https://fonts.google.com/specimen/Silkscreen) | Pixel font: the logo wordmark, large headings, the splash screen. Not for body text |
-| [JetBrains Mono](https://fonts.google.com/specimen/JetBrains+Mono) | Monospace font: body text, code, website body text |
+| [JetBrains Mono](https://fonts.google.com/specimen/JetBrains+Mono) | Monospace font: body text and code; on the website, commands, code, terminal and log excerpts |
+| [Geist](https://fonts.google.com/specimen/Geist) | Website only: headings and body text. See [Website](#website) |
 | System font | CJK text |
 
 Both fonts are available free on Google Fonts.
@@ -84,6 +85,27 @@ Splash screen: the logo is built from block characters only, with the middle key
 ```
 
 (The third column, which is the middle key, uses ANSI yellow.)
+
+## Website
+
+The official website at <https://wippen.sumirenokai.com> uses design C1, chosen on 2026-12-08 from the homepage directions compared on a design canvas. Its source is in the private repository `Sumire-no-kai/Wippen_Official-Website`. It follows this guide with the additions below.
+
+- **Type.** Geist sets headings and body text. JetBrains Mono sets commands, code, terminal and log excerpts. Silkscreen sets the wordmark and short section labels.
+- **Colours.** The site adds these tones to the palette. Contrast was computed with the WCAG formula on 2026-12-06.
+
+| Name | Value | Use |
+|---|---|---|
+| Ebony raised | `#1A1917` | Raised surfaces on dark backgrounds, such as the command box and the terminal window |
+| Ivory soft | `#B5AFA3` | Secondary text on dark backgrounds, 8.7:1 on Ebony |
+| Ivory sunken | `#EAE4D6` | Cards on light backgrounds |
+| Ink grey | `#5E5A52` | Secondary text on Ivory, 5.9:1. Grey is only 3.2:1 there, so it is not used for text on light backgrounds |
+| Rule | `#D6CFBF` | Lines and borders on Ivory |
+| Rule strong | `#C9C1AF` | Borders on Ivory sunken |
+
+- **Shapes.** The logo stays square. Interface elements on the site have rounded corners: 8 to 10 px for buttons and inputs, 14 to 16 px for cards and windows, and full rounding for pills.
+- **Accent.** The one-place rule applies to each screen of the site. The logo's middle key does not count.
+- **Motion.** Motion shows what Wippen does: a session that plays itself, a command typing out, numbers counting up to their measured values. The logo's key press moves by whole cells. With reduced motion, every element shows its final state at once.
+- **Content.** Terminal pictures copy the CLI's real strings and are labelled as illustrations. Every number shows its sample size, model, date and a link to its record.
 
 ## Origin
 
