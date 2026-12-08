@@ -137,6 +137,7 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
         copies = {}
         finished = set()
         calls = {}
+        spawned = {}
         active_input = 0
 
         def collect_child(identifier: str, *, sequence: int, parent_call: tuple[object, object],
@@ -169,6 +170,8 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                 if data["name"] == "run_subagent" and isinstance(arguments, dict):
                     identifier = arguments.get("session_id")
                     parent_call = (data["call_id"], data.get("turn"))
+                    if identifier is None:
+                        spawned[parent_call] = sequence, root_input or active_input
                     # A crash can leave the started call and a completed child
                     # segment without a parent link. Require its exact resume.
                     if (isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{32}", identifier)
@@ -186,6 +189,7 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                 writes.append(FileWrite(log_path, sequence, root_input or active_input, observation, before))
             elif name == "tool.finished":
                 tool = calls.pop(data["call_id"], None)
+                spawned.pop((data["call_id"], data.get("turn")), None)
                 version = data.get("file_version")
                 if (active_input and tool in {"write_file", "edit_file"} and version
                         and not data.get("is_error") and not data["text"].startswith("No changes")):
@@ -200,7 +204,13 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                 identifier = data.get("child_session_id")
                 if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
                     raise ResumeError("Invalid child session ID.")
+                spawned.pop((data.get("call_id"), data.get("turn")), None)
                 collect_child(identifier, sequence=sequence, parent_call=(data.get("call_id"), data.get("turn")))
+        # A new child that ran until a crash has no link, and its ID is only in its own log.
+        for started, input_sequence in spawned.values():
+            if input_sequence >= point.sequence and not point.undo:
+                notices.append(f"A child started at record {started} in {log_path.stem[:8]} has no recorded link. "
+                               "Its file changes cannot be checked.")
         for sequence, before in copies.items():
             if sequence not in finished and (root_input or before["input_sequence"]) >= point.sequence:
                 notices.append(f"{before['path']!r} has a pre-write record without a confirmed write.")

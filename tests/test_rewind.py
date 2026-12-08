@@ -200,6 +200,17 @@ class RewindTests(unittest.TestCase):
             not_started = file_restore_plan(parent_copy, RestorePoint(second, "Second input"))
             self.assertEqual((not_started.files, not_started.notices), ((), ()))
 
+            # A crash before the first link leaves the new child's writes unreachable. Say so.
+            delegated = next(row["sequence"] for row in rows
+                             if row["event"] == "tool.started" and row["data"]["call_id"] == "delegate")
+            prefix(parent_copy, rows[:links[0]["sequence"] - 1])
+            unlinked = file_restore_plan(parent_copy, RestorePoint(first, "First input"))
+            self.assertEqual(unlinked.files, ())
+            self.assertEqual(unlinked.notices, (
+                f"A child started at record {delegated} in {parent_copy.stem[:8]} has no recorded link. "
+                "Its file changes cannot be checked.",
+            ))
+
             self.command(repl, "2", "3")
             self.assertFalse(second_path.exists())
             self.assertEqual(self.path.read_bytes(), b"agent")
