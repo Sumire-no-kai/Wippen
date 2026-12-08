@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, time
 from uuid import uuid4
 
@@ -284,6 +284,9 @@ class DreamRun:
         self.plan, self.store, self.directory = plan, store, directory
         self.started, self.open_model, self.price, self.scope = started, open_model, price, scope
         self.cancelled = Event()
+        self._request_lock = Lock()
+        self._in_flight = False
+        self._abandoned = False
         self.log = EventLog(directory, price=price)
         self.worker = Thread(target=self.run, daemon=True, name="wippen-dream")
         self.status = "pending"
@@ -294,6 +297,20 @@ class DreamRun:
 
     def close(self):
         self.cancelled.set()
+
+    def cancel_if_idle(self):
+        """Prevent a new request from starting after the exit check."""
+        with self._request_lock:
+            if self._in_flight:
+                return False
+            self.close()
+            return True
+
+    def abandon(self):
+        with self._request_lock:
+            if self._in_flight:
+                self._abandoned = True
+                self.status = "abandoned"
 
     def run(self):
         try:
@@ -336,18 +353,21 @@ class DreamRun:
             try:
                 model = resources.enter_context(self.open_model(PROMPT, self.plan.output_tokens))
                 prepared = model.prepare_handoff(Conversation.start(UserMessage(task)))
-                if self.cancelled.is_set():
-                    self.status = reason = "cancelled"
-                    return
-                log.append("model.started", turn=1, attempt=1, max_output_tokens=self.plan.output_tokens)
+                with self._request_lock:
+                    if self.cancelled.is_set():
+                        self.status = reason = "cancelled"
+                        return
+                    log.append("model.started", turn=1, attempt=1, max_output_tokens=self.plan.output_tokens)
+                    self._in_flight = True
                 reply = prepared.with_output_limit(self.plan.output_tokens).send(lambda: None, lambda _: None)
-                tokens = reply.tokens or 0
-                log.append("model.finished", turn=1, attempt=1, stop_reason=reply.provider_stop_reason,
-                           normalized_stop_reason=reply.stop_reason, usage=reply.usage, tokens=reply.tokens,
-                           service_tier=reply.service_tier)
-                # The request has been paid for. Keep its result even if the
-                # REPL closed meanwhile, as on a settings relaunch in the same
-                # process; discarding it would quote the same sources again.
+                with self._request_lock:
+                    self._in_flight = False
+                    if self._abandoned:
+                        return
+                    tokens = reply.tokens or 0
+                    log.append("model.finished", turn=1, attempt=1, stop_reason=reply.provider_stop_reason,
+                               normalized_stop_reason=reply.stop_reason, usage=reply.usage, tokens=reply.tokens,
+                               service_tier=reply.service_tier)
                 if reply.stop_reason == "end_turn" and not reply.message.calls:
                     candidates, self.dropped = proposals_from(reply.message.text, sources, self.scope, self.store._text)
                     candidate_ids = self.store.commit_dream(log.session_id, sources, candidates)
@@ -355,8 +375,12 @@ class DreamRun:
             except (ModelError, OSError, MemoryItemError, sqlite3.Error, ValueError):
                 self.status = "error"
             finally:
-                if self.status == "running":
-                    self.status = "error"
+                with self._request_lock:
+                    self._in_flight = False
+                    if self._abandoned:
+                        self.status = reason = "abandoned"
+                    elif self.status == "running":
+                        self.status = "error"
                 log.append("memory.dreamed", status=reason, sources=list(sources), candidate_ids=list(candidate_ids),
                            dropped_candidates=self.dropped, cost=log.cost.record())
                 log.append("session.finished", answer="", stop_reason=reason, tokens=tokens)

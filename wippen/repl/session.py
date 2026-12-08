@@ -63,6 +63,7 @@ from .attachments import attachment_paths, clipboard_image, is_request_refusal
 
 
 if TYPE_CHECKING:
+    from ..core.dreaming import DreamRun
     from ..safety.managed_network import NetworkRequest, NetworkSession
 
 # At the prompt, a second ctrl+c within this many seconds quits. The first
@@ -174,6 +175,7 @@ class Repl:
             self.add_command(command)
         self.completion_sources: list[CompletionSource] = [SlashCommands(self.commands)]
         self.todos: TodoSource = lambda: ()
+        self.dream_run: DreamRun | None = None
         # Apply workspace state before discovery. The returned callback still
         # reports it in the normal display order once the session is open.
         self.prepare_session_state: Callable[[RestoredSession | None], Callable[[], None]] | None = None
@@ -320,14 +322,30 @@ class Repl:
                 else:
                     self.send(text)
                 if self._exit_status is not None:
-                    return self._exit_status
+                    break
+            self._finish_dream()
         finally:
             try:
                 if self.settings.close_extensions is not None:
                     self.settings.close_extensions()
             finally:
                 self._close_session()
-        return 0
+        return self._exit_status or 0
+
+    def _finish_dream(self) -> None:
+        dream = self.dream_run
+        if dream is None or dream.cancel_if_idle():
+            return
+        from .provider_dialog import confirm
+
+        try:
+            if confirm("Dreaming is in progress", "Wait for the current request to finish?", "Wait", "Abandon"):
+                self.display.notice("Waiting for dreaming to finish. Press Ctrl+C to abandon it.")
+                dream.worker.join()
+                return
+        except (KeyboardInterrupt, EOFError):
+            pass
+        dream.abandon()
 
     def send(self, typed: str, *, expanded: str | None = None) -> None:
         """Add a message to the conversation and run the loop until it stops.

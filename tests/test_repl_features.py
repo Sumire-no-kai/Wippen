@@ -4,7 +4,7 @@ import os
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import anthropic
 import httpx2
@@ -25,6 +25,7 @@ from wippen.tools.extensions import CommandCatalog
 from wippen.core.messages import FINAL_TURN, AssistantMessage, ToolCall, message_record
 from wippen.tools.references import expand_references
 from wippen.repl.session import CurrentLog, Repl, ReplSettings
+from wippen.repl.interaction import Command
 from wippen.repl.features import ReferenceSource, connect_features
 from wippen.core.sessions import restore
 from wippen.tools.workspace import Workspace
@@ -65,7 +66,7 @@ class FeatureRepl(unittest.TestCase):
         (self.root / "extra").mkdir()
         (self.root / "extra" / "notes.md").write_text("Extra notes.", encoding="utf-8")
 
-    def run_repl(self, keys, *responses, resume=None, approvals=()):
+    def run_repl(self, keys, *responses, resume=None, approvals=(), on_start=None):
         requests = []
         queue = iter(responses)
 
@@ -98,7 +99,7 @@ class FeatureRepl(unittest.TestCase):
                     new_session=new_session, log_dir=self.root / "logs", workdir=space.primary, started=started,
                     limits=ContextLimits(1_000_000), max_turns=4, token_budget=100_000, policy=ContextPolicy(),
                     model="claude-haiku-5-5", protocol="anthropic", instructions="none", registry=registry,
-                    current_log=current, prepare_input=lambda text: expand_references(space, text),
+                    current_log=current, prepare_input=lambda text: expand_references(space, text), on_start=on_start,
                 ),
                 input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(shown),
             )
@@ -108,6 +109,26 @@ class FeatureRepl(unittest.TestCase):
 
     def logs(self):
         return sorted((self.root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
+
+    def test_quit_forms_offer_to_wait_for_inflight_dreaming(self):
+        for keys, wait, interrupted in (("/quit\r", False, False), ("\x03\x03", True, False),
+                                         ("/settings\r", True, True), ("\x04", True, False)):
+            with self.subTest(keys=keys):
+                dream = Mock()
+                dream.cancel_if_idle.return_value = False
+                if interrupted:
+                    dream.worker.join.side_effect = KeyboardInterrupt
+
+                def start(repl):
+                    repl.dream_run = dream
+                    repl.add_command(Command("settings", "relaunch", lambda session, _: session.quit()))
+
+                with patch("wippen.repl.provider_dialog.confirm", return_value=wait) as dialog:
+                    _, _, _, shown = self.run_repl(keys, on_start=start)
+                dialog.assert_called_once()
+                self.assertEqual(dream.worker.join.called, wait)
+                self.assertEqual(dream.abandon.called, not wait or interrupted)
+                self.assertEqual("Press Ctrl+C to abandon" in shown, wait)
 
     def test_audit_reads_a_log_written_before_the_audit_fields_after_resume(self):
         seed, *_ = self.run_repl("/exit\r")

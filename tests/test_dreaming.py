@@ -244,6 +244,42 @@ class DreamTests(TestCase):
         self.assertEqual([item.text for item in self.store.items("pending")], ["Keep batches small."])
         self.assertEqual(self.selection(), ())
 
+    def test_abandon_keeps_cost_unknown_even_if_provider_replies_later(self):
+        source = self.add()
+        plan = plan_dream(self.selection(), lambda *_: Decimal(".01"))
+        entered, release = Event(), Event()
+        answer = json.dumps([{"session_id": source.stem, "scope": "project", "text": "Keep batches small."}])
+
+        class Fake(ModelSession):
+            def prepare(self, conversation, *, allow_tools):
+                def respond(*_):
+                    entered.set()
+                    if not release.wait(3):
+                        raise RuntimeError("Offline fixture was not released.")
+                    return ModelReply(AssistantMessage(answer), "end_turn", "fixture", {"input_tokens": 15}, 20)
+                return PreparedTurn(1_024, None, respond)
+
+        @contextmanager
+        def open_model(prompt, output):
+            yield Fake()
+
+        run = DreamRun(plan, self.store, self.logs, self.fields, open_model, lambda *_args, **_kw: Decimal(".002"),
+                       "project")
+        run.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            self.assertFalse(run.cancel_if_idle())
+            run.abandon()
+        finally:
+            release.set()
+            run.worker.join(3)
+        self.assertEqual(run.status, "abandoned")
+        self.assertEqual(run.log.cost.record()["status"], "unknown")
+        self.assertEqual(self.store.items("pending"), ())
+        records = [json.loads(line) for line in run.log.path.read_bytes().splitlines()]
+        self.assertEqual([row["event"] for row in records],
+                         ["session.started", "model.started", "memory.dreamed", "session.finished"])
+
     def append(self, path, event, data):
         last = json.loads(path.read_bytes().splitlines()[-1])
         row = last | {"sequence": last["sequence"] + 1, "event": event, "data": data}
