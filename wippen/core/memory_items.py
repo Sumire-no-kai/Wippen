@@ -1,0 +1,167 @@
+"""User-approved memory and the separate queue of proposed items."""
+
+import hashlib
+import os
+import sqlite3
+import stat
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from unicodedata import normalize
+from uuid import uuid4
+
+from .memory_privacy import redact_memory
+
+ITEM_LIMIT = 1_000
+LOADED_LIMIT = 10_000
+LOADED_COUNT = 20
+PENDING_LIMIT = 200
+_FIELDS = "id, text, scope, project, session_id, sequence, dream_id, added_at"
+
+
+class MemoryItemError(ValueError):
+    """A candidate or approval could not be recorded."""
+
+
+def project_key(identity: str) -> str:
+    return hashlib.sha256(os.fsencode(os.path.normcase(identity))).hexdigest()
+
+
+@dataclass(frozen=True)
+class MemoryItem:
+    id: str
+    text: str
+    scope: str
+    project: str
+    session_id: str
+    sequence: int | None
+    dream_id: str | None
+    added_at: str
+
+    def values(self) -> tuple:
+        return (self.id, self.text, self.scope, self.project, self.session_id, self.sequence,
+                self.dream_id, self.added_at)
+
+
+def _key(text: str) -> str:
+    return " ".join(normalize("NFKC", text).casefold().split())
+
+
+class MemoryStore:
+    """One private database with atomic moves between pending and approved."""
+
+    def __init__(self, directory: Path, secrets: tuple[str, ...] = ()):
+        self.path = directory / "memory.sqlite3"
+        self.secrets = secrets
+
+    @contextmanager
+    def _connect(self, *, write=False):
+        if write:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            except FileExistsError:
+                pass
+        info = self.path.lstat()
+        if not stat.S_ISREG(info.st_mode) or os.name != "nt" and info.st_mode & 0o077:
+            raise MemoryItemError("The memory store must be a private regular file.")
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+                for table in ("pending", "approved"):
+                    db.execute(f"CREATE TABLE IF NOT EXISTS {table} ("
+                               "id TEXT PRIMARY KEY, text TEXT NOT NULL, scope TEXT NOT NULL, project TEXT NOT NULL, "
+                               "session_id TEXT NOT NULL, sequence INTEGER, dream_id TEXT, added_at TEXT NOT NULL, "
+                               "text_key TEXT NOT NULL)")
+            yield db
+
+    def items(self, table: str, *, source: str | None = None) -> tuple[MemoryItem, ...]:
+        if table not in ("pending", "approved"):
+            raise ValueError("Unknown memory queue.")
+        try:
+            with self._connect() as db:
+                query = f"SELECT {_FIELDS} FROM {table}"
+                args = ()
+                if source is not None:
+                    query += " WHERE session_id = ?"
+                    args = (source,)
+                query += " ORDER BY added_at DESC, id"
+                return tuple(MemoryItem(*row) for row in db.execute(query, args))
+        except FileNotFoundError:
+            return ()
+
+    def loaded(self, project: str, scope: str) -> tuple[MemoryItem, ...]:
+        if scope == "off":
+            return ()
+        result = []
+        size = 0
+        for item in self.items("approved"):
+            if item.scope == "all" and scope != "all" or item.scope == "project" and item.project != project:
+                continue
+            text = redact_memory(item.text, self.secrets)
+            if size + len(text) > LOADED_LIMIT:
+                continue
+            result.append(replace(item, text=text))
+            size += len(text)
+            if len(result) == LOADED_COUNT:
+                break
+        return tuple(result)
+
+    def _text(self, text: str) -> str:
+        if not 0 < len(text.strip()) <= ITEM_LIMIT:
+            raise MemoryItemError(f"A memory item must contain 1 to {ITEM_LIMIT:,} characters.")
+        return redact_memory(text.strip(), self.secrets)
+
+    @staticmethod
+    def _duplicate(db, item, *, ignore: str = "") -> bool:
+        for table in ("pending", "approved"):
+            if db.execute(f"SELECT 1 FROM {table} WHERE id != ? AND text_key = ? AND scope = ? "
+                          "AND (scope = 'all' OR project = ?)",
+                          (ignore, _key(item.text), item.scope, item.project)).fetchone():
+                return True
+        return False
+
+    def propose(self, text: str, scope: str, project: str, session_id: str, *,
+                sequence: int | None = None, dream_id: str | None = None) -> MemoryItem | None:
+        item = MemoryItem(uuid4().hex[:12], self._text(text), scope, project,
+                          session_id, sequence, dream_id, datetime.now(UTC).isoformat())
+        if scope not in ("all", "project") or (sequence is None) == (dream_id is None):
+            raise MemoryItemError("A proposal needs a scope and one source.")
+        with self._connect(write=True) as db:
+            if self._duplicate(db, item):
+                return None
+            count, = db.execute("SELECT count(*) FROM pending").fetchone()
+            if count >= PENDING_LIMIT:
+                raise MemoryItemError(f"The approval list is full ({PENDING_LIMIT} candidates).")
+            db.execute("INSERT INTO pending VALUES (?,?,?,?,?,?,?,?,?)", (*item.values(), _key(item.text)))
+        return item
+
+    def change(self, verb: str, identifier: str, value: str = "") -> None:
+        """Apply a user command, preserving the item's provenance."""
+        with self._connect(write=True) as db:
+            table = "approved" if verb == "delete" else "pending"
+            row = db.execute(f"SELECT {_FIELDS} FROM {table} WHERE id = ?", (identifier,)).fetchone()
+            if row is None and verb == "edit":
+                table = "approved"
+                row = db.execute(f"SELECT {_FIELDS} FROM {table} WHERE id = ?", (identifier,)).fetchone()
+            if row is None:
+                raise MemoryItemError("No memory item has that ID.")
+            item = MemoryItem(*row)
+            if verb == "approve":
+                if value and value not in ("all", "project"):
+                    raise MemoryItemError("Approval scope must be all or project.")
+                item = replace(item, scope=value or item.scope, added_at=datetime.now(UTC).isoformat())
+                if self._duplicate(db, item, ignore=identifier):
+                    raise MemoryItemError("That memory already exists for the requested scope.")
+                db.execute("INSERT INTO approved VALUES (?,?,?,?,?,?,?,?,?)", (*item.values(), _key(item.text)))
+                db.execute("DELETE FROM pending WHERE id = ?", (identifier,))
+            elif verb == "edit":
+                item = replace(item, text=self._text(value))
+                if self._duplicate(db, item, ignore=identifier):
+                    raise MemoryItemError("That memory already exists for this scope.")
+                db.execute(f"UPDATE {table} SET text = ?, text_key = ? WHERE id = ?", (item.text, _key(item.text), identifier))
+            elif verb in ("delete", "reject"):
+                db.execute(f"DELETE FROM {table} WHERE id = ?", (identifier,))
+            else:
+                raise MemoryItemError("Unrecognized memory command.")

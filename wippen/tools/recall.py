@@ -3,6 +3,7 @@
 from bisect import bisect_left
 from collections import deque
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -185,6 +186,14 @@ class Recall:
             from ..core.memory_privacy import redact_memory
             from .recall_past import search_past
 
+            try:
+                with closing(log_records(store.log_path)) as rows:
+                    first = next(rows)
+                    temporary = first["data"].get("memory_temporary") if first["event"] == "session.started" else True
+            except (OSError, ValueError, KeyError, StopIteration) as exc:
+                raise ToolError("The session's memory mode could not be checked.") from exc
+            if temporary:
+                raise ToolError("Past-session recall is disabled in a temporary session.")
             scrub = partial(redact_memory, secrets=self.secrets)
             if self.past_scope == "all" and len(query) >= 3 and "\0" not in query:
                 from .recall_index import search_index

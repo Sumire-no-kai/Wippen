@@ -278,6 +278,22 @@ installations without trigram support use the bounded substring scan.
 Matching excerpts become tool results in the current model request. A result
 from a marked session carries the untrusted marker into the current session.
 
+## Review saved memory
+
+Run `/memory` to see pending candidates and approved items. Use
+`/memory approve ID [all|project]` to approve a candidate and optionally
+change its scope. `/memory edit ID TEXT` edits either kind of item.
+`/memory reject ID` removes a candidate, and `/memory delete ID` removes
+an approved item. Each entry shows the session and record or dreaming run
+it came from. Approval and edits affect future sessions. A resumed
+session keeps the system prompt that was originally sent.
+
+At interactive startup, Wippen announces pending candidates without
+opening a confirmation prompt. One-shot runs can load approved items and
+never prompt for approval. Use `--temporary` to start without
+cross-session memory. Its own log remains available for current-session
+recall and replay.
+
 ## Configuration
 
 Wippen reads two JSON files:

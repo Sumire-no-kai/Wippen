@@ -104,6 +104,7 @@ class ReplSettings:
     prepare_session: Callable[[RestoredSession | None], tuple[ModelSession, ToolRegistry, dict]] | None = None
     close_session_extensions: Callable[[], None] | None = None
     rules: SessionRules | None = None
+    on_session_open: Callable[["Repl"], None] | None = None
 
 
 class SlashCommands:
@@ -281,7 +282,7 @@ class Repl:
             self.display.banner(self._banner(), self._columns())
             if restored is not None:
                 self.display.recap(restored.session_id, restored.exchanges)
-            self._warn_rule_caps()
+            self._session_notices()
             while True:
                 try:
                     draft = self._draft
@@ -589,10 +590,10 @@ class Repl:
         except LogUnavailable as exc:
             self._open_session()
             self.display.error(f"{exc} Started a new session instead.")
-            self._warn_rule_caps()
+            self._session_notices()
             return False
         self.display.recap(restored.session_id, restored.exchanges)
-        self._warn_rule_caps()
+        self._session_notices()
         return True
 
     def _manual_compaction_budget(self) -> tuple[int, int]:
@@ -642,13 +643,15 @@ class Repl:
         self._close_session()
         self._open_session()
         self.display.notice(f"new session · log {_home(self._log.path)}")
-        self._warn_rule_caps()
+        self._session_notices()
         self.display.line()
 
-    def _warn_rule_caps(self) -> None:
-        """Repeat the warning each time a session loads personal rules over their caps."""
+    def _session_notices(self) -> None:
+        """Show non-blocking notices once at each session opening."""
         if self.settings.rules is not None and (warning := self.settings.rules.cap_warning()) is not None:
             self.display.error(warning)
+        if self.settings.on_session_open is not None:
+            self.settings.on_session_open(self)
 
     def approve(self, request: ApprovalRequest, *, human_only=False) -> Approval:
         """Ask before a tool with side effects runs. Raises KeyboardInterrupt to stop the turn."""
@@ -815,6 +818,7 @@ class Repl:
         self._timing = ReplyTiming()
         self._model = opening.model
         self._registry = opening.registry
+        self.memory_temporary = bool(fields.get("memory_temporary"))
         self._final_turn_prompt = fields.get("final_turn_prompt", FINAL_TURN)
         self._context_prefix = fields.get("system", "")
         self._context_meter = restored.context_meter if restored is not None else ContextMeter()

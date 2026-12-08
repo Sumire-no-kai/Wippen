@@ -379,6 +379,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         for key, types in (
             ("system", (str,)), ("final_turn_prompt", (str,)), ("tools", (list,)),
             ("request_options", (dict,)), ("clear_old_at", (int, NoneType)), ("prompt_cache", (bool,)), ("protect_clear_tools", (bool,)),
+            ("memory_loaded", (list,)), ("memory_temporary", (bool,)),
         ):
             if key in first or key in started and key in {"system", "tools", "final_turn_prompt"}:
                 _field(first, key, *types)
