@@ -1,0 +1,182 @@
+"""A private, derived FTS5 index whose hits must still match the source log."""
+
+import os
+import sqlite3
+import stat
+from contextlib import closing
+from pathlib import Path
+from time import monotonic
+
+from ..core.sessions import HistoryTrust, ResumeError
+from .recall import Hits, fold, matching_excerpt, record_text
+from .recall_past import PAST_BYTES, ScanBudget, ScanStopped, _candidates, _open_history, _project
+
+INDEX_NAME = "recall.sqlite3"
+BUILD_SECONDS = 3.0
+BUILD_BYTES = 64 * 1024**2
+MAX_CANDIDATES = 256
+BAD_HISTORY = (OSError, ValueError, TypeError, KeyError, RuntimeError, ResumeError)
+
+
+def revision(info: os.stat_result) -> str:
+    """Invalidate cached trust on append, replacement or another revision change."""
+    return ":".join(str(part) for part in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+
+
+def _database(directory: Path) -> sqlite3.Connection:
+    path = directory / INDEX_NAME
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        pass
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or os.name != "nt" and info.st_mode & 0o077:
+        raise OSError("Recall index is not a private regular file.")
+    db = sqlite3.connect(path, timeout=0.15)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS sessions (name TEXT PRIMARY KEY, revision TEXT, "
+                   "session_id TEXT, project TEXT, untrusted INTEGER)")
+        db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS searchable USING fts5("
+                   "text, name UNINDEXED, position UNINDEXED, sequence UNINDEXED, tokenize='trigram case_sensitive 1')")
+    except sqlite3.Error:
+        db.close()
+        raise
+    return db
+
+
+def _forget(db: sqlite3.Connection, name: str) -> None:
+    db.execute("DELETE FROM searchable WHERE name = ?", (name,))
+    db.execute("DELETE FROM sessions WHERE name = ?", (name,))
+
+
+def forget_index(path: Path) -> None:
+    """Remove a session from the derived index if one exists."""
+    if not (path.parent / INDEX_NAME).exists():
+        return
+    with closing(_database(path.parent)) as db, db:
+        _forget(db, path.name)
+
+
+def _read_source(stream, budget, scrub):
+    row = budget.read_record(stream, charge=False)
+    if row is None or row.get("event") != "session.started":
+        return None
+    data = row["data"]
+    project = _project(data)
+    if project is None or data.get("parent_session_id") or data.get("memory_temporary"):
+        return None
+    budget.bytes_left -= stream.tell()
+    trust = HistoryTrust()
+    identifier = row["session_id"]
+    rows = []
+    position = 0
+    while row is not None:
+        trust.advance(row["event"], row["data"])
+        if text := scrub(record_text(row, tool_output=False)):
+            rows.append((fold(text), position, row["sequence"]))
+        position = stream.tell()
+        row = budget.read_record(stream)
+    return identifier, scrub(project), trust.untrusted, rows
+
+
+def _refresh(db, path, scrub):
+    budget = ScanBudget(monotonic() + BUILD_SECONDS, BUILD_BYTES)
+    snapshots = dict(db.execute("SELECT name, revision FROM sessions"))
+    refreshed = unreadable = skipped = 0
+    stopped = False
+    with db:
+        try:
+            paths = _candidates(path, budget)
+            present = {source.name for source in paths}
+            for name in snapshots.keys() - present:
+                if name != path.name:
+                    _forget(db, name)
+            for source in paths:
+                budget.check()
+                try:
+                    info = source.lstat()
+                    stamp = revision(info)
+                    if snapshots.get(source.name) == stamp:
+                        continue
+                    if info.st_size > min(PAST_BYTES, budget.bytes_left):
+                        skipped += 1
+                        continue
+                    with _open_history(source) as stream:
+                        if revision(os.fstat(stream.fileno())) != stamp:
+                            continue
+                        parsed = _read_source(stream, budget, scrub)
+                        if revision(os.fstat(stream.fileno())) != stamp:
+                            continue
+                    if source.name in snapshots:
+                        _forget(db, source.name)
+                    if parsed is None:
+                        continue
+                    identifier, project, untrusted, rows = parsed
+                    db.execute("INSERT INTO sessions VALUES (?,?,?,?,?)",
+                               (source.name, stamp, identifier, project, untrusted))
+                    db.executemany("INSERT INTO searchable VALUES (?,?,?,?)",
+                                   ((text, source.name, offset, seq) for text, offset, seq in rows))
+                    refreshed += 1
+                except BAD_HISTORY:
+                    unreadable += 1
+        except ScanStopped:
+            stopped = True
+    return refreshed, BUILD_BYTES - budget.bytes_left, unreadable, skipped, stopped
+
+
+def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | None:
+    """Find BM25 candidates, then verify their file revision and original record."""
+    hits = Hits()
+    marked = False
+    budget = ScanBudget(monotonic() + 1, PAST_BYTES)
+    try:
+        with _open_history(path) as current:
+            first = budget.read_record(current, charge=False)
+        if first is None or first["event"] != "session.started":
+            return None
+        with closing(_database(path.parent)) as db:
+            refreshed, read, unreadable, skipped, stopped = _refresh(db, path, scrub)
+            budget.deadline = monotonic() + 1
+            phrase = '"' + query.replace('"', '""') + '"'
+            candidates = db.execute(
+                "SELECT s.name, s.session_id, s.project, s.untrusted, s.revision, f.position, f.sequence "
+                "FROM searchable AS f JOIN sessions AS s ON s.name = f.name "
+                "WHERE searchable MATCH ? AND s.session_id != ? "
+                "ORDER BY bm25(searchable), s.name, f.sequence LIMIT ?",
+                (phrase, first["session_id"], MAX_CANDIDATES + 1),
+            )
+            checked = 0
+            try:
+                for name, identifier, project, untrusted, stamp, position, sequence in candidates:
+                    if checked == MAX_CANDIDATES:
+                        hits.omitted += 1
+                        break
+                    checked += 1
+                    if Path(name).name != name or name == path.name:
+                        continue
+                    try:
+                        with _open_history(path.parent / name) as stream:
+                            if revision(os.fstat(stream.fileno())) != stamp:
+                                continue
+                            stream.seek(position)
+                            row = budget.read_record(stream)
+                            if row is None or row["session_id"] != identifier or row["sequence"] != sequence:
+                                continue
+                            excerpt = matching_excerpt(scrub(record_text(row, tool_output=False)), query)
+                            if excerpt is None or revision(os.fstat(stream.fileno())) != stamp:
+                                continue
+                        before = hits.size
+                        hits.add(f"Project {scrub(project)}\nSession {identifier}, sequence {sequence}", excerpt[1])
+                        marked = marked or untrusted and hits.size > before
+                    except BAD_HISTORY:
+                        continue
+            except ScanStopped:
+                stopped = True
+    except (*BAD_HISTORY, sqlite3.Error):
+        return None
+    if marked and report_untrusted is not None:
+        report_untrusted("recall")
+    progress = f"Refreshed {refreshed} sessions, read {read:,} bytes for the index and checked {checked} index candidates."
+    if unreadable or skipped or stopped:
+        progress += f" Skipped {skipped} over budget and {unreadable} unreadable logs. Index coverage may be partial."
+    return hits.result(progress)

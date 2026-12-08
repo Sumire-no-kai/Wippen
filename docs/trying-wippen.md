@@ -255,19 +255,26 @@ saved-output ID and byte offset. The model can read a record with `recall`
 by sequence, in pages continued by offset, or page through archived text with
 `read_saved_output`.
 
-Earlier sessions are opt-in. Add this to your user `config.json` and start
-a session that advertises the tool with past-session search enabled.
+Past-session search is on by default across projects. Each hit identifies
+its source project, session and record. Set `memory.read` or `memory.write`
+independently in your user `config.json`. Each accepts `all`, `project` or
+`off`. Writing controls proposals and consolidation when those features
+are available.
 
 ```json
 {
-  "memory": {"recall_past_sessions": true}
+  "memory": {"read": "project", "write": "off"}
 }
 ```
 
-Then ask Wippen to use `recall` with `scope: "past"`. It reads user and
-assistant text and summaries from the project's other sessions, most
-recently written first, including sessions opened after a resumed session
-first started.
+An existing `memory.recall_past_sessions` setting keeps its behavior:
+`true` reads the current project and `false` turns past reads off. Replace
+that key when moving to `memory.read`.
+
+Ask Wippen to use `recall` with `scope: "past"`. It searches user and
+assistant text and summaries. Cross-project queries use a local FTS5
+index and verify hits against the original log. Short queries and
+installations without trigram support use the bounded substring scan.
 Matching excerpts become tool results in the current model request. A result
 from a marked session carries the untrusted marker into the current session.
 
@@ -280,7 +287,7 @@ Wippen reads two JSON files:
 
 From lowest to highest precedence: built-in defaults, the user file, added directories (only with `--load-dir-config`, in `--add-dir` order), the project file, command-line flags.
 
-The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, `hooks`, `mcp_servers`, and user-only `memory.recall_past_sessions`. An unknown or repeated key stops Wippen with an error.
+The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, `hooks`, `mcp_servers`, and user-only `memory`. An unknown or repeated key stops Wippen with an error.
 
 Choose `default`, `auto-accept-edits`, or `plan` with `permission_mode` in the user file. Auto-accept applies to in-scope `edit_file` and `write_file`. Plan mode refuses side-effecting tools, including the host shell and MCP tools. It still permits the agent's session todo list.
 

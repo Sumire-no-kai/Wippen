@@ -1,0 +1,6 @@
+{
+  "requirement": "批次{age}必须保留文件原始顺序。",
+  "requirement_query": "批次{age}必须保留文件原始顺序",
+  "migration": "第{age}次迁移前先把数据库快照存到另一台机器。",
+  "migration_query": "第{age}轮切换之前应在哪里保管数据副本？"
+}

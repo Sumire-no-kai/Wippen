@@ -1,4 +1,4 @@
-"""Bound same-project history scans and propagate the source session's marker."""
+"""Bound past-session history scans and propagate the source session's marker."""
 
 import json
 import os
@@ -97,22 +97,25 @@ def _open_history(path: Path):
         raise
 
 
-def _scan_one(stream, first: dict, query: str, budget: ScanBudget) -> tuple[Hits, bool]:
+def _scan_one(stream, first: dict, query: str, budget: ScanBudget, project: str, scrub) -> tuple[Hits, bool]:
     hits = Hits()
     trust = HistoryTrust()
     identifier = first["session_id"]
     record = first
     while record is not None:
         trust.advance(record["event"], record["data"])
-        if excerpt := matching_excerpt(record_text(record, tool_output=False), query):
-            hits.add(f"Session {identifier}, sequence {record['sequence']}", excerpt[1])
+        if excerpt := matching_excerpt(scrub(record_text(record, tool_output=False)), query):
+            hits.add(f"Project {scrub(project)}\nSession {identifier}, sequence {record['sequence']}", excerpt[1])
         record = budget.read_record(stream)
     return hits, trust.untrusted
 
 
-def search_past(path: Path, query: str, report_untrusted) -> str:
+def search_past(path: Path, query: str, report_untrusted, *, scope="project", scrub=None) -> str:
     """Return only sessions checked through EOF, so a late marker cannot be missed."""
     budget = ScanBudget(monotonic() + PAST_SECONDS, PAST_BYTES)
+    if scrub is None:
+        from ..core.memory_privacy import redact_memory
+        scrub = redact_memory
     hits = Hits()
     checked = searched = skipped = unreadable = 0
     stopped = False
@@ -134,7 +137,9 @@ def search_past(path: Path, query: str, report_untrusted) -> str:
                     data = row["data"]
                     # A copy or link of this session's log under another name
                     # is still this session.
-                    if row["session_id"] == own or data.get("parent_session_id") or _project(data) != project:
+                    source = _project(data)
+                    if (row["session_id"] == own or data.get("parent_session_id") or data.get("memory_temporary")
+                            or source is None or scope == "project" and source != project):
                         continue
                     # Skip a log that cannot fit as a whole. Its matches would
                     # be withheld after a partial scan anyway, and reading it
@@ -143,7 +148,7 @@ def search_past(path: Path, query: str, report_untrusted) -> str:
                         skipped += 1
                         continue
                     budget.bytes_left -= stream.tell()
-                    results, marked = _scan_one(stream, row, query, budget)
+                    results, marked = _scan_one(stream, row, query, budget, source, scrub)
                     searched += 1
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, ResumeError):
                 unreadable += 1
@@ -158,8 +163,9 @@ def search_past(path: Path, query: str, report_untrusted) -> str:
         stopped = True
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return hits.result("Project history could not be read.")
-    progress = (f"Searched {searched} prior project sessions and skipped {skipped} larger than the remaining byte "
-                f"budget; checked {checked} logs and read {PAST_BYTES - budget.bytes_left:,} bytes of project logs.")
+    label = "project" if scope == "project" else "cross-project"
+    progress = (f"Searched {searched} prior {label} sessions and skipped {skipped} larger than the remaining byte "
+                f"budget; checked {checked} logs and read {PAST_BYTES - budget.bytes_left:,} bytes of {label} logs.")
     if unreadable:
         progress += f" {unreadable} logs could not be read."
     if stopped:

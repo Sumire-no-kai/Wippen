@@ -816,7 +816,7 @@ def _run_provider(
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(ask_user, *child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=active_policy, offline_shell=primary_shell_offline,
-                recall_past_sessions=config.recall_past_sessions, container_trusted=container_trusted,
+                recall_scope=config.memory.read, memory_secrets=(api_key,), container_trusted=container_trusted,
                 network=network, tree=tree, backend_problem=backend_problem, hooks=hooks,
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
