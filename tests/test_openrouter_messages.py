@@ -19,6 +19,7 @@ from wippen import cli
 
 BASE_URL = "https://openrouter.ai/api"
 KIMI = "moonshotai/kimi-k3.1-pro"
+DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017"
 CLIENT = anthropic.Anthropic
 
 
@@ -86,8 +87,12 @@ class OpenRouterMessagesTests(unittest.TestCase):
     def test_kimi_row_matches_claude_code_request(self):
         self.assert_benchmark_request(KIMI)
 
+    def test_deepseek_row_matches_claude_code_request(self):
+        self.assert_benchmark_request(DEEPSEEK)
+
     def test_gateway_refuses_unverified_effort_and_model(self):
-        for model, effort in ((KIMI, "high"), ("moonshotai/kimi-k3", "max")):
+        for model, effort in ((KIMI, "high"), ("moonshotai/kimi-k3", "max"),
+                              (DEEPSEEK, "xhigh"), ("deepseek/deepseek-v4.1-flash", "max")):
             with self.subTest(model=model, effort=effort):
                 self.assertIn("does not support reasoning effort", self.run_cli(model, effort))
 

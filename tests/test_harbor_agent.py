@@ -73,6 +73,18 @@ class HarborWiringTests(unittest.TestCase):
             with self.subTest(name=name, effort=effort), self.assertRaises(ValueError):
                 model_flags(name, effort)
 
+    def test_openrouter_deepseek_requires_the_exact_messages_model_and_effort(self):
+        model = "deepseek-v4.1-flash-1017"
+        name = f"openrouter/deepseek/{model}"
+        self.assertEqual(model_flags(name, "max"),
+                         ("--provider", "anthropic", "--base-url", "https://openrouter.ai/api", "--model",
+                          f"deepseek/{model}", "--reasoning-effort", "max"))
+        self.assertEqual(model_flags(f"deepseek/{model}"), ("--preset", "deepseek", "--model", model))
+        for route, effort in ((name, "xhigh"), ("openrouter/deepseek/deepseek-v4.1-flash", "max"),
+                              (f"deepseek/{model}", "max")):
+            with self.subTest(name=route, effort=effort), self.assertRaises(ValueError):
+                model_flags(route, effort)
+
     def test_every_provider_accepts_an_environment_base_url(self):
         config = SimpleNamespace(sources={"base_url": "default"})
         for provider, preset, key in (

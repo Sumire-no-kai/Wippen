@@ -180,17 +180,24 @@ gemini_trial gemini-4-neon xhigh
 
 ### Claude Code via OpenRouter
 
-Read the Kimi K3.1 Pro regrade job `61269eca-eaf6-53e9-a719-4fa5f39fe564`
-using the same lookup procedure. Its original job
-`6bb7dbb5-8f71-55ac-aa81-5b8dda24524d` used Claude Code 2.1.311 and sent
-`moonshotai/kimi-k3.1-pro` through OpenRouter's Messages endpoint. The
-one-task probe below uses `OPENROUTER_API_KEY` and the captured request
+Read the regrade jobs using the same section 3 lookup procedure.
+
+| Row | Effort | Reference job | Original job |
+| --- | --- | --- | --- |
+| Kimi K3.1 Pro | `max` | `61269eca-eaf6-53e9-a719-4fa5f39fe564` | `6bb7dbb5-8f71-55ac-aa81-5b8dda24524d` |
+| DeepSeek V4.1 Flash 1017 | `max` | `050bd68b-06d0-535c-9017-4e44402c2933` | `8d4322c8-a83a-533a-80fe-3476eef7c964` |
+
+Both originals used Claude Code 2.1.311 through OpenRouter's Messages
+endpoint. The DeepSeek original set `ANTHROPIC_MODEL` to
+`deepseek/deepseek-v4.1-flash-1017`. The
+one-task probes below use `OPENROUTER_API_KEY` and the captured request
 settings: `output_config.effort: max`, adaptive thinking with display
 updates, retained thinking history, and a first-request output limit of
 128,000 tokens for a short prompt. Wippen uses local input estimates and
 its own compaction handoff on this route. Gateway and upstream provider
 behavior remain runtime checks.
-[Original Harbor job](https://hub.harborframework.com/jobs/6bb7dbb5-8f71-55ac-aa81-5b8dda24524d) ·
+[Original Kimi job](https://hub.harborframework.com/jobs/6bb7dbb5-8f71-55ac-aa81-5b8dda24524d) ·
+[Original DeepSeek job](https://hub.harborframework.com/jobs/8d4322c8-a83a-533a-80fe-3476eef7c964) ·
 [OpenRouter Messages API, checked 2026-12-08](https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-messages?explorer=true)
 
 ```sh
@@ -198,6 +205,11 @@ harbor run -d "$TB_DATASET" --env docker \
   -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
   -m openrouter/moonshotai/kimi-k3.1-pro --effort max --ae 'OPENROUTER_API_KEY=${OPENROUTER_API_KEY}' \
   -i terminal-bench/bun-sourcemap-leak --job-name wippen-one-kimi-k3.1-pro
+
+harbor run -d "$TB_DATASET" --env docker \
+  -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
+  -m openrouter/deepseek/deepseek-v4.1-flash-1017 --effort max --ae 'OPENROUTER_API_KEY=${OPENROUTER_API_KEY}' \
+  -i terminal-bench/bun-sourcemap-leak --job-name wippen-one-deepseek-v4.1-flash-1017
 ```
 
 ## 4. Run the oracle on three of the tasks
