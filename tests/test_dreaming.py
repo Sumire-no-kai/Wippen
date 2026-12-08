@@ -8,7 +8,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import time
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 from wippen.core.context import PreparedTurn
 from wippen.core.dreaming import IDLE_SECONDS, DreamRun, plan_dream, select_sources
@@ -83,6 +85,21 @@ class DreamTests(TestCase):
         self.assertIsNone(plan_dream(sources, estimate, max_cost=Decimal(0)))
         self.assertIsNone(plan_dream(sources, estimate, token_budget=1))
         self.assertIsNone(plan_dream(sources, lambda *_: None))
+
+    def test_directory_entries_without_file_identity_can_discover_sources(self):
+        path = self.add()
+        info = path.stat()
+        directory_stat = SimpleNamespace(st_dev=0, st_ino=0, st_size=info.st_size,
+                                         st_mtime=info.st_mtime, st_mtime_ns=info.st_mtime_ns,
+                                         st_ctime_ns=info.st_ctime_ns)
+        entry = SimpleNamespace(path=str(path), is_file=lambda **_: True, stat=lambda **_: directory_stat)
+
+        @contextmanager
+        def scan(_):
+            yield [entry]
+
+        with patch("wippen.core.dreaming.os.scandir", scan):
+            self.assertEqual([source.path for source in self.selection()], [path])
 
     def test_background_deduplication_metering_and_reconsolidation_after_change(self):
         source = self.add()
