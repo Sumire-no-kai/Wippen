@@ -194,7 +194,7 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
                     or not opening["session_id"].startswith(reference)):
                 return None
             first = opening["data"]
-            if "parent_session_id" in first or (
+            if "parent_session_id" in first or first.get("memory_dream") or (
                     started is not None and any(first.get(field) != started.get(field) for field in MATCHING_FIELDS)):
                 return None
             task = first.get("task")

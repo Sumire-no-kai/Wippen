@@ -6,6 +6,7 @@ import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -17,6 +18,8 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 from catalog_fixture import cli_main
 from test_repl import MockAnthropic, sse
 from wippen import cli
+from wippen.core.dreaming import IDLE_SECONDS
+from wippen.core.events import EventLog
 from wippen.core.memory_items import LOADED_COUNT, LOADED_LIMIT, MemoryStore, project_key
 from wippen.repl.session import Repl
 
@@ -119,3 +122,16 @@ class MemoryItemsTests(TestCase):
         names = {tool["name"] for tool in sent[0]["tools"]}
         self.assertIn("recall", names)
         self.assertNotIn("propose_memory", names)
+
+    def test_startup_dream_estimate_can_be_declined(self):
+        from wippen.core.dreaming import DreamRun
+
+        with EventLog(self.logs) as source:
+            source.append("session.started", task="Remember to check the signed manifest.", workdir=str(self.work),
+                          provider="anthropic", model="claude-haiku-5-5")
+        os.utime(source.path, (time() - IDLE_SECONDS - 2,) * 2)
+        with patch("wippen.repl.provider_dialog.confirm", return_value=False) as confirm, patch.object(DreamRun, "start") as start:
+            self.run_cli(keys="Start.\r/quit\r")
+        self.assertIn("Estimated cost $", confirm.call_args.args[1])
+        self.assertIn("tokens", confirm.call_args.args[1])
+        start.assert_not_called()

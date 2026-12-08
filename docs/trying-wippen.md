@@ -294,6 +294,16 @@ never prompt for approval. Use `--temporary` to start without
 cross-session memory. Its own log remains available for current-session
 recall and replay.
 
+At interactive startup, dreaming can consolidate closed sessions that
+have been idle for at least 12 hours and whose current history has not
+already been consolidated. Temporary sessions, child sessions and
+sessions influenced by untrusted content are excluded. Wippen shows a
+token and USD estimate before any request. If you confirm, one bounded
+request runs in the background. Its candidates await review like other
+proposals. `/usage` shows the run and its log, and `/audit dream` shows the
+recorded charge. Set `memory.write` to `off` to disable both proposals
+and dreaming.
+
 ## Configuration
 
 Wippen reads two JSON files:

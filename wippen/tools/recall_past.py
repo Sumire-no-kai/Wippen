@@ -139,6 +139,7 @@ def search_past(path: Path, query: str, report_untrusted, *, scope="project", sc
                     # is still this session.
                     source = _project(data)
                     if (row["session_id"] == own or data.get("parent_session_id") or data.get("memory_temporary")
+                            or data.get("memory_dream")
                             or source is None or scope == "project" and source != project):
                         continue
                     # Skip a log that cannot fit as a whole. Its matches would

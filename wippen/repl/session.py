@@ -105,6 +105,7 @@ class ReplSettings:
     close_session_extensions: Callable[[], None] | None = None
     rules: SessionRules | None = None
     on_session_open: Callable[["Repl"], None] | None = None
+    on_start: Callable[["Repl"], None] | None = None
 
 
 class SlashCommands:
@@ -283,6 +284,8 @@ class Repl:
             if restored is not None:
                 self.display.recap(restored.session_id, restored.exchanges)
             self._session_notices()
+            if self.settings.on_start is not None:
+                self.settings.on_start(self)
             while True:
                 try:
                     draft = self._draft
@@ -1095,6 +1098,9 @@ def _usage(repl: Repl, args: str) -> None:
     if repl.last_timing is not None:
         repl.display.notice(f"last reply {repl.last_timing.describe()}")
     repl.display.notice(f"log        {_home(repl._log.path)}")
+    dream = getattr(repl, "dream_run", None)
+    if dream is not None and not repl.memory_temporary:
+        repl.display.notice(f"dreaming   {dream.status} · {dream.log.cost.display()} · {_home(dream.log.path)}")
     repl.display.line()
 
 

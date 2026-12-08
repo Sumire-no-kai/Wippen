@@ -63,7 +63,7 @@ def _read_source(stream, budget, scrub):
         return None
     data = row["data"]
     project = _project(data)
-    if project is None or data.get("parent_session_id") or data.get("memory_temporary"):
+    if project is None or data.get("parent_session_id") or data.get("memory_temporary") or data.get("memory_dream"):
         return None
     budget.bytes_left -= stream.tell()
     trust = HistoryTrust()

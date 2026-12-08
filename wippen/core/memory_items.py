@@ -74,6 +74,7 @@ class MemoryStore:
                                "id TEXT PRIMARY KEY, text TEXT NOT NULL, scope TEXT NOT NULL, project TEXT NOT NULL, "
                                "session_id TEXT NOT NULL, sequence INTEGER, dream_id TEXT, added_at TEXT NOT NULL, "
                                "text_key TEXT NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS consolidated (session_id TEXT PRIMARY KEY, revision TEXT NOT NULL)")
             yield db
 
     def items(self, table: str, *, source: str | None = None) -> tuple[MemoryItem, ...]:
@@ -165,3 +166,32 @@ class MemoryStore:
                 db.execute(f"DELETE FROM {table} WHERE id = ?", (identifier,))
             else:
                 raise MemoryItemError("Unrecognized memory command.")
+
+    def revisions(self) -> dict[str, str]:
+        try:
+            with self._connect() as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='consolidated'").fetchone():
+                    return {}
+                return dict(db.execute("SELECT session_id, revision FROM consolidated"))
+        except FileNotFoundError:
+            return {}
+
+    def commit_dream(self, dream_id: str, sources: dict[str, tuple[str, str]],
+                     proposals: list[tuple[str, str, str]]) -> tuple[str, ...]:
+        """Save the batch's deduplicated candidates and consolidation stamps together."""
+        with self._connect(write=True) as db:
+            count, = db.execute("SELECT count(*) FROM pending").fetchone()
+            identifiers = []
+            for session_id, scope, text in proposals:
+                project, _ = sources[session_id]
+                item = MemoryItem(uuid4().hex[:12], self._text(text), scope, project,
+                                  session_id, None, dream_id, datetime.now(UTC).isoformat())
+                if self._duplicate(db, item):
+                    continue
+                if count + len(identifiers) >= PENDING_LIMIT:
+                    raise MemoryItemError("The approval list is full. The dream can be retried after review.")
+                db.execute("INSERT INTO pending VALUES (?,?,?,?,?,?,?,?,?)", (*item.values(), _key(item.text)))
+                identifiers.append(item.id)
+            db.executemany("INSERT OR REPLACE INTO consolidated VALUES (?,?)",
+                           ((identifier, stamp) for identifier, (_, stamp) in sources.items()))
+        return tuple(identifiers)

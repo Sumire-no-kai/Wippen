@@ -864,8 +864,48 @@ def _run_provider(
         from .repl.provider_dialog import confirm
         from .repl.rules_commands import connect_rules
         from .repl.memory_commands import connect_memory, memory_notice
+        from .core.dreaming import DreamRun, OUTPUT_TOKENS, plan_dream, select_sources
+        from .providers.pricing import estimate_request_cost
 
         relaunch = None
+
+        @contextmanager
+        def dream_model(prompt, output):
+            with open_client() as dream_client:
+                yield Session(dream_client, model, prompt, output, tools=(), request_options=REQUEST_OPTIONS)
+
+        def offer_dream(session):
+            if session.memory_temporary or config.memory.write == "off":
+                return
+            try:
+                sources = select_sources(directory, memory, config.memory.write, memory_project)
+            except (OSError, DatabaseError, MemoryItemError):
+                session.display.error("Could not check sessions for dreaming.")
+                return
+            if not sources:
+                return
+            plan = plan_dream(
+                sources, lambda inputs, outputs: estimate_request_cost(args.provider, origin, model, inputs, outputs),
+                max_cost=args.max_cost, token_budget=args.token_budget, input_limit=limits.allowed_input(OUTPUT_TOKENS),
+            )
+            if plan is None:
+                session.display.notice("Dreaming was skipped because known pricing and sufficient budget are required.")
+                return
+            question = (f"Consolidate {len(plan.sources)} closed sessions with {model}? "
+                        f"Estimated input {plan.input_tokens:,} tokens, output cap {plan.output_tokens:,} tokens. "
+                        f"Estimated cost ${plan.cost:.6f}. Candidates will wait for approval.")
+            try:
+                accepted = confirm("Run memory consolidation?", question, "Start dreaming", "Skip", default_no=True)
+            except (KeyboardInterrupt, EOFError):
+                accepted = False
+            if not accepted:
+                return
+            fields = {name: started[name] for name in ("workdir", "provider", "model", "preset", "configuration")}
+            dream = DreamRun(plan, memory, directory, fields, dream_model, price_call, config.memory.write)
+            session.dream_run = dream
+            resources.callback(dream.close)
+            dream.start()
+            session.display.notice("Dreaming started in the background. Use /usage to see its status.")
 
         def connection_settings(session: Repl, command_args: str) -> None:
             nonlocal relaunch
@@ -945,6 +985,7 @@ def _run_provider(
                     prepare_session=prepare_session, rules=rules,
                     on_session_open=(lambda session: memory_notice(session, memory))
                     if config.memory.read != "off" or config.memory.write != "off" else None,
+                    on_start=offer_dream,
                     close_session_extensions=scoped_remote.close if scoped_remote is not None else None,
                 ))
                 shell_notice = repl.display.notice

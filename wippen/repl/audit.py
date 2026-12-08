@@ -78,6 +78,11 @@ def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | No
                     entries.append(f"{prefix} · {name} · {FAILURE_TEXT.get(failure) or _text(failure)}")
             elif event == "security.context_marked":
                 entries.append(f"{prefix} · context marked untrusted ({_text(data.get('source'))})")
+            elif event == "memory.dreamed":
+                cost = data.get("cost") or {}
+                entries.append(f"{label}#{row['sequence']} · dreaming {_text(data.get('status'))} · "
+                               f"USD {_text(cost.get('known_usd'), '0')} known · "
+                               f"{int(cost.get('unpriced_calls', 0))} unpriced")
             elif event == "hook.finished":
                 failure = f" ({_text(data['failure'])})" if isinstance(data.get("failure"), str) else ""
                 entries.append(f"{prefix} · hook {_text(data.get('name'))} · {_text(data.get('outcome'))}{failure}")
@@ -106,6 +111,20 @@ def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | No
 def audit(session, args: str) -> None:
     """Display the current session's history without cycling its live grants."""
     value = args.strip()
+    if value == "dream":
+        dream = getattr(session, "dream_run", None)
+        if dream is None or session.memory_temporary:
+            session.display.notice("There is no dreaming run to audit in this session.")
+            return
+        try:
+            entries = audit_rows(dream.log.path, 25, allow_partial=True)
+        except (OSError, ResumeError):
+            entries = ()
+        for entry in entries:
+            session.display.notice(entry)
+        if not entries:
+            session.display.notice(f"Dreaming is {dream.status}; no result has been recorded yet.")
+        return
     if value and (not value.isascii() or not value.isdecimal() or len(value) > 3 or not 1 <= int(value) <= 100):
         session.display.error("Use /audit [1–100].")
         return
