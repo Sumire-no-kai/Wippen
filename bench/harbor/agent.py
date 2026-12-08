@@ -6,7 +6,7 @@ from harbor.agents.options import InstalledAgentOptions
 from harbor.utils.env import resolve_env_vars
 
 from .results import post_run_fields
-from .wiring import DEFAULT_TOOL_PATH, install_command, install_requirement, model_flags, run_command
+from .wiring import DEFAULT_TOOL_PATH, context_flags, install_command, install_requirement, model_flags, run_command
 
 
 class WippenOptions(InstalledAgentOptions):
@@ -14,6 +14,7 @@ class WippenOptions(InstalledAgentOptions):
     wippen_commit: str | None = None
     probe_runtime: bool = False
     context_window: int | None = None
+    compact_at: int | None = None
 
 
 class WippenAgent(BaseInstalledAgent):
@@ -25,13 +26,10 @@ class WippenAgent(BaseInstalledAgent):
         if self.options.skip_install:
             raise ValueError("Wippen requires a pinned trial install.")
         self._requirement = install_requirement(self.options.wippen_version, self.options.wippen_commit)
-        self._arguments = ("--fake",) if self.options.probe_runtime else model_flags(
-            self.model_name, self.options.reasoning_effort,
+        self._arguments = ("--fake",) if self.options.probe_runtime else (
+            *model_flags(self.model_name, self.options.reasoning_effort),
+            *context_flags(self.options.context_window, self.options.compact_at),
         )
-        if self.options.context_window is not None and not self.options.probe_runtime:
-            if self.options.context_window < 1:
-                raise ValueError("Wippen context_window must be positive.")
-            self._arguments += ("--context-window", str(self.options.context_window))
 
     @staticmethod
     def name() -> str:
