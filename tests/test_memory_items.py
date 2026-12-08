@@ -87,6 +87,13 @@ class MemoryItemsTests(TestCase):
         self.assertEqual(self.store.loaded("other", "all"), ())
         self.assertEqual(self.store.loaded(self.project, "all"), ())
 
+    def test_a_store_file_without_tables_reads_as_empty(self):
+        # A process can stop after creating the file and before its first commit.
+        self.store.path.touch(mode=0o600)
+        self.assertEqual(self.store.items("pending"), ())
+        self.assertEqual(self.store.loaded(self.project, "all"), ())
+        self.assertIsNotNone(self.store.propose("Recovered.", "project", self.project, "source", sequence=1))
+
     def test_loading_stays_within_the_caps(self):
         for index in range(22):
             item = self.store.propose(f"Fixture {index} " + "x" * 980, "all", self.project, "source", sequence=index + 1)

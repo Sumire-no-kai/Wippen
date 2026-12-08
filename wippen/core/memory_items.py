@@ -44,6 +44,12 @@ class MemoryItem:
                 self.dream_id, self.added_at)
 
 
+def _has_table(db, name: str) -> bool:
+    # A process can stop after creating the file and before its first commit
+    # creates the tables. Such a store reads as empty until the next write.
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+
+
 def _key(text: str) -> str:
     return " ".join(normalize("NFKC", text).casefold().split())
 
@@ -82,6 +88,8 @@ class MemoryStore:
             raise ValueError("Unknown memory queue.")
         try:
             with self._connect() as db:
+                if not _has_table(db, table):
+                    return ()
                 query = f"SELECT {_FIELDS} FROM {table}"
                 args = ()
                 if source is not None:
@@ -173,7 +181,7 @@ class MemoryStore:
     def revisions(self) -> dict[str, str]:
         try:
             with self._connect() as db:
-                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='consolidated'").fetchone():
+                if not _has_table(db, "consolidated"):
                     return {}
                 return dict(db.execute("SELECT session_id, revision FROM consolidated"))
         except FileNotFoundError:
