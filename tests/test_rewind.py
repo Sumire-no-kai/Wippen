@@ -79,6 +79,7 @@ class RewindTests(unittest.TestCase):
                     self.assertTrue(restored.untrusted)
                     self.assertEqual(restored.tokens, repl.tokens)
                     self.assertEqual(restored.last_turn, repl.turn)
+                    self.assertEqual(restored.file_versions, repl.log.file_versions)
                     expected = ("First question",) if mode in {"1", "2"} else ("First question", "  Second question  ")
                     self.assertEqual(recorded_user_inputs(repl.log.path), expected)
                 finally:
