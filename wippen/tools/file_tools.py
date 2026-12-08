@@ -400,7 +400,11 @@ def replace_file_bytes(workspace: Workspace, target: Path, data: bytes | None, p
     metadata_preserved = True
     with open_parent(target) as parent:
         temporary = ".wippen-write-" + token_hex(16)
-        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+        # A new file gets the usual mode under the process umask, as an editor
+        # would create it. A replacement starts private and then takes the
+        # previous file's mode, so the old file's readers see no wider access.
+        mode = 0o666 if previous is None else 0o600
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode, dir_fd=parent)
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)

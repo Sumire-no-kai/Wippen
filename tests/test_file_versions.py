@@ -33,6 +33,21 @@ def execute(registry, log, call, turn=1):
 
 
 class StaleWriteTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "POSIX file modes")
+    def test_new_file_takes_the_process_umask(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            previous = os.umask(0o022)
+            try:
+                with EventLog(root / "logs") as log:
+                    registry, _ = builtin_registry(Workspace(root), log)
+                    call = ToolCall("write", "write_file", {"path": "page.html", "text": "<p>hello</p>"})
+                    result = execute(registry, log, call)
+            finally:
+                os.umask(previous)
+            self.assertFalse(result.is_error, result.text)
+            self.assertEqual(stat.S_IMODE((root / "page.html").stat().st_mode), 0o644)
+
     @unittest.skipUnless(sys.platform == "darwin", "macOS extended attributes")
     def test_atomic_write_reports_metadata_it_cannot_read_on_a_write_only_file(self):
         with TemporaryDirectory() as directory:
