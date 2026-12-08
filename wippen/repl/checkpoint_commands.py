@@ -26,7 +26,8 @@ def choose_point(session, *, include_undo: bool = True) -> RestorePoint | None:
     for number, point in enumerate(points, 1):
         preview = next(iter(point.preview.splitlines()), "").strip()[:72]
         preview = "".join(char for char in preview if char.isprintable())
-        session.display.notice(f"{number:>3}  {preview or '(attachment or empty input)'}")
+        label = (preview or "(attachment or empty input)") + (" (abandoned)" if point.abandoned else "")
+        session.display.notice(f"{number:>3}  {label}")
     choice = checkpoint_prompt(session, "Input number (Enter cancels): ")
     if not choice:
         return None

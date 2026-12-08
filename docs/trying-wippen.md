@@ -184,7 +184,7 @@ Read-only children also have no extra turn, token or session deadline by default
 
 When Wippen withdraws a rejected input, it puts your typed text back in the editor and keeps explicitly staged attachments. Sending it again rereads `@path` and uses the current custom command template. The draft survives reopening the session. If an older log has no recorded typed text, the editor stays empty and Wippen displays a notice. If it has the typed text but not which attachments you staged, Wippen restores the text without attachments and says so.
 
-Run `/rewind`, pick a user input, and choose which state to restore.
+Run `/rewind`, pick a user input, and choose which state to restore. The list also shows inputs that an earlier conversation rewind left behind, marked `(abandoned)`. Choosing one returns to the history it was sent on. The `/branch` list marks them the same way.
 
 - **Conversation** rebuilds the window from immediately before the selected input, including the compaction and output masks active at that point. It puts that input back as a draft. Files the agent read or changed after that input must be read again before the file tools change them. The session keeps its incurred usage and untrusted marker.
 - **Files** uses the copy from before the first recorded write to each eligible file from that point onward. This includes linked children that started during that part of the session. A file changed since the last recorded write shows a diff or byte comparison and asks before overwriting. To undo a file restoration, open `/rewind` again and select its undo entry.

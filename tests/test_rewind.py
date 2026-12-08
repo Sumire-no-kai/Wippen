@@ -156,6 +156,30 @@ class RewindTests(unittest.TestCase):
         finally:
             repl._close_session()
 
+    def test_inputs_left_by_a_rewind_stay_listed_as_abandoned(self):
+        repl = self.repl(Session(reply("A."), reply("B."), reply("C."), reply("D.")))
+        repl._open_session()
+        try:
+            for text in ("First", "Second", "Third"):
+                repl.send(text)
+            before_third = restore(repl.log.path, repl.settings.started,
+                                   through_sequence=restore_points(repl.log.path)[2].sequence - 1).conversation
+            self.command(repl, "2", "2")
+            repl.send("Fourth")
+            points = restore_points(repl.log.path)
+            self.assertEqual([(point.preview, point.abandoned) for point in points],
+                             [("First", False), ("Second", True), ("Third", True), ("Fourth", False)])
+            with patch.object(repl.display, "notice") as notice:
+                self.command(repl, "3", "2")
+            shown = [call.args[0] for call in notice.call_args_list]
+            self.assertIn("  3  Third (abandoned)", shown)
+            self.assertIn("  4  Fourth", shown)
+            # Choosing an abandoned input still returns to the history it was sent on.
+            self.assertEqual(repl.conversation, before_third)
+            self.assertEqual([point.abandoned for point in restore_points(repl.log.path)], [False, False, True, True])
+        finally:
+            repl._close_session()
+
     def test_undo_restores_bytes_of_created_file(self):
         repl = self.repl(Session(self.write(), reply("Done.")))
         repl._open_session()
