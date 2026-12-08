@@ -65,7 +65,7 @@ def applies(item: MemoryItem, project: str, scope: str) -> str | None:
     if scope == "off":
         return "memory.read is off"
     if item.scope == "all":
-        return None if scope == "all" else "memory.read is project"
+        return None
     if item.scope == "project":
         return None if item.project == project else "another project"
     # Fail closed: a scope this version does not know loads nowhere.

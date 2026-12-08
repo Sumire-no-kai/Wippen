@@ -238,8 +238,11 @@ class MemoryItemsTests(TestCase):
         self.assertIn(" · all · 15 chars · loads here · ", row[everywhere.id])
         self.assertIn("New sessions here load 2/20 items · 30/10,000 characters", rows)
         rows, _ = self.memory_list(read="project")
-        self.assertIn("not loaded: memory.read is project", next(line for line in rows if line.startswith(everywhere.id)))
-        self.assertIn("New sessions here load 1/20 items · 15/10,000 characters", rows)
+        self.assertIn("loads here", next(line for line in rows if line.startswith(everywhere.id)))
+        self.assertIn("not loaded: another project", next(line for line in rows if line.startswith(theirs.id)))
+        self.assertIn("New sessions here load 2/20 items · 30/10,000 characters", rows)
+        self.assertEqual({item.id for item in self.store.loaded(self.project, "project")}, {mine.id, everywhere.id})
+        self.assertEqual(self.store.loaded(self.project, "off"), ())
 
     def test_review_list_shows_each_item_on_one_line(self):
         # A candidate's own line breaks must not draw rows that look like other items.
