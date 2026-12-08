@@ -723,6 +723,11 @@ def _run_provider(
             print(f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).{hint}", file=sys.stderr)
 
     current_log = CurrentLog()
+    memory_tools = ()
+    if config.memory.write != "off" and not args.temporary:
+        from .tools.propose_memory import ProposeMemory
+
+        memory_tools = (ProposeMemory(memory, current_log, memory_project, config.memory.write),)
     network = None
     repl = None
     shell_notice = None
@@ -840,7 +845,8 @@ def _run_provider(
                 if args.task is not None:
                     tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
-                workspace, current_log, extra_tools=(ask_user, *child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
+                workspace, current_log, extra_tools=(ask_user, *memory_tools, *child_capabilities(workspace, 1, True), *tools),
+                wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=active_policy, offline_shell=primary_shell_offline,
                 recall_scope="off" if args.temporary else config.memory.read, memory_secrets=(api_key,),
                 container_trusted=container_trusted,

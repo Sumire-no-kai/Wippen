@@ -103,6 +103,7 @@ class MemoryItemsTests(TestCase):
         ordinary, shown, _ = self.run_cli("Run once.")
         self.assertEqual(shown, "")
         self.assertIn("Keep approved context.", ordinary[0]["system"])
+        self.assertIn("propose_memory", {tool["name"] for tool in ordinary[0]["tools"]})
         temporary, shown, _ = self.run_cli("--temporary", "Run privately.")
         self.assertEqual(shown, "")
         self.assertNotIn("Keep approved context.", temporary[0]["system"])
@@ -110,3 +111,11 @@ class MemoryItemsTests(TestCase):
         self.assertTrue(start["memory_temporary"])
         recall = next(tool for tool in temporary[0]["tools"] if tool["name"] == "recall")
         self.assertEqual(recall["input_schema"]["properties"]["scope"]["enum"], ["session"])
+        self.assertNotIn("propose_memory", {tool["name"] for tool in temporary[0]["tools"]})
+
+    def test_writing_can_be_disabled_without_disabling_reading(self):
+        (self.config / "config.json").write_text('{"shell_sandbox":false,"memory":{"write":"off"}}')
+        sent, _, _ = self.run_cli("Run without writing.")
+        names = {tool["name"] for tool in sent[0]["tools"]}
+        self.assertIn("recall", names)
+        self.assertNotIn("propose_memory", names)

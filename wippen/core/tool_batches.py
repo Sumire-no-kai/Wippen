@@ -217,7 +217,7 @@ def execute_tool_batch(
                                   untrusted=log.untrusted, report_untrusted=invocation.report_untrusted,
                                   report_hook=invocation.hooks.append, output_store=log.output_store,
                                   capture_output=capture_output,
-                                  report_output=invocation.report_output)
+                                  report_output=invocation.report_output, tool_sequence=log.sequence)
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
