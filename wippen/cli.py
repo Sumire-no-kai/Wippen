@@ -522,15 +522,34 @@ def _run_provider(
     def rule_fields() -> dict:
         return {"rules": rules.files.record(), "system": system + workspace_instructions + rules.files.prompt()}
 
+    # What loading approved memory reported for the session being opened.
+    # The REPL shows it when that session opens; a one-shot run prints it.
+    memory_opening: list[str] = []
+
+    def report_memory(message: str) -> None:
+        if args.task is not None:
+            print(f"wippen: {message}", file=sys.stderr)
+        else:
+            memory_opening.append(message)
+
+    def opening_notes() -> tuple[str, ...]:
+        notes = tuple(memory_opening)
+        memory_opening.clear()
+        return notes
+
     def initial_fields() -> dict:
+        memory_opening.clear()
         fields = rule_fields()
         if args.temporary:
             fields["memory_temporary"] = True
             return fields
         try:
             items = memory.loaded(memory_project, config.memory.read)
-        except (OSError, DatabaseError, MemoryItemError):
-            print("wippen: could not read approved memory. Starting without it.", file=sys.stderr)
+        except MemoryItemError as exc:
+            report_memory(f"{exc} Starting without approved memory.")
+            return fields
+        except (OSError, DatabaseError):
+            report_memory("Could not read approved memory. Starting without it.")
             return fields
         if items:
             fields["memory_loaded"] = [item.id for item in items]
@@ -987,7 +1006,7 @@ def _run_provider(
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
                     prepare_session=prepare_session, rules=rules,
-                    on_session_open=(lambda session: memory_notice(session, memory))
+                    on_session_open=(lambda session: memory_notice(session, memory, opening_notes()))
                     if config.memory.read != "off" or config.memory.write != "off" else None,
                     on_start=offer_dream,
                     close_session_extensions=scoped_remote.close if scoped_remote is not None else None,

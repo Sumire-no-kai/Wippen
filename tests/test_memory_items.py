@@ -54,6 +54,7 @@ class MemoryItemsTests(TestCase):
                 code = cli_main(["--provider", "anthropic", "--workdir", str(self.work),
                                  "--log-dir", str(self.logs), *args])
         self.assertEqual(code, 0, stderr.getvalue())
+        self.stderr = stderr.getvalue()
         return mock.requests, shown.getvalue(), stdout.getvalue()
 
     def starts(self):
@@ -128,6 +129,20 @@ class MemoryItemsTests(TestCase):
             with self.assertRaisesRegex(MemoryItemError, "newer version of Wippen"):
                 action()
         self.assertEqual(self.store.path.read_bytes(), before)
+
+    def test_startup_names_why_the_store_was_not_read(self):
+        import sqlite3
+        from contextlib import closing
+
+        self.store.propose("Unread.", "project", self.project, "source", sequence=1)
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute("PRAGMA user_version = 99")
+        sent, _, _ = self.run_cli("Run once.")
+        self.assertIn("written by a newer version of Wippen", self.stderr)
+        self.assertNotIn("Unread.", sent[0]["system"])
+        _, shown, _ = self.run_cli(keys="/quit\r")
+        self.assertEqual(shown.count("written by a newer version of Wippen"), 1)
+        self.assertIn("Starting without approved memory.", shown)
 
     def test_loading_stays_within_the_caps(self):
         for index in range(22):

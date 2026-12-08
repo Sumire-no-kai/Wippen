@@ -7,12 +7,20 @@ from ..core.memory_privacy import redact_memory
 from .interaction import Command
 
 
-def memory_notice(session, store: MemoryStore) -> None:
+def memory_notice(session, store: MemoryStore, opening: tuple[str, ...] = ()) -> None:
+    """Show what loading reported for a new session, then the approval list's size."""
     if session.memory_temporary:
         return
+    for message in opening:
+        session.display.error(message)
     try:
         pending = store.items("pending")
-    except (OSError, sqlite3.Error, MemoryItemError):
+    except MemoryItemError as exc:
+        # Loading may already have named the same problem with the store.
+        if not any(str(exc) in message for message in opening):
+            session.display.error(str(exc))
+        return
+    except (OSError, sqlite3.Error):
         session.display.error("Could not read the memory approval list.")
         return
     if pending:
