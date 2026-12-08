@@ -94,6 +94,8 @@ class OpenRouterMessagesTests(unittest.TestCase):
     def test_gateway_requires_its_own_key(self):
         self.assertIn("requires OPENROUTER_API_KEY", self.run_cli(with_key=False))
 
-    def test_final_turn_uses_a_messages_role(self):
+    def test_final_turn_keeps_the_system_reminder_and_reasoning(self):
         requests, _ = self.run_cli(extra=("--max-turns", "1"))
-        self.assertEqual([message["role"] for message in requests[0]["messages"]], ["user", "user"])
+        self.assertEqual([message["role"] for message in requests[0]["messages"]], ["user", "system"])
+        self.assertEqual(requests[0]["tool_choice"], {"type": "none"})
+        self.assertEqual(requests[0]["output_config"], {"effort": "max"})

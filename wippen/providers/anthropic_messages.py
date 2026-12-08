@@ -105,7 +105,7 @@ class AnthropicSession(SessionMedia):
             latest_batch = conversation.messages[-2] if len(conversation.messages) > 1 else None
         results = latest_batch.results if isinstance(latest_batch, ToolMessage) else ()
         if not allow_tools and final_turn_note:
-            messages.append({"role": "user" if self._openrouter else "system", "content": self._final_turn_prompt})
+            messages.append({"role": "system", "content": self._final_turn_prompt})
 
         request = {
             "model": self._model, "system": self._system, "tools": list(self.tools),
