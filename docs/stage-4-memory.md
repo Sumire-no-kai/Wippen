@@ -60,7 +60,7 @@ A built-in, read-only tool.
 
 **Past sessions.** The SQLite FTS5 trigram index ranks candidates with BM25. A hit is checked against the original event and the complete source's trust state before return. Missing FTS5 support or a query the tokenizer cannot handle uses a bounded scan. Maintenance has its own three-second and 64 MiB limits. See the [retrieval experiment](retrieval-experiment.md) for why the index was added and why vector retrieval remains experimental.
 
-**Logging.** A `recall` call and its result use the ordinary tool events. A hit from an untrusted same-project log marks the current context untrusted. Untrusted results from other projects are withheld.
+**Logging.** A `recall` call and its result use the ordinary tool events. A hit from an untrusted source marks the current context untrusted, including when the source belongs to another project.
 
 ## Implementation status
 
@@ -125,4 +125,4 @@ ID, including for copied logs in the same log directory. See the
 2. **Caps.** **Recommended:** 1,000 characters per item and 10,000 characters for all instruction items loaded together, the same limit as `AGENTS.md`. Adding past the cap is refused with the current sizes. Claude Code loads the first 200 lines or 25 KB of its auto memory index at start ([memory](https://code.claude.com/docs/en/memory)).
 3. **Restrictions only narrow.** **Recommended:** `ask` or `deny`, never `allow`.
 4. **Children.** **Recommended:** a child receives the parent's active instruction items and restrictions.
-5. **Past-session results from an untrusted session.** The December 8 decision allows cross-project recall by default. A result from an untrusted source remains limited to its own project and marks the receiving session untrusted.
+5. **Past-session results from an untrusted session.** The December 8 decision allows cross-project recall by default. A result from an untrusted source marks the receiving session untrusted.

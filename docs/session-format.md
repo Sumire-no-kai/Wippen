@@ -24,8 +24,8 @@ rebuilt from the source JSONL. Private archive and deletion markers live
 beside the log directory entries and apply to the original session ID.
 The archive command leaves the JSONL unchanged.
 
-See the [memory design](stage-4-memory.md) and [session lifecycle
-commands](trying-wippen.md#archive-or-delete-a-session).
+See the [memory design](stage-4-memory.md) and
+[session lifecycle commands](trying-wippen.md#archive-or-delete-a-session).
 
 ## Fields seen in the stage 1 scores.csv logs
 
