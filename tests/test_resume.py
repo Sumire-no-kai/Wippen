@@ -201,6 +201,39 @@ class ResumeTests(unittest.TestCase):
         resumed, = [event["data"] for event in events_of(path) if event["event"] == "session.resumed"]
         self.assertEqual(resumed["discarded_tail_bytes"], len(b'{"version": 2'))
 
+    def test_torn_tail_is_removed_only_with_the_record_that_reports_it(self):
+        from contextlib import nullcontext
+        from wippen.core.session_open import open_session
+
+        call = ToolCall("c1", "read_file", {"path": "a"})
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Hello", **STARTED)
+            log.append("turn.started", turn=1, allow_tools=True)
+            log.append("model.finished", message=message_record(AssistantMessage("", (call,))), tokens=3)
+        complete = log.path.read_bytes()
+        torn = b'{"version": 1, "sess'
+        with log.path.open("ab") as stream:
+            stream.write(torn)
+
+        def failing_model(_definitions):
+            raise RuntimeError("The model client could not be built.")
+
+        # Opening claims the log, but a failure before the first record
+        # must leave the torn bytes for a later writer to report.
+        with self.assertRaisesRegex(RuntimeError, "could not be built"):
+            with open_session(log.path.parent, (), failing_model, restored=restore(log.path, STARTED)):
+                self.fail("The model factory should have failed.")
+        self.assertEqual(log.path.read_bytes(), complete + torn)
+        with open_session(log.path.parent, (), lambda _: nullcontext(object()),
+                          restored=restore(log.path, STARTED)) as opening:
+            opening.start({"tools": []})
+        rows = events_of(log.path)
+        self.assertTrue(log.path.read_bytes().startswith(complete + b"{"))
+        self.assertEqual([row["event"] for row in rows[3:]], ["tool.batch_recovered", "session.resumed"])
+        self.assertEqual(rows[3]["data"]["discarded_tail_bytes"], len(torn))
+        self.assertNotIn("discarded_tail_bytes", rows[4]["data"])
+        self.assertIsNone(restore(log.path, STARTED).torn_tail)
+
     def test_picker_matches_resume_and_full_id_reads_only_one_log(self):
         directory = self.root / "logs"
         (directory / "archive.jsonl").mkdir(parents=True)
