@@ -1,7 +1,9 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -12,8 +14,10 @@ from wippen.core.events import EventLog
 from wippen.core.file_checkpoints import FILE_COPY_LIMIT, FileCopyStore, shell_change_candidates
 from wippen.core.loop import run
 from wippen.core.messages import Conversation, ToolCall
+from wippen.core.rewind import RestorePoint
 from wippen.core.tool_registry import ToolApproval
 from wippen.tools.builtins import builtin_registry
+from wippen.tools.rewind_files import restore_files
 from wippen.tools.subagents import SubagentTool
 from wippen.tools.workspace import Workspace
 
@@ -70,6 +74,40 @@ class CheckpointTests(unittest.TestCase):
                     log, (before, _, _) = self.capture(root, root / "logs", original, archive=archive)
                 self.assertEqual(before["data"]["state"], expected)
                 self.assertEqual(list(log.path.with_suffix(".file-copies").glob("sha256/*")), [])
+
+    @unittest.skipIf(sys.platform == "win32" or os.geteuid() == 0, "needs POSIX permissions that deny reading")
+    def test_write_only_file_is_replaced_and_recorded_as_unreadable(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "project"
+            work.mkdir()
+            path = work / "notes"
+            path.write_bytes(b"secret")
+            path.chmod(0o200)
+            log = EventLog(root / "logs")
+            workspace = Workspace(work)
+            workspace.private_paths += (log.path.parent,)
+            registry, _ = builtin_registry(workspace, log)
+            write = ToolCall("write", "write_file", {"path": "notes", "text": "replaced"})
+            notices = []
+            with log:
+                log.append("session.started", task="Replace.", workdir=str(work), model="fake", provider="fake")
+                run(
+                    Session(reply(calls=(write,)), reply("Done.")), log, work,
+                    conversation=Conversation.start("Replace."), input_sequence=1,
+                    context_limits=ContextLimits(100_000), max_turns=4, token_budget=None,
+                    on_text=lambda _: None, registry=registry, approve_tool=lambda _: ToolApproval(True, "user"),
+                )
+                restore_files(log, workspace, RestorePoint(1, "Replace."), archive_allowed=lambda: True,
+                              confirm=self.fail, notice=notices.append)
+            path.chmod(0o600)
+            self.assertEqual(path.read_bytes(), b"replaced")
+            records = [json.loads(line) for line in log.path.read_text(encoding="utf-8").splitlines()]
+            before = next(row for row in records if row["event"] == "file.before_write")
+            written = next(row for row in records if row["event"] == "file.written")
+            self.assertEqual(before["data"]["state"], "unreadable")
+            self.assertEqual(written["data"]["before_sequence"], before["sequence"])
+            self.assertEqual(notices, [f"{str(path)!r} · the previous file could not be read"])
 
     def test_writing_child_owns_its_copy(self):
         with TemporaryDirectory() as tmp:

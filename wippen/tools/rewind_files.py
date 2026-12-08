@@ -47,8 +47,9 @@ def _restore_file(item: FileRestore, workspace: Workspace, checkpoints: FileChec
     if before is None:
         return "no file copy was recorded"
     state = before["state"]
-    if state in {"too_large", "session_limit", "archive_unavailable"}:
+    if state in {"too_large", "unreadable", "session_limit", "archive_unavailable"}:
         return {"too_large": "the previous file exceeded 16 MiB",
+                "unreadable": "the previous file could not be read",
                 "session_limit": "the session copy limit omitted the file",
                 "archive_unavailable": "the session had no private file archive"}[state]
     if state not in {"absent", "copied"}:
