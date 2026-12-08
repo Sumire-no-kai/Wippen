@@ -32,7 +32,9 @@ def connect_memory(repl, store: MemoryStore) -> None:
                     session.display.notice(f"{table.capitalize()} memory · {len(items)}")
                     for item in items:
                         source = f"dream {item.dream_id}" if item.dream_id else f"record {item.sequence}"
-                        text = redact_memory(item.text, store.secrets)
+                        # Stored text keeps line breaks. Show them escaped so a
+                        # candidate cannot draw rows that look like other items.
+                        text = redact_memory(item.text, store.secrets).replace("\n", "\\n")
                         session.display.notice(f"{item.id} · {item.scope} · {item.session_id} · {source} · {text}")
                 return
             identifier, _, value = rest.strip().partition(" ")
