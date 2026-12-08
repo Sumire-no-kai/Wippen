@@ -192,6 +192,7 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
             records = _records(_complete_lines(stream))
             opening = last = next(records, None)
             if (opening is None or opening["event"] != "session.started" or opening["session_id"] == exclude
+                    or is_hidden(path, opening["session_id"])
                     or not opening["session_id"].startswith(reference)):
                 return None
             first = opening["data"]

@@ -89,6 +89,22 @@ class SessionLifecycleTests(TestCase):
         self.assertFalse(is_hidden(source.path))
         self.assertEqual(self.store.items("approved")[0].id, item.id)
 
+    def test_another_filename_cannot_resurface_an_archived_or_deleted_session(self):
+        source = self.add()
+        current = self.add(task="Look up smoke.")
+        alias = self.logs / "backup.jsonl"
+        alias.write_bytes(source.path.read_bytes())
+        self.assertIn(source.session_id, search_index(current.path, "smoke", None, scrub=redact_memory))
+        archive(source.path)
+        self.assertNotIn(source.session_id, search_index(current.path, "smoke", None, scrub=redact_memory))
+        self.assertNotIn(source.session_id, search_past(current.path, "smoke", None))
+        self.assertNotIn(source.session_id, {row.session_id for row in list_sessions(self.logs, None)})
+        archive(source.path, restore=True)
+        delete(source.path, self.store, (), frozenset())
+        self.assertTrue(alias.exists())
+        self.assertNotIn(source.session_id, search_index(current.path, "smoke", None, scrub=redact_memory))
+        self.assertNotIn(source.session_id, search_past(current.path, "smoke", None))
+
     def test_repl_delete_lists_targets_and_honors_declined_confirmation(self):
         source = self.add()
         commands = {}

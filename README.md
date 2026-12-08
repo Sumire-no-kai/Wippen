@@ -25,13 +25,14 @@
 
 Wippen is an open-source Python harness for running a coding agent locally from the terminal. It sends the task and available tool definitions to a language model, runs the tools the model requests, and feeds their results back into the conversation. The project aims to make each step inspectable, so you can see what the agent tried, resume a session, replay a run, and measure what happened.
 
-The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, compatible Chat Completions endpoints and Gemini Interactions. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
+The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, compatible Chat Completions endpoints and Gemini Interactions. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck.
 
 **In development · Stage 4.** Stage 3, safety, reached its milestone on 2026-12-06. The `wippen` package runs tasks through four protocols. By default it asks before edits and shell commands. On macOS and Linux, approved commands run in a sandbox by default and reach the network only through approved destinations. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
 
 The development checkout also includes:
 
-- Personal rules and history lookup across saved sessions.
+- Personal rules, cross-project recall, approved memory and confirmed background dreaming.
+- Archive, restore and confirmed deletion for closed sessions.
 - Typed draft recovery, file checkpoints and interactive `/rewind` and `/branch`.
 - Container-trusted one-shot runs and an installed Harbor agent for Terminal-Bench 4.1.
 
@@ -179,9 +180,11 @@ automatic cache and its native compaction window to retire older history.
 
 Wippen pins earlier user input during compaction, reserves space for the
 first request, and keeps a bounded archive of tool output in private state.
-The model can use `recall` to find exact details from the current session.
-Searching the project's other sessions is opt-in. Interactive `/rules`
-commands manage personal instructions and enforced permission restrictions.
+The model can use `recall` to find exact details in the current session
+or saved sessions across projects. Interactive `/rules` commands manage
+personal instructions and enforced permission restrictions. `/memory`
+reviews candidates before they can load in a new session. Read and write
+scopes are independently configurable. [Memory and session controls](docs/trying-wippen.md#review-saved-memory)
 These layers are designed to keep more of a long session recoverable. The
 planned paid comparison measures what the model can still answer after
 compaction and the tokens used. Task success needs a separate coding

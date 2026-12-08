@@ -140,7 +140,8 @@ def search_past(path: Path, query: str, report_untrusted, *, scope="project", sc
                     # A copy or link of this session's log under another name
                     # is still this session.
                     source = _project(data)
-                    if (row["session_id"] == own or data.get("parent_session_id") or data.get("memory_temporary")
+                    if (row["session_id"] == own or is_hidden(candidate, row["session_id"])
+                            or data.get("parent_session_id") or data.get("memory_temporary")
                             or data.get("memory_dream")
                             or source is None or scope == "project" and source != project):
                         continue
@@ -152,7 +153,7 @@ def search_past(path: Path, query: str, report_untrusted, *, scope="project", sc
                         continue
                     budget.bytes_left -= stream.tell()
                     results, marked = _scan_one(stream, row, query, budget, source, scrub)
-                    if is_hidden(candidate):
+                    if is_hidden(candidate, row["session_id"]):
                         continue
                     searched += 1
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, ResumeError):

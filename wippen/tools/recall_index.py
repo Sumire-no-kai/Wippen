@@ -55,16 +55,19 @@ def forget_index(path: Path) -> None:
     if not (path.parent / INDEX_NAME).exists():
         return
     with closing(_database(path.parent)) as db, db:
-        _forget(db, path.name)
+        names = db.execute("SELECT name FROM sessions WHERE session_id = ?", (path.stem,)).fetchall()
+        for (name,) in names:
+            _forget(db, name)
 
 
-def _read_source(stream, budget, scrub):
+def _read_source(path, stream, budget, scrub):
     row = budget.read_record(stream, charge=False)
     if row is None or row.get("event") != "session.started":
         return None
     data = row["data"]
     project = _project(data)
-    if project is None or data.get("parent_session_id") or data.get("memory_temporary") or data.get("memory_dream"):
+    if (project is None or is_hidden(path, row["session_id"]) or data.get("parent_session_id")
+            or data.get("memory_temporary") or data.get("memory_dream")):
         return None
     budget.bytes_left -= stream.tell()
     trust = HistoryTrust()
@@ -105,7 +108,7 @@ def _refresh(db, path, scrub):
                     with _open_history(source) as stream:
                         if revision(os.fstat(stream.fileno())) != stamp:
                             continue
-                        parsed = _read_source(stream, budget, scrub)
+                        parsed = _read_source(source, stream, budget, scrub)
                         if revision(os.fstat(stream.fileno())) != stamp:
                             continue
                     if source.name in snapshots:
@@ -153,7 +156,7 @@ def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | No
                         hits.omitted += 1
                         break
                     checked += 1
-                    if Path(name).name != name or name == path.name or is_hidden(path.parent / name):
+                    if Path(name).name != name or name == path.name or is_hidden(path.parent / name, identifier):
                         continue
                     try:
                         with _open_history(path.parent / name) as stream:
@@ -165,7 +168,7 @@ def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | No
                                 continue
                             excerpt = matching_excerpt(scrub(record_text(row, tool_output=False)), query)
                             if (excerpt is None or revision(os.fstat(stream.fileno())) != stamp
-                                    or is_hidden(path.parent / name)):
+                                    or is_hidden(path.parent / name, identifier)):
                                 continue
                         before = hits.size
                         hits.add(f"Project {scrub(project)}\nSession {identifier}, sequence {sequence}", excerpt[1])

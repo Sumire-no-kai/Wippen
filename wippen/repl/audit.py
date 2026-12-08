@@ -4,6 +4,7 @@ from collections import deque
 from pathlib import Path
 import re
 
+from ..core.cost import SessionCost
 from ..core.sessions import ResumeError, _records
 from ..safety.outbound_policy import Destination
 
@@ -79,10 +80,9 @@ def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | No
             elif event == "security.context_marked":
                 entries.append(f"{prefix} · context marked untrusted ({_text(data.get('source'))})")
             elif event == "memory.dreamed":
-                cost = data.get("cost") or {}
+                cost = SessionCost.from_record(data.get("cost"))
                 entries.append(f"{label}#{row['sequence']} · dreaming {_text(data.get('status'))} · "
-                               f"USD {_text(cost.get('known_usd'), '0')} known · "
-                               f"{int(cost.get('unpriced_calls', 0))} unpriced")
+                               f"USD {cost.known_usd} known · {cost.unpriced_calls} unpriced")
             elif event == "hook.finished":
                 failure = f" ({_text(data['failure'])})" if isinstance(data.get("failure"), str) else ""
                 entries.append(f"{prefix} · hook {_text(data.get('name'))} · {_text(data.get('outcome'))}{failure}")

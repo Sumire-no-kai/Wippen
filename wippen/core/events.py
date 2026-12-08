@@ -185,7 +185,7 @@ class EventLog:
         try:
             _lock_writer(fd)
             if self._read_size is not None:
-                if is_hidden(self.path):
+                if is_hidden(self.path, self.session_id):
                     raise LogUnavailable("This session is archived or being deleted.")
                 current = os.fstat(fd)
                 if current.st_size != self._read_size:

@@ -43,6 +43,13 @@ class DreamTests(TestCase):
     def selection(self, scope="all"):
         return select_sources(self.logs, self.store, scope, self.project, now=self.now)
 
+    def test_audit_reports_malformed_cost_as_unpriced(self):
+        with EventLog(self.logs) as log:
+            log.append("session.started", **self.fields)
+            log.append("memory.dreamed", status="completed",
+                       cost={"currency": "USD", "unpriced_calls": "invalid"})
+        self.assertIn("1 unpriced", "\n".join(audit_rows(log.path, 10)))
+
     def test_excludes_open_temporary_archived_recent_child_and_untrusted(self):
         eligible = self.add()
         self.add(age=0)

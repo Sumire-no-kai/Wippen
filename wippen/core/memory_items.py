@@ -110,9 +110,11 @@ class MemoryStore:
         return tuple(result)
 
     def _text(self, text: str) -> str:
-        if not 0 < len(text.strip()) <= ITEM_LIMIT:
+        clean = redact_memory(text, self.secrets)
+        clean = "".join(char if char.isprintable() or char == "\n" else " " for char in clean).strip()
+        if not 0 < len(clean) <= ITEM_LIMIT:
             raise MemoryItemError(f"A memory item must contain 1 to {ITEM_LIMIT:,} characters.")
-        return redact_memory(text.strip(), self.secrets)
+        return clean
 
     @staticmethod
     def _duplicate(db, item, *, ignore: str = "") -> bool:

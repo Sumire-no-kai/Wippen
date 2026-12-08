@@ -21,6 +21,7 @@ from wippen import cli
 from wippen.core.dreaming import IDLE_SECONDS
 from wippen.core.events import EventLog
 from wippen.core.memory_items import LOADED_COUNT, LOADED_LIMIT, MemoryStore, project_key
+from wippen.core.memory_items import MemoryItemError
 from wippen.repl.session import Repl
 
 
@@ -82,6 +83,13 @@ class MemoryItemsTests(TestCase):
         self.assertLessEqual(len(items), LOADED_COUNT)
         self.assertLessEqual(sum(len(item.text) for item in items), LOADED_LIMIT)
         self.assertEqual(len(self.store.items("approved")), 22)
+
+    def test_caps_and_control_characters_apply_to_the_stored_text(self):
+        store = MemoryStore(self.config, ("private",))
+        with self.assertRaisesRegex(MemoryItemError, "1,000"):
+            store.propose("x" * 992 + " private", "project", self.project, "source", sequence=1)
+        item = store.propose("No control\x1b characters.", "project", self.project, "source", sequence=2)
+        self.assertNotIn("\x1b", item.text)
 
     def test_interactive_notice_review_and_cold_resume_keep_original_system(self):
         approved = self.store.propose("Keep the original instruction.", "project", self.project, "source", sequence=2)

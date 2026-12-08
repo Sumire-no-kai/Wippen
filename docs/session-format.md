@@ -2,6 +2,31 @@
 
 The core holds the current conversation. The adapter takes the same conversation snapshot, encodes one request for the turn, and binds token counting, compaction and generation to it. The event log appends a record of what has already happened. The interface, statistics and future resume logic can all use this record.
 
+## Memory and session visibility
+
+New primary sessions record any loaded approved memory IDs in
+`session.started.data.memory_loaded` and the temporary flag in
+`session.started.data.memory_temporary`. The recorded system prompt contains
+the actual instructions that were sent. On resume, Wippen uses that prompt
+and the original tool declarations verbatim. Older logs can omit the memory
+fields. Editing or removing an approved item takes effect at a new start.
+
+`memory.proposed` links a candidate ID to the source tool call's start
+sequence. The approval queue and approved items live outside the log in the
+user's memory database. Native model events retain their original arguments
+for replay. Apply the same retention policy to those events as to other
+private transcript data.
+
+Dreaming uses a separate log with `session.started.data.memory_dream`, source
+IDs and a preflight quote. Its `memory.dreamed` record contains the outcome,
+source and candidate IDs, and recorded cost. Derived recall records can be
+rebuilt from the source JSONL. Private archive and deletion markers live
+beside the log directory entries and apply to the original session ID.
+The archive command leaves the JSONL unchanged.
+
+See the [memory design](stage-4-memory.md) and [session lifecycle
+commands](trying-wippen.md#archive-or-delete-a-session).
+
 ## Fields seen in the stage 1 scores.csv logs
 
 This section checks one v0 run log from Anthropic Messages and one from OpenAI Responses. Both logs contain two model calls with one read of `scores.csv` between them. The table lists the fields and types actually observed and omits the literal values in the logs.
@@ -324,7 +349,7 @@ Store the final binary bytes next to the session log at `<session_id>.attachment
 
 Omit `name` by default. File intake records a safe basename when available. Clipboard and screenshot intake use fixed display names. MCP image results omit the name. The original user text or tool arguments can still contain paths. When a parent adopts media from a subagent or MCP tool, copy those bytes into the parent's own store before recording the parent reference. Resuming the parent then requires only its own log and store.
 
-Attachment metadata contains references to the bytes. Native signatures, encrypted reasoning and checkpoints are stored verbatim. A Responses checkpoint may retain inline media, so the JSONL itself may contain base64. Resume validates and replays one record at a time, and records the byte position at the end of that read for the writer's consistency check. A compacted window can discard historical attachments in memory while the original blobs remain available on disk. Treat the log and store as one unit of private session data for retention and migration. To delete a closed session, take its exclusive lock, delete its JSONL first, then delete its attachment, saved output and file copy directories. An interruption can leave an unreferenced directory. Compaction and placeholders do not delete individual blobs.
+Attachment metadata contains references to the bytes. Native signatures, encrypted reasoning and checkpoints are stored verbatim. A Responses checkpoint may retain inline media, so the JSONL itself may contain base64. Resume validates and replays one record at a time, and records the byte position at the end of that read for the writer's consistency check. A compacted window can discard historical attachments in memory while the original blobs remain available on disk. Treat the log and store as one unit of private session data for retention and migration. Deletion writes a visibility marker while holding the exclusive session lock, removes the derived index entries and artifact directories, then deletes the JSONL. If interrupted before the JSONL is removed, the command can retry the cleanup while the session stays hidden. Compaction and placeholders do not delete individual blobs.
 
 ### Branch lineage
 

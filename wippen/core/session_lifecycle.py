@@ -107,4 +107,4 @@ def delete(path: Path, store: MemoryStore, reviewed: tuple[MemoryItem, ...], del
                 shutil.rmtree(artifact)
         path.unlink()
         archive_marker(path).unlink(missing_ok=True)
-        marker.unlink()
+        # Preserve the ID tombstone so another local copy cannot reintroduce it.

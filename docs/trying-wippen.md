@@ -316,6 +316,8 @@ Child logs and independent branches are kept. If the session contributed
 approved memory, choose whether to keep or delete each item. The command
 refuses an open session, even in another process. A partially deleted
 session stays hidden and `/delete ID` can finish its cleanup.
+After deletion, an empty ID marker prevents an older local copy from
+reappearing.
 
 ## Configuration
 
