@@ -330,6 +330,10 @@ def run(
                         elapsed_ns=monotonic_ns() - attempt_started, first_output_ns=None, first_text_ns=None,
                     )
                     attempt_open = False
+                    if should_cancel is not None and should_cancel():
+                        # A cancelled run, such as a child past its deadline,
+                        # sends no retry, so it records none.
+                        raise KeyboardInterrupt
                     if not exc.http_rejected:
                         retried_unpriced += 1
                     if cost_stop():

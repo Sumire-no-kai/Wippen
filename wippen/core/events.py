@@ -192,12 +192,13 @@ class EventLog:
                     if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns) != (
                             old.st_dev, old.st_ino, old.st_mtime_ns, old.st_ctime_ns):
                         raise LogUnavailable("The session log changed after it was read.")
-                    os.ftruncate(fd, self._torn_tail.offset)
+                    # The first append removes the torn bytes, see there.
             if self.version is None:
                 # Older callers only supply a byte boundary. Read the version while
                 # holding the lock rather than appending a v1 record to a v2 session.
+                # An unterminated final write is not a record.
                 with self.path.open("rb") as stream:
-                    last = deque(stream, maxlen=1)
+                    last = deque((line for line in stream if line.endswith(b"\n")), maxlen=1)
                 self.version = json.loads(last[0])["version"] if last else LOG_VERSION
         except BlockingIOError as exc:
             os.close(fd)
@@ -233,6 +234,11 @@ class EventLog:
         """Flush one complete record and then advance the in-memory sequence."""
         if self._file is None:
             raise RuntimeError("Event log is not open")
+        if self._torn_tail is not None:
+            # A torn final write is removed together with the first record
+            # written after it, which reports its length. A writer that stops
+            # before appending leaves both the bytes and the evidence.
+            data["discarded_tail_bytes"] = self._read_size - self._torn_tail.offset
         version = event_log_version(self.version, event, next(block_locations(event, data), None) is not None, data)
         now = datetime.now(timezone.utc)
         costs, charge = self._costs.advance(event, data, now)
@@ -246,7 +252,13 @@ class EventLog:
             "time": now.isoformat(),
             "data": data,
         }
-        self._file.write(json.dumps(record, allow_nan=False) + "\n")
+        line = json.dumps(record, allow_nan=False) + "\n"
+        if self._torn_tail is not None:
+            # The lock has been held since the size and file state were checked.
+            # O_APPEND writes the record at the new end.
+            os.ftruncate(self._file.fileno(), self._torn_tail.offset)
+            self._torn_tail = None
+        self._file.write(line)
         self._file.flush()
         if event in {"file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}:
             os.fsync(self._file.fileno())
