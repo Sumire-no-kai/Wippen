@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -85,14 +86,43 @@ def artifact_paths(path: Path) -> tuple[Path, ...]:
     return tuple(path.with_suffix(store.suffix) for store in (AttachmentStore, OutputStore, FileCopyStore))
 
 
-def _marker(path: Path) -> None:
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    if path.parent.is_symlink() or path.parent.is_junction():
-        raise LifecycleError("The session state directory must not be a link.")
+def _sync_directory(path: Path) -> None:
+    """Make a created or removed entry durable. Windows cannot open a directory here."""
+    if sys.platform == "win32":
+        return
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _check_marker(path: Path) -> None:
+    """Never reach a marker through a link: restore and delete unlink marker paths."""
+    if path.parent.is_symlink() or path.parent.is_junction() or path.is_symlink():
+        raise LifecycleError("The session state directory must not be a link.")
+
+
+def _marker(path: Path) -> None:
+    try:
+        path.parent.mkdir(mode=0o700)
+        created = True
     except FileExistsError:
-        pass
+        created = False
+    _check_marker(path)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return
+    # A marker must outlast a crash, as the log's critical records do: a
+    # lost tombstone would let a partly deleted session reappear.
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _sync_directory(path.parent)
+    if created:
+        _sync_directory(path.parent.parent)
 
 
 @contextmanager
@@ -115,12 +145,15 @@ def archive(path: Path, *, restore=False) -> None:
 
     with _lock_path(path.parent / ".session-lifecycle.lock", os.O_RDWR | os.O_CREAT):
         with _lock_path(path, os.O_RDWR):
+            _check_marker(archive_marker(path))
+            _check_marker(deletion_marker(path))
             if os.path.lexists(deletion_marker(path)):
                 raise LifecycleError("Deletion is in progress. Retry the delete command to finish it.")
             if restore:
                 if not is_archived(path):
                     raise LifecycleError("That session is not archived.")
                 archive_marker(path).unlink()
+                _sync_directory(archive_marker(path).parent)
                 return
             _marker(archive_marker(path))
             forget_index(path)
@@ -134,6 +167,8 @@ def delete(path: Path, store: MemoryStore, reviewed: tuple[MemoryItem, ...], del
         with _lock_path(path, os.O_RDWR):
             # Publish a tombstone while resume's writer is excluded. Windows
             # needs that writer descriptor closed before unlinking the log.
+            _check_marker(archive_marker(path))
+            _check_marker(marker)
             newly_marked = not os.path.lexists(marker)
             _marker(marker)
             try:

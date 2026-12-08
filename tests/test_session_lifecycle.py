@@ -176,3 +176,42 @@ class SessionLifecycleTests(TestCase):
         prompt = confirm.call_args.args[1]
         self.assertIn("Investigate the flaky upload test.", prompt)
         self.assertIn(datetime.fromtimestamp(source.path.stat().st_mtime).strftime("%Y-%m-%d"), prompt)
+
+    def link_markers(self, name, target):
+        self.logs.mkdir(exist_ok=True)
+        try:
+            (self.logs / name).symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"Cannot create a directory link here ({exc}).")
+
+    def test_restore_and_delete_refuse_linked_marker_directories(self):
+        source = self.add()
+        # A linked marker directory that points at the logs themselves
+        # would make restore unlink the session log.
+        self.link_markers(".archived", self.logs)
+        with self.assertRaisesRegex(LifecycleError, "link"):
+            archive(source.path, restore=True)
+        self.assertTrue(source.path.exists())
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (self.logs / ".archived").unlink()
+        self.link_markers(".archived", elsewhere)
+        decoy = elsewhere / source.path.name
+        decoy.write_text("keep")
+        with self.assertRaisesRegex(LifecycleError, "link"):
+            delete(source.path, self.store, (), frozenset())
+        self.assertTrue(source.path.exists())
+        self.assertEqual(decoy.read_text(), "keep")
+        self.assertFalse(os.path.lexists(self.logs / ".deleting" / source.path.name))
+
+    def test_markers_are_flushed_to_disk(self):
+        source = self.add()
+        with patch("wippen.core.session_lifecycle.os.fsync", wraps=os.fsync) as fsync:
+            archive(source.path)
+        self.assertGreaterEqual(fsync.call_count, 1 if os.name == "nt" else 2)
+        with patch("wippen.core.session_lifecycle.os.fsync", wraps=os.fsync) as fsync:
+            archive(source.path, restore=True)
+        self.assertGreaterEqual(fsync.call_count, 0 if os.name == "nt" else 1)
+        with patch("wippen.core.session_lifecycle.os.fsync", wraps=os.fsync) as fsync:
+            delete(source.path, self.store, (), frozenset())
+        self.assertGreaterEqual(fsync.call_count, 1 if os.name == "nt" else 2)
