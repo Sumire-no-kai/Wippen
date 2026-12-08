@@ -381,3 +381,35 @@ rate of trials with and without a compaction, from `wippen_compactions`.
 This is a diagnostic of Wippen's context management on long tasks, not part
 of the comparison: the leaderboard rows record no such count, and a task that
 runs long enough to compact is also harder.
+
+### Compaction threshold control
+
+Claude Haiku 5.5 charges higher rates for a whole request when its prompt,
+cache reads and writes included, exceeds 100,000 tokens
+([pricing](https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing),
+checked 2026-12-09). Wippen compacts by default at 90% of the context
+window, about 900,000 tokens on this model. None of the ten pilot trials
+compacted, and 208 of the 255 priced requests on `mvcc-lsm-compaction` were
+above the tier (pilot logs, 2026-12-09).
+
+To measure whether compacting below the tier keeps the pass rate and lowers
+the cost, rerun only that task with one change, `--ak compact_at=80000`.
+The compaction request carries the history it summarises, so the margin
+below 100,000 keeps that request under the tier as well. Keep the pilot's
+model, effort and Wippen 0.1.0b5 in the container, which already has
+`--compact-at`; the host checkout needs a commit that includes the adapter's
+`compact_at` option.
+
+```sh
+harbor run -d "$TB_DATASET" --env docker \
+  -a bench.harbor.agent:WippenAgent --ak wippen_version=0.1.0b5 --ak compact_at=80000 \
+  -m anthropic/claude-haiku-5-5 --effort max --ae 'ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}' \
+  -i terminal-bench/mvcc-lsm-compaction \
+  -k 5 -n "${HARBOR_CONCURRENCY:-1}" --job-name wippen-haiku-compact-80k
+```
+
+Compare it with the pilot's five trials on the same task: rewards,
+`cost_usd`, `wippen_compactions`, the number of requests above 100,000
+tokens, and the cost of the compaction requests themselves. This is a
+control on Wippen alone. It changes no comparison row, where each harness
+keeps its own compaction policy.

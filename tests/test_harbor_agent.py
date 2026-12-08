@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from bench.harbor.results import measured_tokens, post_run_fields, trial_metrics
-from bench.harbor.wiring import install_command, install_requirement, model_flags, run_command
+from bench.harbor.wiring import context_flags, install_command, install_requirement, model_flags, run_command
 from wippen.cli import _resolve_endpoint
 from wippen.core.events import EventLog
 from wippen.repl.audit import audit_rows
@@ -50,6 +50,15 @@ class HarborWiringTests(unittest.TestCase):
         # Every command the agent runs inherits this shell. A umask here would
         # make the files it creates in the task unreadable to other users.
         self.assertNotIn("umask", cmd)
+
+    def test_context_options_pass_through_only_when_set(self):
+        self.assertEqual(context_flags(None, None), ())
+        self.assertEqual(context_flags(None, 80000), ("--compact-at", "80000"))
+        self.assertEqual(context_flags(200000, 80000),
+                         ("--context-window", "200000", "--compact-at", "80000"))
+        for window, threshold in ((0, None), (None, 0), (None, -1)):
+            with self.subTest(window=window, threshold=threshold), self.assertRaises(ValueError):
+                context_flags(window, threshold)
 
     def test_gemini_effort_matches_verified_rows(self):
         for provider in ("gemini", "google"):
@@ -207,9 +216,10 @@ class HarborWiringTests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             agent = WippenAgent(Path(tmp), model_name="openai/gpt-6.2-sol",
-                                wippen_commit="a" * 40, reasoning_effort="max")
+                                wippen_commit="a" * 40, reasoning_effort="max", compact_at=80000)
             environment = object()
             with patch.object(agent, "exec_as_agent", new_callable=AsyncMock) as execute:
                 asyncio.run(agent.run("Check fixture.", environment, None))
             self.assertIn("--container-trusted", execute.call_args.kwargs["command"])
             self.assertIn("--reasoning-effort max", execute.call_args.kwargs["command"])
+            self.assertIn("--compact-at 80000", execute.call_args.kwargs["command"])
