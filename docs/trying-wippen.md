@@ -295,8 +295,9 @@ cross-session memory. Its own log remains available for current-session
 recall and replay.
 
 At interactive startup, dreaming can consolidate closed sessions that
-have been idle for at least 12 hours and whose current history has not
-already been consolidated. Temporary sessions, child sessions,
+have been idle for at least 12 hours and whose conversation has changed
+since it was last consolidated. Resuming a session without adding input
+does not make it eligible again. Temporary sessions, child sessions,
 sessions influenced by untrusted content and logs over 2 MiB are
 excluded. A run takes up to four sessions and sends the last 6,000
 characters of each one's typed input, replies and summaries, after

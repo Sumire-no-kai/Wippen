@@ -174,7 +174,8 @@ session reuses the saved prefix, even after memory edits.
 Interactive startup can offer one background dreaming request after
 estimating spend. It selects unlocked, idle, trusted logs. The worker
 holds source locks, owns its model client and event log, and commits the
-candidates and analyzed revisions in one transaction. It does not add
+candidates and a digest of each source's conversation in one transaction, so only new
+input, replies or summaries make a session eligible again. It does not add
 messages to the interactive conversation. Archive and deletion markers
 are outside the logs. The picker and both recall paths check the same
 markers, and a reopened writer rechecks after acquiring its lock.

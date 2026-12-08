@@ -1,5 +1,6 @@
 """Select, estimate and consolidate closed sessions after explicit consent."""
 
+import hashlib
 import json
 import os
 import re
@@ -52,6 +53,20 @@ class DreamSource:
     project: str
     revision: str
     text: str
+    content: str
+
+    @property
+    def stamp(self) -> str:
+        """The consolidation record: the file revision and the conversation it held."""
+        return f"{self.revision} {self.content}"
+
+
+def _consolidated(previous: str | None, content: str) -> bool:
+    """Whether a recorded consolidation already covered this conversation.
+
+    Older records hold only a file revision and never match.
+    """
+    return previous is not None and previous.partition(" ")[2] == content
 
 
 @dataclass(frozen=True)
@@ -69,7 +84,9 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
         # revision used to deduplicate, validate and claim the source.
         info = os.fstat(stream.fileno())
         stamp = revision(info)
-        if info.st_mtime > cutoff or info.st_size > MAX_LOG_BYTES or stamp == previous:
+        # An unchanged file needs no reading. A changed one is eligible again
+        # only if its conversation changed, which the caller checks.
+        if info.st_mtime > cutoff or info.st_size > MAX_LOG_BYTES or stamp == (previous or "").partition(" ")[0]:
             return None
         # A crash can leave an unterminated final write. Like resume, treat it
         # as outside the log, so a crashed session can still be consolidated.
@@ -83,9 +100,15 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
                 or scope == "project" and project_key(identity) != project):
             return None
         trust = HistoryTrust()
+        # Hash the whole conversation: typed input, replies and summaries.
+        # Bookkeeping records, such as those of a resume without new input,
+        # leave the digest unchanged.
+        content = hashlib.sha256()
         # Keep the tail of the selected textual projection and check the
         # complete source for trust, including events after that text.
-        text = redact_memory(record_text(first, tool_output=False), store.secrets)[-SOURCE_CHARACTERS:]
+        item = record_text(first, tool_output=False)
+        _hash_text(content, item)
+        text = redact_memory(item, store.secrets)[-SOURCE_CHARACTERS:]
         for row in rows:
             if monotonic() >= deadline:
                 return None
@@ -93,11 +116,17 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
             if trust.untrusted:
                 return None
             if item := record_text(row, tool_output=False):
+                _hash_text(content, item)
                 clean = redact_memory(item, store.secrets)
                 text = (text + "\n" + clean)[-SOURCE_CHARACTERS:]
         if not text.strip() or revision(os.fstat(stream.fileno())) != stamp:
             return None
-    return DreamSource(path, path.stem, project_key(identity), stamp, text)
+    return DreamSource(path, path.stem, project_key(identity), stamp, text, content.hexdigest())
+
+
+def _hash_text(digest, text: str) -> None:
+    data = text.encode("utf-8")
+    digest.update(len(data).to_bytes(8, "big") + data)
 
 
 def select_sources(directory: Path, store: MemoryStore, scope: str, project: str, *, now=None) -> tuple[DreamSource, ...]:
@@ -124,16 +153,26 @@ def select_sources(directory: Path, store: MemoryStore, scope: str, project: str
     except FileNotFoundError:
         return ()
     selected = []
+    unchanged = {}
     for _, path in sorted(candidates, reverse=True):
         if len(selected) == MAX_SOURCES or monotonic() >= deadline:
             break
         try:
             if not is_hidden(path) and not log_in_use(path):
                 source = _read_source(path, store, scope, project, cutoff, consolidated.get(path.stem), deadline)
-                if source is not None:
+                if source is None:
+                    continue
+                if _consolidated(consolidated.get(path.stem), source.content):
+                    unchanged[source.identifier] = (source.project, source.stamp)
+                else:
                     selected.append(source)
         except (OSError, ResumeError, KeyError, ValueError, TypeError):
             continue
+    if unchanged:
+        # Only the file changed. Record its new revision with the same
+        # conversation, so later starts skip it without reading it again.
+        # A batch without candidates only writes these records.
+        store.commit_dream("", unchanged, [])
     return tuple(selected)
 
 
@@ -221,7 +260,7 @@ class DreamRun:
                     stream = resources.enter_context(_open_history(source.path))
                     _lock_writer(stream.fileno())
                     if (source.revision == revision(os.fstat(stream.fileno())) and not is_hidden(source.path)
-                            and revisions.get(source.identifier) != source.revision):
+                            and not _consolidated(revisions.get(source.identifier), source.content)):
                         claimed.append(source)
                 except OSError:
                     continue
@@ -231,11 +270,11 @@ class DreamRun:
             # A concurrent run may have completed between discovery and the
             # lock. Read the committed versions again before any model use.
             revisions = self.store.revisions()
-            claimed = [source for source in claimed if revisions.get(source.identifier) != source.revision]
+            claimed = [source for source in claimed if not _consolidated(revisions.get(source.identifier), source.content)]
             if not claimed:
                 self.status = "skipped"
                 return
-            sources = {source.identifier: (source.project, source.revision) for source in claimed}
+            sources = {source.identifier: (source.project, source.stamp) for source in claimed}
             task = _task(claimed)
             log = resources.enter_context(self.log)
             log.append("session.started", **self.started, task=task, system=PROMPT, tools=[],

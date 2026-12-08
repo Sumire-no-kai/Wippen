@@ -203,6 +203,39 @@ class DreamTests(TestCase):
         self.assertEqual([item.text for item in self.store.items("pending")], ["Keep batches small."])
         self.assertEqual(self.selection(), ())
 
+    def append(self, path, event, data):
+        last = json.loads(path.read_bytes().splitlines()[-1])
+        row = last | {"sequence": last["sequence"] + 1, "event": event, "data": data}
+        with path.open("ab") as stream:
+            stream.write(json.dumps(row).encode() + b"\n")
+        os.utime(path, (self.now - IDLE_SECONDS - 1,) * 2)
+
+    def test_only_new_conversation_makes_a_consolidated_session_eligible_again(self):
+        source = self.add()
+        plan = plan_dream(self.selection(), lambda *_: Decimal(".01"))
+
+        class Fake(ModelSession):
+            def prepare(self, conversation, *, allow_tools):
+                return PreparedTurn(1_024, None, lambda *_: ModelReply(AssistantMessage("[]"), "end_turn", "fixture",
+                                                                       {"input_tokens": 15}, 20))
+
+        @contextmanager
+        def open_model(prompt, output):
+            yield Fake()
+
+        run = DreamRun(plan, self.store, self.logs, self.fields, open_model, lambda *_args, **_kw: Decimal(".002"),
+                       "project")
+        run.start()
+        run.worker.join(3)
+        self.assertEqual(run.status, "completed")
+        # A resume that adds no input changes the file but not the conversation.
+        self.append(source, "session.resumed", {})
+        self.append(source, "session.finished", {"answer": "", "stop_reason": "exit", "tokens": 0})
+        self.assertEqual(self.selection(), ())
+        self.assertEqual(self.selection(), ())
+        self.append(source, "user.message", {"text": "A new decision."})
+        self.assertEqual([item.path for item in self.selection()], [source])
+
     def test_invalid_candidates_are_dropped_one_by_one(self):
         source, other = "a" * 32, "b" * 32
         valid = [{"session_id": source, "scope": "project", "text": f"Durable fact {number}."} for number in range(9)]
