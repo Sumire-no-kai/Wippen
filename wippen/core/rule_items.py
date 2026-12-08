@@ -346,7 +346,7 @@ def restated_rules(events: Iterable[dict]) -> str:
                 original = files
         if name == "rules.changed":
             instructions = data.get("file_instructions") or {}
-        else:
+        else:  # session.started: what a rewind to the task restores.
             before_input[1] = (chat, files, active, instructions)
     current = chat_items(chat)
     sections = []
