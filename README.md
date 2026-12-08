@@ -173,8 +173,10 @@ Automatic compaction starts at 90% of usable input by default. Use
 `--compact-after-turn 1 --max-turns 3` after the first tool batch of an input.
 Wippen estimates input growth and calls the provider's counter near the limit.
 Anthropic also
-supports `--clear-old-at 50000` for server-side tool-result clearing and
-`--anthropic-prompt-cache` for automatic prefix caching. OpenAI uses its
+supports `--clear-old-at 50000` for server-side tool-result clearing.
+Automatic prefix caching is on by default on Anthropic's own endpoint; use
+`--no-anthropic-prompt-cache` to turn it off, or `--anthropic-prompt-cache`
+to turn it on for another Messages endpoint. OpenAI uses its
 automatic cache and its native compaction window to retire older history.
 
 Wippen pins earlier user input during compaction, reserves space for the

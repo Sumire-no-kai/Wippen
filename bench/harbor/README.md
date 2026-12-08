@@ -261,6 +261,10 @@ harbor run -d "$TB_DATASET" --env docker \
   -i terminal-bench/bun-sourcemap-leak --job-name wippen-one-haiku
 ```
 
+Anthropic prompt caching is on by default on Anthropic's own endpoint.
+Check that the trial's `session.started` records `prompt_cache: true` and
+that later model calls report cache reads.
+
 For Sol, use `-m openai/gpt-6.2-sol --effort max`,
 `--ae 'OPENAI_API_KEY=${OPENAI_API_KEY}'` and `--job-name wippen-one-sol`.
 

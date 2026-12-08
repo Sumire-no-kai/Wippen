@@ -38,7 +38,9 @@ _RUN_DEFAULTS: dict[str, object] = {
     "compact_after_turn": None,
     "compact_at": None,
     "clear_old_at": None,
-    "anthropic_prompt_cache": False,
+    # None caches on Anthropic's own endpoint and leaves other Messages
+    # endpoints, which may reject the field, to an explicit choice.
+    "anthropic_prompt_cache": None,
     "model_catalog_refresh": True,
 }
 _NAME = re.compile(r"[A-Za-z0-9_-]+")

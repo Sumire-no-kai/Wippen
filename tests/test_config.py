@@ -95,6 +95,17 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual([event["event"] for event in events], ["session.started", "session.finished"])
         return client, events[0]["data"], stderr.getvalue()
 
+    def test_anthropic_prompt_cache_defaults_on_only_for_the_official_endpoint(self):
+        for flags, expected in (
+            (("--provider", "anthropic"), True),
+            (("--provider", "anthropic", "--no-anthropic-prompt-cache"), False),
+            (("--provider", "anthropic", "--base-url", "https://proxy.invalid"), False),
+            (("--provider", "anthropic", "--base-url", "https://proxy.invalid", "--anthropic-prompt-cache"), True),
+        ):
+            with self.subTest(flags=flags):
+                _, data, _ = self.run_cli(*flags)
+                self.assertIs(data["prompt_cache"], expected)
+
     def test_catalog_output_default_preserves_explicit_overrides_and_small_windows(self):
         for flags, expected in (
             ((), 128_000),
