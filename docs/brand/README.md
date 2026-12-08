@@ -104,7 +104,7 @@ The official website at <https://wippen.sumirenokai.com> uses design C1, chosen 
 
 - **Shapes.** The logo stays square. Interface elements on the site have rounded corners: 8 to 10 px for buttons and inputs, 14 to 16 px for cards and windows, and full rounding for pills.
 - **Accent.** The one-place rule applies to each screen of the site. The logo's middle key does not count.
-- **Motion.** Motion shows what Wippen does: a session that plays itself, a command typing out, numbers counting up to their measured values. The logo's key press moves by whole cells. With reduced motion, every element shows its final state at once.
+- **Motion.** Motion shows what Wippen does: a session that plays itself, a command typing out, the home page headline typing out character by character behind an Ivory caret that blinks once it is done, numbers counting up to their measured values. The headline's caret is Ivory, not Brass, because the session on the same screen holds the accent. The logo's key press moves by whole cells. With reduced motion, every element shows its final state at once.
 - **Content.** Terminal pictures copy the CLI's real strings and are labelled as illustrations. Every number shows its sample size, model, date and a link to its record.
 
 ## Origin
