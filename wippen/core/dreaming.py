@@ -235,9 +235,10 @@ class DreamRun:
                 log.append("model.finished", turn=1, attempt=1, stop_reason=reply.provider_stop_reason,
                            normalized_stop_reason=reply.stop_reason, usage=reply.usage, tokens=reply.tokens,
                            service_tier=reply.service_tier)
-                if self.cancelled.is_set():
-                    self.status = reason = "cancelled"
-                elif reply.stop_reason == "end_turn" and not reply.message.calls:
+                # The request has been paid for. Keep its result even if the
+                # REPL closed meanwhile, as on a settings relaunch in the same
+                # process; discarding it would quote the same sources again.
+                if reply.stop_reason == "end_turn" and not reply.message.calls:
                     candidates = proposals_from(reply.message.text, sources, self.scope)
                     candidate_ids = self.store.commit_dream(log.session_id, sources, candidates)
                     self.status = reason = "completed"

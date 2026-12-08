@@ -161,3 +161,30 @@ class DreamTests(TestCase):
             stream.write(json.dumps(next_row).encode() + b"\n")
         os.utime(source, (self.now - IDLE_SECONDS - 1,) * 2)
         self.assertEqual([item.path for item in self.selection()], [source])
+
+    def test_a_reply_received_after_close_is_still_committed(self):
+        source = self.add()
+        plan = plan_dream(self.selection(), lambda *_: Decimal(".01"))
+        answer = json.dumps([{"session_id": source.stem, "scope": "project", "text": "Keep batches small."}])
+        run = None
+
+        class Fake(ModelSession):
+            def prepare(self, conversation, *, allow_tools):
+                def respond(*_):
+                    # The REPL closes, as on quit or a settings relaunch,
+                    # while the paid request is in flight.
+                    run.close()
+                    return ModelReply(AssistantMessage(answer), "end_turn", "fixture", {"input_tokens": 15}, 20)
+                return PreparedTurn(1_024, None, respond)
+
+        @contextmanager
+        def open_model(prompt, output):
+            yield Fake()
+
+        run = DreamRun(plan, self.store, self.logs, self.fields, open_model, lambda *_args, **_kw: Decimal(".002"),
+                       "project")
+        run.start()
+        run.worker.join(3)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual([item.text for item in self.store.items("pending")], ["Keep batches small."])
+        self.assertEqual(self.selection(), ())
