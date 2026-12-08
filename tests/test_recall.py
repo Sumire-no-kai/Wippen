@@ -249,6 +249,22 @@ class RecallTests(unittest.TestCase):
         with patch.object(Path, "lstat", path_metadata):
             self.assertIn(f"Session {source}, sequence 2", self.ask(query="keyword", scope="past"))
 
+    def test_missing_trigram_support_falls_back_and_keeps_lifecycle_working(self):
+        from wippen.core.memory_items import MemoryStore
+        from wippen.core.session_lifecycle import archive, delete
+
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        archived, deleted = self.older(), self.older()
+        # SQLite before 3.34.0, still found on older Linux systems, lacks the
+        # trigram tokenizer, and some Python builds omit FTS5 entirely.
+        with patch("wippen.tools.recall_index.TOKENIZER", "missing_fixture_tokenizer"):
+            result = self.ask(query="keyword", scope="past")
+            self.assertIn(f"Session {archived}, sequence 2", result)
+            self.assertIn("prior cross-project sessions", result)
+            archive(self.log.path.parent / f"{archived}.jsonl")
+            delete(self.log.path.parent / f"{deleted}.jsonl", MemoryStore(self.root / "memory"), (), frozenset())
+        self.assertFalse((self.log.path.parent / f"{deleted}.jsonl").exists())
+
     def test_past_scopes_project_and_propagates_a_late_marker(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="project")
         matching = self.older(marked=True)

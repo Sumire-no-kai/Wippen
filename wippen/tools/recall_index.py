@@ -16,6 +16,9 @@ INDEX_NAME = "recall.sqlite3"
 BUILD_SECONDS = 3.0
 BUILD_BYTES = 64 * 1024**2
 MAX_CANDIDATES = 256
+# SQLite 3.34.0 added the trigram tokenizer. Python on Linux uses the system
+# library, so an older one, or a build without FTS5, uses the bounded scan.
+TOKENIZER = "trigram case_sensitive 1"
 BAD_HISTORY = (OSError, ValueError, TypeError, KeyError, RuntimeError, ResumeError)
 
 
@@ -24,7 +27,7 @@ def revision(info: os.stat_result) -> str:
     return ":".join(str(part) for part in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
 
 
-def _database(directory: Path) -> sqlite3.Connection:
+def _connect(directory: Path) -> sqlite3.Connection:
     path = directory / INDEX_NAME
     try:
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -33,12 +36,16 @@ def _database(directory: Path) -> sqlite3.Connection:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or os.name != "nt" and info.st_mode & 0o077:
         raise OSError("Recall index is not a private regular file.")
-    db = sqlite3.connect(path, timeout=0.15)
+    return sqlite3.connect(path, timeout=0.15)
+
+
+def _database(directory: Path) -> sqlite3.Connection:
+    db = _connect(directory)
     try:
         db.execute("CREATE TABLE IF NOT EXISTS sessions (name TEXT PRIMARY KEY, revision TEXT, "
                    "session_id TEXT, project TEXT, untrusted INTEGER)")
         db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS searchable USING fts5("
-                   "text, name UNINDEXED, position UNINDEXED, sequence UNINDEXED, tokenize='trigram case_sensitive 1')")
+                   f"text, name UNINDEXED, position UNINDEXED, sequence UNINDEXED, tokenize='{TOKENIZER}')")
     except sqlite3.Error:
         db.close()
         raise
@@ -54,7 +61,11 @@ def forget_index(path: Path) -> None:
     """Remove a session from the derived index if one exists."""
     if not (path.parent / INDEX_NAME).exists():
         return
-    with closing(_database(path.parent)) as db, db:
+    with closing(_connect(path.parent)) as db, db:
+        # Without FTS5 trigram support, the file was created but its text
+        # table was not, so it holds nothing to forget.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'searchable'").fetchone() is None:
+            return
         names = db.execute("SELECT name FROM sessions WHERE session_id = ?", (path.stem,)).fetchall()
         for (name,) in names:
             _forget(db, name)
