@@ -111,6 +111,12 @@ class AnthropicSession(SessionMedia):
             "model": self._model, "system": self._system, "tools": list(self.tools),
             "tool_choice": {"type": "auto" if allow_tools else "none"}, "messages": messages, **self._output_config,
         }
+        if not self.tools and not self.tool_loading.active:
+            # A request without tools leaves both fields out. `none` is the
+            # documented default when no tools are provided (Define tools,
+            # https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools,
+            # checked 2026-12-08). Requests with tools are unchanged.
+            del request["tools"], request["tool_choice"]
         # A signed summary must retain its beta header during both count and
         # generation. Service-side clearing preserves the original call inputs.
         betas = [COMPACTION_BETA] if conversation.checkpoint is not None else []
@@ -197,7 +203,7 @@ class AnthropicSession(SessionMedia):
     def _compact(self, request: dict, conversation: Conversation) -> CompactedTurn[ModelReply]:
         """Request a signed summary at a complete tool boundary and prepare its continuation."""
         history = request["messages"]
-        closing = history[-1:] if request["tool_choice"]["type"] == "none" else []
+        closing = history[-1:] if request.get("tool_choice", {"type": "none"})["type"] == "none" else []
         boundary = len(history) - len(closing)
         tail = Conversation(conversation.task, conversation.messages[-2:])
         retained = _encode_messages(tail, WireMedia(self), inline_tools=self.tool_loading.active)
@@ -205,7 +211,7 @@ class AnthropicSession(SessionMedia):
         # On-demand compaction is a separate native request. The model's
         # latest tool call and its result stay together after the summary.
         # Preserve the exact adjacent suffix so signed thinking stays valid.
-        block, usage, tokens, stop_reason = self._summarize(source, request["tools"])
+        block, usage, tokens, stop_reason = self._summarize(source, request.get("tools", []))
         latest = conversation.latest_input()
         replacement = Conversation(
             conversation.task,

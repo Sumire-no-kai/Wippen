@@ -114,6 +114,12 @@ class ResponsesSession(SessionMedia):
             "model": self._model, "input": items, "tools": list(self.tools),
             "tool_choice": "auto" if allow_tools else "none", "reasoning": self._request_options["reasoning"],
         }
+        if not self.tools and not self.tool_loading.active:
+            # A request without tools leaves both fields out. Both are optional
+            # in the Responses reference
+            # (https://platform.openai.com/docs/api-reference/responses/create,
+            # checked 2026-12-08). Requests with tools are unchanged.
+            del request["tools"], request["tool_choice"]
         if self.tool_loading.active:
             # GPT-6.2 renders the top-level instructions after input. Keep
             # stable instructions before the append-only history instead.
@@ -161,7 +167,7 @@ class ResponsesSession(SessionMedia):
             # Pass instructions separately to the compact endpoint. The next
             # generation re-creates the same developer prefix in its own input.
             history = history[1:]
-        closing = history[-1:] if request["tool_choice"] == "none" else []
+        closing = history[-1:] if request.get("tool_choice", "none") == "none" else []
         replacement, usage, tokens, tier = self._compact_items(history[:-1] if closing else history)
         # The standalone compact endpoint returns the entire next window.
         # Preserve its items and order, including any retained user messages.

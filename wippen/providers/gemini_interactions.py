@@ -122,6 +122,12 @@ class GeminiSession(SessionMedia):
                 **self._thinking_config,
             },
         }
+        if not self.tools:
+            # A request without tools leaves out `tools` and the tool choice.
+            # Both are optional in the Interactions reference
+            # (https://ai.google.dev/api/interactions-api, checked 2026-12-08).
+            # Requests with tools are unchanged.
+            del request["tools"], request["generation_config"]["tool_choice"]
         return PreparedTurn(
             self._output_tokens, None, partial(self._send, request),
             send_at_limit=lambda limit, mark, show: self._send(

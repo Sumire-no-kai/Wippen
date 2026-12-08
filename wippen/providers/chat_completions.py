@@ -127,6 +127,12 @@ class ChatCompletionsSession(SessionMedia):
             "model": self._model, "max_tokens": self._output_tokens,
             "messages": messages, "tools": list(self.tools), "tool_choice": "auto" if allow_tools else "none",
         }
+        if not self.tools and not self.tool_loading.active:
+            # A request without tools leaves both fields out. `none` is the
+            # documented default when no tools are present
+            # (https://platform.openai.com/docs/api-reference/chat/create,
+            # checked 2026-12-08). Requests with tools are unchanged.
+            del request["tools"], request["tool_choice"]
         # Provider-specific fields, such as DeepSeek's `thinking` switch, are not
         # SDK arguments. The SDK merges `extra_body` into the JSON request.
         if "extra_body" in self._request_options:
