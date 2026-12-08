@@ -181,7 +181,7 @@ def delete(path: Path, store: MemoryStore, reviewed: tuple[MemoryItem, ...], del
                 raise
         # Keep the tombstone if cleanup fails. Another explicit delete can
         # finish it without letting a partially removed session reopen.
-        forget_index(path)
+        forget_index(path, erase=True)
         for artifact in artifact_paths(path):
             if artifact.is_symlink():
                 artifact.unlink()

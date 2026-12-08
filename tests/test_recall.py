@@ -249,6 +249,135 @@ class RecallTests(unittest.TestCase):
         with patch.object(Path, "lstat", path_metadata):
             self.assertIn(f"Session {source}, sequence 2", self.ask(query="keyword", scope="past"))
 
+    def test_past_counts_a_record_without_text_as_one_unreadable_log(self):
+        # The CLI always configures the API key as a secret to scrub, and
+        # scrubbing a damaged record's non-string text must not end the search.
+        matching = self.older()
+        with EventLog(self.log.path.parent) as damaged:
+            damaged.append("session.started", task=None, workdir=str(self.root))
+            damaged.append("user.message", text=5)
+        for scope, unreadable in (("project", "1 logs could not be read"), ("all", "1 unreadable logs")):
+            with self.subTest(scope=scope):
+                self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope=scope,
+                                                    memory_secrets=("fixture-credential",))
+                result = self.ask(query="keyword", scope="past")
+                self.assertIn(f"Session {matching}, sequence 2", result)
+                self.assertIn(unreadable, result)
+
+    def test_index_stores_all_of_a_log_or_none_of_it(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        # Typed input decoded with surrogateescape can hold a lone surrogate,
+        # which SQLite cannot store as UTF-8.
+        with EventLog(self.log.path.parent) as escaped:
+            escaped.append("session.started", task=None, workdir=str(self.root))
+            for text in ("keyword alpha", "undecodable \udc80 input", "keyword omega"):
+                escaped.append("user.message", text=text)
+        damaged = self.older()
+        path = self.log.path.parent / f"{damaged}.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[1]["sequence"] = [2]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        for _ in range(2):
+            result = self.ask(query="keyword omega", scope="past")
+            self.assertIn(f"Session {escaped.session_id}, sequence 4", result)
+            self.assertIn("index candidates", result)
+            self.assertIn("1 unreadable logs", result)
+
+    def test_missing_trigram_support_falls_back_and_keeps_lifecycle_working(self):
+        from wippen.core.memory_items import MemoryStore
+        from wippen.core.session_lifecycle import archive, delete
+
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        archived, deleted = self.older(), self.older()
+        # SQLite before 3.34.0, still found on older Linux systems, lacks the
+        # trigram tokenizer, and some Python builds omit FTS5 entirely.
+        with patch("wippen.tools.recall_index.TOKENIZER", "missing_fixture_tokenizer"):
+            result = self.ask(query="keyword", scope="past")
+            self.assertIn(f"Session {archived}, sequence 2", result)
+            self.assertIn("prior cross-project sessions", result)
+            archive(self.log.path.parent / f"{archived}.jsonl")
+            delete(self.log.path.parent / f"{deleted}.jsonl", MemoryStore(self.root / "memory"), (), frozenset())
+        self.assertFalse((self.log.path.parent / f"{deleted}.jsonl").exists())
+
+    def test_lifecycle_waits_for_an_index_refresh_and_reports_a_busy_index(self):
+        import sqlite3
+        import threading
+        from wippen.core.session_lifecycle import LifecycleError, archive
+
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        first, second = self.older(), self.older()
+        self.ask(query="keyword", scope="past")
+        holder = sqlite3.connect(self.log.path.parent / "recall.sqlite3", isolation_level=None,
+                                 check_same_thread=False)
+        self.addCleanup(holder.close)
+        # A refresh in another session holds the write lock for its transaction.
+        holder.execute("BEGIN IMMEDIATE")
+        release = threading.Timer(0.5, holder.execute, ("COMMIT",))
+        release.start()
+        self.addCleanup(release.join)
+        archive(self.log.path.parent / f"{first}.jsonl")
+        release.join()
+        holder.execute("BEGIN IMMEDIATE")
+        with (patch("wippen.tools.recall_index.LIFECYCLE_WAIT", 0.2),
+              self.assertRaisesRegex(LifecycleError, "updating the recall index")):
+            archive(self.log.path.parent / f"{second}.jsonl")
+        holder.execute("COMMIT")
+
+    def test_delete_erases_the_session_text_from_the_index_file(self):
+        from wippen.core.memory_items import MemoryStore
+        from wippen.core.session_lifecycle import archive, delete
+
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        # No other indexed text starts with these UTF-8 lead bytes, so FTS5
+        # stores their first trigram whole instead of after a shared prefix.
+        marks = {"archived": "☃☄☇☈", "deleted": "жфщю"}
+        paths = {}
+        for name, mark in marks.items():
+            with EventLog(self.log.path.parent) as source:
+                source.append("session.started", task=None, workdir=str(self.root))
+                source.append("user.message", text=f"keyword {mark}")
+            paths[name] = source.path
+        self.ask(query="keyword", scope="past")
+        # A later revision is indexed again, leaving the earlier rows behind.
+        for path in paths.values():
+            last = json.loads(path.read_text().splitlines()[-1])
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(last | {"sequence": 3, "data": {"text": "keyword again"}}) + "\n")
+        self.ask(query="keyword", scope="past")
+        index = self.log.path.parent / "recall.sqlite3"
+        for mark in marks.values():
+            self.assertTrue(mark[:3].encode() in index.read_bytes(), mark)
+        archive(paths["archived"])
+        store = MemoryStore(self.root / "memory")
+        for path in paths.values():
+            delete(path, store, (), frozenset())
+        stored = index.read_bytes()
+        for mark in marks.values():
+            self.assertFalse(mark.encode() in stored, mark)
+            self.assertFalse(mark[:3].encode() in stored, mark)
+
+    def test_index_candidate_cap_does_not_report_a_hit_count(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        # More candidates than the cap, and more checked hits than fit.
+        for _ in range(31):
+            self.older(body=1_000)
+        with patch("wippen.tools.recall_index.MAX_CANDIDATES", 30):
+            result = self.ask(query="keyword", scope="past")
+        self.assertLessEqual(len(result.encode()), TEXT_LIMIT)
+        self.assertIn("\nkeyword ", result)
+        self.assertNotIn("additional hits omitted", result)
+        self.assertIn("more hits were omitted. Narrow the query", result)
+
+    def test_index_reports_only_skipped_logs_in_scope(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        matching = self.older()
+        self.older(child=True, body=4_000)
+        self.older(body=4_000)
+        with patch("wippen.tools.recall_index.PAST_BYTES", 3_000):
+            result = self.ask(query="keyword", scope="past")
+        self.assertIn(f"Session {matching}, sequence 2", result)
+        self.assertIn("Skipped 1 over budget", result)
+
     def test_past_scopes_project_and_propagates_a_late_marker(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="project")
         matching = self.older(marked=True)
