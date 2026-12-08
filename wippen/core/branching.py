@@ -68,7 +68,7 @@ def _publish_log(path: Path):
         os.close(parent)
 
 
-def fork_session(source: EventLog, sequence: int, draft: InputDraft) -> Path:
+def fork_session(source: EventLog, sequence: int, draft: InputDraft, unread: tuple[str, ...] = ()) -> Path:
     """Retain the exact request history before the input and publish the log last."""
     branch = EventLog(source.path.parent)
     old_media = source.attachments
@@ -93,6 +93,8 @@ def fork_session(source: EventLog, sequence: int, draft: InputDraft) -> Path:
                         fields.update(text=message.text, **content_fields(message, branch.attachments))
                         media.update(block["sha256"] for block in fields["content_blocks"] if block["type"] != "text")
                     data.update(forked_from_session_id=source.session_id, forked_from_sequence=sequence, forked_input=fields)
+                    if unread:
+                        data["forked_unread_files"] = list(unread)
                 locations = tuple(block_locations(event, data))
                 for owner, field, _ in locations:
                     for reference in owner[field]:

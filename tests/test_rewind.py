@@ -127,6 +127,34 @@ class RewindTests(unittest.TestCase):
         finally:
             repl._close_session()
 
+    def test_conversation_rewind_requires_fresh_reads_of_later_files(self):
+        self.path.write_bytes(b"base")
+        later = self.workspace.primary / "later"
+        read = ToolCall("read", "read_file", {"path": "notes"})
+        writes = (ToolCall("w1", "write_file", {"path": "notes", "text": "agent"}),
+                  ToolCall("w2", "write_file", {"path": "later", "text": "new"}))
+        retry = (ToolCall("r1", "write_file", {"path": "notes", "text": "again"}),
+                 ToolCall("r2", "edit_file", {"path": "later", "old_text": "new", "new_text": "again"}))
+        repl = self.repl(Session(reply(calls=(read,)), reply("Read."), reply(calls=writes), reply("Wrote."),
+                                 reply(calls=retry), reply("Refused.")))
+        repl._open_session()
+        try:
+            repl.send("Read the notes")
+            repl.send("Change both files")
+            self.command(repl, "2", "2")
+            reopened = restore(repl.log.path, repl.settings.started)
+            self.assertEqual(reopened.file_versions, repl.log.file_versions)
+            self.assertEqual(repl.log.file_versions[str(self.path)], sha256(b"base").hexdigest())
+            repl.send(repl._draft.text)
+            results = {row["data"]["call_id"]: row["data"] for row in events_of(repl.log.path)
+                       if row["event"] == "tool.finished"}
+            for call_id in ("r1", "r2"):
+                self.assertTrue(results[call_id]["is_error"])
+                self.assertIn("Read it again", results[call_id]["text"])
+            self.assertEqual((self.path.read_bytes(), later.read_bytes()), (b"agent", b"new"))
+        finally:
+            repl._close_session()
+
     def test_undo_restores_bytes_of_created_file(self):
         repl = self.repl(Session(self.write(), reply("Done.")))
         repl._open_session()

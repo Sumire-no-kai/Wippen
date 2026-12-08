@@ -1,5 +1,6 @@
 import io
 from dataclasses import replace
+import hashlib
 import unittest
 from unittest.mock import patch
 
@@ -116,6 +117,25 @@ class BranchTests(unittest.TestCase):
             restore_record = next(row for row in events_of(repl.log.path) if row["event"] == "files.rewind_started")
             self.assertEqual(restore_record["data"]["source_session_id"], source.stem)
             self.assertFalse(any(row["event"] == "files.rewind_started" for row in events_of(source)))
+        finally:
+            repl._close_session()
+
+    def test_branch_requires_fresh_reads_of_files_seen_after_the_cut(self):
+        later = self.workspace.primary / "later"
+        read = ToolCall("read", "read_file", {"path": "notes"})
+        create = ToolCall("create", "write_file", {"path": "later", "text": "new"})
+        repl = self.repl(Session(reply(calls=(read,)), reply("Read."), self.write("second"), reply("Second."),
+                                 reply(calls=(create,)), reply("Third.")))
+        repl._open_session()
+        try:
+            repl.send("Read the notes")
+            repl.send("Change the notes")
+            repl.send("Create another file")
+            self.branch(repl, "2")
+            versions = repl.log.file_versions
+            self.assertEqual(versions[str(self.path)], hashlib.sha256(b"before").hexdigest())
+            self.assertNotIn(versions[str(later)], {None, hashlib.sha256(b"new").hexdigest()})
+            self.assertEqual(restore(repl.log.path, repl.settings.started).file_versions, versions)
         finally:
             repl._close_session()
 

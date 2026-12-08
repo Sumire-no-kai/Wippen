@@ -53,6 +53,7 @@ from ..core.session_open import CurrentLog, open_session
 from ..core.rule_items import RuleError, SessionRules
 from ..core.branching import fork_session
 from ..core.input_draft import InputDraft, input_draft
+from ..core.file_versions import earlier_file_versions
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore, restore_before_input
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS
@@ -507,6 +508,9 @@ class Repl:
     def rewind_conversation(self, sequence: int, boundary: RestoredSession) -> None:
         """Commit the rewind and switch to the window the next resume will reconstruct."""
         self.log.append("conversation.rewound", input_sequence=sequence)
+        versions = earlier_file_versions(self.log.file_versions, boundary.file_versions)
+        self.log.file_versions.clear()
+        self.log.file_versions.update(versions)
         self.conversation = boundary.conversation
         self.answer = boundary.answer
         self._pending = list(boundary.pending)
@@ -571,7 +575,9 @@ class Repl:
             raise ResumeError("Branching requires a private log directory outside the workspace.")
         boundary = self.rewind_boundary(sequence)
         assert boundary.draft is not None
-        path = fork_session(self.log, sequence, boundary.draft)
+        # Files first read or written after the cut must be read again in the branch.
+        unread = tuple(path for path in self.log.file_versions if path not in boundary.file_versions)
+        path = fork_session(self.log, sequence, boundary.draft, unread)
         return self._switch_session(self._restore(path))
 
     def _switch_session(self, restored: RestoredSession) -> bool:
