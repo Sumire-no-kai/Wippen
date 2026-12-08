@@ -94,6 +94,41 @@ class MemoryItemsTests(TestCase):
         self.assertEqual(self.store.loaded(self.project, "all"), ())
         self.assertIsNotNone(self.store.propose("Recovered.", "project", self.project, "source", sequence=1))
 
+    def test_store_versions_across_wippen_versions(self):
+        import sqlite3
+        from contextlib import closing
+
+        from wippen.core.memory_items import SCHEMA_VERSION
+
+        def version():
+            with closing(sqlite3.connect(self.store.path)) as db:
+                return db.execute("PRAGMA user_version").fetchone()[0]
+
+        def set_version(value):
+            with closing(sqlite3.connect(self.store.path)) as db, db:
+                db.execute(f"PRAGMA user_version = {value}")
+
+        # The first release of the store recorded no version. It is upgraded in place.
+        first = self.store.propose("Written before versions.", "project", self.project, "source", sequence=1)
+        set_version(0)
+        self.store.propose("Written after the upgrade.", "project", self.project, "source", sequence=2)
+        self.assertEqual(version(), SCHEMA_VERSION)
+        self.assertIn(first, self.store.items("pending"))
+        # A compatible later version may add a nullable column without a new version.
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute("ALTER TABLE pending ADD COLUMN note TEXT")
+            db.execute("ALTER TABLE approved ADD COLUMN note TEXT")
+        added = self.store.propose("Written beside a new column.", "project", self.project, "source", sequence=3)
+        self.store.change("approve", added.id)
+        # A store from an incompatible later version is refused, not changed.
+        set_version(SCHEMA_VERSION + 1)
+        before = self.store.path.read_bytes()
+        for action in (lambda: self.store.items("approved"), lambda: self.store.change("delete", added.id),
+                       lambda: self.store.propose("Refused.", "project", self.project, "source", sequence=4)):
+            with self.assertRaisesRegex(MemoryItemError, "newer version of Wippen"):
+                action()
+        self.assertEqual(self.store.path.read_bytes(), before)
+
     def test_loading_stays_within_the_caps(self):
         for index in range(22):
             item = self.store.propose(f"Fixture {index} " + "x" * 980, "all", self.project, "source", sequence=index + 1)

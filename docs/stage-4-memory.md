@@ -98,6 +98,9 @@ The [user guide](trying-wippen.md#personal-rules) covers the commands and the
 
 `/memory` reviews pending candidates and manages approved items. Candidates
 and approved items live in a private SQLite database beside the rule files.
+The database records a schema version. Wippen refuses a store from a newer,
+incompatible version and upgrades an older one at its next write. Rows are
+written by column name, so a compatible version can add a column.
 Approval moves a candidate atomically and retains its source. Each item is
 limited to 1,000 characters. New sessions can load up to 20 approved items and
 10,000 characters. A resume reuses the original prompt and recorded item IDs.

@@ -17,7 +17,13 @@ ITEM_LIMIT = 1_000
 LOADED_LIMIT = 10_000
 LOADED_COUNT = 20
 PENDING_LIMIT = 200
+# The version changes only when an older Wippen would misread or damage the
+# store. Rows are written by column name, so a later version can add a
+# nullable column without changing it. Version 0 is the first release,
+# which recorded none; its tables are the same.
+SCHEMA_VERSION = 1
 _FIELDS = "id, text, scope, project, session_id, sequence, dream_id, added_at"
+_INSERT = f"({_FIELDS}, text_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
 
 class MemoryItemError(ValueError):
@@ -74,13 +80,21 @@ class MemoryStore:
             raise MemoryItemError("The memory store must be a private regular file.")
         with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
             if write:
+                # Check the version inside the write lock so it cannot change before the write.
                 db.execute("BEGIN IMMEDIATE")
+            version, = db.execute("PRAGMA user_version").fetchone()
+            if version > SCHEMA_VERSION:
+                raise MemoryItemError("The memory store was written by a newer version of Wippen. "
+                                      "Update Wippen to read or change it.")
+            if write:
                 for table in ("pending", "approved"):
                     db.execute(f"CREATE TABLE IF NOT EXISTS {table} ("
                                "id TEXT PRIMARY KEY, text TEXT NOT NULL, scope TEXT NOT NULL, project TEXT NOT NULL, "
                                "session_id TEXT NOT NULL, sequence INTEGER, dream_id TEXT, added_at TEXT NOT NULL, "
                                "text_key TEXT NOT NULL)")
                 db.execute("CREATE TABLE IF NOT EXISTS consolidated (session_id TEXT PRIMARY KEY, revision TEXT NOT NULL)")
+                if version < SCHEMA_VERSION:
+                    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             yield db
 
     def items(self, table: str, *, source: str | None = None) -> tuple[MemoryItem, ...]:
@@ -146,7 +160,7 @@ class MemoryStore:
             count, = db.execute("SELECT count(*) FROM pending").fetchone()
             if count >= PENDING_LIMIT:
                 raise MemoryItemError(f"The approval list is full ({PENDING_LIMIT} candidates).")
-            db.execute("INSERT INTO pending VALUES (?,?,?,?,?,?,?,?,?)", (*item.values(), _key(item.text)))
+            db.execute(f"INSERT INTO pending {_INSERT}", (*item.values(), _key(item.text)))
         return item
 
     def change(self, verb: str, identifier: str, value: str = "") -> None:
@@ -166,7 +180,7 @@ class MemoryStore:
                 item = replace(item, scope=value or item.scope, added_at=datetime.now(UTC).isoformat())
                 if self._duplicate(db, item, ignore=identifier):
                     raise MemoryItemError("That memory already exists for the requested scope.")
-                db.execute("INSERT INTO approved VALUES (?,?,?,?,?,?,?,?,?)", (*item.values(), _key(item.text)))
+                db.execute(f"INSERT INTO approved {_INSERT}", (*item.values(), _key(item.text)))
                 db.execute("DELETE FROM pending WHERE id = ?", (identifier,))
             elif verb == "edit":
                 item = replace(item, text=self._text(value))
@@ -216,8 +230,8 @@ class MemoryStore:
                     continue
                 if count + len(identifiers) >= PENDING_LIMIT:
                     raise MemoryItemError("The approval list is full. The dream can be retried after review.")
-                db.execute("INSERT INTO pending VALUES (?,?,?,?,?,?,?,?,?)", (*item.values(), _key(item.text)))
+                db.execute(f"INSERT INTO pending {_INSERT}", (*item.values(), _key(item.text)))
                 identifiers.append(item.id)
-            db.executemany("INSERT OR REPLACE INTO consolidated VALUES (?,?)",
+            db.executemany("INSERT OR REPLACE INTO consolidated (session_id, revision) VALUES (?, ?)",
                            ((identifier, stamp) for identifier, (_, stamp) in sources.items()))
         return tuple(identifiers)
