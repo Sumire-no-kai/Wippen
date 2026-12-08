@@ -4,6 +4,8 @@ import re
 import shlex
 from pathlib import PurePosixPath
 
+from wippen.providers.reasoning import OPENROUTER_BENCHMARK_MODELS, OPENROUTER_MESSAGES_URL, supports_gemini_effort
+
 HARBOR_VERSION = "0.28.0"
 PYTHON_VERSION = "3.13"
 WIPPEN_REPOSITORY = "https://github.com/Sumire-no-kai/Wippen.git"
@@ -24,13 +26,23 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 def model_flags(name: str | None, effort: str | None = None) -> tuple[str, ...]:
     """Select an explicit Wippen route from Harbor's provider/model notation."""
     provider, _, model = (name or "").partition("/")
+    if provider == "openrouter":
+        if model not in OPENROUTER_BENCHMARK_MODELS or effort != "max":
+            raise ValueError(f"Wippen does not support reasoning effort {effort!r} for {name!r}. "
+                             "OpenRouter Messages requires a verified benchmark model at max.")
+        return ("--provider", "anthropic", "--base-url", OPENROUTER_MESSAGES_URL, "--model", model,
+                "--reasoning-effort", effort)
     if provider not in ROUTES or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", model):
         raise ValueError("Use a supported provider/model name for Wippen.")
     flags = (*ROUTES[provider], "--model", model)
     if effort is None:
         return flags
-    if provider not in {"openai", "anthropic"} or effort not in EFFORTS:
-        raise ValueError("This route does not support the requested Wippen reasoning effort.")
+    if provider in {"gemini", "google"}:
+        allowed = supports_gemini_effort(model, effort)
+    else:
+        allowed = provider in {"openai", "anthropic"} and effort in EFFORTS
+    if not allowed:
+        raise ValueError(f"Wippen does not support reasoning effort {effort!r} for {name!r}.")
     return (*flags, "--reasoning-effort", effort)
 
 

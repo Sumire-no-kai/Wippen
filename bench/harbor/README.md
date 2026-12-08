@@ -144,6 +144,74 @@ harbor run -d "$TB_DATASET" --env docker -a codex --ak version=0.169.0 \
   -n "${HARBOR_CONCURRENCY:-1}" --job-name codex-subset-sol
 ```
 
+The Gemini reference rows use Antigravity CLI. Use the same section 3 job
+lookup procedure with these IDs before attempting a comparison:
+
+| Row | Effort | Reference job |
+| --- | --- | --- |
+| Gemini 4 Carbon | `high` | `67143d52-f46c-5074-8f6b-90416e627c2b` |
+| Gemini 4 Hydrogen | `high` | `67e8bb27-fed1-5143-b7d5-58f7a2a1d6af` |
+| Gemini 4 Argon | `high` | `08384265-9b85-5534-b330-6f25f7d5d1fb`, `5b18d89c-7bc2-50be-b461-a87f9df68364` |
+| Gemini 4 Neon | `xhigh` | `dc187a75-4c76-52ea-8616-eb89847d4542` |
+
+The reference agent forwards the effort unchanged as Antigravity CLI's
+`--effort`. Wippen requests that effort at
+`generation_config.thinking_level` in Gemini Interactions. Google lists
+`high` for the three first models and `xhigh` for Neon. The commands below
+are one-task probes for use after separate approval. The request bodies
+were verified offline. Provider acceptance and reference-job download
+remain runtime checks.
+[Reference submissions at 9e0eb83](https://github.com/harbor-framework/terminal-bench/tree/9e0eb83d84c68ae926184f8922112411b15c7692/leaderboard/submissions) ·
+[Harbor Antigravity CLI, checked 2026-12-08](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/agents/installed/antigravity_cli.py#L1668-L1697) ·
+[Gemini thinking levels, checked 2026-12-08](https://aistudio.google.com/docs/thinking#thinking-levels)
+
+```sh
+gemini_trial() {
+  harbor run -d "$TB_DATASET" --env docker \
+    -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
+    -m "gemini/$1" --effort "$2" --ae 'GEMINI_API_KEY=${GEMINI_API_KEY}' \
+    -i terminal-bench/bun-sourcemap-leak --job-name "wippen-one-$1"
+}
+gemini_trial gemini-4-carbon high
+gemini_trial gemini-4-hydrogen high
+gemini_trial gemini-4-argon high
+gemini_trial gemini-4-neon xhigh
+```
+
+### Claude Code via OpenRouter
+
+Read the regrade jobs using the same section 3 lookup procedure.
+
+| Row | Effort | Reference job | Original job |
+| --- | --- | --- | --- |
+| Kimi K3.1 Pro | `max` | `61269eca-eaf6-53e9-a719-4fa5f39fe564` | `6bb7dbb5-8f71-55ac-aa81-5b8dda24524d` |
+| DeepSeek V4.1 Flash 1017 | `max` | `050bd68b-06d0-535c-9017-4e44402c2933` | `8d4322c8-a83a-533a-80fe-3476eef7c964` |
+
+Both originals used Claude Code 2.1.311 through OpenRouter's Messages
+endpoint. The DeepSeek original set `ANTHROPIC_MODEL` to
+`deepseek/deepseek-v4.1-flash-1017`. The
+one-task probes below use `OPENROUTER_API_KEY` and the captured request
+settings: `output_config.effort: max`, adaptive thinking with display
+updates, retained thinking history, and a first-request output limit of
+128,000 tokens for a short prompt. Wippen uses local input estimates and
+its own compaction handoff on this route. Gateway and upstream provider
+behavior remain runtime checks.
+[Original Kimi job](https://hub.harborframework.com/jobs/6bb7dbb5-8f71-55ac-aa81-5b8dda24524d) ·
+[Original DeepSeek job](https://hub.harborframework.com/jobs/8d4322c8-a83a-533a-80fe-3476eef7c964) ·
+[OpenRouter Messages API, checked 2026-12-08](https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-messages?explorer=true)
+
+```sh
+harbor run -d "$TB_DATASET" --env docker \
+  -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
+  -m openrouter/moonshotai/kimi-k3.1-pro --effort max --ae 'OPENROUTER_API_KEY=${OPENROUTER_API_KEY}' \
+  -i terminal-bench/bun-sourcemap-leak --job-name wippen-one-kimi-k3.1-pro
+
+harbor run -d "$TB_DATASET" --env docker \
+  -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
+  -m openrouter/deepseek/deepseek-v4.1-flash-1017 --effort max --ae 'OPENROUTER_API_KEY=${OPENROUTER_API_KEY}' \
+  -i terminal-bench/bun-sourcemap-leak --job-name wippen-one-deepseek-v4.1-flash-1017
+```
+
 ## 4. Run the oracle on three of the tasks
 
 The oracle executes the dataset reference solution and checks the verifier.
@@ -199,8 +267,12 @@ For Sol, use `-m openai/gpt-6.2-sol --effort max`,
 Read the trial result for `agent_result.n_input_tokens`,
 `agent_result.n_cache_tokens`, `agent_result.n_output_tokens` and
 `agent_result.cost_usd`. `agent_result.metadata.wippen_cost` preserves known
-charges when usage is incomplete, and `agent_result.metadata.wippen_compactions`
-counts the context compactions in the primary log and in its children. The original JSONL, saved outputs and
+charges when usage is incomplete. In that case,
+`agent_result.metadata.wippen_known_tokens` keeps the subtotals from calls
+with reported token usage. Harbor's totals stay null when some usage is missing.
+`agent_result.metadata.wippen_compactions` counts completed context
+compactions in the primary log and in its children. Failed attempts still
+contribute any recorded usage and cost. The original JSONL, saved outputs and
 attachments are under `agent/wippen/`, and `agent/wippen.audit.txt` is
 derived after log sync. The adapter reads the complete prefix if the runtime
 interrupts the final record. If the host cannot read the logs, the metrics
@@ -214,12 +286,14 @@ verified. It emits no ATIF trajectory.
 | --- | --- | --- |
 | `openai/` | `openai/gpt-6.2-sol` | `OPENAI_API_KEY`, optional `OPENAI_BASE_URL` |
 | `anthropic/` | `anthropic/claude-haiku-5-5` | `ANTHROPIC_API_KEY`, optional `ANTHROPIC_BASE_URL` |
+| `openrouter/` | `openrouter/moonshotai/kimi-k3.1-pro` | `OPENROUTER_API_KEY` |
 | `gemini/`, `google/` | `google/gemini-3.8-flash` | `GEMINI_API_KEY`, optional `GEMINI_BASE_URL` |
 | `deepseek/` | `deepseek/deepseek-v4-pro` | `DEEPSEEK_API_KEY`, optional `DEEPSEEK_BASE_URL` |
 | `kimi/`, `moonshot/` | `moonshot/kimi-k3.1-pro` | `MOONSHOT_API_KEY`, optional `MOONSHOT_BASE_URL` |
 | `chat-completions/` | `chat-completions/organization/model` | `WIPPEN_CHAT_API_KEY` and `WIPPEN_CHAT_BASE_URL`. Pass `--ak context_window=NUMBER` for a model with an unknown window. |
 
-Explicit `--effort` is supported for Messages and Responses. The compared
+Explicit `--effort` is supported for Messages, Responses and the
+verified Gemini and OpenRouter model pairs in section 3. The compared
 Haiku and Sol rows both specify `max`. Responses uses `reasoning.effort`.
 Messages uses `output_config.effort`.
 [Leaderboard, checked 2026-12-07](https://www.tbench.ai/leaderboard) ·

@@ -106,7 +106,7 @@ def trial_metrics(directory: Path) -> tuple[Path | None, dict]:
         ledger = CostLedger()
         for row in records(path):
             event, data = row["event"], row["data"]
-            if event == "context.compacted":
+            if event == "context.compacted" and data.get("status") == "ok":
                 compactions["primary" if path == root else "children"] += 1
             if event in ("subagent.linked", "session.finished"):
                 continue
@@ -127,13 +127,15 @@ def trial_metrics(directory: Path) -> tuple[Path | None, dict]:
         unknown = unknown or ledger.began is not None
     if root is None:
         return None, {}
+    tokens = {"n_input_tokens": inputs, "n_cache_tokens": cache, "n_output_tokens": outputs}
+    metadata = {"wippen_cost": cost.record(), "wippen_event_log": f"wippen/{root.name}",
+                "wippen_compactions": compactions}
+    if unknown:
+        metadata["wippen_known_tokens"] = tokens
     return root, {
-        "n_input_tokens": None if unknown else inputs,
-        "n_cache_tokens": None if unknown else cache,
-        "n_output_tokens": None if unknown else outputs,
+        **(dict.fromkeys(tokens) if unknown else tokens),
         "cost_usd": None if cost.unpriced_calls else float(cost.known_usd),
-        "metadata": {"wippen_cost": cost.record(), "wippen_event_log": f"wippen/{root.name}",
-                     "wippen_compactions": compactions},
+        "metadata": metadata,
     }
 
 

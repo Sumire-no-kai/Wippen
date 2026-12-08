@@ -51,6 +51,40 @@ class HarborWiringTests(unittest.TestCase):
         # make the files it creates in the task unreadable to other users.
         self.assertNotIn("umask", cmd)
 
+    def test_gemini_effort_matches_verified_rows(self):
+        for provider in ("gemini", "google"):
+            for model, effort in (("gemini-4-carbon", "high"), ("gemini-4-hydrogen", "high"),
+                                  ("gemini-4-argon", "high"), ("gemini-4-neon", "xhigh")):
+                self.assertEqual(model_flags(f"{provider}/{model}", effort),
+                                 ("--provider", "gemini", "--model", model, "--reasoning-effort", effort))
+        for model, effort in (("gemini-4-carbon", "xhigh"), ("gemini-4-neon", "max"),
+                              ("gemini-3.8-flash", "high")):
+            with self.assertRaisesRegex(ValueError, "does not support reasoning effort"):
+                model_flags(f"gemini/{model}", effort)
+
+    def test_openrouter_kimi_requires_the_verified_model_and_effort(self):
+        self.assertEqual(model_flags("openrouter/moonshotai/kimi-k3.1-pro", "max"),
+                         ("--provider", "anthropic", "--base-url", "https://openrouter.ai/api", "--model",
+                          "moonshotai/kimi-k3.1-pro", "--reasoning-effort", "max"))
+        for name, effort in (("openrouter/moonshotai/kimi-k3.1-pro", "high"),
+                             ("openrouter/moonshotai/kimi-k3.1-pro", None),
+                             ("openrouter/moonshotai/kimi-k3", "max"),
+                             ("kimi/kimi-k3.1-pro", "max")):
+            with self.subTest(name=name, effort=effort), self.assertRaises(ValueError):
+                model_flags(name, effort)
+
+    def test_openrouter_deepseek_requires_the_exact_messages_model_and_effort(self):
+        model = "deepseek-v4.1-flash-1017"
+        name = f"openrouter/deepseek/{model}"
+        self.assertEqual(model_flags(name, "max"),
+                         ("--provider", "anthropic", "--base-url", "https://openrouter.ai/api", "--model",
+                          f"deepseek/{model}", "--reasoning-effort", "max"))
+        self.assertEqual(model_flags(f"deepseek/{model}"), ("--preset", "deepseek", "--model", model))
+        for route, effort in ((name, "xhigh"), ("openrouter/deepseek/deepseek-v4.1-flash", "max"),
+                              (f"deepseek/{model}", "max")):
+            with self.subTest(name=route, effort=effort), self.assertRaises(ValueError):
+                model_flags(route, effort)
+
     def test_every_provider_accepts_an_environment_base_url(self):
         config = SimpleNamespace(sources={"base_url": "default"})
         for provider, preset, key in (
@@ -91,7 +125,12 @@ class HarborWiringTests(unittest.TestCase):
                     event_log.append("model.finished", usage={"input_tokens": 20, "output_tokens": 8,
                                                             "input_tokens_details": {"cached_tokens": 6}})
                 for event_log in (main, main, child, unrelated):
-                    event_log.append("context.compacted", trigger="automatic", request_sent=False)
+                    event_log.append("context.compacted", trigger="automatic", status="ok",
+                                     window={"checkpoint": None, "messages": []}, cost={"currency": "USD", "known_usd": "0", "priced_calls": 1, "unpriced_calls": 0},
+                                     usage={"input_tokens": 0, "output_tokens": 0})
+                for event_log in (main, child):
+                    event_log.append("context.compacted", trigger="automatic", status="compaction_error",
+                                     billing="http_rejected")
                 main.append("subagent.linked", child_session_id=child.session_id, cost=child.cost.record())
             with main.path.open("ab") as stream:
                 stream.write(b'{"partial":')
@@ -101,6 +140,32 @@ class HarborWiringTests(unittest.TestCase):
                               result["cost_usd"]), (60, 18, 24, .03))
             self.assertEqual(result["metadata"]["wippen_compactions"], {"primary": 2, "children": 1})
             self.assertIn("container-trusted mode (docker)", audit_rows(path, limit=None, allow_partial=True)[0])
+
+    def test_interrupted_trial_keeps_known_usage_without_claiming_totals(self):
+        from decimal import Decimal
+
+        def price(*_args, **_kwargs):
+            return Decimal("0.04")
+
+        with TemporaryDirectory() as tmp:
+            logs = Path(tmp)
+            with EventLog(logs / "wippen", price=price) as log:
+                log.append("session.started", provider="openai")
+                log.append("model.started")
+                log.append("model.finished", usage={"input_tokens": 20, "output_tokens": 8,
+                                                    "input_tokens_details": {"cached_tokens": 6},
+                                                    "output_tokens_details": {"reasoning_tokens": 5}})
+                log.append("model.started")
+            with log.path.open("ab") as stream:
+                stream.write(b'{"partial":')
+            fields = post_run_fields(logs)
+            for name in ("n_input_tokens", "n_cache_tokens", "n_output_tokens", "cost_usd"):
+                self.assertIsNone(fields[name])
+            self.assertEqual(fields["metadata"]["wippen_known_tokens"], {
+                "n_input_tokens": 20, "n_cache_tokens": 6, "n_output_tokens": 8,
+            })
+            self.assertEqual(fields["metadata"]["wippen_cost"]["known_usd"], "0.04")
+            self.assertEqual(fields["metadata"]["wippen_cost"]["unpriced_calls"], 1)
 
     def test_unreadable_logs_never_block_the_verifier(self):
         # Harbor runs the post-run hook before its verifier, so a log this
