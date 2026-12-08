@@ -1,7 +1,6 @@
 """Select file pre-images from committed writes and linked session logs."""
 
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 import re
 
@@ -43,7 +42,6 @@ def _restore_label(event: str, data: dict) -> str | None:
 @dataclass(frozen=True)
 class FileWrite:
     log_path: Path
-    time: datetime
     sequence: int
     input_sequence: int
     version: FileVersion
@@ -57,11 +55,16 @@ class FileRestore:
 
 
 def select_file_restores(writes: list[FileWrite], point: RestorePoint) -> tuple[FileRestore, ...]:
-    """Choose the earliest in-scope pre-image and guard it with the last write identity."""
+    """Choose the earliest in-scope pre-image and guard it with the last write identity.
+
+    `writes` is in journal order: each log by sequence, with a child's writes
+    at the parent record that starts or links it. Only one child writes at a
+    time and the parent writes nothing while it runs, so this is the order of
+    the changes. Wall-clock timestamps would let a clock correction reorder them.
+    """
     first = {}
     latest = {}
-    ordered = sorted(writes, key=lambda record: (record.time, record.log_path, record.sequence))
-    for write in ordered:
+    for write in writes:
         path = write.version.path
         latest[path] = write.version
         if (write.input_sequence == point.sequence if point.undo else write.input_sequence >= point.sequence):
@@ -69,7 +72,7 @@ def select_file_restores(writes: list[FileWrite], point: RestorePoint) -> tuple[
     # Undo guards against the exact result of that restore. Later writes to
     # the same path need explicit confirmation, even if the agent made them.
     if point.undo:
-        for write in ordered:
+        for write in writes:
             if write.input_sequence == point.sequence:
                 latest[write.version.path] = write.version
     return tuple(FileRestore(write, latest[path]) for path, write in first.items())
@@ -134,6 +137,7 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
         copies = {}
         finished = set()
         calls = {}
+        spawned = {}
         active_input = 0
 
         def collect_child(identifier: str, *, sequence: int, parent_call: tuple[object, object],
@@ -166,6 +170,8 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                 if data["name"] == "run_subagent" and isinstance(arguments, dict):
                     identifier = arguments.get("session_id")
                     parent_call = (data["call_id"], data.get("turn"))
+                    if identifier is None:
+                        spawned[parent_call] = sequence, root_input or active_input
                     # A crash can leave the started call and a completed child
                     # segment without a parent link. Require its exact resume.
                     if (isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{32}", identifier)
@@ -180,9 +186,10 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                         or before["input_sequence"] != data["input_sequence"] or data["input_sequence"] != active_input):
                     raise ResumeError("A file write does not match its pre-write record.")
                 finished.add(before_id)
-                writes.append(FileWrite(log_path, row["time"], sequence, root_input or active_input, observation, before))
+                writes.append(FileWrite(log_path, sequence, root_input or active_input, observation, before))
             elif name == "tool.finished":
                 tool = calls.pop(data["call_id"], None)
+                spawned.pop((data["call_id"], data.get("turn")), None)
                 version = data.get("file_version")
                 if (active_input and tool in {"write_file", "edit_file"} and version
                         and not data.get("is_error") and not data["text"].startswith("No changes")):
@@ -192,12 +199,18 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                         or writes[-1].input_sequence != (root_input or active_input)
                     ):
                         # Older logs contain the digest but have no pre-image.
-                        writes.append(FileWrite(log_path, row["time"], sequence, root_input or active_input, observation, None))
+                        writes.append(FileWrite(log_path, sequence, root_input or active_input, observation, None))
             elif name == "subagent.linked":
                 identifier = data.get("child_session_id")
                 if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
                     raise ResumeError("Invalid child session ID.")
+                spawned.pop((data.get("call_id"), data.get("turn")), None)
                 collect_child(identifier, sequence=sequence, parent_call=(data.get("call_id"), data.get("turn")))
+        # A new child that ran until a crash has no link, and its ID is only in its own log.
+        for started, input_sequence in spawned.values():
+            if input_sequence >= point.sequence and not point.undo:
+                notices.append(f"A child started at record {started} in {log_path.stem[:8]} has no recorded link. "
+                               "Its file changes cannot be checked.")
         for sequence, before in copies.items():
             if sequence not in finished and (root_input or before["input_sequence"]) >= point.sequence:
                 notices.append(f"{before['path']!r} has a pre-write record without a confirmed write.")

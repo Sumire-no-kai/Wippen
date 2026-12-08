@@ -63,11 +63,19 @@ class FileCheckpoints:
         elif not self.archive_allowed():
             state = "archive_unavailable"
         else:
-            raw = read()
-            digest = self.store.put(raw)
-            state = "session_limit" if digest is None else "copied"
-            if digest is not None:
-                fields = {"sha256": digest, "size_bytes": len(raw)}
+            try:
+                raw = read()
+            except PermissionError:
+                # write_file may replace a write-only file. Like an oversized
+                # file, it proceeds without a copy and the record says why.
+                raw = None
+            if raw is None:
+                state = "unreadable"
+            else:
+                digest = self.store.put(raw)
+                state = "session_limit" if digest is None else "copied"
+                if digest is not None:
+                    fields = {"sha256": digest, "size_bytes": len(raw)}
         self.log.append("file.before_write", input_sequence=self.input_sequence, path=path, state=state, **fields)
         self._before[path] = self.log.sequence
         return state

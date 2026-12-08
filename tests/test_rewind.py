@@ -3,6 +3,8 @@ import json
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime, timedelta
+from hashlib import sha256
 from unittest.mock import patch
 
 from prompt_toolkit.input import create_pipe_input
@@ -13,6 +15,7 @@ from test_repl import MockAnthropic, events_of, settings, workspace
 from test_subagents import Session, reply
 from wippen.core.compaction_user_context import recorded_user_inputs
 from wippen.core.context import ContextLimits
+from wippen.core.events import EventLog
 from wippen.core.messages import Conversation, NativeContent, ToolCall, UserMessage, message_record
 from wippen.core.rewind import RestorePoint, file_restore_plan, restore_points
 from wippen.core.session_open import CurrentLog
@@ -96,6 +99,30 @@ class RewindTests(unittest.TestCase):
         finally:
             repl._close_session()
 
+    def test_restore_follows_log_order_when_the_clock_steps_back(self):
+        log = EventLog(self.log_directory)
+        path = str(self.path)
+        versions = (b"original", b"first", b"second", b"third")
+        with log:
+            log.append("session.started", task=None, interactive=True)
+            for text, before, after in zip(("one", "two", "three"), versions, versions[1:]):
+                log.append("user.message", text=text, typed=text)
+                log.append("file.before_write", input_sequence=log.sequence, path=path, state="copied",
+                           sha256=sha256(before).hexdigest(), size_bytes=len(before))
+                log.append("file.written", input_sequence=log.sequence - 1, path=path,
+                           sha256=sha256(after).hexdigest(), before_sequence=log.sequence)
+        rows = events_of(log.path)
+        second_input = rows[4]["sequence"]
+        for row in rows[4:7]:
+            # A wall-clock correction between two inputs must not reorder the journal.
+            row["time"] = (datetime.fromisoformat(row["time"]) - timedelta(hours=1)).isoformat()
+        log.path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        (restore,) = file_restore_plan(log.path, RestorePoint(2, "one")).files
+        self.assertEqual(restore.first_write.before["sha256"], sha256(b"original").hexdigest())
+        self.assertEqual(restore.last_write.sha256, sha256(b"third").hexdigest())
+        (later,) = file_restore_plan(log.path, RestorePoint(second_input, "two")).files
+        self.assertEqual(later.first_write.before["sha256"], sha256(b"first").hexdigest())
+
     def test_external_edit_requires_confirmation_after_showing_diff(self):
         self.path.write_bytes(b"original\n")
         repl = self.repl(Session(self.write(), reply("Done.")))
@@ -172,6 +199,17 @@ class RewindTests(unittest.TestCase):
             prefix(child_copy, child_rows[:resume - 1])
             not_started = file_restore_plan(parent_copy, RestorePoint(second, "Second input"))
             self.assertEqual((not_started.files, not_started.notices), ((), ()))
+
+            # A crash before the first link leaves the new child's writes unreachable. Say so.
+            delegated = next(row["sequence"] for row in rows
+                             if row["event"] == "tool.started" and row["data"]["call_id"] == "delegate")
+            prefix(parent_copy, rows[:links[0]["sequence"] - 1])
+            unlinked = file_restore_plan(parent_copy, RestorePoint(first, "First input"))
+            self.assertEqual(unlinked.files, ())
+            self.assertEqual(unlinked.notices, (
+                f"A child started at record {delegated} in {parent_copy.stem[:8]} has no recorded link. "
+                "Its file changes cannot be checked.",
+            ))
 
             self.command(repl, "2", "3")
             self.assertFalse(second_path.exists())
