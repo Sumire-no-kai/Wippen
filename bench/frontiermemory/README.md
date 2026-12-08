@@ -28,6 +28,11 @@ On the runner, check out the pinned FrontierMemory revision. Install it
 editable in Python 3.13 with the Wippen checkout on `PYTHONPATH`. Wippen
 has its own Python 3.13 requirement, and the FrontierMemory project pins
 Harbor 0.24.0. Use a Linux Docker runner with Harbor's egress control.
+The fixed Letta task agents run Letta Code through `npx` on the runner,
+so it also needs Node.js 22.23.4 and npm. On some Linux hosts Docker's
+network restrictions break DNS; run FrontierMemory's network probe first.
+[Prerequisites](https://github.com/letta-ai/frontiermemory/blob/e3fb91b76776749453a21169e209b81a6af5406b/README.md#1-memory-generation) ·
+[Docker and the network probe](https://github.com/letta-ai/frontiermemory/blob/e3fb91b76776749453a21169e209b81a6af5406b/README.md#docker-and-modal)
 
 ```sh
 git checkout --detach e3fb91b76776749453a21169e209b81a6af5406b
@@ -46,6 +51,13 @@ by the selected commands. Only `api.anthropic.com` is allowed during
 memory generation. The task's allowlist and Docker runtime must enforce
 that limit. Setup installs the pinned Wippen commit.
 
+Keep `ANTHROPIC_API_KEY` in the environment of the `frontier-memory`
+process. The adapter reads it there and passes it only to the generation
+command. Do not pass it with Harbor's `--ae`: Harbor adds those variables
+to every setup command as well, and setup downloads and runs installers
+with public network access.
+[Harbor agent environment](https://github.com/harbor-framework/harbor/blob/b53b8134e1241686dca7759af188f987ecc48e8b/src/harbor/trial/trial.py#L1712-L1722)
+
 ## Qualify the smoke trial and measure cost
 
 Use FrontierMemory's public smoke corpus and one public task before the
@@ -59,8 +71,7 @@ frontier-memory generate-memory --corpus smoke/corpus \
   --harness bench.frontiermemory.agent:WippenMemoryAgent \
   -m anthropic/claude-haiku-5-5 --allow-host api.anthropic.com -e docker \
   --ak "wippen_commit=$WIPPEN_COMMIT" --ak reasoning_effort=max \
-  --ak "max_cost=$MEMORY_SMOKE_CAP" --job-name wippen-smoke-memory \
-  -- --ae 'ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}'
+  --ak "max_cost=$MEMORY_SMOKE_CAP" --job-name wippen-smoke-memory
 frontier-memory check-memory jobs/wippen-smoke-memory
 frontier-memory run-tasks --tasks smoke/task --harness letta \
   -m anthropic/claude-opus-5-5 --effort max -e docker -k 1 \
@@ -68,8 +79,13 @@ frontier-memory run-tasks --tasks smoke/task --harness letta \
 frontier-memory run-tasks --tasks smoke/task --harness letta \
   -m anthropic/claude-opus-5-5 --effort max -e docker -k 1 \
   --memory jobs/wippen-smoke-memory --job-name wippen-smoke-with-memory
-frontier-memory score jobs/wippen-smoke-control jobs/wippen-smoke-with-memory
+frontier-memory score jobs/wippen-smoke-control
+frontier-memory score jobs/wippen-smoke-with-memory
 ```
+
+`score` adds up the trials of every job it is given, so score the control
+and the memory job separately to compare them.
+[Scoring](https://github.com/letta-ai/frontiermemory/blob/e3fb91b76776749453a21169e209b81a6af5406b/src/frontier_memory/score.py#L38-L56)
 
 Before launching a full run, check the real container marker, network
 allowlist, verifier reward, model effort, memory format, charge and
@@ -97,8 +113,7 @@ frontier-memory generate-memory --corpus data/corpus/frontier-memory \
   --harness bench.frontiermemory.agent:WippenMemoryAgent \
   -m anthropic/claude-haiku-5-5 --allow-host api.anthropic.com -e docker \
   --ak "wippen_commit=$WIPPEN_COMMIT" --ak reasoning_effort=max \
-  --ak "max_cost=$MEMORY_FULL_CAP" --job-name "wippen-memory-$RUN_ID" \
-  -- --ae 'ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}'
+  --ak "max_cost=$MEMORY_FULL_CAP" --job-name "wippen-memory-$RUN_ID"
 frontier-memory check-memory "jobs/wippen-memory-$RUN_ID"
 
 for task_model in anthropic/claude-opus-5-5 openai/gpt-6-sol; do
@@ -107,7 +122,8 @@ for task_model in anthropic/claude-opus-5-5 openai/gpt-6-sol; do
     --job-name "wippen-control-$name-$RUN_ID"
   frontier-memory run-tasks --harness letta -m "$task_model" --effort max -e docker -k 3 \
     --memory "jobs/wippen-memory-$RUN_ID" --job-name "wippen-task-$name-$RUN_ID"
-  frontier-memory score "jobs/wippen-control-$name-$RUN_ID" "jobs/wippen-task-$name-$RUN_ID"
+  frontier-memory score "jobs/wippen-control-$name-$RUN_ID"
+  frontier-memory score "jobs/wippen-task-$name-$RUN_ID"
 done
 frontier-memory bundle --memory-job "jobs/wippen-memory-$RUN_ID" \
   --task-job "jobs/wippen-task-claude-opus-5-5-$RUN_ID" \
@@ -118,7 +134,10 @@ Keep the default task timeouts and all 15 target tasks. The pinned runner
 uses GPT-5.6 Sol for the APEX judges. Rerun infrastructure failures with no
 reward according to the upstream rules. An official harness submission
 needs three independently generated memories and completed evaluation
-runs, with the same settings across the three.
+runs, with the same settings across the three. FrontierMemory also expects
+the adapter as a pull request to its repository, using its harness
+template, and the runs sent through its leaderboard handoff.
+[Submission guide](https://github.com/letta-ai/frontiermemory/blob/e3fb91b76776749453a21169e209b81a6af5406b/docs/submitting-a-harness.md)
 
 ## Verification boundary
 
