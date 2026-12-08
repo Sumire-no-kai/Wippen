@@ -54,11 +54,16 @@ def install_command(requirement: str) -> str:
 
 
 def run_command(flags: tuple[str, ...], instruction: str, logs: PurePosixPath) -> str:
-    """Keep the native artifacts in the agent log mount and task text in one argv slot."""
+    """Keep the native artifacts in the agent log mount and task text in one argv slot.
+
+    The task's own file-mode defaults stay as the image sets them: every command
+    the agent runs inherits this shell, and Wippen already creates its logs
+    with private permissions.
+    """
     result = shlex.quote(str(logs / "wippen.stdout.json"))
     stderr = shlex.quote(str(logs / "wippen.stderr.log"))
     command = shlex.join(("wippen", "--container-trusted", *flags, "--", instruction))
     return (
-        f'{DEFAULT_TOOL_PATH}; umask 077; export XDG_STATE_HOME={shlex.quote(str(logs))}; '
+        f'{DEFAULT_TOOL_PATH}; export XDG_STATE_HOME={shlex.quote(str(logs))}; '
         f'exec {command} </dev/null > {result} 2> {stderr}'
     )

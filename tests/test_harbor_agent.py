@@ -47,6 +47,9 @@ class HarborWiringTests(unittest.TestCase):
         instruction = "--look here: 'quoted'\nand another line"
         cmd = run_command(("--fake",), instruction, PurePosixPath("/logs/agent"))
         self.assertIn(f" -- {shlex.quote(instruction)} </dev/null", cmd)
+        # Every command the agent runs inherits this shell. A umask here would
+        # make the files it creates in the task unreadable to other users.
+        self.assertNotIn("umask", cmd)
 
     def test_every_provider_accepts_an_environment_base_url(self):
         config = SimpleNamespace(sources={"base_url": "default"})
