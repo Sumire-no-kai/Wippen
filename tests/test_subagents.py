@@ -313,6 +313,61 @@ class SubagentTests(unittest.TestCase):
                 continued, = continuations
                 self.assertIn("Child session timed out.", continued)
                 self.assertIn("Child session ID:", continued)
+                logs = [[json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+                        for path in (root / "logs").glob("*.jsonl")]
+                child, = [rows for rows in logs if "parent_session_id" in rows[0]["data"]]
+                # The timed-out request is recorded and the child stops. No retry is sent.
+                names = [row["event"] for row in child]
+                self.assertEqual(names.count("model.started"), 1)
+                self.assertNotIn("model.retry", names)
+                self.assertEqual(child[-1]["data"]["stop_reason"], "cancelled")
+
+    def test_a_deadline_bounded_timeout_ends_at_the_deadline(self):
+        import httpcore2
+        from wippen.providers.deadline import _DeadlineStream
+
+        class EarlyTimeout:
+            def __init__(self):
+                self.limits = []
+
+            def read(self, _max_bytes, timeout=None):
+                self.limits.append(timeout)
+                raise httpcore2.ReadTimeout("A coarse clock ended the wait early.")
+
+        inner = EarlyTimeout()
+        deadline = monotonic() + 0.2
+        with self.assertRaises(httpcore2.ReadTimeout):
+            _DeadlineStream(inner, deadline).read(1, timeout=60)
+        # The session's deadline check, run right after the timeout, agrees.
+        self.assertGreaterEqual(monotonic(), deadline)
+        self.assertLessEqual(inner.limits[0], 0.2)
+        # The operation's own, shorter timeout is reported at once.
+        started = monotonic()
+        with self.assertRaises(httpcore2.ReadTimeout):
+            _DeadlineStream(inner, monotonic() + 30).read(1, timeout=0.01)
+        self.assertEqual(inner.limits[1], 0.01)
+        self.assertLess(monotonic() - started, 5)
+
+    def test_cancellation_during_a_retryable_failure_records_no_retry(self):
+        from wippen.core.messages import RetryableModelError
+
+        expired = Event()
+
+        def timed_out(_on_output, _on_text):
+            expired.set()  # The deadline passes while the request waits.
+            raise RetryableModelError("timeout", "The request timed out.")
+
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            result = run(Session(timed_out), log, Path(tmp), conversation=Conversation.start("Task."),
+                         context_limits=ContextLimits(100_000), max_turns=2, token_budget=None,
+                         on_text=lambda _: None, registry=ToolRegistry(()), should_cancel=expired.is_set)
+            rows = [json.loads(line) for line in log.path.read_text(encoding="utf-8").splitlines()]
+        names = [row["event"] for row in rows]
+        self.assertEqual(result.stop_reason, "cancelled")
+        self.assertEqual(names.count("model.started"), 1)
+        self.assertNotIn("model.retry", names)
+        failed, = [row["data"] for row in rows if row["event"] == "model.finished"]
+        self.assertEqual((failed["normalized_stop_reason"], failed["error"]), ("error", "The request timed out."))
 
     def test_cli_offers_confined_child_shell_only_when_the_backend_is_available(self):
         step, response = chat_fixtures.chunk, chat_fixtures.stream
