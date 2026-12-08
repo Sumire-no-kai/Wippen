@@ -33,7 +33,10 @@ from .providers.pricing import (
     catalog_refresh_error, configure_model_catalog, model_limits, price_call, price_is_known,
 )
 from .core.sessions import ResumeError, SessionNotFound, find_session, session_start
-from .providers.reasoning import supports_gemini_effort
+from .providers.reasoning import (
+    OPENROUTER_BENCHMARK_MODELS, OPENROUTER_BENCHMARK_OUTPUT, OPENROUTER_BENCHMARK_WINDOW,
+    OPENROUTER_MESSAGES_URL, supports_gemini_effort,
+)
 from .providers.presets import CHAT_BASE_URL_ENV, CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.attachments import read_attachment, resize_new_images
@@ -367,6 +370,15 @@ def _run_provider(
         parser.error(str(exc))
     if saved_origin is not None and saved_origin != endpoint_origin(endpoint):
         parser.error("The saved session uses a different API origin. Configure the original endpoint before resuming.")
+    openrouter = args.provider == "anthropic" and endpoint.rstrip("/") == OPENROUTER_MESSAGES_URL
+    openrouter_benchmark = openrouter and model in OPENROUTER_BENCHMARK_MODELS
+    if openrouter:
+        key_name = "OPENROUTER_API_KEY"
+        if args.reasoning_effort is not None and (not openrouter_benchmark or args.reasoning_effort != "max"):
+            parser.error(f"OpenRouter Messages does not support reasoning effort {args.reasoning_effort!r} "
+                         f"for {model!r}. Use max with a verified benchmark model.")
+    if openrouter_benchmark and (args.clear_old_at is not None or args.anthropic_prompt_cache):
+        parser.error("The OpenRouter benchmark route does not support --clear-old-at or --anthropic-prompt-cache.")
     project_servers = {server.name for server in config.mcp_servers if server.source == "project"}
     if set(args.allow_project_mcp) - project_servers:
         parser.error("--allow-project-mcp must name a server in the effective project configuration.")
@@ -400,11 +412,14 @@ def _run_provider(
         print(f"wippen: the last models.dev price refresh failed ({refresh_error}).", file=sys.stderr)
     origin = endpoint_origin(endpoint)
     known = model_limits(args.provider, origin, model) or MODEL_LIMITS.get((args.provider, model))
+    if openrouter_benchmark:
+        known = ContextLimits(OPENROUTER_BENCHMARK_WINDOW)
     limits = _resolve_limits(known, args.context_window)
     if limits is None:
         parser.error("Use --context-window for a model whose context limit is unknown.")
     if args.max_output_tokens is None:
-        args.max_output_tokens = min(limits.max_output_tokens or UNKNOWN_MODEL_OUTPUT, MAX_DEFAULT_OUTPUT)
+        args.max_output_tokens = (OPENROUTER_BENCHMARK_OUTPUT if openrouter_benchmark else
+                                  min(limits.max_output_tokens or UNKNOWN_MODEL_OUTPUT, MAX_DEFAULT_OUTPUT))
     if limits.window_tokens < 2:
         parser.error("The context window must leave room for input and output.")
     if limits.max_output_tokens is not None and args.max_output_tokens > limits.max_output_tokens:
@@ -414,7 +429,9 @@ def _run_provider(
     if args.provider == "anthropic":
         from anthropic import Anthropic as Client, DefaultHttpxClient
 
-        from .providers.anthropic_messages import REQUEST_OPTIONS, AnthropicSession as Session
+        from .providers.anthropic_messages import (
+            OPENROUTER_REASONING_OPTIONS, REQUEST_OPTIONS, AnthropicSession as Session,
+        )
 
         session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": args.anthropic_prompt_cache,
                            "protect_clear_tools": args.clear_old_at is not None}
@@ -483,6 +500,8 @@ def _run_provider(
     if args.reasoning_effort is not None:
         if args.provider == "anthropic":
             request_options["output_config"] = {"effort": args.reasoning_effort}
+            if openrouter_benchmark:
+                request_options.update(OPENROUTER_REASONING_OPTIONS)
         elif args.provider == "openai":
             request_options["reasoning"] = REQUEST_OPTIONS["reasoning"] | {"effort": args.reasoning_effort}
         else:
@@ -518,6 +537,9 @@ def _run_provider(
                 base_url=endpoint, headers={"x-goog-api-key": api_key},
                 follow_redirects=False, timeout=60, transport=httpx2.HTTPTransport(retries=0),
             )
+        if openrouter:
+            return Client(base_url=endpoint, auth_token=api_key, max_retries=0, timeout=60,
+                          http_client=DefaultHttpxClient(follow_redirects=False))
         # A saved credential belongs to the official origin. Redirects must
         # not carry it beyond the origin checked above.
         client_options = {}

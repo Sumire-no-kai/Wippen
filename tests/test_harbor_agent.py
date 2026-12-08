@@ -62,6 +62,17 @@ class HarborWiringTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not support reasoning effort"):
                 model_flags(f"gemini/{model}", effort)
 
+    def test_openrouter_kimi_requires_the_verified_model_and_effort(self):
+        self.assertEqual(model_flags("openrouter/moonshotai/kimi-k3.1-pro", "max"),
+                         ("--provider", "anthropic", "--base-url", "https://openrouter.ai/api", "--model",
+                          "moonshotai/kimi-k3.1-pro", "--reasoning-effort", "max"))
+        for name, effort in (("openrouter/moonshotai/kimi-k3.1-pro", "high"),
+                             ("openrouter/moonshotai/kimi-k3.1-pro", None),
+                             ("openrouter/moonshotai/kimi-k3", "max"),
+                             ("kimi/kimi-k3.1-pro", "max")):
+            with self.subTest(name=name, effort=effort), self.assertRaises(ValueError):
+                model_flags(name, effort)
+
     def test_every_provider_accepts_an_environment_base_url(self):
         config = SimpleNamespace(sources={"base_url": "default"})
         for provider, preset, key in (

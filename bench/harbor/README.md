@@ -178,6 +178,28 @@ gemini_trial gemini-4-argon high
 gemini_trial gemini-4-neon xhigh
 ```
 
+### Claude Code via OpenRouter
+
+Read the Kimi K3.1 Pro regrade job `61269eca-eaf6-53e9-a719-4fa5f39fe564`
+using the same lookup procedure. Its original job
+`6bb7dbb5-8f71-55ac-aa81-5b8dda24524d` used Claude Code 2.1.311 and sent
+`moonshotai/kimi-k3.1-pro` through OpenRouter's Messages endpoint. The
+one-task probe below uses `OPENROUTER_API_KEY` and the captured request
+settings: `output_config.effort: max`, adaptive thinking with display
+updates, retained thinking history, and a first-request output limit of
+128,000 tokens for a short prompt. Wippen uses local input estimates and
+its own compaction handoff on this route. Gateway and upstream provider
+behavior remain runtime checks.
+[Original Harbor job](https://hub.harborframework.com/jobs/6bb7dbb5-8f71-55ac-aa81-5b8dda24524d) ·
+[OpenRouter Messages API, checked 2026-12-08](https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-messages?explorer=true)
+
+```sh
+harbor run -d "$TB_DATASET" --env docker \
+  -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
+  -m openrouter/moonshotai/kimi-k3.1-pro --effort max --ae 'OPENROUTER_API_KEY=${OPENROUTER_API_KEY}' \
+  -i terminal-bench/bun-sourcemap-leak --job-name wippen-one-kimi-k3.1-pro
+```
+
 ## 4. Run the oracle on three of the tasks
 
 The oracle executes the dataset reference solution and checks the verifier.
@@ -252,13 +274,14 @@ verified. It emits no ATIF trajectory.
 | --- | --- | --- |
 | `openai/` | `openai/gpt-6.2-sol` | `OPENAI_API_KEY`, optional `OPENAI_BASE_URL` |
 | `anthropic/` | `anthropic/claude-haiku-5-5` | `ANTHROPIC_API_KEY`, optional `ANTHROPIC_BASE_URL` |
+| `openrouter/` | `openrouter/moonshotai/kimi-k3.1-pro` | `OPENROUTER_API_KEY` |
 | `gemini/`, `google/` | `google/gemini-3.8-flash` | `GEMINI_API_KEY`, optional `GEMINI_BASE_URL` |
 | `deepseek/` | `deepseek/deepseek-v4-pro` | `DEEPSEEK_API_KEY`, optional `DEEPSEEK_BASE_URL` |
 | `kimi/`, `moonshot/` | `moonshot/kimi-k3.1-pro` | `MOONSHOT_API_KEY`, optional `MOONSHOT_BASE_URL` |
 | `chat-completions/` | `chat-completions/organization/model` | `WIPPEN_CHAT_API_KEY` and `WIPPEN_CHAT_BASE_URL`. Pass `--ak context_window=NUMBER` for a model with an unknown window. |
 
-Explicit `--effort` is supported for Messages, Responses and the four
-Gemini pairs in section 3. The compared
+Explicit `--effort` is supported for Messages, Responses and the
+verified Gemini and OpenRouter model pairs in section 3. The compared
 Haiku and Sol rows both specify `max`. Responses uses `reasoning.effort`.
 Messages uses `output_config.effort`.
 [Leaderboard, checked 2026-12-07](https://www.tbench.ai/leaderboard) ·
