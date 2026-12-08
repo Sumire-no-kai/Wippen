@@ -203,14 +203,17 @@ def edit_settings(
             settings[option] = provider
             settings["model"] = connection.model
             _write_defaults(settings_path, settings)
-        if not (connection.key or connection.make_default):
+        if not (connection.key or connection.make_default or connection.start_new):
             return None
     except (EOFError, KeyboardInterrupt):
         return None
     except (OSError, ConfigError):
         print("Could not read or write the user configuration.", file=sys.stderr)
         return None
-    print("Saved provider settings." if connection.make_default else "Updated the provider credential.")
+    if connection.make_default:
+        print("Saved provider settings.")
+    elif connection.key:
+        print("Updated the provider credential.")
     if removed:
         print(f"Removed settings for the previous provider or model: {', '.join(removed)}.")
     return SettingsChange(option, provider, connection.model, connection.make_default, connection.start_new)

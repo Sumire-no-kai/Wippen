@@ -79,6 +79,8 @@ class SessionOpening:
             # Write the whole recovery as one record before announcing the
             # resume. A process that stops here will not repeat the repair.
             self._restored.record_recovery(self.log)
+            if self._restored.torn_tail is not None:
+                data["discarded_tail_bytes"] = self._restored.read_size - self._restored.torn_tail.offset
             self.log.append("session.resumed", after_sequence=self._restored.sequence, **data)
         else:
             if interactive:
@@ -115,7 +117,7 @@ def open_session(
             log = EventLog.reopen(
                 restored.path, restored.session_id, restored.sequence, restored.read_size,
                 listeners, version=restored.version, cost=restored.cost, price=price, file_versions=restored.file_versions,
-                untrusted=restored.untrusted,
+                untrusted=restored.untrusted, torn_tail=restored.torn_tail,
             )
             writer.enter_context(log)
         if prepare_registry is not None:

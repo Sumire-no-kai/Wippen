@@ -20,6 +20,7 @@ from .messages import (
     Message, RetryableModelError, ToolCall, ToolMessage, ToolResult, UserMessage, message_record,
 )
 from .retries import billing_failure, retry_delay, wait_for_retry
+from .file_checkpoints import FileCheckpoints
 from .tool_batches import execute_tool_batch, record_skipped
 from .tool_registry import ToolApproval, ToolDefinition, ToolRegistry
 
@@ -156,6 +157,10 @@ def run(
     overflow_retried = False
     overflow_turn = None
     start_cost = log.cost
+    checkpoints = FileCheckpoints(
+        log, input_sequence,
+        lambda: bool(registry.output_directory_allowed and registry.output_directory_allowed(log.path.parent)),
+    ) if input_sequence is not None else None
     # Attempts that failed before any output and were retried. Their charge is
     # recorded as unknown, but they do not stop a cost-limited message.
     retried_unpriced = 0
@@ -397,7 +402,8 @@ def run(
                 input_tokens=reply.input_tokens,
                 **({"service_tier": reply.service_tier} if reply.service_tier is not None else {}),
                 tokens=reported_tokens,
-                message=None if rejected else message_record(message),
+                message=message_record(message) if reply.replayable and not rejected else None,
+                **({"partial_text": message.text} if not reply.replayable and message.text else {}),
                 context_edits=reply.context_edits,
                 elapsed_ns=monotonic_ns() - attempt_started - display_ns,
                 first_output_ns=first_output_ns - (attempt_started - model_started) if first_output_ns is not None else None,
@@ -425,11 +431,12 @@ def run(
                 stop = "usage_unavailable"
             if should_cancel is not None and should_cancel():
                 stop = "cancelled"
-            if last_turn:
-                # The note preceded this reply in the request. Keep it in the
-                # conversation so a later request repeats the same prefix.
-                conversation = conversation.append(UserMessage(final_turn_prompt, kind="final_turn"))
-            conversation = conversation.append(message)
+            if reply.replayable:
+                if last_turn:
+                    # The note preceded this reply in the request. Keep it in the
+                    # conversation so a later request repeats the same prefix.
+                    conversation = conversation.append(UserMessage(final_turn_prompt, kind="final_turn"))
+                conversation = conversation.append(message)
             # A tool result is useful only if another model request can follow.
             # A finished answer keeps its own stop reason, as with the token budget.
             if stop == "tool_use":
@@ -451,7 +458,8 @@ def run(
                     message.calls, registry, log, turn, approve=approve_tool, resolve=resolve,
                     normalize_result=normalize,
                     available_tokens=None if token_budget is None else token_budget - tokens,
-                    cost_allowance=allowance, should_cancel=should_cancel,
+                    cost_allowance=allowance, cost_stop=cost_stop if max_cost is not None else None,
+                    should_cancel=should_cancel, checkpoints=checkpoints,
                 )
                 new_results = batch.media_sequences
                 tool_ns = batch.elapsed_ns

@@ -33,12 +33,13 @@ from .providers.pricing import (
     catalog_refresh_error, configure_model_catalog, model_limits, price_call, price_is_known,
 )
 from .core.sessions import ResumeError, SessionNotFound, find_session, session_start
-from .providers.presets import CHAT_PRESETS, CUSTOM_CHAT_KEY
+from .providers.presets import CHAT_BASE_URL_ENV, CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.attachments import read_attachment, resize_new_images
 from .tools.child_limits import ChildTree
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
+from .safety.container_trusted import container_requested, detect_container
 from .safety.hook_settings import choose_hooks
 from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructions, read_text
 
@@ -158,6 +159,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     mode.add_argument("--provider", choices=PROVIDERS, help="Model protocol to use")
     mode.add_argument("--preset", choices=CHAT_PRESETS, help="Chat Completions platform preset")
     parser.add_argument("--model", help="Model ID. Defaults to the selected provider's learning model.")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max"),
+                        help="Request a reasoning effort for a one-shot Messages or Responses run")
     parser.add_argument("--base-url", help="Model API base URL, including a local proxy if selected")
     parser.add_argument("--workdir", type=Path, default=Path.cwd())
     parser.add_argument("--add-dir", type=Path, action="append", default=[], help="Add a read-only workspace directory")
@@ -170,6 +173,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--load-dir-config", action="store_true", help="Allow configuration from added directories")
     parser.add_argument("--log-dir", type=Path, help="Directory for session JSONL files")
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
+    parser.add_argument("--container-trusted", action="store_true",
+                        help="Grant tool approvals in a detected Linux benchmark container")
     parser.add_argument("--max-turns", type=int, help="Stop each message after this many turns (default: no limit)")
     parser.add_argument("--token-budget", type=int,
                         help="Stop each message before another call after this many tokens (default: no limit)")
@@ -204,6 +209,15 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     args = parser.parse_args(argv)
     if relaunch is not None:
         _apply_relaunch(args, relaunch)
+    args.container_runtime = None
+    if container_requested(args.container_trusted, os.getenv("WIPPEN_CONTAINER_TRUSTED")):
+        if args.task is None:
+            parser.error("Container-trusted mode requires a one-shot task.")
+        args.container_runtime = detect_container()
+        if args.container_runtime is None:
+            parser.error("Container-trusted mode requires a detected Linux container.")
+        print(f"wippen: container-trusted mode ({args.container_runtime}). "
+              "Commands run without Wippen's shell sandbox or managed network.", file=sys.stderr, flush=True)
     if args.image and (args.task is None or args.fake):
         parser.error("--image requires a one-shot task with a model provider.")
     saved = None
@@ -261,6 +275,13 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
             _add_configured_folders(args, config, workspace)
             if all(not root.path.is_relative_to(state_directory) for root in workspace.roots):
                 workspace.private_paths += (state_directory,)
+            if args.container_runtime is not None and args.log_dir is not None:
+                log_directory = _session_directory(args.log_dir)
+                if any(root.path.is_relative_to(log_directory) or log_directory.is_relative_to(root.path)
+                       for root in workspace.roots):
+                    raise ConfigError("Container-trusted logs must be separate from the workspace.")
+                workspace.protected_write += (log_directory,)
+                workspace.private_paths += (log_directory,)
         except ConfigError as exc:
             parser.error(str(exc))
         except (ReadError, OSError, RuntimeError) as exc:
@@ -294,19 +315,26 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
         parser.error("--compact-after-turn must leave a subsequent generation turn.")
     if args.provider != "anthropic" and (args.clear_old_at is not None or args.anthropic_prompt_cache):
         parser.error("--clear-old-at and --anthropic-prompt-cache require --provider anthropic.")
+    if args.reasoning_effort and (args.task is None or args.provider not in ("anthropic", "openai")):
+        parser.error("--reasoning-effort requires a one-shot Anthropic or OpenAI task.")
     if args.provider == "chat-completions":
         if not args.model:
             parser.error("Chat Completions requires --model.")
-        if not args.preset and not args.base_url:
-            parser.error("Use --base-url with --provider chat-completions, or select a --preset.")
+
 
     # A wheel install uses the process environment. An editable install can load the checkout's .env.
     project_root = Path(__file__).resolve().parents[1]
-    if (project_root / "pyproject.toml").is_file():
+    if args.container_runtime is None and (project_root / "pyproject.toml").is_file():
         load_dotenv(project_root / ".env", override=False)
 
     if args.fake:
-        print(json.dumps({"answer": _fake_adapter.complete(args.task)}))
+        result = {"answer": _fake_adapter.complete(args.task)}
+        if args.container_runtime is not None:
+            with EventLog(_session_directory(args.log_dir)) as log:
+                log.append("session.started", task=args.task, container_trusted=args.container_runtime)
+                log.append("session.finished", answer=result["answer"], tokens=0, stop_reason="end_turn")
+                result["event_log"] = str(log.path)
+        print(json.dumps(result))
         return 0
     original = saved.get("configuration") if saved is not None else None
     saved_origin = original.get("endpoint_origin") if isinstance(original, dict) else None
@@ -407,6 +435,8 @@ def _run_provider(
     workdir = workspace.primary
     directory = _session_directory(args.log_dir)
 
+    container_trusted = args.container_runtime is not None
+    container_fields = {"container_trusted": args.container_runtime} if container_trusted else {}
     system = SYSTEM
     instructions = "no AGENTS.md in this directory"
     workspace_instructions = ""
@@ -439,6 +469,15 @@ def _run_provider(
 
     identity = str(project_identity(workdir))
 
+    request_options = dict(REQUEST_OPTIONS)
+    output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
+    request_options[output_key] = args.max_output_tokens
+    if args.reasoning_effort is not None:
+        if args.provider == "anthropic":
+            request_options["output_config"] = {"effort": args.reasoning_effort}
+        else:
+            request_options["reasoning"] = REQUEST_OPTIONS["reasoning"] | {"effort": args.reasoning_effort}
+
     def rule_fields() -> dict:
         return {"rules": rules.files.record(), "system": system + workspace_instructions + rules.files.prompt()}
 
@@ -449,10 +488,7 @@ def _run_provider(
         "workdir": str(workdir), "provider": args.provider, "model": model, **rule_fields(),
         "workspace_instructions": workspace_instructions, "compaction_artifacts": True, "project_identity": identity,
         "final_turn_prompt": FINAL_TURN, "preset": args.preset,
-        "request_options": {
-            **REQUEST_OPTIONS,
-            ("max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"): args.max_output_tokens,
-        },
+        "request_options": request_options,
         "context_window_tokens": limits.window_tokens, "max_input_tokens": limits.max_input_tokens,
         "max_turns": args.max_turns, "token_budget": args.token_budget,
         "child_limits": {"max_depth": args.child_depth, "max_concurrent": args.child_concurrency},
@@ -460,7 +496,7 @@ def _run_provider(
         "compact_after_turn": args.compact_after_turn, "compact_at": args.compact_at,
         "configuration": config.log_data(endpoint, args.allow_project_mcp),
         "workspace_roots": [root.record() for root in workspace.roots],
-        **session_options,
+        **session_options, **container_fields,
     }
 
     def open_client():
@@ -506,8 +542,11 @@ def _run_provider(
 
     def model_for(client, definitions, *, primary=False, prompt=None):
         """Apply the resolved CLI configuration to an already owned client."""
+        options = session_options.copy()
+        if args.provider in ("anthropic", "openai"):
+            options["request_options"] = started["request_options"]
         session = Session(client, model, started["system"] if prompt is None else prompt, args.max_output_tokens,
-                          tools=definitions, **session_options)
+                          tools=definitions, **options)
         if primary and args.compact_reread_files and not hooks:
             session.compaction_file_reader = reread_for_compaction
         return session
@@ -519,7 +558,7 @@ def _run_provider(
         output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
         options = {key: saved.get(key, False if key == "protect_clear_tools" else default)
                    for key, default in session_options.items()}
-        if args.provider in ("openai", "chat-completions"):
+        if args.provider in ("anthropic", "openai", "chat-completions"):
             options["request_options"] = request_options
         resumed = Session(client, model, saved["system"], request_options[output_key],
                           final_turn_prompt=saved["final_turn_prompt"], tools=definitions, **options)
@@ -538,11 +577,15 @@ def _run_provider(
     def child_session(definitions, restored=None, *, prompt=None):
         """Give each child an independent client with the parent's provider settings."""
         with open_client() as child_client:
+            if (deadline := child_deadline.get()) is not None:
+                limit_client(child_client if args.provider == "gemini" else child_client._client, deadline)
             if restored is None:
                 yield model_for(child_client, definitions, prompt=prompt)
             else:
                 resumed, _, _ = replay_model(child_client, definitions, restored)
                 yield resumed
+
+    from .providers.deadline import child_deadline, child_request_scope, limit_client
 
     # Keep the tree until cancelled workers finish, even if the REPL has
     # already begun another session in the same workspace.
@@ -562,14 +605,15 @@ def _run_provider(
             snapshot = inherited or (active_policy(), inherited_rules())
             nested = child_capabilities(child_workspace, depth + 1, write, snapshot) if depth < tree.max_depth else ()
             registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
-                                           policy=snapshot[0], offline_shell=True, tree=tree,
+                                           policy=snapshot[0], offline_shell=not container_trusted, tree=tree,
+                                           container_trusted=container_trusted,
                                            child_shell=True, backend_problem=backend_problem, hooks=hooks)
             return registry
 
         def log_configuration():
             keys = ("request_options", "context_window_tokens", "max_input_tokens", "final_turn_prompt",
                     "preset", "child_limits", "compaction_artifacts")
-            return {key: started[key] for key in keys} | session_options | {
+            return {key: started[key] for key in keys} | session_options | container_fields | {
                 "configuration": {"endpoint_origin": started["configuration"]["endpoint_origin"]},
                 "workspace_roots": [root.record() for root in parent_workspace.roots], "project_identity": identity,
             }
@@ -581,6 +625,7 @@ def _run_provider(
             log_configuration=log_configuration, tree=tree, depth=depth,
             rule_snapshot=(lambda: inherited[1]) if inherited is not None else inherited_rules,
             answer_redactor=lambda text: redact_text(text, (api_key,), "[API credential]"),
+            request_scope=child_request_scope,
         )
         current = SubagentTool(child_session, lambda: child_registry(False), select_access=True,
                                write_tools=(lambda: child_registry(True)) if can_write else None,
@@ -676,9 +721,11 @@ def _run_provider(
     from .safety.offline_shell import sandbox_problem
 
     # The primary shell can opt out, but a child shell always needs confinement.
-    backend_problem = sandbox_problem()
+    backend_problem = None if container_trusted else sandbox_problem()
     native_windows = sys.platform == "win32"
-    primary_shell_offline = config.shell_sandbox and not native_windows
+    primary_shell_offline = config.shell_sandbox and not native_windows and not container_trusted
+    if container_trusted:
+        started["configuration"]["shell_sandbox"] = False
     if native_windows:
         notice = "wippen: Native Windows runs approved PowerShell commands with your account's permissions. Child agents have no shell tool."
         if config.shell_sandbox:
@@ -738,7 +785,7 @@ def _run_provider(
             registry, todos = builtin_registry(
                 workspace, current_log, extra_tools=(ask_user, *child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=active_policy, offline_shell=primary_shell_offline,
-                recall_past_sessions=config.recall_past_sessions,
+                recall_past_sessions=config.recall_past_sessions, container_trusted=container_trusted,
                 network=network, tree=tree, backend_problem=backend_problem, hooks=hooks,
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
@@ -900,7 +947,10 @@ def _run_provider(
                     print(f"wippen: {exc}", file=sys.stderr)
                     print(_one_shot_json(log, todos, "", "input_refused", 0))
                     return 1
-                opening.start({**started, "typed": args.task}, message=message)
+                draft_fields = {"typed": args.task}
+                if args.image:
+                    draft_fields["draft_attachment_count"] = len(args.image)
+                opening.start({**started, **draft_fields}, message=message)
                 current_log.attach(log)
                 result = run(
                     opening.model, log, workdir, conversation=conversation, first_turn=1, input_sequence=1,
@@ -1029,16 +1079,16 @@ def _resolve_endpoint(args: argparse.Namespace, config: RuntimeConfig) -> tuple[
     """Keep SDK defaults and check project-supplied origins before creating a client."""
     preset = CHAT_PRESETS.get(args.preset)
     if preset:
-        default = preset.base_url
+        default = os.getenv(CHAT_BASE_URL_ENV[args.preset]) or preset.base_url
     elif args.provider in DEFAULT_ENDPOINTS:
         env_name, default = DEFAULT_ENDPOINTS[args.provider]
         default = os.getenv(env_name) or default
     else:
-        default = None
+        default = os.getenv(CHAT_BASE_URL_ENV[None])
 
     endpoint = args.base_url or default
     if endpoint is None:
-        raise ConfigError("Select an API base URL.")
+        raise ConfigError("Use --base-url or WIPPEN_CHAT_BASE_URL with --provider chat-completions.")
     origin = endpoint_origin(endpoint)
     if config.sources["base_url"] == "project":
         print(f"wippen: project configuration sets the API base URL to {origin} (origin shown).",
@@ -1046,7 +1096,7 @@ def _resolve_endpoint(args: argparse.Namespace, config: RuntimeConfig) -> tuple[
         trusted = config.user_base_url or default
         if (trusted is None or origin != endpoint_origin(trusted)) and not args.allow_project_base_url:
             raise ConfigError("Pass --allow-project-base-url to use this project endpoint or override it with --base-url.")
-    return args.base_url or (preset.base_url if preset else None), endpoint
+    return args.base_url or (default if args.provider == "chat-completions" else None), endpoint
 
 
 def _resolve_limits(known: ContextLimits | None, requested_window: int | None) -> ContextLimits | None:

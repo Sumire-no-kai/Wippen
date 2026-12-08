@@ -234,6 +234,29 @@ class SetupTests(unittest.TestCase):
             self.assertNotIn(FIXTURE_KEY, (Path(directory) / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(session_keys, {"GEMINI_API_KEY": FIXTURE_KEY})
 
+    def test_settings_can_start_new_chat_with_a_saved_key_and_unchanged_defaults(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config.json"
+            original = '{"provider": "anthropic", "model": "claude-haiku-5-5"}'
+            config.write_text(original, encoding="utf-8")
+            output = io.StringIO()
+            with (
+                patch.object(credentials, "_user_directory", return_value=root),
+                patch.object(credentials, "_credential_store") as store,
+                patch.object(sys.stdin, "isatty", return_value=True),
+                patch.object(credentials, "load_saved_key", return_value=FIXTURE_KEY),
+                patch.object(provider_dialog, "connection_settings", return_value=provider_dialog.ConnectionInput(
+                    "openai", "", "gpt-6.2-sol", False, True,
+                )),
+                redirect_stdout(output),
+            ):
+                change = credentials.edit_settings(cli._connection_choices(), ask_new_chat=True)
+            self.assertEqual(change, credentials.SettingsChange("provider", "openai", "gpt-6.2-sol", False, True))
+            self.assertEqual(config.read_text(encoding="utf-8"), original)
+            self.assertEqual(output.getvalue(), "")
+            store.assert_not_called()
+
 
     def test_missing_key_keeps_the_requested_connection_and_other_flags(self):
         real_run = cli._run_provider

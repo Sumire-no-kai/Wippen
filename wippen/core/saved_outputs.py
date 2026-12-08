@@ -132,6 +132,14 @@ class OutputStore(AttachmentStore):
             finally:
                 os.unlink(pending, dir_fd=directory)
 
+    def copy_from(self, source: "OutputStore", output: SavedOutput) -> None:
+        """Preserve a verified output ID when publishing a branch's archive."""
+        data = source.read_output(output)
+        with self._directory(create=True) as directory:
+            self._publish(directory, output.id, data)
+            if sys.platform != "win32":
+                os.fsync(directory)
+
     def lookup(self, identifier: str) -> SavedOutput:
         with self.log_path.open("rb") as log:
             for line in log:

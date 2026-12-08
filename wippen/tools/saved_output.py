@@ -25,6 +25,27 @@ class ReadSavedOutput:
         return read_range(context.output_store, call.arguments)
 
 
+def _split_character(data: bytes, offset: int) -> tuple[int, int]:
+    """Return the intact UTF-8 span only when the offset splits a valid character."""
+    if offset == len(data) or not 0x80 <= data[offset] <= 0xBF:
+        return offset, offset
+    start = offset
+    while start > max(0, offset - 3) and 0x80 <= data[start] <= 0xBF:
+        start -= 1
+    lead = data[start]
+    if not 0xC2 <= lead <= 0xF4:
+        return offset, offset
+    width = 2 if lead < 0xE0 else 3 if lead < 0xF0 else 4
+    end = start + width
+    if end <= offset or end > len(data):
+        return offset, offset
+    try:
+        data[start:end].decode("utf-8")
+    except UnicodeDecodeError:
+        return offset, offset
+    return start, end
+
+
 def read_range(store: OutputStore, arguments: dict) -> str:
     try:
         output = store.lookup(arguments["id"])
@@ -36,7 +57,10 @@ def read_range(store: OutputStore, arguments: dict) -> str:
     offset = arguments.get("offset", 0)
     if offset >= len(data):
         raise ToolError(f"The offset must be below the saved size ({len(data)} bytes).")
+    offset, _ = _split_character(data, offset)
     end = min(offset + arguments.get("length", TEXT_LIMIT), len(data))
+    before, after = _split_character(data, end)
+    end = before if before > offset else after
     cap = " The archive is partial." if output.capped else ""
     return f"[Bytes {offset} to {end} of {len(data)}. Next offset: {end}.{cap}]\n" + data[offset:end].decode(
         "utf-8", errors="replace",

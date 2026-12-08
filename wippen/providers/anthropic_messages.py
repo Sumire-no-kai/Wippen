@@ -50,7 +50,7 @@ class AnthropicSession(SessionMedia):
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
         clear_old_at: int | None = None, prompt_cache: bool = False, protect_clear_tools: bool = False,
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
-        final_turn_prompt: str = FINAL_TURN,
+        final_turn_prompt: str = FINAL_TURN, request_options: dict | None = None,
     ):
         """Fix the client, model, system prompt and provider options for the run."""
         endpoint = str(getattr(client, "base_url", "")).rstrip("/")
@@ -63,6 +63,8 @@ class AnthropicSession(SessionMedia):
         self._clear_old_at = clear_old_at
         self._protect_clear_tools = protect_clear_tools
         self._prompt_cache = prompt_cache
+        output_config = (request_options or {}).get("output_config")
+        self._output_config = {"output_config": output_config} if output_config else {}
         self.tool_loading = ToolLoading(
             tools, enabled=model in INLINE_TOOL_MODELS
             and str(getattr(client, "base_url", "")).rstrip("/") == "https://api.anthropic.com",
@@ -94,7 +96,7 @@ class AnthropicSession(SessionMedia):
 
         request = {
             "model": self._model, "system": self._system, "tools": list(self.tools),
-            "tool_choice": {"type": "auto" if allow_tools else "none"}, "messages": messages,
+            "tool_choice": {"type": "auto" if allow_tools else "none"}, "messages": messages, **self._output_config,
         }
         # A signed summary must retain its beta header during both count and
         # generation. Service-side clearing preserves the original call inputs.
@@ -234,7 +236,7 @@ class AnthropicSession(SessionMedia):
                 model=self._model, max_tokens=self._output_tokens,
                 system=self._system, tools=tools, messages=messages,
                 betas=[COMPACTION_BETA, *([INLINE_TOOLS_BETA] if self.tool_loading.active else [])],
-                compaction={"type": "summarize"},
+                compaction={"type": "summarize"}, **self._output_config,
             )
         except anthropic.APIStatusError as exc:
             retry = http_retry(exc.status_code, exc.response.headers, operation="compaction")
@@ -374,48 +376,67 @@ def _encode_tool(tool: ToolDefinition) -> dict:
     return {"name": tool.name, "description": tool.description, "input_schema": deepcopy(tool.parameters)}
 
 
+def tool_addition_position(messages: Sequence, batch_index: int) -> int:
+    """Place an addition after new user input without crossing an assistant reply.
+
+    A tool-result reminder alone is folded into its tool-result group. A
+    new input starts another user message, so a system tool declaration
+    must follow that message rather than precede it.
+    """
+    position = batch_index
+    for index in range(batch_index + 1, len(messages)):
+        message = messages[index]
+        if not isinstance(message, UserMessage) or message.kind == "final_turn":
+            break
+        if message.kind == "input" or position != batch_index:
+            position = index
+    return position
+
+
 def _encode_messages(conversation: Conversation, media: WireMedia, *, inline_tools: bool = False) -> list[dict]:
     """Encode each core message without rebuilding signed assistant blocks."""
     messages = []
     checkpoint = conversation.checkpoint
     if checkpoint is not None:
         messages.append({"role": "assistant", "content": list(checkpoint.for_protocol("anthropic"))})
+    additions = {}
+    tool_group = None
     for index, message in enumerate(conversation.messages):
         if isinstance(message, AssistantMessage):
+            tool_group = None
             if message.native is None:
                 raise ModelError("Anthropic assistant message is missing its native blocks.")
             messages.append({"role": "assistant", "content": list(message.native.for_protocol("anthropic"))})
         elif isinstance(message, ToolMessage):
-            messages.append({
-                "role": "user",
-                "content": [
-                    {
-                        "type": "tool_result", "tool_use_id": result.call_id,
-                        "content": media.tool(result, index), "is_error": result.is_error,
-                    }
-                    for result in message.results
-                ],
-            })
+            results = [
+                {
+                    "type": "tool_result", "tool_use_id": result.call_id,
+                    "content": media.tool(result, index), "is_error": result.is_error,
+                }
+                for result in message.results
+            ]
+            messages.append({"role": "user", "content": results})
+            tool_group = results if message.loaded_tools else None
             if message.loaded_tools:
                 if not inline_tools:
                     raise ModelError("This Messages session cannot replay inline tool definitions.")
-                messages.append({"role": "system", "content": [
+                position = tool_addition_position(conversation.messages, index)
+                additions[position] = {"role": "system", "content": [
                     {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": _encode_tool(tool)}}
                     for tool in message.loaded_tools
-                ]})
+                ]}
         elif message.kind == "final_turn":
-            # Same encoding as the note `prepare` appends to the last request.
+            tool_group = None
             messages.append({"role": "system", "content": message.text})
+        elif message.kind == "compaction_resume" and tool_group is not None:
+            # Keep the existing wire representation of a retained batch's
+            # reminder, even if a later new input defers the declaration.
+            tool_group.append({"type": "text", "text": message.text})
         else:
-            if (
-                message.kind == "compaction_resume" and messages and messages[-1]["role"] == "system"
-            ):
-                # The loading message must be followed by an assistant turn.
-                # Fold the unsent recovery reminder into the user tool result
-                # group immediately before that loading message.
-                messages[-2]["content"].append({"type": "text", "text": message.text})
-            else:
-                messages.append({"role": "user", "content": media.user(message, index)})
+            tool_group = None
+            messages.append({"role": "user", "content": media.user(message, index)})
+        if addition := additions.pop(index, None):
+            messages.append(addition)
     return messages
 
 

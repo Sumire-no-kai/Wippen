@@ -230,6 +230,7 @@ class ModelReply:
     context_edits: dict[str, object] | None = None
     service_tier: str | None = None
     input_tokens: int | None = None
+    replayable: bool = True  # False when the native reply cannot be sent on a subsequent request.
 
 
 def content_fields(message: UserMessage | ToolResult, store: AttachmentStore | None, *, key: str = "content_blocks") -> dict:

@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
+from dataclasses import dataclass
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -30,6 +31,8 @@ def event_log_version(version: int, event: str, has_media: bool, data: dict | No
     """Promote at the first record an older reader cannot safely replay."""
     rules = data.get("rules") if event == "session.started" and data else None
     has_items = isinstance(rules, dict) and any(isinstance(scope, dict) and scope.get("ids") for scope in rules.values())
+    if event == "conversation.rewound" or event == "session.started" and data and "forked_from_session_id" in data:
+        return max(version, 7)
     if event == "rules.changed" or has_items or (event == "session.started" and data and data.get("chat_rules")):
         return max(version, 6)
     if event == "context.outputs_masked":
@@ -42,6 +45,14 @@ def event_log_version(version: int, event: str, has_media: bool, data: dict | No
 
 class LogUnavailable(Exception):
     """A session log cannot be written now; the message says why."""
+
+
+@dataclass(frozen=True)
+class TornLogTail:
+    """The byte boundary and file state observed during crash recovery."""
+
+    offset: int
+    state: os.stat_result
 
 
 def _lock_writer(fd: int) -> None:
@@ -77,8 +88,12 @@ def log_in_use(path: Path) -> bool:
 
 def block_locations(event: str, data: dict) -> Iterator[tuple[dict, str, str]]:
     """Visit only specified Wippen fields; opaque provider JSON can use the same keys."""
-    if event == "session.started" and "task_blocks" in data:
-        yield data, "task_blocks", "task"
+    if event == "session.started":
+        if "task_blocks" in data:
+            yield data, "task_blocks", "task"
+        draft = data.get("forked_input")
+        if draft is not None and "content_blocks" in draft:
+            yield draft, "content_blocks", "text"
     elif event in {"user.message", "tool.finished"} and "content_blocks" in data:
         yield data, "content_blocks", "text"
     elif event == "tool.result_replaced":
@@ -117,6 +132,7 @@ class EventLog:
         self._file: TextIO | None = None
         self._listeners = tuple(listeners)
         self._read_size: int | None = None
+        self._torn_tail: TornLogTail | None = None
 
     @classmethod
     def reopen(
@@ -124,6 +140,7 @@ class EventLog:
         listeners: Sequence[Callable[[str, dict], None]] = (), *, version: int | None = None,
         cost: SessionCost = SessionCost(), price: PriceCall | None = None,
         file_versions: dict[str, str | None] | None = None, untrusted: bool = False,
+        torn_tail: TornLogTail | None = None,
     ) -> "EventLog":
         """Continue a session's own log after it was read up to `read_size` bytes."""
         log = cls(path.parent, listeners, price=price)
@@ -133,6 +150,7 @@ class EventLog:
         log.untrusted = untrusted
         log._sequence = sequence
         log._read_size = read_size
+        log._torn_tail = torn_tail
         log._costs = CostLedger(total=cost, price=price)
         if file_versions is not None:
             log.file_versions.update(file_versions)
@@ -165,8 +183,16 @@ class EventLog:
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
         try:
             _lock_writer(fd)
-            if self._read_size is not None and os.fstat(fd).st_size != self._read_size:
-                raise LogUnavailable("The session log changed after it was read.")
+            if self._read_size is not None:
+                current = os.fstat(fd)
+                if current.st_size != self._read_size:
+                    raise LogUnavailable("The session log changed after it was read.")
+                if self._torn_tail is not None:
+                    old = self._torn_tail.state
+                    if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns) != (
+                            old.st_dev, old.st_ino, old.st_mtime_ns, old.st_ctime_ns):
+                        raise LogUnavailable("The session log changed after it was read.")
+                    os.ftruncate(fd, self._torn_tail.offset)
             if self.version is None:
                 # Older callers only supply a byte boundary. Read the version while
                 # holding the lock rather than appending a v1 record to a v2 session.
@@ -222,6 +248,8 @@ class EventLog:
         }
         self._file.write(json.dumps(record, allow_nan=False) + "\n")
         self._file.flush()
+        if event in {"file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}:
+            os.fsync(self._file.fileno())
         self._sequence += 1
         self.version = version
         self._costs = costs

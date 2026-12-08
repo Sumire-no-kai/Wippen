@@ -1,0 +1,258 @@
+import io
+import json
+import unittest
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import datetime, timedelta
+from hashlib import sha256
+from unittest.mock import patch
+
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
+
+from test_repl import MockAnthropic, events_of, settings, workspace
+from test_subagents import Session, reply
+from wippen.core.compaction_user_context import recorded_user_inputs
+from wippen.core.context import ContextLimits
+from wippen.core.events import EventLog
+from wippen.core.messages import Conversation, NativeContent, ToolCall, UserMessage, message_record
+from wippen.core.rewind import RestorePoint, file_restore_plan, restore_points
+from wippen.core.session_open import CurrentLog
+from wippen.core.sessions import restore
+from wippen.core.tool_registry import ToolApproval
+from wippen.repl.checkpoint_commands import connect_checkpoints
+from wippen.repl.session import Repl
+from wippen.tools.builtins import builtin_registry
+from wippen.tools.subagents import SubagentTool
+from wippen.tools.workspace import Workspace
+
+
+class RewindTests(unittest.TestCase):
+    def setUp(self):
+        temporary, self.root = workspace()
+        self.addCleanup(temporary.cleanup)
+        self.workspace = Workspace(self.root / "work")
+        self.path = self.workspace.primary / "notes"
+        self.log_directory = self.root / "logs"
+        self.workspace.private_paths += (self.log_directory,)
+        self.current_log = CurrentLog()
+        self.registry, _ = builtin_registry(self.workspace, self.current_log)
+
+    def repl(self, model):
+        keyboard = self.enterContext(create_pipe_input())
+        config = replace(settings(MockAnthropic(), self.root), new_session=lambda: model,
+                         registry=self.registry, approve_all=lambda _: ToolApproval(True, "user"))
+        result = Repl(config, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(io.StringIO()))
+        connect_checkpoints(result, self.workspace)
+        return result
+
+    def write(self, name="notes", text="agent"):
+        return reply(calls=(ToolCall("write", "write_file", {"path": name, "text": text}),))
+
+    def command(self, repl, *choices):
+        with patch("wippen.repl.checkpoint_commands.checkpoint_prompt", side_effect=choices):
+            repl.run_command("/rewind")
+
+    def test_all_modes_and_live_resume_agree(self):
+        for mode in ("1", "2", "3"):
+            with self.subTest(mode=mode):
+                model = Session(reply("First."), self.write(), reply("Second."))
+                repl = self.repl(model)
+                self.path.write_bytes(b"\xffbefore")
+                repl._open_session()
+                try:
+                    repl.send("First question")
+                    prefix = repl.conversation
+                    repl.send("  Second question  ")
+                    tail = repl.conversation
+                    repl.log.mark_untrusted("fixture", "parent")
+                    self.command(repl, "2", mode)
+                    restored = restore(repl.log.path, repl.settings.started)
+                    target = prefix if mode in {"1", "2"} else tail
+                    self.assertEqual(repl.conversation, target)
+                    self.assertEqual(restored.conversation, target)
+                    self.assertEqual(restored.draft.text if restored.draft else None,
+                                     "  Second question  " if mode in {"1", "2"} else None)
+                    self.assertEqual(self.path.read_bytes(), b"\xffbefore" if mode in {"1", "3"} else b"agent")
+                    self.assertTrue(repl.log.untrusted)
+                    self.assertTrue(restored.untrusted)
+                    self.assertEqual(restored.tokens, repl.tokens)
+                    self.assertEqual(restored.last_turn, repl.turn)
+                    expected = ("First question",) if mode in {"1", "2"} else ("First question", "  Second question  ")
+                    self.assertEqual(recorded_user_inputs(repl.log.path), expected)
+                finally:
+                    repl._close_session()
+
+    def test_undo_restores_bytes_of_created_file(self):
+        repl = self.repl(Session(self.write(), reply("Done.")))
+        repl._open_session()
+        try:
+            repl.send("Create the file")
+            self.command(repl, "1", "3")
+            self.assertFalse(self.path.exists())
+            points = restore_points(repl.log.path)
+            self.assertTrue(points[1].undo)
+            self.command(repl, "2", "yes")
+            self.assertEqual(self.path.read_bytes(), b"agent")
+            self.assertEqual(repl.log.file_versions[str(self.path)], restore(repl.log.path, repl.settings.started).file_versions[str(self.path)])
+        finally:
+            repl._close_session()
+
+    def test_restore_follows_log_order_when_the_clock_steps_back(self):
+        log = EventLog(self.log_directory)
+        path = str(self.path)
+        versions = (b"original", b"first", b"second", b"third")
+        with log:
+            log.append("session.started", task=None, interactive=True)
+            for text, before, after in zip(("one", "two", "three"), versions, versions[1:]):
+                log.append("user.message", text=text, typed=text)
+                log.append("file.before_write", input_sequence=log.sequence, path=path, state="copied",
+                           sha256=sha256(before).hexdigest(), size_bytes=len(before))
+                log.append("file.written", input_sequence=log.sequence - 1, path=path,
+                           sha256=sha256(after).hexdigest(), before_sequence=log.sequence)
+        rows = events_of(log.path)
+        second_input = rows[4]["sequence"]
+        for row in rows[4:7]:
+            # A wall-clock correction between two inputs must not reorder the journal.
+            row["time"] = (datetime.fromisoformat(row["time"]) - timedelta(hours=1)).isoformat()
+        log.path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        (restore,) = file_restore_plan(log.path, RestorePoint(2, "one")).files
+        self.assertEqual(restore.first_write.before["sha256"], sha256(b"original").hexdigest())
+        self.assertEqual(restore.last_write.sha256, sha256(b"third").hexdigest())
+        (later,) = file_restore_plan(log.path, RestorePoint(second_input, "two")).files
+        self.assertEqual(later.first_write.before["sha256"], sha256(b"first").hexdigest())
+
+    def test_external_edit_requires_confirmation_after_showing_diff(self):
+        self.path.write_bytes(b"original\n")
+        repl = self.repl(Session(self.write(), reply("Done.")))
+        repl._open_session()
+        try:
+            repl.send("Write over the original")
+            self.path.write_bytes(b"human change\n")
+            with patch.object(repl.display, "notice") as notice:
+                self.command(repl, "1", "3", "no")
+                self.assertTrue(any("-human change" in call.args[0] and "+original" in call.args[0]
+                                    for call in notice.call_args_list))
+            self.assertEqual(self.path.read_bytes(), b"human change\n")
+            self.command(repl, "1", "3", "yes")
+            self.assertEqual(self.path.read_bytes(), b"original\n")
+        finally:
+            repl._close_session()
+
+    def test_restore_reads_each_invocation_of_a_linked_writing_child(self):
+        self.path.write_bytes(b"original")
+        second_path = self.workspace.primary / "second"
+        child_steps = iter((self.write(), self.write("second")))
+
+        @contextmanager
+        def child_model(_):
+            yield Session(next(child_steps), reply("Child done."))
+
+        child = SubagentTool(
+            child_model, lambda: self.registry, workdir=self.workspace.primary, log_dir=self.log_directory,
+            model="fixture", provider="fixture", system="Fixture", context_limits=ContextLimits(100_000),
+            select_access=True, write_tools=lambda: self.registry,
+        )
+        self.registry = self.registry.with_tools((child,))
+        delegate = ToolCall("delegate", "run_subagent", {"access": "write", "task": "Update the file."})
+
+        def follow_up(*_callbacks):
+            link = next(row["data"] for row in events_of(repl.log.path) if row["event"] == "subagent.linked")
+            call = ToolCall("follow", "run_subagent", {
+                "access": "write", "task": "Update the other file.", "session_id": link["child_session_id"],
+            })
+            return reply(calls=(call,))
+
+        repl = self.repl(Session(reply(calls=(delegate,)), reply("Done."), follow_up, reply("Done again.")))
+        repl._open_session()
+        try:
+            repl.send("Delegate the edit")
+            self.assertEqual(self.path.read_bytes(), b"agent")
+            repl.send("Use the same child for another edit")
+            self.assertEqual(second_path.read_bytes(), b"agent")
+
+            rows = events_of(repl.log.path)
+            links = [row for row in rows if row["event"] == "subagent.linked"]
+            first, second = [row["sequence"] for row in rows if row["event"] == "user.message"]
+            child_name = links[0]["data"]["child_session_id"] + ".jsonl"
+            child_rows = events_of(self.log_directory / child_name)
+            fixture = self.root / "interrupted"
+            fixture.mkdir()
+            parent_copy = fixture / repl.log.path.name
+            child_copy = fixture / child_name
+
+            def prefix(path, records, *, torn=False):
+                text = "".join(json.dumps(row) + "\n" for row in records)
+                path.write_text(text + ('{"unfinished":' if torn else ""), encoding="utf-8", newline="\n")
+
+            prefix(parent_copy, rows[:links[1]["sequence"] - 1], torn=True)
+            prefix(child_copy, child_rows, torn=True)
+            plan = file_restore_plan(parent_copy, RestorePoint(second, "Second input"))
+            self.assertEqual([entry.first_write.version.path for entry in plan.files], [str(second_path)])
+            self.assertEqual(plan.notices, ())
+            all_writes = file_restore_plan(parent_copy, RestorePoint(first, "First input"))
+            self.assertEqual({entry.first_write.version.path for entry in all_writes.files},
+                             {str(self.path), str(second_path)})
+
+            resume = next(row["sequence"] for row in child_rows if row["event"] == "session.resumed")
+            prefix(child_copy, child_rows[:resume - 1])
+            not_started = file_restore_plan(parent_copy, RestorePoint(second, "Second input"))
+            self.assertEqual((not_started.files, not_started.notices), ((), ()))
+
+            # A crash before the first link leaves the new child's writes unreachable. Say so.
+            delegated = next(row["sequence"] for row in rows
+                             if row["event"] == "tool.started" and row["data"]["call_id"] == "delegate")
+            prefix(parent_copy, rows[:links[0]["sequence"] - 1])
+            unlinked = file_restore_plan(parent_copy, RestorePoint(first, "First input"))
+            self.assertEqual(unlinked.files, ())
+            self.assertEqual(unlinked.notices, (
+                f"A child started at record {delegated} in {parent_copy.stem[:8]} has no recorded link. "
+                "Its file changes cannot be checked.",
+            ))
+
+            self.command(repl, "2", "3")
+            self.assertFalse(second_path.exists())
+            self.assertEqual(self.path.read_bytes(), b"agent")
+            self.command(repl, "1", "3")
+            self.assertEqual(self.path.read_bytes(), b"original")
+        finally:
+            repl._close_session()
+
+    def test_rewind_crosses_compaction_and_preserves_next_request_on_resume(self):
+        model = Session(reply("Before."), reply("Second."), reply("Third."))
+        repl = self.repl(model)
+        repl._open_session()
+        try:
+            repl.send("Before the compacted window")
+            compacted = Conversation(repl.conversation.task, (UserMessage("summary window"),), NativeContent("anthropic", ()))
+            repl.log.append("context.compacted", turn=1, trigger="user", status="ok", tokens=0, input_tokens_after=33, window={
+                "checkpoint": {"protocol": "anthropic", "items": []},
+                "messages": [message_record(item) for item in compacted.messages],
+            })
+            repl.conversation = compacted
+            repl.send("Second question")
+            repl.log.append("context.compacted", turn=2, trigger="user", status="ok", tokens=0, input_tokens_after=40, window={
+                "checkpoint": None, "messages": [message_record(UserMessage("later compacted window"))],
+            })
+            repl.conversation = Conversation(compacted.task, (UserMessage("later compacted window"),))
+            repl.send("Third question")
+            self.command(repl, "2", "2")
+            self.assertEqual(repl.conversation, compacted)
+            path = repl.log.path
+            reopened = restore(path, repl.settings.started)
+            self.assertEqual(reopened.conversation, compacted)
+            self.assertEqual(reopened.context_meter.last_compaction_tokens, 33)
+            self.assertEqual(reopened.draft.text, "Second question")
+            expected_request = repl.conversation.append(UserMessage(repl._draft.text))
+        finally:
+            repl._close_session()
+        resumed_model = Session(reply("Resumed."))
+        resumed = self.repl(resumed_model)
+        reopened = restore(path, resumed.settings.started)
+        resumed._open_session(reopened)
+        try:
+            resumed.send(resumed._draft.text)
+            self.assertEqual(resumed_model.conversations[-1], expected_request)
+        finally:
+            resumed._close_session()

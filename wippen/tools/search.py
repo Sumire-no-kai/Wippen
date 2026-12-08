@@ -13,6 +13,9 @@ from .workspace import ReadError, TEXT_LIMIT, Workspace, open_text
 
 SEARCH_LIMIT = 100
 MATCH_TEXT_LIMIT = 300
+LINE_SCAN_LIMIT = 64 * 1024
+TEXT_SCAN_LIMIT = 16 * 1024 * 1024
+FILE_SCAN_LIMIT = 10_000
 
 
 def visible_paths(workspace: Workspace, *, include_directories: bool = False) -> Iterator[tuple[Path, Path]]:
@@ -42,8 +45,8 @@ def _walk(
             # check_file().include is tri-state, which preserves nested
             # negation rules when applying parent specifications in order.
             # PathSpec 0.12.1 and gitignore(5), checked 2026-12-01.
-            with open_text(workspace.resolve(str(ignore))) as stream:
-                spec += ((directory, GitIgnoreSpec.from_lines(stream)),)
+            with open_text(workspace.resolve(str(ignore)), errors="surrogateescape") as stream:
+                spec += ((directory, _ignore_spec(stream)),)
         children = sorted(directory.iterdir(), key=lambda candidate: candidate.name)
     except (ReadError, OSError, UnicodeError, ValueError):
         return
@@ -71,8 +74,25 @@ def _walk(
             yield path
 
 
+def _ignore_spec(lines: Iterator[str]) -> GitIgnoreSpec:
+    """Compile each line alone, so one invalid pattern cannot hide or break the walk.
+
+    PathSpec rejects some patterns, such as `[z-a]` or one ending in a
+    backslash. Git 2.55.0 matched nothing with them and still applied the
+    file's other lines (observed 2026-12-08). Kept patterns stay in file
+    order for negation.
+    """
+    patterns = []
+    for line in lines:
+        try:
+            patterns.extend(GitIgnoreSpec.from_lines((line,)).patterns)
+        except (ValueError, re.error):
+            continue
+    return GitIgnoreSpec(patterns)
+
+
 def search(workspace: Workspace, args: dict) -> str:
-    """Return a bounded glob or line-matching search with the exact omitted count."""
+    """Report matches and say when the regex scan did not reach all text."""
     pattern, mode = args["pattern"], args["mode"]
     try:
         expression = re.compile(pattern) if mode == "regex" else None
@@ -81,6 +101,9 @@ def search(workspace: Workspace, args: dict) -> str:
     matches = []
     count = 0
     size = 0
+    remaining = TEXT_SCAN_LIMIT
+    files = long_lines = 0
+    limited = False
 
     def add_match(value: str) -> None:
         nonlocal count, size
@@ -97,19 +120,44 @@ def search(workspace: Workspace, args: dict) -> str:
                 continue
             add_match(quoted_label)
             continue
+        if files >= FILE_SCAN_LIMIT:
+            limited = True
+            break
+        files += 1
         try:
             with open_text(path) as stream:
-                for number, line in enumerate(stream, 1):
-                    if expression.search(line):
+                number = 1
+                skipping = False
+                while remaining:
+                    limit = min(LINE_SCAN_LIMIT + 1, remaining)
+                    line = stream.readline(limit)
+                    if not line:
+                        break
+                    remaining -= len(line)
+                    complete = line.endswith("\n") or len(line) < limit
+                    if not skipping and len(line) > LINE_SCAN_LIMIT:
+                        long_lines += 1
+                        skipping = True
+                    if not skipping and complete and expression.search(line):
                         text = line.rstrip("\n")
                         excerpt = text[:MATCH_TEXT_LIMIT]
                         if len(text) > MATCH_TEXT_LIMIT:
                             excerpt += " [line shortened; use read_file]"
                         add_match(f"{quoted_label}:{number}: {excerpt}")
+                    if complete:
+                        number += 1
+                        skipping = False
         except (ReadError, OSError, UnicodeError):
-            continue
+            pass
+        if not remaining:
+            limited = True
+            break
     if count == 0:
-        return "No matches."
+        matches.append("No matches in scanned text." if limited or long_lines else "No matches.")
     if count > len(matches):
         matches.append(f"[{count - len(matches)} more matches. Narrow the pattern to see them.]")
+    if long_lines:
+        matches.append(f"[Skipped {long_lines} lines above the regex line limit. Use read_file to inspect them.]")
+    if limited:
+        matches.append("[Regex search reached its scan limit. Results may be incomplete.]")
     return "\n".join(matches)

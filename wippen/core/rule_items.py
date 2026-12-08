@@ -314,41 +314,51 @@ def restated_rules(events: Iterable[dict]) -> str:
 
     The system prompt keeps the file instructions loaded at session start,
     and every later change is an ordinary message that a summary can lose.
-    The note lists the active conversation instructions, the file
-    instructions added since the start, and the IDs removed since then, so a
-    removed instruction still shown in the system prompt is not followed
-    again. It is rebuilt from the log alone, so a resumed session writes the
-    same note. The restated instructions are part of the active set, which
-    loads in full even over the caps, so they are restated in full too.
+    The note carries active chat instructions and replaces the instructions
+    for file scopes whose content changed. Removed IDs are included so that
+    stale copies in the prompt or summary stop applying.
     """
-    loaded: set[str] = set()
+    original: dict = {}
+    files: dict = {}
     seen: dict[str, None] = {}
     active: set[str] = set()
     chat: list = []
-    added: dict | None = None
+    instructions: dict = {}
+    before_input: dict[int, tuple] = {}
     for event in events:
         name, data = event["event"], event["data"]
+        if name == "user.message":
+            before_input[event["sequence"]] = (chat, files, active, instructions)
+        elif name == "conversation.rewound":
+            # Replay restores the rules of the selected boundary. The REPL then
+            # records any difference between the current files and that state.
+            chat, files, active, instructions = before_input[data["input_sequence"]]
         if name not in ("session.started", "rules.changed"):
             continue
         if "chat_rules" in data:
             chat = data["chat_rules"]
             seen.update(dict.fromkeys(record["id"] for record in chat))
         if isinstance(snapshot := data.get("rules"), dict):
+            files = snapshot
             active = {identifier for scope in FILE_SCOPES for identifier in snapshot.get(scope, {}).get("ids", ())}
             seen.update(dict.fromkeys(active))
             if name == "session.started":
-                loaded = set(active)
+                original = files
         if name == "rules.changed":
-            # A record without the field cannot say which texts were added.
-            added = data.get("file_instructions")
+            instructions = data.get("file_instructions") or {}
+        else:  # session.started: what a rewind to the task restores.
+            before_input[1] = (chat, files, active, instructions)
     current = chat_items(chat)
-    new = {scope: tuple(item for item in map(Item.parse, (added or {}).get(scope, ())) if item.id not in loaded)
-           for scope in FILE_SCOPES}
-    sections = [f"{SCOPE_NAMES[scope]}:\n" + "\n".join(f"- [{item.id}] {item.text}" for item in items)
-                for scope, items in new.items() if items]
+    sections = []
+    for scope in FILE_SCOPES:
+        if scope in instructions and files.get(scope) != original.get(scope):
+            items = tuple(map(Item.parse, instructions[scope]))
+            lines = "\n".join(f"- [{item.id}] {item.text}" for item in items)
+            sections.append(f"{SCOPE_NAMES[scope]}:\n" + (lines or "(No active instructions.)"))
     parts = [chat_instructions(current)]
     if sections:
-        parts.append("Personal rules added since this session started:\n" + "\n\n".join(sections))
+        parts.append("Current personal rules for changed scopes. These replace the previous instructions for "
+                     "those scopes, including any in the system prompt:\n" + "\n\n".join(sections))
     kept = active | {item.id for item in current}
     if removed := [identifier for identifier in seen if identifier not in kept]:
         listed = ", ".join(f"[{identifier}]" for identifier in removed)
