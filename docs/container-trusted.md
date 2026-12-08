@@ -1,9 +1,11 @@
 # Container-trusted startup
 
 The one-shot CLI selects this mode with `--container-trusted` or process
-environment `WIPPEN_CONTAINER_TRUSTED=1`. The runtime marker must exist before
-Wippen loads editable checkout defaults or runs any tools. Authorization stays
-in the live registry. Audit records never confer authorization when read back.
+environment `WIPPEN_CONTAINER_TRUSTED=1`. The runtime marker is checked before
+Wippen reads any configuration or runs any tools. In this mode Wippen does not
+load an editable checkout's `.env`, so keys and endpoints come from the
+process environment. Authorization stays in the live registry. Audit records
+never confer authorization when read back.
 
 Wippen's tool admission still applies its schema, hard path boundaries,
 permission mode, deny rules, and pre-tool vetoes. Container-trusted approval
@@ -12,7 +14,10 @@ isolation for shell commands and stdio tools running at the agent's OS
 privilege. Kernel enforcement normally provided by Wippen's shell sandbox
 and destination mediation normally provided by its broker are outside this
 mode. Use an isolated benchmark container with no host credentials or broad
-host mounts.
+host mounts. The provider key stays in Wippen's own process environment.
+Shell commands do not inherit variables ending in `API_KEY` or `API_TOKEN`,
+but without Wippen's sandbox a command running as the same user can read the
+key from `/proc`.
 
 ## Runtime evidence
 
