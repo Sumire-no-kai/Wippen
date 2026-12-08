@@ -335,7 +335,10 @@ def _tool(
                 reason = _failure(exc)
                 emit({"server": server.name, "transport": server.transport, "status": "request_failed", "reason": reason})
                 if reason == "timeout":
-                    raise ToolError(f"MCP server {server.name} timed out.") from exc
+                    raise ToolError(
+                        f"MCP server {server.name} timed out. The outcome is unknown. "
+                        "Check the external service with a read-only lookup before repeating any write."
+                    ) from exc
                 if reason == "connection_closed":
                     raise ToolError(f"MCP server {server.name} disconnected.") from exc
                 if reason == "response_too_large":
