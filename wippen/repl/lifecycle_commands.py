@@ -1,11 +1,13 @@
 """Archive, restore and explicitly confirm the removal of session data."""
 
+import os
 import sqlite3
 
 from ..core.events import log_in_use
 from ..core.memory_items import MemoryItemError
 from ..core.memory_privacy import redact_memory
 from ..core.session_lifecycle import LifecycleError, archive, artifact_paths, delete, session_path
+from ..core.session_visibility import deletion_marker
 from ..core.sessions import ResumeError
 from .interaction import Command
 from .provider_dialog import confirm
@@ -34,7 +36,14 @@ def connect_lifecycle(repl, store) -> None:
                     if confirm("Delete this approved memory?", f"{item.id} · {item.scope} · {description}",
                                "Delete item", "Keep item", default_no=True):
                         remove.add(item.id)
-                delete(path, store, reviewed, frozenset(remove))
+                try:
+                    delete(path, store, reviewed, frozenset(remove))
+                except KeyboardInterrupt:
+                    if not os.path.lexists(deletion_marker(path)):
+                        raise
+                    session.display.error(f"Deletion was interrupted and session {path.stem} is partly removed. "
+                                          f"It stays hidden. Run /delete {path.stem} to finish.")
+                    return
                 session.display.notice(f"Deleted session {path.stem}.")
             else:
                 archive(path, restore=command == "restore")

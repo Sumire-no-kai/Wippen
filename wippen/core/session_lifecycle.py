@@ -3,7 +3,6 @@
 import os
 import re
 import shutil
-import sqlite3
 import stat
 from contextlib import contextmanager
 from pathlib import Path
@@ -91,7 +90,9 @@ def delete(path: Path, store: MemoryStore, reviewed: tuple[MemoryItem, ...], del
             _marker(marker)
             try:
                 store.remove_source(path.stem, reviewed, delete_ids)
-            except (ValueError, OSError, sqlite3.Error):
+            except BaseException:
+                # The memory transaction rolls back, also on Ctrl-C. A kept
+                # tombstone would hide an intact session that restore refuses.
                 if newly_marked:
                     marker.unlink()
                 raise

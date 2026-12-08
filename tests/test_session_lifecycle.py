@@ -120,3 +120,26 @@ class SessionLifecycleTests(TestCase):
         for artifact in artifact_paths(source.path):
             self.assertIn(artifact.name, prompt)
         self.assertTrue(source.path.exists())
+
+    def test_an_interrupt_before_anything_is_removed_leaves_the_session_visible(self):
+        source = self.add()
+        with patch.object(self.store, "remove_source", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            delete(source.path, self.store, (), frozenset())
+        self.assertTrue(source.path.exists())
+        self.assertFalse(is_hidden(source.path))
+
+    def test_repl_reports_an_interrupted_deletion_that_must_be_finished(self):
+        source = self.add()
+        for path in artifact_paths(source.path):
+            path.mkdir()
+        commands = {}
+        session = SimpleNamespace(
+            memory_temporary=False, settings=SimpleNamespace(log_dir=self.logs), display=Mock(),
+            add_command=lambda command: commands.setdefault(command.name, command),
+        )
+        connect_lifecycle(session, self.store)
+        with (patch("wippen.repl.lifecycle_commands.confirm", return_value=True),
+              patch("wippen.core.session_lifecycle.shutil.rmtree", side_effect=KeyboardInterrupt)):
+            commands["delete"].run(session, source.session_id)
+        self.assertTrue(is_hidden(source.path))
+        self.assertIn(f"/delete {source.session_id}", session.display.error.call_args.args[0])
