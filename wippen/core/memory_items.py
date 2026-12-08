@@ -60,6 +60,35 @@ def _key(text: str) -> str:
     return " ".join(normalize("NFKC", text).casefold().split())
 
 
+def applies(item: MemoryItem, project: str, scope: str) -> str | None:
+    """Return why an approved item does not apply to new sessions in this project, or None."""
+    if scope == "off":
+        return "memory.read is off"
+    if item.scope == "all":
+        return None if scope == "all" else "memory.read is project"
+    if item.scope == "project":
+        return None if item.project == project else "another project"
+    # Fail closed: a scope this version does not know loads nowhere.
+    return "unknown scope"
+
+
+@dataclass(frozen=True)
+class MemoryLoad:
+    """The approved items a new session loads, and the applicable ones the caps left out."""
+
+    items: tuple[MemoryItem, ...] = ()
+    skipped: tuple[MemoryItem, ...] = ()
+
+    def cap_warning(self) -> str | None:
+        """Name what the caps left out, like the warning for personal rules over their caps."""
+        if not self.skipped:
+            return None
+        count = len(self.items) + len(self.skipped)
+        return (f"Approved memory is over the load limit. {len(self.skipped)} of {count} items that apply here "
+                f"did not load: a new session loads at most {LOADED_COUNT} items and {LOADED_LIMIT:,} characters, "
+                "newest approval first. Use /memory delete ID to make room.")
+
+
 class MemoryStore:
     """One private database with atomic moves between pending and approved."""
 
@@ -114,23 +143,25 @@ class MemoryStore:
         except FileNotFoundError:
             return ()
 
-    def loaded(self, project: str, scope: str) -> tuple[MemoryItem, ...]:
+    def load(self, project: str, scope: str) -> "MemoryLoad":
+        """Choose what a new session in this project loads: newest approval first, within the caps."""
         if scope == "off":
-            return ()
-        result = []
+            return MemoryLoad()
+        loaded, skipped = [], []
         size = 0
         for item in self.items("approved"):
-            # Fail closed: a scope this version does not know loads nowhere.
-            if not (item.scope == "all" and scope == "all" or item.scope == "project" and item.project == project):
+            if applies(item, project, scope) is not None:
                 continue
             text = redact_memory(item.text, self.secrets)
-            if size + len(text) > LOADED_LIMIT:
-                continue
-            result.append(replace(item, text=text))
-            size += len(text)
-            if len(result) == LOADED_COUNT:
-                break
-        return tuple(result)
+            if len(loaded) < LOADED_COUNT and size + len(text) <= LOADED_LIMIT:
+                loaded.append(replace(item, text=text))
+                size += len(text)
+            else:
+                skipped.append(item)
+        return MemoryLoad(tuple(loaded), tuple(skipped))
+
+    def loaded(self, project: str, scope: str) -> tuple[MemoryItem, ...]:
+        return self.load(project, scope).items
 
     def _text(self, text: str) -> str:
         clean = redact_memory(text, self.secrets)

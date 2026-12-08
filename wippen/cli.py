@@ -1015,7 +1015,7 @@ def _run_provider(
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
                                          connection_settings))
                 connect_rules(repl, rules)
-                connect_memory(repl, memory)
+                connect_memory(repl, memory, project=memory_project, identity=identity, read=config.memory.read)
                 connect_lifecycle(repl, memory)
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
                 result = repl.run(resume="latest" if args.continue_session else args.resume)

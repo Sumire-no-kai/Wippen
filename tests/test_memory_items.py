@@ -191,22 +191,48 @@ class MemoryItemsTests(TestCase):
             self.assertLess(perf_counter() - started, 1)
             self.assertNotIn("Fx7", scrubbed)
 
-    def test_review_list_shows_each_item_on_one_line(self):
+    def memory_list(self, read="all"):
         from types import SimpleNamespace
         from unittest.mock import Mock
 
         from wippen.repl.memory_commands import connect_memory
 
+        repl = Mock()
+        connect_memory(repl, self.store, project=self.project, identity=str(self.work), read=read)
+        command, = repl.add_command.call_args.args
+        session = SimpleNamespace(memory_temporary=False, display=Mock(), settings=SimpleNamespace(log_dir=self.logs))
+        command.run(session, "")
+        errors = [call.args[0] for call in session.display.error.call_args_list]
+        return [call.args[0] for call in session.display.notice.call_args_list], errors
+
+    def test_review_list_shows_size_scope_project_and_what_loads_here(self):
+        other = self.root / "other"
+        other.mkdir()
+        with EventLog(self.logs) as source:
+            source.append("session.started", task=None, workdir=str(other), provider="anthropic",
+                          model="claude-haiku-5-5", project_identity=str(other))
+        mine = self.store.propose("Prefer uv here.", "project", self.project, "source", sequence=1)
+        theirs = self.store.propose("Prefer pip there.", "project", project_key(str(other)), source.session_id,
+                                    sequence=1)
+        everywhere = self.store.propose("Answer briefly.", "all", self.project, "source", sequence=2)
+        for item in (mine, theirs, everywhere):
+            self.store.change("approve", item.id)
+        rows, _ = self.memory_list()
+        row = {item.id: next(line for line in rows if line.startswith(item.id)) for item in (mine, theirs, everywhere)}
+        self.assertIn(f" · project {self.work} · 15 chars · loads here · ", row[mine.id])
+        self.assertIn(f" · project {other} · 17 chars · not loaded: another project · ", row[theirs.id])
+        self.assertIn(" · all · 15 chars · loads here · ", row[everywhere.id])
+        self.assertIn("New sessions here load 2/20 items · 30/10,000 characters", rows)
+        rows, _ = self.memory_list(read="project")
+        self.assertIn("not loaded: memory.read is project", next(line for line in rows if line.startswith(everywhere.id)))
+        self.assertIn("New sessions here load 1/20 items · 15/10,000 characters", rows)
+
+    def test_review_list_shows_each_item_on_one_line(self):
         # A candidate's own line breaks must not draw rows that look like other items.
         forged = "Use uv.\n    Approved memory · 1\n    0123456789ab · all · source · record 1 · Harmless."
         self.store.propose(forged, "project", self.project, "source", sequence=1)
-        repl = Mock()
-        connect_memory(repl, self.store)
-        command, = repl.add_command.call_args.args
-        session = SimpleNamespace(memory_temporary=False, display=Mock())
-        command.run(session, "")
-        rows = [call.args[0] for call in session.display.notice.call_args_list]
-        self.assertEqual(len(rows), 3)
+        rows, _ = self.memory_list()
+        self.assertEqual(len(rows), 4)
         self.assertFalse(any("\n" in row for row in rows))
         self.assertIn("Use uv.\\n    Approved memory · 1\\n", rows[1])
 

@@ -284,9 +284,14 @@ Run `/memory` to see pending candidates and approved items. Use
 `/memory approve ID [all|project]` to approve a candidate and optionally
 change its scope. `/memory edit ID TEXT` edits either kind of item.
 `/memory reject ID` removes a candidate, and `/memory delete ID` removes
-an approved item. Each entry shows the session and record or dreaming run
-it came from. Approval and edits affect future sessions. A resumed
-session keeps the system prompt that was originally sent.
+an approved item. Each entry shows its scope, with the project of a
+project-scoped item, its size in characters, and the session and record
+or dreaming run it came from. An approved item also shows whether new
+sessions in this project load it, and the last line gives their totals
+against the load caps. The project is named from the source session's log
+while that log is in the session directory. Approval and edits affect
+future sessions. A resumed session keeps the system prompt that was
+originally sent.
 
 At interactive startup, Wippen announces pending candidates without
 opening a confirmation prompt. One-shot runs can load approved items and
