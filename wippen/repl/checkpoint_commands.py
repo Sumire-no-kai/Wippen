@@ -66,12 +66,14 @@ def connect_checkpoints(repl, workspace) -> None:
                     raise ResumeError("Choose 1, 2 or 3.")
             boundary = session.rewind_boundary(point.sequence) if mode in {"1", "2"} else None
             if mode in {"1", "3"}:
+                started = session.log.sequence
                 try:
                     run_file_restore(session, workspace, point)
                 except (ResumeError, OSError, ValueError, ToolError) as exc:
-                    # These leave every file untouched. Rewinding only the conversation
-                    # would split a choice made for both, so that needs its own choice.
-                    if boundary is None:
+                    # A restore records its start before it changes any file, so
+                    # an unchanged log means every file is untouched. Rewinding only
+                    # the conversation would split a choice made for both.
+                    if boundary is None or session.log.sequence != started:
                         raise
                     session.display.error(f"{exc} Neither the files nor the conversation were restored. "
                                           "Choose 2 to rewind only the conversation.")

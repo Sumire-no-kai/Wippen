@@ -112,6 +112,29 @@ class RewindTests(unittest.TestCase):
                 finally:
                     repl._close_session()
 
+    def test_combined_rewind_never_claims_untouched_files_after_the_restore_started(self):
+        self.path.write_bytes(b"before")
+        repl = self.repl(Session(reply("First."), self.write(), reply("Second.")))
+        repl._open_session()
+        try:
+            repl.send("First question")
+            repl.send("Second question")
+            conversation = repl.conversation
+
+            def started_then_failed(*_args, **_kwargs):
+                # A log that stops accepting writes partway through a restore.
+                repl.log.append("files.rewind_started", input_sequence=1)
+                raise OSError("The session log could not be written.")
+
+            with patch("wippen.repl.checkpoint_commands.restore_files", side_effect=started_then_failed), \
+                    patch.object(repl.display, "error") as error:
+                self.command(repl, "2", "1")
+            self.assertEqual(repl.conversation, conversation)
+            self.assertEqual(error.call_args.args[0], "The session log could not be written.")
+            self.assertNotIn("conversation.rewound", [row["event"] for row in events_of(repl.log.path)])
+        finally:
+            repl._close_session()
+
     def test_combined_rewind_keeps_the_conversation_part_when_a_file_is_declined(self):
         self.path.write_bytes(b"before")
         repl = self.repl(Session(reply("First."), self.write(), reply("Second.")))
