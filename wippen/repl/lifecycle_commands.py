@@ -7,7 +7,7 @@ from ..core.events import log_in_use
 from ..core.memory_items import MemoryItemError
 from ..core.memory_privacy import redact_memory
 from ..core.session_lifecycle import (
-    LifecycleError, archive, archived_sessions, artifact_paths, delete, describe, session_path,
+    LifecycleError, archive, archived_sessions, artifact_paths, delete, deletion_plan, describe, session_path,
 )
 from ..core.session_visibility import deletion_marker
 from ..core.sessions import ResumeError
@@ -37,10 +37,14 @@ def connect_lifecycle(repl, store) -> None:
                 if session.memory_temporary:
                     raise LifecycleError("Use a regular session to review related memory before deleting a session.")
                 reviewed = store.items("approved", source=path.stem)
-                targets = ", ".join(item.name for item in (path, *artifact_paths(path)))
+                plan = deletion_plan(path)
+                targets = "\n".join(", ".join(item.name for item in (log, *artifact_paths(log))) for log in plan.logs)
                 label = describe(path, store.secrets).line()
+                derived = ("\nDreaming logs are derived data and are removed even when they also quote other sessions."
+                           if plan.dreams else "")
                 if not confirm("Delete this session?",
-                               f"{label}\nRemove {targets} and its pending memory candidates. Child logs are kept.",
+                               f"{label}\nRemove these logs and their artifacts:\n{targets}\n"
+                               f"Pending candidates for this session are removed. Branches are kept.{derived}",
                                "Continue", "Keep session", default_no=True):
                     return
                 remove = set()
@@ -52,7 +56,7 @@ def connect_lifecycle(repl, store) -> None:
                                "Delete item", "Keep item", default_no=True):
                         remove.add(item.id)
                 try:
-                    delete(path, store, reviewed, frozenset(remove))
+                    delete(path, store, reviewed, frozenset(remove), plan=plan)
                 except KeyboardInterrupt:
                     if not os.path.lexists(deletion_marker(path)):
                         raise
