@@ -296,13 +296,17 @@ recall and replay.
 
 At interactive startup, dreaming can consolidate closed sessions that
 have been idle for at least 12 hours and whose current history has not
-already been consolidated. Temporary sessions, child sessions and
-sessions influenced by untrusted content are excluded. Wippen shows a
-token and USD estimate before any request. If you confirm, one bounded
-request runs in the background. Its candidates await review like other
-proposals. `/usage` shows the run and its log, and `/audit dream` shows the
-recorded charge. Set `memory.write` to `off` to disable both proposals
-and dreaming.
+already been consolidated. Temporary sessions, child sessions,
+sessions influenced by untrusted content and logs over 2 MiB are
+excluded. A run takes up to four sessions and sends the last 6,000
+characters of each one's typed input, replies and summaries, after
+removing recognizable credentials. It is not offered while the approval
+list is nearly full. Wippen shows a token and USD estimate before any
+request. If you confirm, one bounded request runs in the background. Its
+candidates await review like other proposals. `/usage` shows the run and
+its log, and `/audit dream` shows the recorded charge. The run's own log
+keeps the excerpts it sent. Set `memory.write` to `off` to disable both
+proposals and dreaming.
 
 ## Archive or delete a session
 
@@ -312,7 +316,8 @@ Neither command rewrites the log.
 
 `/delete ID` asks before removing the session log, attachments, saved
 outputs, file copies and pending candidates drawn from that session.
-Child logs and independent branches are kept. If the session contributed
+Child logs, independent branches and the logs of dreaming runs that
+read the session are kept. If the session contributed
 approved memory, choose whether to keep or delete each item. The command
 refuses an open session, even in another process. A partially deleted
 session stays hidden and `/delete ID` can finish its cleanup.
@@ -436,7 +441,7 @@ Plainly written forced removes, hard Git resets, forced Git clean and forced Git
 
 Each session writes one JSONL file, named after its session ID, to `$XDG_STATE_HOME/wippen/` (by default `~/.local/state/wippen/`) or to `--log-dir`. All projects share this directory, and child sessions write their own files there. Each file is created readable only by you.
 
-A session can own sibling `<session_id>.attachments/`, `<session_id>.outputs/`, and `<session_id>.file-copies/` directories. Close the session before deleting it, then delete the JSONL file followed by its archive directories. [Session format](session-format.md)
+A session can own sibling `<session_id>.attachments/`, `<session_id>.outputs/`, and `<session_id>.file-copies/` directories. [`/delete ID`](#archive-or-delete-a-session) removes them together with the log and the pending memory candidates drawn from it. To delete by hand, close the session first, then delete the JSONL file followed by its archive directories. [Session format](session-format.md)
 
 A log holds the system prompt with `AGENTS.md` and personal instructions, every message as sent (including the full text of `@` references), tool arguments and results (file contents and command output), and the model's replies, with usage and timings. Wippen does not write API keys to it. Treat a log like the repository it came from. `/usage` prints the current log's path, and a one-shot run returns it as `event_log` in its JSON.
 
