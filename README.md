@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>wippen</code> · said <em>WIP-en</em> · <a href="docs/plan.md">Plan</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/brand/">Brand</a>
+  <code>wippen</code> · said <em>WIP-en</em> · <a href="https://wippen.sumirenokai.com">Website</a> · <a href="docs/plan.md">Plan</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/brand/">Brand</a>
 </p>
 
 ---
