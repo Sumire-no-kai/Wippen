@@ -110,6 +110,28 @@ class GeminiInteractionsTests(unittest.TestCase):
         self.assertEqual((code, json.loads(raw)["answer"]), (0, "Done."))
         self.assertEqual(self.requests[0]["generation_config"]["max_output_tokens"], 65_536)
 
+    def test_leaderboard_effort_is_sent_and_recorded(self):
+        for model, effort in (
+            ("gemini-4-carbon", "high"), ("gemini-4-hydrogen", "high"),
+            ("gemini-4-argon", "high"), ("gemini-4-neon", "xhigh"),
+        ):
+            with self.subTest(model=model):
+                self.responses.append(answer("Done."))
+                code, raw = self.run_cli(
+                    "--model", model, "--context-window", "128000", "--reasoning-effort", effort, "Check the fixture.",
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(self.requests[-1]["generation_config"]["thinking_level"], effort)
+                event_log = Path(json.loads(raw)["event_log"])
+                first = json.loads(event_log.read_text(encoding="utf-8").splitlines()[0])
+                self.assertEqual(first["data"]["request_options"]["generation_config"], {"thinking_level": effort})
+
+    def test_cli_rejects_an_unverified_gemini_effort_before_sending(self):
+        with self.assertRaises(SystemExit) as failure:
+            self.run_cli("--model", "gemini-4-carbon", "--reasoning-effort", "xhigh", "Check the fixture.")
+        self.assertEqual(failure.exception.code, 2)
+        self.assertEqual(self.requests, [])
+
     def test_transient_stream_error_retries_and_handoff_omits_final_turn_note(self):
         self.responses.extend([
             stream(event("error", error={"code": "resource_exhausted"})),

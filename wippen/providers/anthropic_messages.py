@@ -15,6 +15,7 @@ from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, Pre
 from .retries import http_retry, stream_retry, transport_retry
 from .media import MESSAGES_INPUTS, SessionMedia, WireMedia
 from .media_rejection import classify_messages_media_rejection
+from .reasoning import OPENROUTER_BENCHMARK_MODELS, OPENROUTER_MESSAGES_URL
 from ..core.output_masking import MIN_MASK_TOKENS, PROTECTED_TOOLS, protected_tool_uses
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError,
@@ -29,6 +30,12 @@ CLEAR_BETA = "context-management-2025-06-27"
 COMPACTION_BETA = "compact-2026-09-04"
 INLINE_TOOLS_BETA = "inline-tools-2026-09-15"
 INLINE_TOOL_MODELS = {"claude-haiku-5-5"}
+OPENROUTER_REASONING_OPTIONS = {
+    "thinking": {"type": "adaptive", "display": "updates"},
+    "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+}
+OPENROUTER_REASONING_BETAS = ("interleaved-thinking-2025-05-14", CLEAR_BETA, "effort-2025-11-24",
+                             "thinking-display-updates-2026-08-18")
 
 
 class AnthropicSession(SessionMedia):
@@ -63,8 +70,14 @@ class AnthropicSession(SessionMedia):
         self._clear_old_at = clear_old_at
         self._protect_clear_tools = protect_clear_tools
         self._prompt_cache = prompt_cache
-        output_config = (request_options or {}).get("output_config")
+        options = request_options or {}
+        output_config = options.get("output_config")
         self._output_config = {"output_config": output_config} if output_config else {}
+        self._openrouter = endpoint == OPENROUTER_MESSAGES_URL and model in OPENROUTER_BENCHMARK_MODELS
+        self._openrouter_reasoning = {key: options[key] for key in OPENROUTER_REASONING_OPTIONS if key in options}
+        if self._openrouter:
+            # Use the local count estimate and the built-in handoff for this gateway.
+            self.compact_window = None
         self.tool_loading = ToolLoading(
             tools, enabled=model in INLINE_TOOL_MODELS
             and str(getattr(client, "base_url", "")).rstrip("/") == "https://api.anthropic.com",
@@ -101,6 +114,9 @@ class AnthropicSession(SessionMedia):
         # A signed summary must retain its beta header during both count and
         # generation. Service-side clearing preserves the original call inputs.
         betas = [COMPACTION_BETA] if conversation.checkpoint is not None else []
+        if self._openrouter and self._openrouter_reasoning:
+            request.update(self._openrouter_reasoning)
+            betas.extend(OPENROUTER_REASONING_BETAS)
         if self.tool_loading.active:
             # Fix the capability header at startup, before any inline schema
             # appears, and send it to both generation and token counting.
@@ -151,9 +167,9 @@ class AnthropicSession(SessionMedia):
         """Bind all context operations to the same ordered Messages payload."""
         return PreparedTurn(
             self._output_tokens,
-            partial(self._count_input, request, media),
+            None if self._openrouter else partial(self._count_input, request, media),
             partial(self._send, request, media),
-            partial(self._compact, request, source) if source is not None else None,
+            partial(self._compact, request, source) if source is not None and not self._openrouter else None,
             send_at_limit=lambda limit, mark, show: self._send(request, media, mark, show, output_tokens=limit),
         )
 
