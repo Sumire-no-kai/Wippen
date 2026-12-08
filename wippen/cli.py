@@ -514,7 +514,7 @@ def _run_provider(
     identity = str(project_identity(workdir))
     from sqlite3 import Error as DatabaseError
 
-    from .core.memory_items import MemoryItemError, MemoryStore, project_key
+    from .core.memory_items import MEMORY_CONTEXT_HEADING, MemoryItemError, MemoryStore, project_key
 
     memory = MemoryStore(_user_directory(), (api_key,))
     memory_project = project_key(identity)
@@ -570,7 +570,8 @@ def _run_provider(
         if items:
             fields["memory_loaded"] = [item.id for item in items]
             notes = "\n".join(f"- {item.text}" for item in items)
-            fields["system"] += "\n\nApproved memory from earlier sessions:\n" + notes
+            fields["memory_context"] = MEMORY_CONTEXT_HEADING + notes
+            fields["system"] += fields["memory_context"]
         return fields
 
     def active_policy():
@@ -1008,7 +1009,7 @@ def _run_provider(
                     fields = {
                         **started, **{key: saved[key] for key in (
                             "system", "workspace_instructions", "final_turn_prompt", "tools", "tool_loading", "deferred_tools",
-                            "memory_temporary", "memory_loaded",
+                            "memory_temporary", "memory_loaded", "memory_context",
                         ) if key in saved},
                         "request_options": request_options,
                         **{key: options[key] for key in session_options},

@@ -4,9 +4,13 @@ The core holds the current conversation. The adapter takes the same conversation
 
 ## Memory and session visibility
 
-New primary sessions record any loaded approved memory IDs in
+New sessions record any loaded approved memory IDs in
 `session.started.data.memory_loaded` and the temporary flag in
-`session.started.data.memory_temporary`. The recorded system prompt contains
+`session.started.data.memory_temporary` when applicable. `memory_context`
+records the exact loaded memory block separately so new children can inherit
+their parent's saved selection without opening the memory store. On a b5
+parent log the block can be read from its original system prompt when the
+header is unambiguous. The recorded system prompt contains
 the actual instructions that were sent. On resume, Wippen uses that prompt
 and the original tool declarations verbatim. Older logs can omit the memory
 fields. Editing or removing an approved item takes effect at a new start.
