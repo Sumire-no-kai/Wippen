@@ -158,6 +158,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
                          help="Continue the latest session for this directory and model")
     earlier.add_argument("--resume", nargs="?", const="pick", metavar="SESSION",
                          help="Choose an earlier session to continue, or give the start of its ID")
+    parser.add_argument("--temporary", action="store_true", help="Start a session without cross-session memory")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fake", action="store_true", help="Run the offline smoke test")
     mode.add_argument("--provider", choices=PROVIDERS, help="Model protocol to use")
@@ -213,6 +214,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     args = parser.parse_args(argv)
     if relaunch is not None:
         _apply_relaunch(args, relaunch)
+    if args.temporary and (args.continue_session or args.resume is not None):
+        parser.error("--temporary starts a new session. A resumed session keeps its recorded memory mode.")
     args.container_runtime = None
     if container_requested(args.container_trusted, os.getenv("WIPPEN_CONTAINER_TRUSTED")):
         if args.task is None:
@@ -496,6 +499,12 @@ def _run_provider(
         print(f"wippen: {warning}", file=sys.stderr)
 
     identity = str(project_identity(workdir))
+    from sqlite3 import Error as DatabaseError
+
+    from .core.memory_items import MemoryItemError, MemoryStore, project_key
+
+    memory = MemoryStore(_user_directory(), (api_key,))
+    memory_project = project_key(identity)
 
     request_options = dict(REQUEST_OPTIONS)
     output_key = "max_output_tokens" if args.provider in ("openai", "gemini") else "max_tokens"
@@ -513,11 +522,28 @@ def _run_provider(
     def rule_fields() -> dict:
         return {"rules": rules.files.record(), "system": system + workspace_instructions + rules.files.prompt()}
 
+    def initial_fields() -> dict:
+        fields = rule_fields()
+        if args.temporary:
+            fields["memory_temporary"] = True
+            return fields
+        try:
+            items = memory.loaded(memory_project, config.memory.read)
+        except (OSError, DatabaseError, MemoryItemError):
+            print("wippen: could not read approved memory. Starting without it.", file=sys.stderr)
+            return fields
+        if items:
+            fields["memory_loaded"] = [item.id for item in items]
+            notes = "\n".join(f"- {item.text}" for item in items)
+            fields["system"] += "\n\nApproved memory from earlier sessions:\n" + notes
+        return fields
+
     def active_policy():
         return rules.policy
 
     started = {
-        "workdir": str(workdir), "provider": args.provider, "model": model, **rule_fields(),
+        "workdir": str(workdir), "provider": args.provider, "model": model,
+        **(initial_fields() if args.task is not None else rule_fields()),
         "workspace_instructions": workspace_instructions, "compaction_artifacts": True, "project_identity": identity,
         "final_turn_prompt": FINAL_TURN, "preset": args.preset,
         "request_options": request_options,
@@ -700,6 +726,11 @@ def _run_provider(
             print(f"wippen: MCP server {event['server']} {event['status']} ({event['reason']}).{hint}", file=sys.stderr)
 
     current_log = CurrentLog()
+    memory_tools = ()
+    if config.memory.write != "off" and not args.temporary:
+        from .tools.propose_memory import ProposeMemory
+
+        memory_tools = (ProposeMemory(memory, current_log, memory_project, config.memory.write),)
     network = None
     repl = None
     shell_notice = None
@@ -817,9 +848,11 @@ def _run_provider(
                 if args.task is not None:
                     tools = (*tools, *scoped_remote.tools())
             registry, todos = builtin_registry(
-                workspace, current_log, extra_tools=(ask_user, *child_capabilities(workspace, 1, True), *tools), wrap_read_tool=skills.wrap_tools,
+                workspace, current_log, extra_tools=(ask_user, *memory_tools, *child_capabilities(workspace, 1, True), *tools),
+                wrap_read_tool=skills.wrap_tools,
                 resolve_skill=skills.bind_resource, policy=active_policy, offline_shell=primary_shell_offline,
-                recall_past_sessions=config.recall_past_sessions, container_trusted=container_trusted,
+                recall_scope="off" if args.temporary else config.memory.read, memory_secrets=(api_key,),
+                container_trusted=container_trusted,
                 network=network, tree=tree, backend_problem=backend_problem, hooks=hooks,
                 shell_notice=lambda message: shell_notice(message) if shell_notice is not None
                 else print(f"wippen: {message}", file=sys.stderr, flush=True),
@@ -833,8 +866,50 @@ def _run_provider(
         from .repl.interaction import Command
         from .repl.provider_dialog import confirm
         from .repl.rules_commands import connect_rules
+        from .repl.memory_commands import connect_memory, memory_notice
+        from .repl.lifecycle_commands import connect_lifecycle
+        from .core.dreaming import DreamRun, OUTPUT_TOKENS, plan_dream, select_sources
+        from .providers.pricing import estimate_request_cost
 
         relaunch = None
+
+        @contextmanager
+        def dream_model(prompt, output):
+            with open_client() as dream_client:
+                yield Session(dream_client, model, prompt, output, tools=(), request_options=REQUEST_OPTIONS)
+
+        def offer_dream(session):
+            if session.memory_temporary or config.memory.write == "off":
+                return
+            try:
+                sources = select_sources(directory, memory, config.memory.write, memory_project)
+            except (OSError, DatabaseError, MemoryItemError):
+                session.display.error("Could not check sessions for dreaming.")
+                return
+            if not sources:
+                return
+            plan = plan_dream(
+                sources, lambda inputs, outputs: estimate_request_cost(args.provider, origin, model, inputs, outputs),
+                max_cost=args.max_cost, token_budget=args.token_budget, input_limit=limits.allowed_input(OUTPUT_TOKENS),
+            )
+            if plan is None:
+                session.display.notice("Dreaming was skipped because known pricing and sufficient budget are required.")
+                return
+            question = (f"Consolidate {len(plan.sources)} closed sessions with {model}? "
+                        f"Estimated input {plan.input_tokens:,} tokens, output cap {plan.output_tokens:,} tokens. "
+                        f"Estimated cost ${plan.cost:.6f}. Candidates will wait for approval.")
+            try:
+                accepted = confirm("Run memory consolidation?", question, "Start dreaming", "Skip", default_no=True)
+            except (KeyboardInterrupt, EOFError):
+                accepted = False
+            if not accepted:
+                return
+            fields = {name: started[name] for name in ("workdir", "provider", "model", "preset", "configuration")}
+            dream = DreamRun(plan, memory, directory, fields, dream_model, price_call, config.memory.write)
+            session.dream_run = dream
+            resources.callback(dream.close)
+            dream.start()
+            session.display.notice("Dreaming started in the background. Use /usage to see its status.")
 
         def connection_settings(session: Repl, command_args: str) -> None:
             nonlocal relaunch
@@ -864,6 +939,7 @@ def _run_provider(
                     fields = {
                         **started, **{key: saved[key] for key in (
                             "system", "workspace_instructions", "final_turn_prompt", "tools", "tool_loading", "deferred_tools",
+                            "memory_temporary", "memory_loaded",
                         ) if key in saved},
                         "request_options": request_options,
                         **{key: options[key] for key in session_options},
@@ -894,7 +970,7 @@ def _run_provider(
                     if restored is not None:
                         return resume_session(restored, updated)
                     updated = fresh_registry(updated)
-                    fields = started | rule_fields()
+                    fields = started | initial_fields()
                     session_model = model_for(client, updated.definitions, primary=True, prompt=fields["system"])
                     return session_model, updated, startup_fields(session_model, fields)
 
@@ -911,12 +987,17 @@ def _run_provider(
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
                     prepare_session=prepare_session, rules=rules,
+                    on_session_open=(lambda session: memory_notice(session, memory))
+                    if config.memory.read != "off" or config.memory.write != "off" else None,
+                    on_start=offer_dream,
                     close_session_extensions=scoped_remote.close if scoped_remote is not None else None,
                 ))
                 shell_notice = repl.display.notice
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
                                          connection_settings))
                 connect_rules(repl, rules)
+                connect_memory(repl, memory)
+                connect_lifecycle(repl, memory)
                 connect_features(repl, workspace=workspace, todos=todos, commands=commands)
                 result = repl.run(resume="latest" if args.continue_session else args.resume)
                 return relaunch if relaunch is not None else result

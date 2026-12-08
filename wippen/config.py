@@ -64,6 +64,14 @@ class MCPServerConfig:
 
 
 @dataclass(frozen=True)
+class MemorySettings:
+    """Independent opt-outs or project limits for cross-session memory."""
+
+    read: Literal["off", "project", "all"] = "all"
+    write: Literal["off", "project", "all"] = "all"
+
+
+@dataclass(frozen=True)
 class RuntimeConfig:
     """Resolved run settings and the inputs available to extension discovery."""
 
@@ -82,7 +90,7 @@ class RuntimeConfig:
 
     user_hooks: tuple[PreToolHook, ...] = ()
     project_hooks: tuple[PreToolHook, ...] = ()
-    recall_past_sessions: bool = False
+    memory: MemorySettings = MemorySettings()
 
     def allowed_mcp_servers(self, allowed_project: Sequence[str]) -> tuple[MCPServerConfig, ...]:
         """Return servers eligible to start. Project definitions require per-run consent."""
@@ -300,7 +308,7 @@ def load_config(
     network_allow = ()
     project_network_allow = []
     user_hooks, project_hooks = (), ()
-    recall_past_sessions = False
+    memory = MemorySettings()
     user_layer = _read_layer(user / "config.json")
     layers: list[tuple[Source, Path, Mapping[str, object]]] = [("user", user, user_layer)]
     attached = dict.fromkeys(_directory(str(root), Path.cwd()) for root in additional_roots)
@@ -338,10 +346,16 @@ def load_config(
                 if key == "shell_sandbox" or "shell_sandbox" not in layer:
                     shell_sandbox = value
             elif key == "memory":
-                if (source != "user" or not isinstance(value, dict) or value.keys() - {"recall_past_sessions"}
-                        or type(value.get("recall_past_sessions", False)) is not bool):
-                    raise ConfigError("Set memory.recall_past_sessions to true or false in user configuration.")
-                recall_past_sessions = value.get("recall_past_sessions", False)
+                if (source != "user" or not isinstance(value, dict)
+                        or value.keys() - {"recall_past_sessions", "read", "write"}
+                        or type(value.get("recall_past_sessions", False)) is not bool
+                        or any(value.get(name, "all") not in ("off", "project", "all") for name in ("read", "write"))):
+                    raise ConfigError("Set memory.read and memory.write to off, project or all in user configuration.")
+                if "recall_past_sessions" in value and "read" in value:
+                    raise ConfigError("Choose memory.read or the legacy memory.recall_past_sessions in user configuration.")
+                legacy = value.get("recall_past_sessions")
+                read = value.get("read", "all" if legacy is None else "project" if legacy else "off")
+                memory = MemorySettings(read, value.get("write", "all"))
             elif key == "hooks":
                 if source == "user":
                     user_hooks = _pre_tool_hooks(value)
@@ -426,7 +440,7 @@ def load_config(
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
         extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths), shell_sandbox,
-        network_allow, tuple(project_network_allow), user_hooks, project_hooks, recall_past_sessions,
+        network_allow, tuple(project_network_allow), user_hooks, project_hooks, memory,
     )
 
 

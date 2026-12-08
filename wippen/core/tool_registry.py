@@ -99,6 +99,7 @@ class ToolContext:
     output_store: OutputStore | None = None
     capture_output: bool = False
     report_output: Callable[[SavedOutput], None] | None = None
+    tool_sequence: int | None = None
 
 
 class ToolBudget:

@@ -23,6 +23,7 @@ from .cost import CostLedger, PriceCall, SessionCost
 from .rule_items import Item, RuleError, chat_items
 from .input_draft import InputDraft, input_draft
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, TornLogTail, block_locations, event_log_version, log_in_use
+from .session_visibility import is_hidden
 from .file_versions import UNREAD_VERSION, FileVersion, earlier_file_versions
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
@@ -185,16 +186,17 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
                      reference: str = "") -> SessionSummary | None:
     """Project just the first kept input and count, without decoding stored media."""
     try:
-        if not path.is_file():
+        if not path.is_file() or is_hidden(path):
             return None
         with path.open("rb") as stream:
             records = _records(_complete_lines(stream))
             opening = last = next(records, None)
             if (opening is None or opening["event"] != "session.started" or opening["session_id"] == exclude
+                    or is_hidden(path, opening["session_id"])
                     or not opening["session_id"].startswith(reference)):
                 return None
             first = opening["data"]
-            if "parent_session_id" in first or (
+            if "parent_session_id" in first or first.get("memory_dream") or (
                     started is not None and any(first.get(field) != started.get(field) for field in MATCHING_FIELDS)):
                 return None
             task = first.get("task")
@@ -379,6 +381,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         for key, types in (
             ("system", (str,)), ("final_turn_prompt", (str,)), ("tools", (list,)),
             ("request_options", (dict,)), ("clear_old_at", (int, NoneType)), ("prompt_cache", (bool,)), ("protect_clear_tools", (bool,)),
+            ("memory_loaded", (list,)), ("memory_temporary", (bool,)),
         ):
             if key in first or key in started and key in {"system", "tools", "final_turn_prompt"}:
                 _field(first, key, *types)

@@ -1,0 +1,145 @@
+"""Exercise the approval queue and cold replay with offline provider streams."""
+
+import io
+import json
+import os
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import time
+from unittest import TestCase
+from unittest.mock import patch
+
+import anthropic
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
+
+from catalog_fixture import cli_main
+from test_repl import MockAnthropic, sse
+from wippen import cli
+from wippen.core.dreaming import IDLE_SECONDS
+from wippen.core.events import EventLog
+from wippen.core.memory_items import LOADED_COUNT, LOADED_LIMIT, MemoryStore, project_key
+from wippen.core.memory_items import MemoryItemError
+from wippen.repl.session import Repl
+
+
+class MemoryItemsTests(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.config = self.root / "config" / "wippen"
+        self.config.mkdir(parents=True)
+        (self.config / "config.json").write_text('{"shell_sandbox":false}')
+        self.logs = self.root / "logs"
+        self.project = project_key(str(self.work))
+        self.store = MemoryStore(self.config, ("fixture-secret-token",))
+
+    def run_cli(self, *args, keys=None):
+        mock = MockAnthropic(sse("end_turn", text="Done."))
+        stdout, stderr, shown = io.StringIO(), io.StringIO(), io.StringIO()
+        with create_pipe_input() as keyboard:
+            if keys is not None:
+                keyboard.send_text(keys)
+            with (
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parent),
+                                       "ANTHROPIC_API_KEY": "fixture-secret-token"}, clear=True),
+                patch.object(cli, "load_dotenv"), patch.object(anthropic, "Anthropic", return_value=mock.client),
+                patch("wippen.repl.session.Repl", side_effect=lambda settings: Repl(
+                    settings, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(shown))),
+                redirect_stdout(stdout), redirect_stderr(stderr),
+            ):
+                code = cli_main(["--provider", "anthropic", "--workdir", str(self.work),
+                                 "--log-dir", str(self.logs), *args])
+        self.assertEqual(code, 0, stderr.getvalue())
+        return mock.requests, shown.getvalue(), stdout.getvalue()
+
+    def starts(self):
+        return [json.loads(path.read_text().splitlines()[0]) for path in self.logs.glob("*.jsonl")]
+
+    def test_approve_edit_delete_and_project_scope(self):
+        item = self.store.propose("Say fixture-secret-token in notes.", "all", self.project, "source", sequence=9)
+        self.assertNotIn("fixture-secret-token", item.text)
+        self.assertIsNone(self.store.propose(item.text.upper(), "all", "other", "other-source", sequence=1))
+        self.assertEqual(self.store.loaded(self.project, "all"), ())
+        self.store.change("edit", item.id, "Use small batches.")
+        self.store.change("approve", item.id, "project")
+        self.assertEqual(self.store.items("pending"), ())
+        saved, = self.store.loaded(self.project, "project")
+        self.assertEqual((saved.id, saved.text, saved.session_id, saved.sequence),
+                         (item.id, "Use small batches.", "source", 9))
+        self.assertEqual(self.store.loaded("other", "all"), ())
+        self.assertEqual(self.store.loaded(self.project, "off"), ())
+        self.store.change("delete", item.id)
+        self.assertEqual(self.store.items("approved"), ())
+
+    def test_loading_stays_within_the_caps(self):
+        for index in range(22):
+            item = self.store.propose(f"Fixture {index} " + "x" * 980, "all", self.project, "source", sequence=index + 1)
+            self.store.change("approve", item.id)
+        items = self.store.loaded(self.project, "all")
+        self.assertLessEqual(len(items), LOADED_COUNT)
+        self.assertLessEqual(sum(len(item.text) for item in items), LOADED_LIMIT)
+        self.assertEqual(len(self.store.items("approved")), 22)
+
+    def test_caps_and_control_characters_apply_to_the_stored_text(self):
+        store = MemoryStore(self.config, ("private",))
+        with self.assertRaisesRegex(MemoryItemError, "1,000"):
+            store.propose("x" * 992 + " private", "project", self.project, "source", sequence=1)
+        item = store.propose("No control\x1b characters.", "project", self.project, "source", sequence=2)
+        self.assertNotIn("\x1b", item.text)
+
+    def test_interactive_notice_review_and_cold_resume_keep_original_system(self):
+        approved = self.store.propose("Keep the original instruction.", "project", self.project, "source", sequence=2)
+        self.store.change("approve", approved.id)
+        queued = self.store.propose("Review this candidate.", "project", self.project, "source", sequence=3)
+        requests, shown, _ = self.run_cli(keys=f"/memory\r/memory reject {queued.id}\rStart.\r/quit\r")
+        self.assertIn("1 memory candidates await approval", shown)
+        self.assertIn("Review this candidate.", shown)
+        self.assertNotIn("Review this candidate.", requests[0]["system"])
+        self.assertIn("Keep the original instruction.", requests[0]["system"])
+        first, = self.starts()
+        self.assertEqual(first["data"]["memory_loaded"], [approved.id])
+        self.store.change("edit", approved.id, "Changed for the next session.")
+        resumed, _, _ = self.run_cli("--resume", first["session_id"], keys="Continue.\r/quit\r")
+        self.assertEqual(resumed[0]["system"], requests[0]["system"])
+        self.assertEqual(len(self.starts()), 1)
+
+    def test_one_shot_and_temporary_sessions_do_not_prompt(self):
+        approved = self.store.propose("Keep approved context.", "all", self.project, "source", sequence=2)
+        self.store.change("approve", approved.id)
+        self.store.propose("This awaits review.", "all", self.project, "source", sequence=3)
+        ordinary, shown, _ = self.run_cli("Run once.")
+        self.assertEqual(shown, "")
+        self.assertIn("Keep approved context.", ordinary[0]["system"])
+        self.assertIn("propose_memory", {tool["name"] for tool in ordinary[0]["tools"]})
+        temporary, shown, _ = self.run_cli("--temporary", "Run privately.")
+        self.assertEqual(shown, "")
+        self.assertNotIn("Keep approved context.", temporary[0]["system"])
+        start = next(row["data"] for row in self.starts() if row["data"]["task"] == "Run privately.")
+        self.assertTrue(start["memory_temporary"])
+        recall = next(tool for tool in temporary[0]["tools"] if tool["name"] == "recall")
+        self.assertEqual(recall["input_schema"]["properties"]["scope"]["enum"], ["session"])
+        self.assertNotIn("propose_memory", {tool["name"] for tool in temporary[0]["tools"]})
+
+    def test_writing_can_be_disabled_without_disabling_reading(self):
+        (self.config / "config.json").write_text('{"shell_sandbox":false,"memory":{"write":"off"}}')
+        sent, _, _ = self.run_cli("Run without writing.")
+        names = {tool["name"] for tool in sent[0]["tools"]}
+        self.assertIn("recall", names)
+        self.assertNotIn("propose_memory", names)
+
+    def test_startup_dream_estimate_can_be_declined(self):
+        from wippen.core.dreaming import DreamRun
+
+        with EventLog(self.logs) as source:
+            source.append("session.started", task="Remember to check the signed manifest.", workdir=str(self.work),
+                          provider="anthropic", model="claude-haiku-5-5")
+        os.utime(source.path, (time() - IDLE_SECONDS - 2,) * 2)
+        with patch("wippen.repl.provider_dialog.confirm", return_value=False) as confirm, patch.object(DreamRun, "start") as start:
+            self.run_cli(keys="Start.\r/quit\r")
+        self.assertIn("Estimated cost $", confirm.call_args.args[1])
+        self.assertIn("tokens", confirm.call_args.args[1])
+        start.assert_not_called()
