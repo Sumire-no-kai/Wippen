@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, time
+from uuid import uuid4
 
 from .events import EventLog, _lock_writer, log_in_use
 from .memory_items import MemoryItemError, MemoryStore, project_key
@@ -174,6 +175,33 @@ def select_sources(directory: Path, store: MemoryStore, scope: str, project: str
         # A batch without candidates only writes these records.
         store.commit_dream("", unchanged, [])
     return tuple(selected)
+
+
+def offer_key(sources) -> str:
+    """Identify an offer by its sessions and their conversations, not by file details."""
+    lines = sorted(f"{source.identifier} {source.content}" for source in sources)
+    return hashlib.sha256("\n".join(lines).encode("ascii")).hexdigest()
+
+
+def was_declined(path: Path, key: str) -> bool:
+    try:
+        return path.read_text(encoding="ascii") == key
+    except FileNotFoundError:
+        return False
+
+
+def remember_declined(path: Path, key: str) -> None:
+    """Replace the declined offer atomically: a crash leaves the old or the new key."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}")
+    try:
+        with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="ascii") as stream:
+            stream.write(key)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _task(sources) -> str:

@@ -275,6 +275,48 @@ class DreamStartupTests(TestCase):
         (self.config / "config.json").write_text('{"shell_sandbox":false}')
         self.logs = self.root / "logs"
 
+    def source(self, task="Check the signed manifest."):
+        with EventLog(self.logs) as source:
+            source.append("session.started", task=task, workdir=str(self.work),
+                          provider="anthropic", model="claude-haiku-5-5")
+        os.utime(source.path, (time() - IDLE_SECONDS - 2,) * 2)
+        return source
+
+    def start(self, *, accept=False, relaunch=None):
+        """Open the REPL once and quit, recording the dreaming offer."""
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            keyboard.send_text("/quit\r")
+            with (
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parent),
+                                       "ANTHROPIC_API_KEY": "fixture-secret-token"}, clear=True),
+                patch.object(cli, "load_dotenv"),
+                patch.object(anthropic, "Anthropic", return_value=MockAnthropic(sse("end_turn", text="[]")).client),
+                patch("wippen.repl.session.Repl", side_effect=lambda settings: Repl(
+                    settings, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(shown))),
+                patch("wippen.repl.provider_dialog.confirm", return_value=accept) as confirm,
+                patch.object(DreamRun, "start"),
+                patch("wippen.cli.configure_model_catalog", return_value=None),
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+            ):
+                argv = ["--provider", "anthropic", "--workdir", str(self.work), "--log-dir", str(self.logs)]
+                code = cli._main(argv, {}, relaunch) if relaunch is not None else cli_main(argv)
+        self.assertEqual(code, 0)
+        return confirm, shown.getvalue()
+
+    def test_a_declined_offer_waits_until_the_eligible_sessions_change(self):
+        self.source()
+        self.assertEqual(self.start()[0].call_count, 1)
+        self.assertEqual(self.start()[0].call_count, 0)
+        self.source(task="Another closed session.")
+        self.assertEqual(self.start()[0].call_count, 1)
+
+    def test_a_settings_relaunch_does_not_offer_dreaming_again(self):
+        self.source()
+        relaunch = cli._Relaunch("provider", "anthropic", "claude-haiku-5-5", "anthropic", "claude-haiku-5-5",
+                                 reopened=True)
+        self.assertEqual(self.start(relaunch=relaunch)[0].call_count, 0)
+
     def test_no_paid_run_is_offered_when_the_approval_list_cannot_take_its_reply(self):
         store = MemoryStore(self.config)
         project = project_key(str(self.work))

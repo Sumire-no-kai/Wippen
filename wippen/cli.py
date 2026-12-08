@@ -84,6 +84,8 @@ class _Relaunch:
     previous_model: str | None = None
     workdir: Path | None = None
     new_chat: bool = False
+    # A session already ran in this process, so startup offers are not repeated.
+    reopened: bool = False
 
 
 def _apply_relaunch(args: argparse.Namespace, relaunch: _Relaunch) -> None:
@@ -212,6 +214,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--command-dir", dest="command_dirs", action="append", metavar="PATH",
                         help="Override slash command directories; repeat to set several")
     args = parser.parse_args(argv)
+    args.reopened = relaunch is not None and relaunch.reopened
     if relaunch is not None:
         _apply_relaunch(args, relaunch)
     if args.temporary and (args.continue_session or args.resume is not None):
@@ -878,7 +881,10 @@ def _run_provider(
         from .repl.rules_commands import connect_rules
         from .repl.memory_commands import connect_memory, memory_notice
         from .repl.lifecycle_commands import connect_lifecycle
-        from .core.dreaming import DreamRun, MAX_PROPOSALS, OUTPUT_TOKENS, plan_dream, select_sources
+        from .core.dreaming import (
+            DreamRun, MAX_PROPOSALS, OUTPUT_TOKENS, offer_key, plan_dream, remember_declined, select_sources,
+            was_declined,
+        )
         from .core.memory_items import PENDING_LIMIT
         from .providers.pricing import estimate_request_cost
 
@@ -890,17 +896,21 @@ def _run_provider(
                 yield Session(dream_client, model, prompt, output, tools=(), request_options=REQUEST_OPTIONS | dream_effort)
 
         def offer_dream(session):
-            if session.memory_temporary or config.memory.write == "off":
+            # A settings relaunch keeps the process, so Wippen has not just opened.
+            if session.memory_temporary or config.memory.write == "off" or args.reopened:
                 return
+            declined_offer = memory.path.parent / "dreaming-declined"
             try:
                 sources = select_sources(directory, memory, config.memory.write, memory_project)
                 # A full approval list refuses the candidates only after the
                 # request has been paid for, so leave room for a whole reply.
                 full = bool(sources) and len(memory.items("pending")) + MAX_PROPOSALS > PENDING_LIMIT
+                # After a decline, ask again only once the eligible sessions change.
+                declined = bool(sources) and was_declined(declined_offer, offer_key(sources))
             except (OSError, DatabaseError, MemoryItemError):
                 session.display.error("Could not check sessions for dreaming.")
                 return
-            if not sources:
+            if not sources or declined:
                 return
             if full:
                 session.display.notice("Dreaming was skipped because the approval list is nearly full. "
@@ -923,6 +933,10 @@ def _run_provider(
             except (KeyboardInterrupt, EOFError):
                 accepted = False
             if not accepted:
+                try:
+                    remember_declined(declined_offer, offer_key(sources))
+                except OSError:
+                    session.display.error("Could not record the declined dreaming offer. It will be asked again.")
                 return
             fields = {name: started[name] for name in ("workdir", "provider", "model", "preset", "configuration")}
             dream = DreamRun(plan, memory, directory, fields, dream_model, price_call, config.memory.write)
@@ -942,7 +956,7 @@ def _run_provider(
                 return
             if change.start_new:
                 relaunch = _Relaunch(change.option, change.provider, change.model, args.preset or args.provider, model,
-                                     workdir=workdir, new_chat=True)
+                                     workdir=workdir, new_chat=True, reopened=True)
                 session.quit()
 
         try:
