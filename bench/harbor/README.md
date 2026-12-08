@@ -199,8 +199,10 @@ For Sol, use `-m openai/gpt-6.2-sol --effort max`,
 Read the trial result for `agent_result.n_input_tokens`,
 `agent_result.n_cache_tokens`, `agent_result.n_output_tokens` and
 `agent_result.cost_usd`. `agent_result.metadata.wippen_cost` preserves known
-charges when usage is incomplete, and `agent_result.metadata.wippen_compactions`
-counts the context compactions in the primary log and in its children. The original JSONL, saved outputs and
+charges when usage is incomplete. In that case,
+`agent_result.metadata.wippen_known_tokens` keeps the subtotals from calls
+with reported token usage. Harbor's totals stay null when some usage is missing.
+`agent_result.metadata.wippen_compactions` counts the context compactions in the primary log and in its children. The original JSONL, saved outputs and
 attachments are under `agent/wippen/`, and `agent/wippen.audit.txt` is
 derived after log sync. The adapter reads the complete prefix if the runtime
 interrupts the final record. If the host cannot read the logs, the metrics

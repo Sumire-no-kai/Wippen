@@ -102,6 +102,32 @@ class HarborWiringTests(unittest.TestCase):
             self.assertEqual(result["metadata"]["wippen_compactions"], {"primary": 2, "children": 1})
             self.assertIn("container-trusted mode (docker)", audit_rows(path, limit=None, allow_partial=True)[0])
 
+    def test_interrupted_trial_keeps_known_usage_without_claiming_totals(self):
+        from decimal import Decimal
+
+        def price(*_args, **_kwargs):
+            return Decimal("0.04")
+
+        with TemporaryDirectory() as tmp:
+            logs = Path(tmp)
+            with EventLog(logs / "wippen", price=price) as log:
+                log.append("session.started", provider="openai")
+                log.append("model.started")
+                log.append("model.finished", usage={"input_tokens": 20, "output_tokens": 8,
+                                                    "input_tokens_details": {"cached_tokens": 6},
+                                                    "output_tokens_details": {"reasoning_tokens": 5}})
+                log.append("model.started")
+            with log.path.open("ab") as stream:
+                stream.write(b'{"partial":')
+            fields = post_run_fields(logs)
+            for name in ("n_input_tokens", "n_cache_tokens", "n_output_tokens", "cost_usd"):
+                self.assertIsNone(fields[name])
+            self.assertEqual(fields["metadata"]["wippen_known_tokens"], {
+                "n_input_tokens": 20, "n_cache_tokens": 6, "n_output_tokens": 8,
+            })
+            self.assertEqual(fields["metadata"]["wippen_cost"]["known_usd"], "0.04")
+            self.assertEqual(fields["metadata"]["wippen_cost"]["unpriced_calls"], 1)
+
     def test_unreadable_logs_never_block_the_verifier(self):
         # Harbor runs the post-run hook before its verifier, so a log this
         # host cannot read must cost only the metrics, never the reward.
