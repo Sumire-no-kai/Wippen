@@ -56,8 +56,14 @@ class DreamPlan:
     cost: Decimal
 
 
-def _read_source(path: Path, store: MemoryStore, scope, project, stamp, deadline):
+def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previous, deadline):
     with _open_history(path) as stream:
+        # Directory entries shortlist files. The open handle supplies the
+        # revision used to deduplicate, validate and claim the source.
+        info = os.fstat(stream.fileno())
+        stamp = revision(info)
+        if info.st_mtime > cutoff or info.st_size > MAX_LOG_BYTES or stamp == previous:
+            return None
         rows = _records(stream)
         first = next(rows, None)
         if first is None or first["event"] != "session.started" or first["session_id"] != path.stem:
@@ -104,18 +110,17 @@ def select_sources(directory: Path, store: MemoryStore, scope: str, project: str
                     info = entry.stat(follow_symlinks=False)
                 except FileNotFoundError:
                     continue
-                stamp = revision(info)
-                if info.st_mtime <= cutoff and info.st_size <= MAX_LOG_BYTES and consolidated.get(path.stem) != stamp:
-                    candidates.append((info.st_mtime_ns, path, stamp))
+                if info.st_mtime <= cutoff and info.st_size <= MAX_LOG_BYTES:
+                    candidates.append((info.st_mtime_ns, path))
     except FileNotFoundError:
         return ()
     selected = []
-    for _, path, stamp in sorted(candidates, reverse=True):
+    for _, path in sorted(candidates, reverse=True):
         if len(selected) == MAX_SOURCES or monotonic() >= deadline:
             break
         try:
             if not is_archived(path) and not log_in_use(path):
-                source = _read_source(path, store, scope, project, stamp, deadline)
+                source = _read_source(path, store, scope, project, cutoff, consolidated.get(path.stem), deadline)
                 if source is not None:
                     selected.append(source)
         except (OSError, ResumeError, KeyError, ValueError, TypeError):
