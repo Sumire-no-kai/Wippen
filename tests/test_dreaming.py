@@ -69,6 +69,15 @@ class DreamTests(TestCase):
         self.assertEqual([source.path for source in sources], [eligible])
         self.assertNotIn("fixture-private-key", sources[0].text)
 
+    def test_a_crashed_session_with_a_torn_final_write_is_eligible(self):
+        source = self.add()
+        with source.open("ab") as stream:
+            stream.write(b'{"version": 1, "session_id": "unterminated')
+        os.utime(source, (self.now - IDLE_SECONDS - 1,) * 2)
+        sources = self.selection()
+        self.assertEqual([item.path for item in sources], [source])
+        self.assertNotIn("unterminated", sources[0].text)
+
     def test_budget_and_project_scope(self):
         other = self.root / "other"
         other.mkdir()

@@ -15,7 +15,7 @@ from .memory_items import ITEM_LIMIT, MemoryItemError, MemoryStore, project_key
 from .memory_privacy import redact_memory
 from .messages import Conversation, ModelError, UserMessage
 from .session_visibility import SESSION_ID, is_hidden
-from .sessions import HistoryTrust, ResumeError, _records
+from .sessions import HistoryTrust, ResumeError, _complete_lines, _records
 from ..tools.recall import record_text
 from ..tools.recall_index import revision
 from ..tools.recall_past import _open_history, _project
@@ -64,7 +64,9 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
         stamp = revision(info)
         if info.st_mtime > cutoff or info.st_size > MAX_LOG_BYTES or stamp == previous:
             return None
-        rows = _records(stream)
+        # A crash can leave an unterminated final write. Like resume, treat it
+        # as outside the log, so a crashed session can still be consolidated.
+        rows = _records(_complete_lines(stream))
         first = next(rows, None)
         if first is None or first["event"] != "session.started" or first["session_id"] != path.stem:
             return None
