@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from bench.harbor.results import measured_tokens, trial_metrics
+from bench.harbor.results import measured_tokens, post_run_fields, trial_metrics
 from bench.harbor.wiring import install_command, install_requirement, model_flags, run_command
 from wippen.cli import _resolve_endpoint
 from wippen.core.events import EventLog
@@ -95,6 +95,39 @@ class HarborWiringTests(unittest.TestCase):
             self.assertEqual((result["n_input_tokens"], result["n_cache_tokens"], result["n_output_tokens"],
                               result["cost_usd"]), (60, 18, 24, .03))
             self.assertIn("container-trusted mode (docker)", audit_rows(path, limit=None, allow_partial=True)[0])
+
+    def test_unreadable_logs_never_block_the_verifier(self):
+        # Harbor runs the post-run hook before its verifier, so a log this
+        # host cannot read must cost only the metrics, never the reward.
+        with TemporaryDirectory() as tmp:
+            logs = Path(tmp)
+            with EventLog(logs / "wippen") as first, EventLog(logs / "wippen") as second:
+                first.append("session.started", provider="openai")
+                second.append("session.started", provider="openai")
+            fields = post_run_fields(logs)
+            self.assertIn("Expected one primary", fields["metadata"]["wippen_metrics_error"])
+            self.assertFalse((logs / "wippen.audit.txt").exists())
+
+        with TemporaryDirectory() as tmp:
+            logs = Path(tmp)
+            with EventLog(logs / "wippen") as log:
+                log.append("session.started", provider="openai", container_trusted="docker")
+                log.append("model.started")
+                log.append("model.finished", usage={"input_tokens": 20, "output_tokens": 8,
+                                                    "input_tokens_details": {"cached_tokens": 6}})
+            fields = post_run_fields(logs)
+            self.assertEqual(fields["n_input_tokens"], 20)
+            self.assertIn("container-trusted mode (docker)", (logs / "wippen.audit.txt").read_text(encoding="utf-8"))
+            self.assertNotIn("wippen_audit_error", fields["metadata"])
+            # A newer Wippen in the container can write a record this host's
+            # reader does not accept. Its usage still counts.
+            record = {"version": 999, "session_id": log.session_id, "sequence": 4, "event": "tool.started",
+                      "time": "2026-12-08T00:00:00+00:00", "data": {"turn": 1, "call_id": "x", "name": "read_file"}}
+            with log.path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record) + "\n")
+            fields = post_run_fields(logs)
+            self.assertEqual(fields["n_input_tokens"], 20)
+            self.assertIn("unexpected format version 999", fields["metadata"]["wippen_audit_error"])
 
     @unittest.skipUnless(find_spec("harbor"), "requires the pinned Harbor package")
     def test_harbor_subclass_only_dispatches_as_agent(self):

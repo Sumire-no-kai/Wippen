@@ -1,16 +1,11 @@
 """Harbor v0.28.0 adapter. This module is used only in Harbor's host process."""
 
-import os
-import tempfile
-from pathlib import Path
-
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import BaseInstalledAgent
 from harbor.agents.options import InstalledAgentOptions
 from harbor.utils.env import resolve_env_vars
 
-from wippen.repl.audit import audit_rows
-from .results import trial_metrics
+from .results import post_run_fields
 from .wiring import DEFAULT_TOOL_PATH, install_command, install_requirement, model_flags, run_command
 
 
@@ -56,19 +51,10 @@ class WippenAgent(BaseInstalledAgent):
         )
 
     def populate_context_post_run(self, context) -> None:
-        root, values = trial_metrics(self.logs_dir / "wippen")
-        if root is None:
-            return
-        for key, value in values.items():
+        fields = post_run_fields(self.logs_dir)
+        for key, value in fields.items():
             setattr(context, key, value)
-        lines = audit_rows(root, limit=None, allow_partial=True)
-        # Publish the derived view beside the downloaded source log. The log
-        # remains the durable audit record if a runtime ends before sync.
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.logs_dir, delete=False) as stream:
-            path = Path(stream.name)
-            try:
-                stream.write("".join(line + "\n" for line in lines))
-                stream.close()
-                os.replace(path, self.logs_dir / "wippen.audit.txt")
-            finally:
-                path.unlink(missing_ok=True)
+        metadata = fields.get("metadata") or {}
+        for key in ("wippen_metrics_error", "wippen_audit_error"):
+            if key in metadata:
+                self.logger.warning(f"Wippen {key}: {metadata[key]}")

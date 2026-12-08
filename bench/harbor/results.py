@@ -1,11 +1,15 @@
 """Derive Harbor usage and audit from complete records in Wippen's native logs."""
 
 import json
+import os
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
 from wippen.core.cost import CostLedger, SessionCost
+from wippen.core.sessions import ResumeError
+from wippen.repl.audit import audit_rows
 from wippen.tools.subagents import SPAWN_TOOL_NAMES
 
 IDENTIFIER = re.compile(r"[a-f0-9]{32}")
@@ -127,3 +131,35 @@ def trial_metrics(directory: Path) -> tuple[Path | None, dict]:
         "cost_usd": None if cost.unpriced_calls else float(cost.known_usd),
         "metadata": {"wippen_cost": cost.record(), "wippen_event_log": f"wippen/{root.name}"},
     }
+
+
+def post_run_fields(logs: Path) -> dict:
+    """Return Harbor's context fields and write the audit view beside the logs.
+
+    Harbor v0.28.0 calls `populate_context_post_run` in a `finally` block and
+    starts the verifier only after it returns, so an exception here would
+    leave the trial without a reward. A log this host cannot read, such as one
+    written by another Wippen version, loses its metrics or audit view, and
+    `metadata` says why; the trial is still verified.
+    """
+    try:
+        root, fields = trial_metrics(logs / "wippen")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"metadata": {"wippen_metrics_error": f"{type(exc).__name__}: {exc}"}}
+    if root is None:
+        return fields
+    try:
+        text = "".join(line + "\n" for line in audit_rows(root, limit=None, allow_partial=True))
+        # Publish the derived view beside the downloaded source log. The log
+        # remains the durable audit record if a runtime ends before sync.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=logs, delete=False) as stream:
+            path = Path(stream.name)
+            try:
+                stream.write(text)
+                stream.close()
+                os.replace(path, logs / "wippen.audit.txt")
+            finally:
+                path.unlink(missing_ok=True)
+    except (OSError, ResumeError) as exc:
+        fields["metadata"]["wippen_audit_error"] = f"{type(exc).__name__}: {exc}"
+    return fields
