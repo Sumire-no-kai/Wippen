@@ -84,6 +84,8 @@ class _Relaunch:
     previous_model: str | None = None
     workdir: Path | None = None
     new_chat: bool = False
+    # A session already ran in this process, so startup offers are not repeated.
+    reopened: bool = False
 
 
 def _apply_relaunch(args: argparse.Namespace, relaunch: _Relaunch) -> None:
@@ -212,6 +214,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--command-dir", dest="command_dirs", action="append", metavar="PATH",
                         help="Override slash command directories; repeat to set several")
     args = parser.parse_args(argv)
+    args.reopened = relaunch is not None and relaunch.reopened
     if relaunch is not None:
         _apply_relaunch(args, relaunch)
     if args.temporary and (args.continue_session or args.resume is not None):
@@ -433,7 +436,7 @@ def _run_provider(
         from anthropic import Anthropic as Client, DefaultHttpxClient
 
         from .providers.anthropic_messages import (
-            OPENROUTER_REASONING_OPTIONS, REQUEST_OPTIONS, AnthropicSession as Session,
+            EFFORT_MODELS, OPENROUTER_REASONING_OPTIONS, REQUEST_OPTIONS, AnthropicSession as Session,
         )
 
         prompt_cache = args.anthropic_prompt_cache
@@ -441,24 +444,34 @@ def _run_provider(
             prompt_cache = endpoint.rstrip("/") == "https://api.anthropic.com"
         session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": prompt_cache,
                            "protect_clear_tools": args.clear_old_at is not None}
+        # Dreaming asks for the lowest documented reasoning effort.
+        dream_effort = {"output_config": {"effort": "low"}} if model in EFFORT_MODELS else {}
     elif args.provider == "openai":
         from openai import OpenAI as Client, DefaultHttpxClient
 
         from .providers.openai_responses import REQUEST_OPTIONS, ResponsesSession as Session
 
         session_options = {}
+        # Supported efforts are model-dependent. `low` is the lowest level the
+        # reasoning guide does not list as rejected by a current model
+        # (https://developers.openai.com/api/docs/guides/reasoning, checked 2026-12-08).
+        dream_effort = {"reasoning": REQUEST_OPTIONS["reasoning"] | {"effort": "low"}}
     elif args.provider == "gemini":
         import httpx2
 
-        from .providers.gemini_interactions import REQUEST_OPTIONS, GeminiSession as Session
+        from .providers.gemini_interactions import LOWEST_THINKING_LEVELS, REQUEST_OPTIONS, GeminiSession as Session
 
         session_options = {}
+        dream_effort = ({"generation_config": {"thinking_level": LOWEST_THINKING_LEVELS[model]}}
+                        if model in LOWEST_THINKING_LEVELS else {})
     else:
         from openai import OpenAI as Client, DefaultHttpxClient
 
         from .providers.chat_completions import REQUEST_OPTIONS, ChatCompletionsSession as Session
 
         session_options = {}
+        # Chat Completions has no effort field shared by the compatible services.
+        dream_effort = {}
 
     ask_user = AskUser(
         (lambda questions: repl.ask_questions(questions)) if args.task is None and sys.stdin.isatty() else None,
@@ -890,41 +903,66 @@ def _run_provider(
         from .repl.rules_commands import connect_rules
         from .repl.memory_commands import connect_memory, memory_notice
         from .repl.lifecycle_commands import connect_lifecycle
-        from .core.dreaming import DreamRun, OUTPUT_TOKENS, plan_dream, select_sources
+        from .core.dreaming import (
+            DreamRun, MAX_PROPOSALS, OUTPUT_TOKENS, age, offer_key, plan_dream, remember_declined, select_sources,
+            was_declined,
+        )
+        from .core.memory_items import PENDING_LIMIT
         from .providers.pricing import estimate_request_cost
+        from time import time as current_time
 
         relaunch = None
 
         @contextmanager
         def dream_model(prompt, output):
             with open_client() as dream_client:
-                yield Session(dream_client, model, prompt, output, tools=(), request_options=REQUEST_OPTIONS)
+                yield Session(dream_client, model, prompt, output, tools=(), request_options=REQUEST_OPTIONS | dream_effort)
 
         def offer_dream(session):
-            if session.memory_temporary or config.memory.write == "off":
+            # A settings relaunch keeps the process, so Wippen has not just opened.
+            if session.memory_temporary or config.memory.write == "off" or args.reopened:
                 return
+            declined_offer = memory.path.parent / "dreaming-declined"
             try:
                 sources = select_sources(directory, memory, config.memory.write, memory_project)
+                # A full approval list refuses the candidates only after the
+                # request has been paid for, so leave room for a whole reply.
+                full = bool(sources) and len(memory.items("pending")) + MAX_PROPOSALS > PENDING_LIMIT
+                # After a decline, ask again only once the eligible sessions change.
+                declined = bool(sources) and was_declined(declined_offer, offer_key(sources))
             except (OSError, DatabaseError, MemoryItemError):
                 session.display.error("Could not check sessions for dreaming.")
                 return
-            if not sources:
+            if not sources or declined:
                 return
+            if full:
+                session.display.notice("Dreaming was skipped because the approval list is nearly full. "
+                                       "Review it with /memory.")
+                return
+            output = min(OUTPUT_TOKENS, limits.max_output_tokens or OUTPUT_TOKENS)
             plan = plan_dream(
                 sources, lambda inputs, outputs: estimate_request_cost(args.provider, origin, model, inputs, outputs),
-                max_cost=args.max_cost, token_budget=args.token_budget, input_limit=limits.allowed_input(OUTPUT_TOKENS),
+                max_cost=args.max_cost, token_budget=args.token_budget, input_limit=limits.allowed_input(output),
+                output_tokens=output,
             )
             if plan is None:
                 session.display.notice("Dreaming was skipped because known pricing and sufficient budget are required.")
                 return
-            question = (f"Consolidate {len(plan.sources)} closed sessions with {model}? "
+            now = current_time()
+            listed = "\n".join(f"- {source.title} · {source.location} · {age(now - source.updated)}"
+                               for source in plan.sources)
+            question = (f"Send excerpts of {len(plan.sources)} closed sessions to {model}?\n{listed}\n"
                         f"Estimated input {plan.input_tokens:,} tokens, output cap {plan.output_tokens:,} tokens. "
-                        f"Estimated cost ${plan.cost:.6f}. Candidates will wait for approval.")
+                        f"Estimated cost ${plan.cost:.6f}, an upper bound. Candidates will wait for approval.")
             try:
                 accepted = confirm("Run memory consolidation?", question, "Start dreaming", "Skip", default_no=True)
             except (KeyboardInterrupt, EOFError):
                 accepted = False
             if not accepted:
+                try:
+                    remember_declined(declined_offer, offer_key(sources))
+                except OSError:
+                    session.display.error("Could not record the declined dreaming offer. It will be asked again.")
                 return
             fields = {name: started[name] for name in ("workdir", "provider", "model", "preset", "configuration")}
             dream = DreamRun(plan, memory, directory, fields, dream_model, price_call, config.memory.write)
@@ -944,7 +982,7 @@ def _run_provider(
                 return
             if change.start_new:
                 relaunch = _Relaunch(change.option, change.provider, change.model, args.preset or args.provider, model,
-                                     workdir=workdir, new_chat=True)
+                                     workdir=workdir, new_chat=True, reopened=True)
                 session.quit()
 
         try:

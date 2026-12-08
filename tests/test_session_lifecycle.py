@@ -1,6 +1,7 @@
 """Exercise archive visibility, deletion approval and concurrent writer checks."""
 
 import os
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -120,3 +121,97 @@ class SessionLifecycleTests(TestCase):
         for artifact in artifact_paths(source.path):
             self.assertIn(artifact.name, prompt)
         self.assertTrue(source.path.exists())
+
+    def test_an_interrupt_before_anything_is_removed_leaves_the_session_visible(self):
+        source = self.add()
+        with patch.object(self.store, "remove_source", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            delete(source.path, self.store, (), frozenset())
+        self.assertTrue(source.path.exists())
+        self.assertFalse(is_hidden(source.path))
+
+    def test_repl_reports_an_interrupted_deletion_that_must_be_finished(self):
+        source = self.add()
+        for path in artifact_paths(source.path):
+            path.mkdir()
+        commands = {}
+        session = SimpleNamespace(
+            memory_temporary=False, settings=SimpleNamespace(log_dir=self.logs), display=Mock(),
+            add_command=lambda command: commands.setdefault(command.name, command),
+        )
+        connect_lifecycle(session, self.store)
+        with (patch("wippen.repl.lifecycle_commands.confirm", return_value=True),
+              patch("wippen.core.session_lifecycle.shutil.rmtree", side_effect=KeyboardInterrupt)):
+            commands["delete"].run(session, source.session_id)
+        self.assertTrue(is_hidden(source.path))
+        self.assertIn(f"/delete {source.session_id}", session.display.error.call_args.args[0])
+
+    def repl(self):
+        commands = {}
+        session = SimpleNamespace(
+            memory_temporary=False, settings=SimpleNamespace(log_dir=self.logs), display=Mock(),
+            add_command=lambda command: commands.setdefault(command.name, command),
+        )
+        connect_lifecycle(session, self.store)
+        return session, commands
+
+    def test_restore_without_an_id_lists_archived_sessions(self):
+        archived = self.add(task="Investigate the flaky upload test.")
+        self.add(task="Still visible.")
+        archive(archived.path)
+        session, commands = self.repl()
+        commands["restore"].run(session, "")
+        shown = "\n".join(call.args[0] for call in session.display.notice.call_args_list)
+        self.assertIn(archived.session_id[:8], shown)
+        self.assertIn("Investigate the flaky upload test.", shown)
+        self.assertIn(self.root.name, shown)
+        self.assertIn(datetime.fromtimestamp(archived.path.stat().st_mtime).strftime("%Y-%m-%d"), shown)
+        self.assertNotIn("Still visible.", shown)
+        session.display.error.assert_not_called()
+
+    def test_delete_confirmation_names_the_session_and_its_date(self):
+        source = self.add(task="Investigate the flaky upload test.")
+        session, commands = self.repl()
+        with patch("wippen.repl.lifecycle_commands.confirm", return_value=False) as confirm:
+            commands["delete"].run(session, source.session_id)
+        prompt = confirm.call_args.args[1]
+        self.assertIn("Investigate the flaky upload test.", prompt)
+        self.assertIn(datetime.fromtimestamp(source.path.stat().st_mtime).strftime("%Y-%m-%d"), prompt)
+
+    def link_markers(self, name, target):
+        self.logs.mkdir(exist_ok=True)
+        try:
+            (self.logs / name).symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"Cannot create a directory link here ({exc}).")
+
+    def test_restore_and_delete_refuse_linked_marker_directories(self):
+        source = self.add()
+        # A linked marker directory that points at the logs themselves
+        # would make restore unlink the session log.
+        self.link_markers(".archived", self.logs)
+        with self.assertRaisesRegex(LifecycleError, "link"):
+            archive(source.path, restore=True)
+        self.assertTrue(source.path.exists())
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (self.logs / ".archived").unlink()
+        self.link_markers(".archived", elsewhere)
+        decoy = elsewhere / source.path.name
+        decoy.write_text("keep")
+        with self.assertRaisesRegex(LifecycleError, "link"):
+            delete(source.path, self.store, (), frozenset())
+        self.assertTrue(source.path.exists())
+        self.assertEqual(decoy.read_text(), "keep")
+        self.assertFalse(os.path.lexists(self.logs / ".deleting" / source.path.name))
+
+    def test_markers_are_flushed_to_disk(self):
+        source = self.add()
+        with patch("wippen.core.session_lifecycle.os.fsync", wraps=os.fsync) as fsync:
+            archive(source.path)
+        self.assertGreaterEqual(fsync.call_count, 1 if os.name == "nt" else 2)
+        with patch("wippen.core.session_lifecycle.os.fsync", wraps=os.fsync) as fsync:
+            archive(source.path, restore=True)
+        self.assertGreaterEqual(fsync.call_count, 0 if os.name == "nt" else 1)
+        with patch("wippen.core.session_lifecycle.os.fsync", wraps=os.fsync) as fsync:
+            delete(source.path, self.store, (), frozenset())
+        self.assertGreaterEqual(fsync.call_count, 1 if os.name == "nt" else 2)

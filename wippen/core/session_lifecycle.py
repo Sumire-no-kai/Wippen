@@ -3,18 +3,21 @@
 import os
 import re
 import shutil
-import sqlite3
 import stat
+import sys
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from .attachments import AttachmentStore
 from .events import _lock_writer
 from .file_checkpoints import FileCopyStore
 from .memory_items import MemoryItem, MemoryStore
+from .memory_privacy import redact_memory
 from .saved_outputs import OutputStore
-from .session_visibility import SESSION_ID, archive_marker, deletion_marker, is_archived
-from .sessions import session_start
+from .session_visibility import SESSION_ID, archive_marker, deletion_marker, is_archived, project_label, shorten
+from .sessions import ResumeError, _complete_lines, _records, session_start
 
 
 class LifecycleError(ValueError):
@@ -34,18 +37,92 @@ def session_path(directory: Path, prefix: str) -> Path:
     return path
 
 
+@dataclass(frozen=True)
+class SessionLabel:
+    """How the archive list and the delete dialog name a session."""
+
+    title: str
+    project: str
+    updated: datetime
+
+    def line(self) -> str:
+        return f"{self.updated:%Y-%m-%d %H:%M} · {self.project} · {self.title}"
+
+
+def describe(path: Path, secrets: tuple[str, ...] = ()) -> SessionLabel:
+    """Read up to the first typed input, without replaying the session."""
+    from ..tools.recall import record_text
+
+    title, project = "", None
+    with path.open("rb") as stream:
+        updated = datetime.fromtimestamp(os.fstat(stream.fileno()).st_mtime)
+        try:
+            for row in _records(_complete_lines(stream)):
+                if row["sequence"] == 1:
+                    project = row["data"].get("project_identity") or row["data"].get("workdir")
+                    title = record_text(row, tool_output=False)
+                elif row["event"] == "user.message":
+                    title = record_text(row, tool_output=False)
+                if title.strip():
+                    break
+        except (ResumeError, KeyError, TypeError, ValueError):
+            title = title or "[unreadable log]"
+    return SessionLabel(shorten(redact_memory(title, secrets)) or "[no typed input]",
+                        project_label(project if isinstance(project, str) else None), updated)
+
+
+def archived_sessions(directory: Path) -> list[Path]:
+    """Archived primary logs in this directory, most recently written first."""
+    markers = directory / ".archived"
+    if not markers.is_dir() or markers.is_symlink() or markers.is_junction():
+        return []
+    logs = [directory / marker.name for marker in markers.iterdir()
+            if marker.suffix == ".jsonl" and SESSION_ID.fullmatch(marker.stem)]
+    logs = [path for path in logs if path.is_file() and not path.is_symlink()]
+    return sorted(logs, key=lambda path: path.stat().st_mtime, reverse=True)
+
+
 def artifact_paths(path: Path) -> tuple[Path, ...]:
     return tuple(path.with_suffix(store.suffix) for store in (AttachmentStore, OutputStore, FileCopyStore))
 
 
-def _marker(path: Path) -> None:
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    if path.parent.is_symlink() or path.parent.is_junction():
-        raise LifecycleError("The session state directory must not be a link.")
+def _sync_directory(path: Path) -> None:
+    """Make a created or removed entry durable. Windows cannot open a directory here."""
+    if sys.platform == "win32":
+        return
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _check_marker(path: Path) -> None:
+    """Never reach a marker through a link: restore and delete unlink marker paths."""
+    if path.parent.is_symlink() or path.parent.is_junction() or path.is_symlink():
+        raise LifecycleError("The session state directory must not be a link.")
+
+
+def _marker(path: Path) -> None:
+    try:
+        path.parent.mkdir(mode=0o700)
+        created = True
     except FileExistsError:
-        pass
+        created = False
+    _check_marker(path)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return
+    # A marker must outlast a crash, as the log's critical records do: a
+    # lost tombstone would let a partly deleted session reappear.
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _sync_directory(path.parent)
+    if created:
+        _sync_directory(path.parent.parent)
 
 
 @contextmanager
@@ -68,12 +145,15 @@ def archive(path: Path, *, restore=False) -> None:
 
     with _lock_path(path.parent / ".session-lifecycle.lock", os.O_RDWR | os.O_CREAT):
         with _lock_path(path, os.O_RDWR):
+            _check_marker(archive_marker(path))
+            _check_marker(deletion_marker(path))
             if os.path.lexists(deletion_marker(path)):
                 raise LifecycleError("Deletion is in progress. Retry the delete command to finish it.")
             if restore:
                 if not is_archived(path):
                     raise LifecycleError("That session is not archived.")
                 archive_marker(path).unlink()
+                _sync_directory(archive_marker(path).parent)
                 return
             _marker(archive_marker(path))
             forget_index(path)
@@ -87,11 +167,15 @@ def delete(path: Path, store: MemoryStore, reviewed: tuple[MemoryItem, ...], del
         with _lock_path(path, os.O_RDWR):
             # Publish a tombstone while resume's writer is excluded. Windows
             # needs that writer descriptor closed before unlinking the log.
+            _check_marker(archive_marker(path))
+            _check_marker(marker)
             newly_marked = not os.path.lexists(marker)
             _marker(marker)
             try:
                 store.remove_source(path.stem, reviewed, delete_ids)
-            except (ValueError, OSError, sqlite3.Error):
+            except BaseException:
+                # The memory transaction rolls back, also on Ctrl-C. A kept
+                # tombstone would hide an intact session that restore refuses.
                 if newly_marked:
                     marker.unlink()
                 raise

@@ -1,8 +1,10 @@
 """Check consolidation selection and execution with a local fake model."""
 
+import io
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,14 +14,26 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+import anthropic
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
+
+from catalog_fixture import cli_main
+from test_repl import MockAnthropic, sse
+from wippen import cli
 from wippen.core.context import PreparedTurn
-from wippen.core.dreaming import IDLE_SECONDS, DreamRun, plan_dream, select_sources
+from wippen.core.dreaming import (
+    IDLE_SECONDS, MAX_PROPOSALS, OUTPUT_TOKENS, PROMPT, DreamRun, plan_dream, proposals_from, select_sources,
+)
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession
-from wippen.core.memory_items import MemoryStore, project_key
+from wippen.core.memory_items import ITEM_LIMIT, PENDING_LIMIT, MemoryStore, project_key
 from wippen.core.messages import AssistantMessage, ModelReply
 from wippen.core.session_visibility import archive_marker
+from wippen.providers.pricing import estimate_request_cost, price_call
 from wippen.repl.audit import audit_rows
+from wippen.repl.session import Repl
 
 
 class DreamTests(TestCase):
@@ -68,6 +82,15 @@ class DreamTests(TestCase):
             sources = self.selection()
         self.assertEqual([source.path for source in sources], [eligible])
         self.assertNotIn("fixture-private-key", sources[0].text)
+
+    def test_a_crashed_session_with_a_torn_final_write_is_eligible(self):
+        source = self.add()
+        with source.open("ab") as stream:
+            stream.write(b'{"version": 1, "session_id": "unterminated')
+        os.utime(source, (self.now - IDLE_SECONDS - 1,) * 2)
+        sources = self.selection()
+        self.assertEqual([item.path for item in sources], [source])
+        self.assertNotIn("unterminated", sources[0].text)
 
     def test_budget_and_project_scope(self):
         other = self.root / "other"
@@ -152,3 +175,220 @@ class DreamTests(TestCase):
             stream.write(json.dumps(next_row).encode() + b"\n")
         os.utime(source, (self.now - IDLE_SECONDS - 1,) * 2)
         self.assertEqual([item.path for item in self.selection()], [source])
+
+    def test_a_reply_received_after_close_is_still_committed(self):
+        source = self.add()
+        plan = plan_dream(self.selection(), lambda *_: Decimal(".01"))
+        answer = json.dumps([{"session_id": source.stem, "scope": "project", "text": "Keep batches small."}])
+        run = None
+
+        class Fake(ModelSession):
+            def prepare(self, conversation, *, allow_tools):
+                def respond(*_):
+                    # The REPL closes, as on quit or a settings relaunch,
+                    # while the paid request is in flight.
+                    run.close()
+                    return ModelReply(AssistantMessage(answer), "end_turn", "fixture", {"input_tokens": 15}, 20)
+                return PreparedTurn(1_024, None, respond)
+
+        @contextmanager
+        def open_model(prompt, output):
+            yield Fake()
+
+        run = DreamRun(plan, self.store, self.logs, self.fields, open_model, lambda *_args, **_kw: Decimal(".002"),
+                       "project")
+        run.start()
+        run.worker.join(3)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual([item.text for item in self.store.items("pending")], ["Keep batches small."])
+        self.assertEqual(self.selection(), ())
+
+    def append(self, path, event, data):
+        last = json.loads(path.read_bytes().splitlines()[-1])
+        row = last | {"sequence": last["sequence"] + 1, "event": event, "data": data}
+        with path.open("ab") as stream:
+            stream.write(json.dumps(row).encode() + b"\n")
+        os.utime(path, (self.now - IDLE_SECONDS - 1,) * 2)
+
+    def test_only_new_conversation_makes_a_consolidated_session_eligible_again(self):
+        source = self.add()
+        plan = plan_dream(self.selection(), lambda *_: Decimal(".01"))
+
+        class Fake(ModelSession):
+            def prepare(self, conversation, *, allow_tools):
+                return PreparedTurn(1_024, None, lambda *_: ModelReply(AssistantMessage("[]"), "end_turn", "fixture",
+                                                                       {"input_tokens": 15}, 20))
+
+        @contextmanager
+        def open_model(prompt, output):
+            yield Fake()
+
+        run = DreamRun(plan, self.store, self.logs, self.fields, open_model, lambda *_args, **_kw: Decimal(".002"),
+                       "project")
+        run.start()
+        run.worker.join(3)
+        self.assertEqual(run.status, "completed")
+        # A resume that adds no input changes the file but not the conversation.
+        self.append(source, "session.resumed", {})
+        self.append(source, "session.finished", {"answer": "", "stop_reason": "exit", "tokens": 0})
+        self.assertEqual(self.selection(), ())
+        self.assertEqual(self.selection(), ())
+        self.append(source, "user.message", {"text": "A new decision."})
+        self.assertEqual([item.path for item in self.selection()], [source])
+
+    def test_invalid_candidates_are_dropped_one_by_one(self):
+        source, other = "a" * 32, "b" * 32
+        valid = [{"session_id": source, "scope": "project", "text": f"Durable fact {number}."} for number in range(9)]
+        redacted_past_cap = "a" * (ITEM_LIMIT - 14) + " password=abcd"
+        rows = [
+            {"session_id": other, "scope": "project", "text": "Unknown source."},
+            {"session_id": source, "scope": "team", "text": "Unknown scope."},
+            {"session_id": source, "scope": "project", "text": redacted_past_cap},
+            {"session_id": source, "scope": "project", "text": "  "},
+            "not an object",
+            *valid,
+        ]
+        answer = "```json\n" + json.dumps(rows) + "\n```"
+        candidates, dropped = proposals_from(answer, {source: ("project", "stamp")}, "all", self.store._text)
+        self.assertEqual([text for _, _, text in candidates], [f"Durable fact {number}." for number in range(MAX_PROPOSALS)])
+        self.assertEqual(dropped, len(rows) - MAX_PROPOSALS)
+        for unusable in ("No durable facts.", '{"session_id": "x"}'):
+            with self.assertRaises(ValueError):
+                proposals_from(unusable, {source: ("project", "stamp")}, "all", self.store._text)
+
+    def test_quote_covers_us_only_inference(self):
+        started = {"provider": "anthropic", "model": "claude-haiku-5-5",
+                   "configuration": {"endpoint_origin": "https://api.anthropic.com"}}
+        usage = {"input_tokens": 1_000, "output_tokens": OUTPUT_TOKENS, "inference_geo": "us"}
+        charge = price_call(started, usage, datetime.now(timezone.utc))
+        quote = estimate_request_cost("anthropic", "https://api.anthropic.com", "claude-haiku-5-5", 1_000, OUTPUT_TOKENS)
+        self.assertGreaterEqual(quote, charge)
+
+
+class DreamStartupTests(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.config = self.root / "config" / "wippen"
+        self.config.mkdir(parents=True)
+        (self.config / "config.json").write_text('{"shell_sandbox":false}')
+        self.logs = self.root / "logs"
+
+    def source(self, task="Check the signed manifest."):
+        with EventLog(self.logs) as source:
+            source.append("session.started", task=task, workdir=str(self.work),
+                          provider="anthropic", model="claude-haiku-5-5")
+        os.utime(source.path, (time() - IDLE_SECONDS - 2,) * 2)
+        return source
+
+    def start(self, *, accept=False, relaunch=None):
+        """Open the REPL once and quit, recording the dreaming offer."""
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            keyboard.send_text("/quit\r")
+            with (
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parent),
+                                       "ANTHROPIC_API_KEY": "fixture-secret-token"}, clear=True),
+                patch.object(cli, "load_dotenv"),
+                patch.object(anthropic, "Anthropic", return_value=MockAnthropic(sse("end_turn", text="[]")).client),
+                patch("wippen.repl.session.Repl", side_effect=lambda settings: Repl(
+                    settings, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(shown))),
+                patch("wippen.repl.provider_dialog.confirm", return_value=accept) as confirm,
+                patch.object(DreamRun, "start"),
+                patch("wippen.cli.configure_model_catalog", return_value=None),
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+            ):
+                argv = ["--provider", "anthropic", "--workdir", str(self.work), "--log-dir", str(self.logs)]
+                code = cli._main(argv, {}, relaunch) if relaunch is not None else cli_main(argv)
+        self.assertEqual(code, 0)
+        return confirm, shown.getvalue()
+
+    def test_the_offer_names_each_session_its_project_and_age(self):
+        self.source(task="Check the signed manifest before every release. " * 4)
+        confirm, _ = self.start()
+        question = confirm.call_args.args[1]
+        self.assertIn("Check the signed manifest before every release.", question)
+        self.assertIn("…", question)
+        self.assertIn(self.work.name, question)
+        self.assertIn("hours ago", question)
+        self.assertIn("Estimated cost", question)
+
+    def test_a_declined_offer_waits_until_the_eligible_sessions_change(self):
+        self.source()
+        self.assertEqual(self.start()[0].call_count, 1)
+        self.assertEqual(self.start()[0].call_count, 0)
+        self.source(task="Another closed session.")
+        self.assertEqual(self.start()[0].call_count, 1)
+
+    def test_a_settings_relaunch_does_not_offer_dreaming_again(self):
+        self.source()
+        relaunch = cli._Relaunch("provider", "anthropic", "claude-haiku-5-5", "anthropic", "claude-haiku-5-5",
+                                 reopened=True)
+        self.assertEqual(self.start(relaunch=relaunch)[0].call_count, 0)
+
+    def test_no_paid_run_is_offered_when_the_approval_list_cannot_take_its_reply(self):
+        store = MemoryStore(self.config)
+        project = project_key(str(self.work))
+        for number in range(PENDING_LIMIT - MAX_PROPOSALS + 1):
+            store.propose(f"Fixture candidate {number}.", "project", project, "source", sequence=1)
+        with EventLog(self.logs) as source:
+            source.append("session.started", task="Check the signed manifest.", workdir=str(self.work),
+                          provider="anthropic", model="claude-haiku-5-5")
+        os.utime(source.path, (time() - IDLE_SECONDS - 2,) * 2)
+        mock = MockAnthropic(sse("end_turn", text="Done."))
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            keyboard.send_text("/quit\r")
+            with (
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parent),
+                                       "ANTHROPIC_API_KEY": "fixture-secret-token"}, clear=True),
+                patch.object(cli, "load_dotenv"), patch.object(anthropic, "Anthropic", return_value=mock.client),
+                patch("wippen.repl.session.Repl", side_effect=lambda settings: Repl(
+                    settings, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(shown))),
+                patch("wippen.repl.provider_dialog.confirm", return_value=True) as confirm,
+                patch.object(DreamRun, "start") as start,
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+            ):
+                code = cli_main(["--provider", "anthropic", "--workdir", str(self.work), "--log-dir", str(self.logs)])
+        self.assertEqual(code, 0)
+        confirm.assert_not_called()
+        start.assert_not_called()
+        self.assertIn("approval list is nearly full", shown.getvalue())
+
+    def test_the_paid_request_has_room_low_effort_and_no_tools(self):
+        with EventLog(self.logs) as source:
+            source.append("session.started", task="Check the signed manifest.", workdir=str(self.work),
+                          provider="anthropic", model="claude-haiku-5-5")
+        os.utime(source.path, (time() - IDLE_SECONDS - 2,) * 2)
+        rows = [{"session_id": source.session_id, "scope": "project", "text": "Check the signed manifest first."},
+                {"session_id": "c" * 32, "scope": "project", "text": "Unknown source."}]
+        mock = MockAnthropic(sse("end_turn", text="```json\n" + json.dumps(rows) + "\n```"))
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            keyboard.send_text("/quit\r")
+            with (
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parent),
+                                       "ANTHROPIC_API_KEY": "fixture-secret-token"}, clear=True),
+                patch.object(cli, "load_dotenv"), patch.object(anthropic, "Anthropic", return_value=mock.client),
+                patch("wippen.repl.session.Repl", side_effect=lambda settings: Repl(
+                    settings, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(shown))),
+                patch("wippen.repl.provider_dialog.confirm", return_value=True),
+                patch.object(DreamRun, "start", lambda run: run.run()),
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+            ):
+                code = cli_main(["--provider", "anthropic", "--workdir", str(self.work), "--log-dir", str(self.logs)])
+        self.assertEqual(code, 0)
+        request, = (body for body in mock.requests if body.get("system") == PROMPT)
+        self.assertNotIn("tools", request)
+        self.assertNotIn("tool_choice", request)
+        self.assertEqual(request["max_tokens"], OUTPUT_TOKENS)
+        self.assertEqual(request["output_config"], {"effort": "low"})
+        pending, = MemoryStore(self.config).items("pending")
+        self.assertEqual(pending.text, "Check the signed manifest first.")
+        dreamed, = (json.loads(line) for path in self.logs.glob("*.jsonl") for line in path.read_text().splitlines()
+                    if json.loads(line)["event"] == "memory.dreamed")
+        self.assertEqual((dreamed["data"]["status"], dreamed["data"]["dropped_candidates"]), ("completed", 1))
+        dream_log, = (path for path in self.logs.glob("*.jsonl")
+                      if json.loads(path.read_text().splitlines()[0])["data"].get("memory_dream"))
+        self.assertIn("dreaming completed · 1 invalid candidates dropped", "\n".join(audit_rows(dream_log, 10)))
