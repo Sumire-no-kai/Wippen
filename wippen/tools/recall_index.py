@@ -215,10 +215,11 @@ def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | No
                 (phrase, first["session_id"], MAX_CANDIDATES + 1),
             )
             checked = 0
+            capped = False
             try:
                 for name, identifier, project, untrusted, stamp, position, sequence in candidates:
                     if checked == MAX_CANDIDATES:
-                        hits.omitted += 1
+                        capped = True
                         break
                     checked += 1
                     if Path(name).name != name or name == path.name or is_hidden(path.parent / name, identifier):
@@ -249,4 +250,9 @@ def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | No
     progress = f"Refreshed {refreshed} sessions, read {read:,} bytes for the index and checked {checked} index candidates."
     if unreadable or skipped or stopped:
         progress += f" Skipped {skipped} over budget and {unreadable} unreadable logs. Index coverage may be partial."
+    if capped:
+        # Unchecked candidates are not counted, so a count would understate.
+        hits.omitted = 0
+        progress += (f" Only the best {MAX_CANDIDATES} index candidates were checked, so more hits were omitted. "
+                     "Narrow the query to see them.")
     return hits.result(progress)

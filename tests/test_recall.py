@@ -356,6 +356,18 @@ class RecallTests(unittest.TestCase):
             self.assertFalse(mark.encode() in stored, mark)
             self.assertFalse(mark[:3].encode() in stored, mark)
 
+    def test_index_candidate_cap_does_not_report_a_hit_count(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        # More candidates than the cap, and more checked hits than fit.
+        for _ in range(31):
+            self.older(body=1_000)
+        with patch("wippen.tools.recall_index.MAX_CANDIDATES", 30):
+            result = self.ask(query="keyword", scope="past")
+        self.assertLessEqual(len(result.encode()), TEXT_LIMIT)
+        self.assertIn("\nkeyword ", result)
+        self.assertNotIn("additional hits omitted", result)
+        self.assertIn("more hits were omitted. Narrow the query", result)
+
     def test_index_reports_only_skipped_logs_in_scope(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
         matching = self.older()
