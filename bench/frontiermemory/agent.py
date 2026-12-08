@@ -19,15 +19,16 @@ from .wiring import EFFORT, KEY, MODEL, configure_command, generation_command
 class MemoryOptions(InstalledAgentOptions):
     wippen_commit: str | None = None
     max_cost: Decimal | None = None
+    reasoning_effort: str | None = None
 
 
 class WippenMemoryAgent(BaseInstalledAgent):
-    capabilities = AgentCapabilities(atif=True, reasoning_effort=True)
+    capabilities = AgentCapabilities(atif=True)
     options_model = MemoryOptions
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if self.options.skip_install or self.model_name != MODEL or self.options.reasoning_effort != EFFORT:
+        if self.model_name != MODEL or self.options.reasoning_effort != EFFORT:
             raise ValueError(f"Use a pinned Wippen install of {MODEL} at {EFFORT} effort.")
         if self.options.max_cost is not None and (not self.options.max_cost.is_finite() or self.options.max_cost < 0):
             raise ValueError("Wippen max_cost must be a finite nonnegative USD amount.")

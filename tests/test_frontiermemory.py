@@ -2,6 +2,7 @@
 
 import shlex
 from decimal import Decimal
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -54,3 +55,21 @@ class FrontierMemoryTests(TestCase):
         except ModuleNotFoundError:
             return
         self.assertEqual(Trajectory.model_validate(value).final_metrics.total_steps, 3)
+
+    def test_import_and_options_with_pinned_harbor(self):
+        try:
+            installed = version("harbor")
+        except PackageNotFoundError:
+            self.skipTest("Requires the optional Harbor package.")
+        if installed != "0.24.0":
+            self.skipTest("Requires Harbor 0.24.0.")
+        from bench.frontiermemory.agent import WippenMemoryAgent
+
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        agent = WippenMemoryAgent(logs_dir=directory, model_name="anthropic/claude-haiku-5-5",
+                                  reasoning_effort="max", wippen_commit="a" * 40)
+        self.assertEqual(agent.version(), "a" * 40)
+        self.assertTrue(agent.capabilities.atif)
+        with self.assertRaisesRegex(ValueError, "max effort"):
+            WippenMemoryAgent(logs_dir=directory, model_name="anthropic/claude-haiku-5-5",
+                              reasoning_effort="high", wippen_commit="a" * 40)
