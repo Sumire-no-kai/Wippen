@@ -1,6 +1,7 @@
 """Exercise archive visibility, deletion approval and concurrent writer checks."""
 
 import os
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -143,3 +144,35 @@ class SessionLifecycleTests(TestCase):
             commands["delete"].run(session, source.session_id)
         self.assertTrue(is_hidden(source.path))
         self.assertIn(f"/delete {source.session_id}", session.display.error.call_args.args[0])
+
+    def repl(self):
+        commands = {}
+        session = SimpleNamespace(
+            memory_temporary=False, settings=SimpleNamespace(log_dir=self.logs), display=Mock(),
+            add_command=lambda command: commands.setdefault(command.name, command),
+        )
+        connect_lifecycle(session, self.store)
+        return session, commands
+
+    def test_restore_without_an_id_lists_archived_sessions(self):
+        archived = self.add(task="Investigate the flaky upload test.")
+        self.add(task="Still visible.")
+        archive(archived.path)
+        session, commands = self.repl()
+        commands["restore"].run(session, "")
+        shown = "\n".join(call.args[0] for call in session.display.notice.call_args_list)
+        self.assertIn(archived.session_id[:8], shown)
+        self.assertIn("Investigate the flaky upload test.", shown)
+        self.assertIn(self.root.name, shown)
+        self.assertIn(datetime.fromtimestamp(archived.path.stat().st_mtime).strftime("%Y-%m-%d"), shown)
+        self.assertNotIn("Still visible.", shown)
+        session.display.error.assert_not_called()
+
+    def test_delete_confirmation_names_the_session_and_its_date(self):
+        source = self.add(task="Investigate the flaky upload test.")
+        session, commands = self.repl()
+        with patch("wippen.repl.lifecycle_commands.confirm", return_value=False) as confirm:
+            commands["delete"].run(session, source.session_id)
+        prompt = confirm.call_args.args[1]
+        self.assertIn("Investigate the flaky upload test.", prompt)
+        self.assertIn(datetime.fromtimestamp(source.path.stat().st_mtime).strftime("%Y-%m-%d"), prompt)

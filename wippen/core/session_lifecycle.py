@@ -5,15 +5,18 @@ import re
 import shutil
 import stat
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from .attachments import AttachmentStore
 from .events import _lock_writer
 from .file_checkpoints import FileCopyStore
 from .memory_items import MemoryItem, MemoryStore
+from .memory_privacy import redact_memory
 from .saved_outputs import OutputStore
-from .session_visibility import SESSION_ID, archive_marker, deletion_marker, is_archived
-from .sessions import session_start
+from .session_visibility import SESSION_ID, archive_marker, deletion_marker, is_archived, project_label, shorten
+from .sessions import ResumeError, _complete_lines, _records, session_start
 
 
 class LifecycleError(ValueError):
@@ -31,6 +34,51 @@ def session_path(directory: Path, prefix: str) -> Path:
     if session_start(path).get("parent_session_id"):
         raise LifecycleError("These commands manage primary session logs.")
     return path
+
+
+@dataclass(frozen=True)
+class SessionLabel:
+    """How the archive list and the delete dialog name a session."""
+
+    title: str
+    project: str
+    updated: datetime
+
+    def line(self) -> str:
+        return f"{self.updated:%Y-%m-%d %H:%M} · {self.project} · {self.title}"
+
+
+def describe(path: Path, secrets: tuple[str, ...] = ()) -> SessionLabel:
+    """Read up to the first typed input, without replaying the session."""
+    from ..tools.recall import record_text
+
+    title, project = "", None
+    with path.open("rb") as stream:
+        updated = datetime.fromtimestamp(os.fstat(stream.fileno()).st_mtime)
+        try:
+            for row in _records(_complete_lines(stream)):
+                if row["sequence"] == 1:
+                    project = row["data"].get("project_identity") or row["data"].get("workdir")
+                    title = record_text(row, tool_output=False)
+                elif row["event"] == "user.message":
+                    title = record_text(row, tool_output=False)
+                if title.strip():
+                    break
+        except (ResumeError, KeyError, TypeError, ValueError):
+            title = title or "[unreadable log]"
+    return SessionLabel(shorten(redact_memory(title, secrets)) or "[no typed input]",
+                        project_label(project if isinstance(project, str) else None), updated)
+
+
+def archived_sessions(directory: Path) -> list[Path]:
+    """Archived primary logs in this directory, most recently written first."""
+    markers = directory / ".archived"
+    if not markers.is_dir() or markers.is_symlink() or markers.is_junction():
+        return []
+    logs = [directory / marker.name for marker in markers.iterdir()
+            if marker.suffix == ".jsonl" and SESSION_ID.fullmatch(marker.stem)]
+    logs = [path for path in logs if path.is_file() and not path.is_symlink()]
+    return sorted(logs, key=lambda path: path.stat().st_mtime, reverse=True)
 
 
 def artifact_paths(path: Path) -> tuple[Path, ...]:

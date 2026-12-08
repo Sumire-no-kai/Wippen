@@ -6,7 +6,9 @@ import sqlite3
 from ..core.events import log_in_use
 from ..core.memory_items import MemoryItemError
 from ..core.memory_privacy import redact_memory
-from ..core.session_lifecycle import LifecycleError, archive, artifact_paths, delete, session_path
+from ..core.session_lifecycle import (
+    LifecycleError, archive, archived_sessions, artifact_paths, delete, describe, session_path,
+)
 from ..core.session_visibility import deletion_marker
 from ..core.sessions import ResumeError
 from .interaction import Command
@@ -14,8 +16,20 @@ from .provider_dialog import confirm
 
 
 def connect_lifecycle(repl, store) -> None:
+    def list_archived(session):
+        paths = archived_sessions(session.settings.log_dir)
+        if not paths:
+            session.display.notice("No archived sessions.")
+            return
+        session.display.notice("Archived sessions. Use /restore ID to show one again.")
+        for path in paths:
+            session.display.notice(f"{path.stem[:8]} · {describe(path, store.secrets).line()}")
+
     def change(session, command, argument):
         try:
+            if command == "restore" and not argument.strip():
+                list_archived(session)
+                return
             path = session_path(session.settings.log_dir, argument.strip())
             if log_in_use(path):
                 raise LifecycleError("Close that session before changing it.")
@@ -24,8 +38,9 @@ def connect_lifecycle(repl, store) -> None:
                     raise LifecycleError("Use a regular session to review related memory before deleting a session.")
                 reviewed = store.items("approved", source=path.stem)
                 targets = ", ".join(item.name for item in (path, *artifact_paths(path)))
+                label = describe(path, store.secrets).line()
                 if not confirm("Delete this session?",
-                               f"Remove {targets} and its pending memory candidates. Child logs are kept.",
+                               f"{label}\nRemove {targets} and its pending memory candidates. Child logs are kept.",
                                "Continue", "Keep session", default_no=True):
                     return
                 remove = set()
@@ -58,7 +73,7 @@ def connect_lifecycle(repl, store) -> None:
 
     descriptions = {
         "archive": "hide a closed session by ID",
-        "restore": "show an archived session again",
+        "restore": "list archived sessions, or show one again by ID",
         "delete": "permanently delete a closed session by ID",
     }
     for command, summary in descriptions.items():

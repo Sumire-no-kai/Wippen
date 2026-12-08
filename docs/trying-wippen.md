@@ -318,11 +318,14 @@ proposals and dreaming.
 ## Archive or delete a session
 
 Use `/archive ID` to hide a closed session from the picker, recall and
-dreaming while keeping its files. `/restore ID` makes it available again.
+dreaming while keeping its files. `/restore` lists archived sessions with
+their first input, project and date, and `/restore ID` makes one
+available again.
 Neither command rewrites the log.
 
-`/delete ID` asks before removing the session log, attachments, saved
-outputs, file copies and pending candidates drawn from that session.
+`/delete ID` shows the session's first input and date, and asks before
+removing the session log, attachments, saved outputs, file copies and
+pending candidates drawn from that session.
 Child logs, independent branches and the logs of dreaming runs that
 read the session are kept. If the session contributed
 approved memory, choose whether to keep or delete each item. The command
