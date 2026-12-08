@@ -11,7 +11,7 @@ from pathlib import Path
 from secrets import token_hex
 
 from ..core.file_checkpoints import FILE_COPY_LIMIT
-from ..core.file_versions import FileTracking, FileVersion
+from ..core.file_versions import UNREAD_VERSION, FileTracking, FileVersion
 from ..core.tool_registry import ResourceUnavailable, Tool, ToolDefinition, ToolError
 from .file_observations import observation_path
 from .workspace import (
@@ -156,6 +156,9 @@ def _previous_version(tracking: FileTracking, key: Path) -> FileVersion | None:
 
 
 def _require_version(previous: FileVersion | None, current: str | None) -> None:
+    if previous is not None and previous.sha256 == UNREAD_VERSION:
+        raise ToolError("The conversation no longer contains your last read or write of this file. "
+                        "Read it again before changing it.")
     if previous is not None and previous.sha256 != current:
         if current is None:
             raise ToolError("The file was deleted since you last read or wrote it. Read it again before writing.")

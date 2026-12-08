@@ -1,5 +1,6 @@
 """Select file pre-images from committed writes and linked session logs."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -15,18 +16,43 @@ class RestorePoint:
     sequence: int
     preview: str
     undo: bool = False
+    abandoned: bool = False
 
 
 def restore_points(path: Path) -> tuple[RestorePoint, ...]:
     """Keep all recorded inputs selectable, including inputs later taken out of context."""
     with path.open("rb") as stream:
-        return tuple(
-            RestorePoint(row["sequence"], data["typed"] if isinstance(data.get("typed"), str) else text,
-                         event == "files.rewind_started")
-            for row in _records(stream)
-            for event, data in [(row["event"], row["data"])]
-            if (text := _restore_label(event, data)) is not None
-        )
+        records = list(_records(stream))
+    abandoned = abandoned_inputs(records)
+    return tuple(
+        RestorePoint(row["sequence"], data["typed"] if isinstance(data.get("typed"), str) else text,
+                     event == "files.rewind_started", row["sequence"] in abandoned)
+        for row in records
+        for event, data in [(row["event"], row["data"])]
+        if (text := _restore_label(event, data)) is not None
+    )
+
+
+def abandoned_inputs(records: Iterable[dict]) -> set[int]:
+    """Find the inputs a later conversation rewind took off the current history.
+
+    A rewind to an input returns to the inputs sent before it on its own
+    history, so rewinding to an abandoned input brings that history back.
+    Withdrawn and rolled-back inputs are not rewinds and keep their place.
+    """
+    current: list[int] = []
+    before: dict[int, tuple[int, ...]] = {}
+    for row in records:
+        event, data = row["event"], row["data"]
+        if event == "user.message" or event == "session.started" and data.get("task") is not None:
+            before[row["sequence"]] = tuple(current)
+            current.append(row["sequence"])
+        elif event == "conversation.rewound":
+            kept = before.get(data.get("input_sequence"))
+            if kept is None:
+                raise ResumeError("Invalid conversation rewind boundary.")
+            current = list(kept)
+    return set(before) - set(current)
 
 
 def _restore_label(event: str, data: dict) -> str | None:

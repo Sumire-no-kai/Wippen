@@ -26,7 +26,8 @@ def choose_point(session, *, include_undo: bool = True) -> RestorePoint | None:
     for number, point in enumerate(points, 1):
         preview = next(iter(point.preview.splitlines()), "").strip()[:72]
         preview = "".join(char for char in preview if char.isprintable())
-        session.display.notice(f"{number:>3}  {preview or '(attachment or empty input)'}")
+        label = (preview or "(attachment or empty input)") + (" (abandoned)" if point.abandoned else "")
+        session.display.notice(f"{number:>3}  {label}")
     choice = checkpoint_prompt(session, "Input number (Enter cancels): ")
     if not choice:
         return None
@@ -67,8 +68,14 @@ def connect_checkpoints(repl, workspace) -> None:
             if mode in {"1", "3"}:
                 try:
                     run_file_restore(session, workspace, point)
-                except ToolError as exc:
-                    session.display.error(str(exc))
+                except (ResumeError, OSError, ValueError, ToolError) as exc:
+                    # These leave every file untouched. Rewinding only the conversation
+                    # would split a choice made for both, so that needs its own choice.
+                    if boundary is None:
+                        raise
+                    session.display.error(f"{exc} Neither the files nor the conversation were restored. "
+                                          "Choose 2 to rewind only the conversation.")
+                    return
             if boundary is not None:
                 session.rewind_conversation(point.sequence, boundary)
         except (ResumeError, OSError, ValueError, ToolError) as exc:

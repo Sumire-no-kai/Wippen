@@ -85,7 +85,11 @@ def _restore_file(item: FileRestore, workspace: Workspace, checkpoints: FileChec
 def restore_files(log: EventLog, workspace: Workspace, point: RestorePoint, *,
                   archive_allowed: Callable[[], bool], confirm: Callable[[str], bool],
                   notice: Callable[[str], None], source: Path | None = None) -> None:
-    """Apply eligible file restores, with each inverse copy durable before mutation."""
+    """Apply eligible file restores, with each inverse copy durable before mutation.
+
+    Apart from a log that can no longer be written, an exception means no file
+    was changed. A failure for one file is reported through `notice` instead.
+    """
     if not archive_allowed():
         raise ToolError("File restoration requires a private log directory outside the workspace.")
     plan = file_restore_plan(source or log.path, point)

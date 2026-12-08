@@ -19,7 +19,7 @@ from wippen.core.events import EventLog
 from wippen.core.messages import Conversation, NativeContent, ToolCall, UserMessage, message_record
 from wippen.core.rewind import RestorePoint, file_restore_plan, restore_points
 from wippen.core.session_open import CurrentLog
-from wippen.core.sessions import restore
+from wippen.core.sessions import ResumeError, restore
 from wippen.core.tool_registry import ToolApproval
 from wippen.repl.checkpoint_commands import connect_checkpoints
 from wippen.repl.session import Repl
@@ -79,10 +79,106 @@ class RewindTests(unittest.TestCase):
                     self.assertTrue(restored.untrusted)
                     self.assertEqual(restored.tokens, repl.tokens)
                     self.assertEqual(restored.last_turn, repl.turn)
+                    self.assertEqual(restored.file_versions, repl.log.file_versions)
                     expected = ("First question",) if mode in {"1", "2"} else ("First question", "  Second question  ")
                     self.assertEqual(recorded_user_inputs(repl.log.path), expected)
                 finally:
                     repl._close_session()
+
+    def test_combined_rewind_does_neither_when_the_file_restore_cannot_run(self):
+        failures = {
+            "archive": lambda repl: patch.object(repl, "private_archive_allowed", return_value=False),
+            "plan": lambda _: patch("wippen.tools.rewind_files.file_restore_plan",
+                                    side_effect=ResumeError("A file write does not match its pre-write record.")),
+        }
+        for cause, failure in failures.items():
+            with self.subTest(cause=cause):
+                self.path.write_bytes(b"before")
+                repl = self.repl(Session(reply("First."), self.write(), reply("Second.")))
+                repl._open_session()
+                try:
+                    repl.send("First question")
+                    repl.send("Second question")
+                    conversation = repl.conversation
+                    with failure(repl), patch.object(repl.display, "error") as error:
+                        self.command(repl, "2", "1")
+                    self.assertEqual(repl.conversation, conversation)
+                    self.assertIsNone(repl._draft)
+                    self.assertEqual(self.path.read_bytes(), b"agent")
+                    events = [row["event"] for row in events_of(repl.log.path)]
+                    self.assertNotIn("conversation.rewound", events)
+                    self.assertNotIn("files.rewind_started", events)
+                    self.assertIn("Choose 2 to rewind only the conversation.", error.call_args.args[0])
+                finally:
+                    repl._close_session()
+
+    def test_combined_rewind_keeps_the_conversation_part_when_a_file_is_declined(self):
+        self.path.write_bytes(b"before")
+        repl = self.repl(Session(reply("First."), self.write(), reply("Second.")))
+        repl._open_session()
+        try:
+            repl.send("First question")
+            prefix = repl.conversation
+            repl.send("Second question")
+            self.path.write_bytes(b"human change")
+            self.command(repl, "2", "1", "no")
+            self.assertEqual(self.path.read_bytes(), b"human change")
+            self.assertEqual(repl.conversation, prefix)
+            self.assertEqual(repl._draft.text, "Second question")
+        finally:
+            repl._close_session()
+
+    def test_conversation_rewind_requires_fresh_reads_of_later_files(self):
+        self.path.write_bytes(b"base")
+        later = self.workspace.primary / "later"
+        read = ToolCall("read", "read_file", {"path": "notes"})
+        writes = (ToolCall("w1", "write_file", {"path": "notes", "text": "agent"}),
+                  ToolCall("w2", "write_file", {"path": "later", "text": "new"}))
+        retry = (ToolCall("r1", "write_file", {"path": "notes", "text": "again"}),
+                 ToolCall("r2", "edit_file", {"path": "later", "old_text": "new", "new_text": "again"}))
+        repl = self.repl(Session(reply(calls=(read,)), reply("Read."), reply(calls=writes), reply("Wrote."),
+                                 reply(calls=retry), reply("Refused.")))
+        repl._open_session()
+        try:
+            repl.send("Read the notes")
+            repl.send("Change both files")
+            self.command(repl, "2", "2")
+            reopened = restore(repl.log.path, repl.settings.started)
+            self.assertEqual(reopened.file_versions, repl.log.file_versions)
+            self.assertEqual(repl.log.file_versions[str(self.path)], sha256(b"base").hexdigest())
+            repl.send(repl._draft.text)
+            results = {row["data"]["call_id"]: row["data"] for row in events_of(repl.log.path)
+                       if row["event"] == "tool.finished"}
+            for call_id in ("r1", "r2"):
+                self.assertTrue(results[call_id]["is_error"])
+                self.assertIn("Read it again", results[call_id]["text"])
+            self.assertEqual((self.path.read_bytes(), later.read_bytes()), (b"agent", b"new"))
+        finally:
+            repl._close_session()
+
+    def test_inputs_left_by_a_rewind_stay_listed_as_abandoned(self):
+        repl = self.repl(Session(reply("A."), reply("B."), reply("C."), reply("D.")))
+        repl._open_session()
+        try:
+            for text in ("First", "Second", "Third"):
+                repl.send(text)
+            before_third = restore(repl.log.path, repl.settings.started,
+                                   through_sequence=restore_points(repl.log.path)[2].sequence - 1).conversation
+            self.command(repl, "2", "2")
+            repl.send("Fourth")
+            points = restore_points(repl.log.path)
+            self.assertEqual([(point.preview, point.abandoned) for point in points],
+                             [("First", False), ("Second", True), ("Third", True), ("Fourth", False)])
+            with patch.object(repl.display, "notice") as notice:
+                self.command(repl, "3", "2")
+            shown = [call.args[0] for call in notice.call_args_list]
+            self.assertIn("  3  Third (abandoned)", shown)
+            self.assertIn("  4  Fourth", shown)
+            # Choosing an abandoned input still returns to the history it was sent on.
+            self.assertEqual(repl.conversation, before_third)
+            self.assertEqual([point.abandoned for point in restore_points(repl.log.path)], [False, False, True, True])
+        finally:
+            repl._close_session()
 
     def test_undo_restores_bytes_of_created_file(self):
         repl = self.repl(Session(self.write(), reply("Done.")))

@@ -53,6 +53,7 @@ from ..core.session_open import CurrentLog, open_session
 from ..core.rule_items import RuleError, SessionRules
 from ..core.branching import fork_session
 from ..core.input_draft import InputDraft, input_draft
+from ..core.file_versions import UNREAD_VERSION, earlier_file_versions
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore, restore_before_input
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS
@@ -348,7 +349,7 @@ class Repl:
             return
         text = message.text
         # The log keeps what was sent, so a resumed session sends it again.
-        draft_fields = {"draft_attachment_count": len(self._attachments)} if self._attachments else {}
+        draft_fields = {"draft_attachment_count": len(self._attachments)}
         self.log.append("user.message", turn=self.turn + 1, text=text, typed=typed, **draft_fields,
                         **content_fields(message, self.log.attachments))
         input_sequence = self.log.sequence
@@ -481,6 +482,8 @@ class Repl:
         self._attachments[:] = draft.attachments if draft is not None else ()
         if draft is not None and draft.text is None:
             self.display.notice("The original typed input was not recorded and cannot be restored.")
+        elif draft is not None and draft.attachments_unknown:
+            self.display.notice("The typed text was restored, but its images and other attachments could not be put back.")
 
     def _confirm_attachment_retry(self) -> bool:
         """Use a separate prompt so Enter alone never authorizes withdrawal."""
@@ -505,6 +508,9 @@ class Repl:
     def rewind_conversation(self, sequence: int, boundary: RestoredSession) -> None:
         """Commit the rewind and switch to the window the next resume will reconstruct."""
         self.log.append("conversation.rewound", input_sequence=sequence)
+        versions = earlier_file_versions(self.log.file_versions, boundary.file_versions)
+        self.log.file_versions.clear()
+        self.log.file_versions.update(versions)
         self.conversation = boundary.conversation
         self.answer = boundary.answer
         self._pending = list(boundary.pending)
@@ -569,7 +575,11 @@ class Repl:
             raise ResumeError("Branching requires a private log directory outside the workspace.")
         boundary = self.rewind_boundary(sequence)
         assert boundary.draft is not None
-        path = fork_session(self.log, sequence, boundary.draft)
+        # Files without a read record at the cut must be read again in the branch.
+        # That includes files the source itself inherited as unread from a branch.
+        unread = tuple(path for path in self.log.file_versions
+                       if boundary.file_versions.get(path, UNREAD_VERSION) == UNREAD_VERSION)
+        path = fork_session(self.log, sequence, boundary.draft, unread)
         return self._switch_session(self._restore(path))
 
     def _switch_session(self, restored: RestoredSession) -> bool:
