@@ -75,6 +75,18 @@ class MemoryItemsTests(TestCase):
         self.store.change("delete", item.id)
         self.assertEqual(self.store.items("approved"), ())
 
+    def test_an_unknown_scope_loads_in_no_project(self):
+        import sqlite3
+        from contextlib import closing
+
+        item = self.store.propose("Only for one project.", "project", self.project, "source", sequence=1)
+        self.store.change("approve", item.id)
+        # A later version or a damaged store may hold a scope this version does not know.
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute("UPDATE approved SET scope = 'workspace' WHERE id = ?", (item.id,))
+        self.assertEqual(self.store.loaded("other", "all"), ())
+        self.assertEqual(self.store.loaded(self.project, "all"), ())
+
     def test_loading_stays_within_the_caps(self):
         for index in range(22):
             item = self.store.propose(f"Fixture {index} " + "x" * 980, "all", self.project, "source", sequence=index + 1)

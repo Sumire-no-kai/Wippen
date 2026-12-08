@@ -98,7 +98,8 @@ class MemoryStore:
         result = []
         size = 0
         for item in self.items("approved"):
-            if item.scope == "all" and scope != "all" or item.scope == "project" and item.project != project:
+            # Fail closed: a scope this version does not know loads nowhere.
+            if not (item.scope == "all" and scope == "all" or item.scope == "project" and item.project == project):
                 continue
             text = redact_memory(item.text, self.secrets)
             if size + len(text) > LOADED_LIMIT:
