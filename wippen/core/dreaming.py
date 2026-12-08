@@ -27,8 +27,8 @@ from ..tools.recall_past import _open_history, _project
 IDLE_SECONDS = 12 * 60 * 60
 DISCOVERY_SECONDS = 1
 MAX_SOURCES = 4
-MAX_LOG_BYTES = 2 * 1024**2
-SOURCE_CHARACTERS = 6_000
+MAX_LOG_BYTES = 8 * 1024**2
+SOURCE_CHARACTERS = 20_000
 MAX_PROPOSALS = 8
 # Eight 1,000-character candidates with their JSON fields and IDs come to
 # about 8,700 characters, which fits even at one token per character. The rest
@@ -109,12 +109,13 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
         # Bookkeeping records, such as those of a resume without new input,
         # leave the digest unchanged.
         content = hashlib.sha256()
-        # Keep the tail of the selected textual projection and check the
-        # complete source for trust, including events after that text.
+        # Retain early user text and summaries before adding recent replies.
+        # Check the complete source for trust, even when both excerpts fill up.
         item = record_text(first, tool_output=False)
         _hash_text(content, item)
-        text = redact_memory(item, store.secrets)[-SOURCE_CHARACTERS:]
-        title = item
+        title = redact_memory(item, store.secrets)
+        priority = title[:SOURCE_CHARACTERS]
+        replies = ""
         for row in rows:
             if monotonic() >= deadline:
                 return None
@@ -124,13 +125,20 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
             if item := record_text(row, tool_output=False):
                 _hash_text(content, item)
                 clean = redact_memory(item, store.secrets)
-                text = (text + "\n" + clean)[-SOURCE_CHARACTERS:]
+                if row["event"] == "model.finished":
+                    replies = (replies + "\n" + clean if replies else clean)[-SOURCE_CHARACTERS:]
+                elif len(priority) < SOURCE_CHARACTERS:
+                    priority = (priority + "\n" + clean if priority else clean)[:SOURCE_CHARACTERS]
                 if not title.strip() and row["event"] == "user.message":
-                    title = item
+                    title = clean
+        room = SOURCE_CHARACTERS - len(priority) - bool(priority)
+        text = priority
+        if replies and room > 0:
+            text += ("\n" if priority else "") + replies[-room:]
         if not text.strip() or revision(os.fstat(stream.fileno())) != stamp:
             return None
     return DreamSource(path, path.stem, project_key(identity), stamp, text, content.hexdigest(),
-                       shorten(redact_memory(title, store.secrets)) or "[no typed input]", project_label(identity),
+                       shorten(title) or "[no typed input]", project_label(identity),
                        info.st_mtime)
 
 

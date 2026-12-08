@@ -92,6 +92,47 @@ class DreamTests(TestCase):
         self.assertEqual([item.path for item in sources], [source])
         self.assertNotIn("unterminated", sources[0].text)
 
+    def test_source_prefers_early_typed_inputs_and_summaries_to_replies(self):
+        with EventLog(self.logs) as log:
+            log.append("session.started", task="Expanded first input", typed="First input", **self.fields)
+            log.append("model.finished", message={"text": "First reply"})
+            log.append("user.message", text="Expanded second input", typed="Second input")
+            log.append("context.compacted", window={"checkpoint": None, "messages": [
+                {"role": "user", "kind": "compaction_resume", "text": "Compaction summary"},
+            ]})
+            log.append("model.finished", message={"text": "Latest reply"})
+        os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
+        source, = self.selection()
+        self.assertEqual(source.text, "First input\nSecond input\nCompaction summary\nFirst reply\nLatest reply")
+
+    def test_source_cap_applies_to_redacted_text_and_keeps_newest_reply_last(self):
+        secret = "exact-fixture-secret-" * 25
+        self.store = MemoryStore(self.root / "config", (secret,))
+        with EventLog(self.logs) as log:
+            log.append("session.started", typed=secret + " " + "α" * 19_960, **self.fields)
+            log.append("model.finished", message={"text": "old reply " * 40})
+            log.append("model.finished", message={"text": "newest reply"})
+        os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
+        source, = self.selection()
+        self.assertEqual(len(source.text), 20_000)
+        self.assertTrue(source.text.startswith("[credential removed] α"))
+        self.assertTrue(source.text.endswith("newest reply"))
+        plan = plan_dream((source,), lambda inputs, outputs: Decimal(inputs + outputs))
+        self.assertGreater(plan.input_tokens, len((PROMPT + plan.task).encode("utf-8")))
+        self.assertEqual(plan.cost, plan.input_tokens + plan.output_tokens)
+
+    def test_logs_between_two_and_eight_mib_are_eligible(self):
+        with EventLog(self.logs) as log:
+            log.append("session.started", typed="Durable input.", **self.fields)
+            log.append("fixture.padding", data="x" * (3 * 1024**2))
+        os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
+        self.assertEqual([entry.path for entry in self.selection()], [log.path])
+        with EventLog(self.logs) as large:
+            large.append("session.started", typed="Oversize input.", **self.fields)
+            large.append("fixture.padding", data="x" * (8 * 1024**2))
+        os.utime(large.path, (self.now - IDLE_SECONDS - 1,) * 2)
+        self.assertEqual([entry.path for entry in self.selection()], [log.path])
+
     def test_budget_and_project_scope(self):
         other = self.root / "other"
         other.mkdir()
