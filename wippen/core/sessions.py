@@ -23,7 +23,7 @@ from .cost import CostLedger, PriceCall, SessionCost
 from .rule_items import Item, RuleError, chat_items
 from .input_draft import InputDraft, input_draft
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, TornLogTail, block_locations, event_log_version, log_in_use
-from .file_versions import FileVersion
+from .file_versions import UNREAD_VERSION, FileVersion, earlier_file_versions
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
 )
@@ -144,6 +144,7 @@ class InputBoundary:
     rules: dict | None
     chat: tuple[Item, ...]
     draft: InputDraft
+    file_versions: dict[str, str | None]
 
 
 def _complete_lines(stream: BinaryIO, through_sequence: int | None = None,
@@ -411,6 +412,12 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     input_data = first
     media_sequences: dict[str, int] = {}
     file_versions: dict[str, str | None] = {}
+    if fork_sequence:
+        # The source's later history read or wrote these. The branch must read them again.
+        unread = _field(first, "forked_unread_files", list, default=[])
+        if not all(isinstance(item, str) and Path(item).is_absolute() for item in unread):
+            raise ResumeError("Cannot resume at record 1: invalid unread branch files.")
+        file_versions.update(dict.fromkeys(unread, UNREAD_VERSION))
     recovery = None
     completed_tool_turn = None
     # Keep a media-corrected batch until the log commits later progress.
@@ -433,7 +440,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     trust = HistoryTrust()
     if task is not None and 1 in targets:
         boundaries[1] = InputBoundary(None, (), (), "", copy(meter), (), (), instructions, rules, chat,
-                                     _input_draft(first, task=True))
+                                     _input_draft(first, task=True), dict(file_versions))
     for record in records:
         event, data = record["event"], record["data"]
         try:
@@ -467,6 +474,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 todos, roots = list(boundary.todos), list(boundary.roots)
                 answer, meter, draft = boundary.answer, copy(boundary.meter), boundary.draft
                 instructions, rules, chat = boundary.instructions, boundary.rules, boundary.chat
+                file_versions = earlier_file_versions(file_versions, boundary.file_versions)
                 withdrawable = recovery = legacy_recovery = completed_tool_turn = None
                 one_shot_open = False
                 reply_tokens = 0
@@ -499,6 +507,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     boundaries[sequence] = InputBoundary(
                         conversation, tuple(pending), tuple((user, reply) for user, reply in exchanges),
                         answer, copy(meter), tuple(todos), tuple(roots), instructions, rules, chat, _input_draft(data),
+                        dict(file_versions),
                     )
                 draft = None
                 input_data = data
@@ -581,7 +590,10 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             elif event == "model.finished":
                 saved_message = _field(data, "message", dict, NoneType)
                 if saved_message is None:
-                    if one_shot_open and legacy_recovery is None:
+                    # As in the loop, the text of a complete reply that cannot be
+                    # sent back is the answer. A failed attempt, which records
+                    # its `error` in every log version, leaves the answer as it was.
+                    if one_shot_open and legacy_recovery is None and "error" not in data:
                         one_shot_answer = _field(data, "partial_text", str, NoneType, default=None) or one_shot_answer
                     continue  # This model attempt supplied no replayable reply.
                 withdrawable, media_sequences = None, {}

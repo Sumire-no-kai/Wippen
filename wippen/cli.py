@@ -947,9 +947,7 @@ def _run_provider(
                     print(f"wippen: {exc}", file=sys.stderr)
                     print(_one_shot_json(log, todos, "", "input_refused", 0))
                     return 1
-                draft_fields = {"typed": args.task}
-                if args.image:
-                    draft_fields["draft_attachment_count"] = len(args.image)
+                draft_fields = {"typed": args.task, "draft_attachment_count": len(args.image)}
                 opening.start({**started, **draft_fields}, message=message)
                 current_log.attach(log)
                 result = run(

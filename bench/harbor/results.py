@@ -100,11 +100,14 @@ def trial_metrics(directory: Path) -> tuple[Path | None, dict]:
     inputs = cache = outputs = 0
     unknown = False
     cost = SessionCost()
+    compactions = {"primary": 0, "children": 0}
     for path, start in _linked_logs(directory):
         root = root or path
         ledger = CostLedger()
         for row in records(path):
             event, data = row["event"], row["data"]
+            if event == "context.compacted":
+                compactions["primary" if path == root else "children"] += 1
             if event in ("subagent.linked", "session.finished"):
                 continue
             ledger, _ = ledger.advance(event, data, datetime.fromisoformat(row["time"]))
@@ -129,7 +132,8 @@ def trial_metrics(directory: Path) -> tuple[Path | None, dict]:
         "n_cache_tokens": None if unknown else cache,
         "n_output_tokens": None if unknown else outputs,
         "cost_usd": None if cost.unpriced_calls else float(cost.known_usd),
-        "metadata": {"wippen_cost": cost.record(), "wippen_event_log": f"wippen/{root.name}"},
+        "metadata": {"wippen_cost": cost.record(), "wippen_event_log": f"wippen/{root.name}",
+                     "wippen_compactions": compactions},
     }
 
 

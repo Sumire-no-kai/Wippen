@@ -8,7 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from PIL import Image
 from prompt_toolkit.input import create_pipe_input
@@ -256,6 +256,33 @@ class MediaSubmissionTests(unittest.TestCase):
             self.assertEqual(repl.run(resume="latest"), 0)
         self.assertEqual(prompt.call_args.kwargs["default"], "")
         notice.assert_any_call("The original typed input was not recorded and cannot be restored.")
+
+    def test_legacy_withdrawn_media_without_a_staged_count_restores_text_with_a_notice(self):
+        lost = "The typed text was restored, but its images and other attachments could not be put back."
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                temporary, self.root = workspace()
+                self.addCleanup(temporary.cleanup)
+                repl = self.repl(Endpoint(denied()), lambda text: MIXED)
+                with patch.object(repl._prompt, "prompt", side_effect=["review image", "/exit"]):
+                    self.assertEqual(repl.run(), 0)
+                (path,) = (self.root / "logs").glob("*.jsonl")
+                rows = events_of(path)
+                submitted = next(row for row in rows if row["event"] == "user.message")["data"]
+                # The expanded reference, not the user, supplied this image.
+                self.assertEqual(submitted["draft_attachment_count"], 0)
+                if legacy:
+                    del submitted["draft_attachment_count"]
+                    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                restored = restore(path, repl.settings.started)
+                self.assertEqual((restored.draft.text, restored.draft.attachments), ("review image", ()))
+                with (
+                    patch.object(repl.display, "notice") as notice,
+                    patch.object(repl._prompt, "prompt", side_effect=["/exit"]) as prompt,
+                ):
+                    self.assertEqual(repl.run(resume="latest"), 0)
+                self.assertEqual(prompt.call_args.kwargs["default"], "review image")
+                self.assertEqual(call(lost) in notice.call_args_list, legacy)
 
     def test_full_attachment_window_rejected_before_committing_new_input(self):
         model = Endpoint(answer())

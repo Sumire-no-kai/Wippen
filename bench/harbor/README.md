@@ -188,7 +188,8 @@ harbor run -d "$TB_DATASET" --env docker \
 Read the trial result for `agent_result.n_input_tokens`,
 `agent_result.n_cache_tokens`, `agent_result.n_output_tokens` and
 `agent_result.cost_usd`. `agent_result.metadata.wippen_cost` preserves known
-charges when usage is incomplete. The original JSONL, saved outputs and
+charges when usage is incomplete, and `agent_result.metadata.wippen_compactions`
+counts the context compactions in the primary log and in its children. The original JSONL, saved outputs and
 attachments are under `agent/wippen/`, and `agent/wippen.audit.txt` is
 derived after log sync. The adapter reads the complete prefix if the runtime
 interrupts the final record. If the host cannot read the logs, the metrics
@@ -245,3 +246,9 @@ trials each, and the subset's rate is the mean over all 160. Put Wippen and
 the row side by side per task, per category and over the 32 tasks, each with
 its number of trials. Publish the comparison alongside the leaderboard,
 naming the 32 tasks, and never as a Terminal-Bench 4.1 score.
+
+Report how many of Wippen's trials compacted their context, and the success
+rate of trials with and without a compaction, from `wippen_compactions`.
+This is a diagnostic of Wippen's context management on long tasks, not part
+of the comparison: the leaderboard rows record no such count, and a task that
+runs long enough to compact is also harder.
