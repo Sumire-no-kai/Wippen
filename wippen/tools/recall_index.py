@@ -42,7 +42,11 @@ def _connect(directory: Path, wait: float = RECALL_WAIT) -> sqlite3.Connection:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or os.name != "nt" and info.st_mode & 0o077:
         raise OSError("Recall index is not a private regular file.")
-    return sqlite3.connect(path, timeout=wait)
+    db = sqlite3.connect(path, timeout=wait)
+    # Zero the space every deletion frees, so removed text does not stay in
+    # free pages. Re-indexing and archiving free rows too.
+    db.execute("PRAGMA secure_delete = ON")
+    return db
 
 
 def _database(directory: Path) -> sqlite3.Connection:
@@ -63,8 +67,12 @@ def _forget(db: sqlite3.Connection, name: str) -> None:
     db.execute("DELETE FROM sessions WHERE name = ?", (name,))
 
 
-def forget_index(path: Path) -> None:
-    """Remove a session from the derived index if one exists."""
+def forget_index(path: Path, *, erase: bool = False) -> None:
+    """Remove a session from the derived index if one exists.
+
+    erase, for a permanent delete, also removes the session's text from the
+    FTS5 index structure, including copies from earlier revisions.
+    """
     if not (path.parent / INDEX_NAME).exists():
         return
     try:
@@ -76,6 +84,14 @@ def forget_index(path: Path) -> None:
             names = db.execute("SELECT name FROM sessions WHERE session_id = ?", (path.stem,)).fetchall()
             for (name,) in names:
                 _forget(db, name)
+            if erase:
+                # FTS5 records a deletion as a marker in a new segment and keeps
+                # the old entries until segments merge. Merging every segment
+                # drops them, here and from earlier re-indexing or archiving.
+                # The FTS5 secure-delete option (SQLite 3.42) would remove only
+                # this deletion's entries, and older SQLite cannot read the
+                # index afterwards.
+                db.execute("INSERT INTO searchable(searchable) VALUES('optimize')")
     except sqlite3.OperationalError as exc:
         if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY:
             raise

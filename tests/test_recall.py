@@ -323,6 +323,39 @@ class RecallTests(unittest.TestCase):
             archive(self.log.path.parent / f"{second}.jsonl")
         holder.execute("COMMIT")
 
+    def test_delete_erases_the_session_text_from_the_index_file(self):
+        from wippen.core.memory_items import MemoryStore
+        from wippen.core.session_lifecycle import archive, delete
+
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        # No other indexed text starts with these UTF-8 lead bytes, so FTS5
+        # stores their first trigram whole instead of after a shared prefix.
+        marks = {"archived": "☃☄☇☈", "deleted": "жфщю"}
+        paths = {}
+        for name, mark in marks.items():
+            with EventLog(self.log.path.parent) as source:
+                source.append("session.started", task=None, workdir=str(self.root))
+                source.append("user.message", text=f"keyword {mark}")
+            paths[name] = source.path
+        self.ask(query="keyword", scope="past")
+        # A later revision is indexed again, leaving the earlier rows behind.
+        for path in paths.values():
+            last = json.loads(path.read_text().splitlines()[-1])
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(last | {"sequence": 3, "data": {"text": "keyword again"}}) + "\n")
+        self.ask(query="keyword", scope="past")
+        index = self.log.path.parent / "recall.sqlite3"
+        for mark in marks.values():
+            self.assertTrue(mark[:3].encode() in index.read_bytes(), mark)
+        archive(paths["archived"])
+        store = MemoryStore(self.root / "memory")
+        for path in paths.values():
+            delete(path, store, (), frozenset())
+        stored = index.read_bytes()
+        for mark in marks.values():
+            self.assertFalse(mark.encode() in stored, mark)
+            self.assertFalse(mark[:3].encode() in stored, mark)
+
     def test_index_reports_only_skipped_logs_in_scope(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
         matching = self.older()
