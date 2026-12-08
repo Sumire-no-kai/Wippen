@@ -36,10 +36,10 @@ class ScanBudget:
         if monotonic() >= self.deadline:
             raise ScanStopped
 
-    def read_record(self, stream, *, charge: bool = True) -> dict | None:
+    def read_record(self, stream, *, charge: bool = True, probe_limit: int | None = None) -> dict | None:
         self.check()
         # An uncharged first record is still bounded by the whole byte budget.
-        limit = self.bytes_left if charge else PAST_BYTES
+        limit = self.bytes_left if charge else (PAST_BYTES if probe_limit is None else probe_limit)
         if limit <= 0:
             # A spent budget proves a complete scan only at the end of the file.
             if stream.read(1):
@@ -48,6 +48,7 @@ class ScanBudget:
         line = stream.readline(limit)
         if charge:
             self.bytes_left -= len(line)
+        self.check()
         if not line:
             return None
         if not line.endswith(b"\n"):
@@ -55,6 +56,7 @@ class ScanBudget:
                 raise ScanStopped
             raise ValueError("Incomplete session record.")
         record = json.loads(line)
+        self.check()
         # Valid JSON of another shape would fail later with an error outside
         # the per-log handling, ending the whole search for one damaged log.
         if not isinstance(record, dict) or not isinstance(record.get("data"), dict):

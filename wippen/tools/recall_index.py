@@ -10,7 +10,7 @@ from time import monotonic
 from ..core.sessions import HistoryTrust, ResumeError
 from ..core.session_visibility import is_hidden
 from .recall import Hits, fold, matching_excerpt
-from .recall_past import PAST_BYTES, ScanBudget, ScanStopped, _candidates, _open_history, _project, past_text
+from .recall_past import ScanBudget, ScanStopped, _candidates, _open_history, _project, past_text
 
 INDEX_NAME = "recall.sqlite3"
 BUILD_SECONDS = 3.0
@@ -167,19 +167,21 @@ def _refresh(db, path, scrub):
                         stamp = revision(opened)
                         if snapshots.get(source.name) == stamp:
                             continue
-                        first = budget.read_record(stream, charge=False)
+                        first = budget.read_record(stream, charge=False, probe_limit=BUILD_BYTES)
                         project = _searchable_project(source, first)
                         # Count only logs past recall covers, as the scan does.
-                        if project is not None and opened.st_size > min(PAST_BYTES, budget.bytes_left):
+                        if project is not None and opened.st_size > budget.bytes_left:
                             skipped += 1
                             continue
                         parsed = None if project is None else _read_source(stream, first, project, budget, scrub)
                         if revision(os.fstat(stream.fileno())) != stamp:
                             continue
                     if source.name in snapshots:
+                        budget.check()
                         _forget(db, source.name)
                     if parsed is None:
                         continue
+                    budget.check()
                     identifier, project, untrusted, rows = parsed
                     db.execute("INSERT INTO sessions VALUES (?,?,?,?,?)",
                                (source.name, stamp, identifier, project, untrusted))
@@ -197,14 +199,15 @@ def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | No
     """Find BM25 candidates, then verify their file revision and original record."""
     hits = Hits()
     marked = False
-    budget = ScanBudget(monotonic() + 1, PAST_BYTES)
+    budget = ScanBudget(monotonic() + 1, BUILD_BYTES)
     try:
         with _open_history(path) as current:
-            first = budget.read_record(current, charge=False)
+            first = budget.read_record(current, charge=False, probe_limit=BUILD_BYTES)
         if first is None or first["event"] != "session.started":
             return None
         with closing(_database(path.parent)) as db:
-            refreshed, read, unreadable, skipped, stopped = _refresh(db, path, scrub)
+            refreshed, read, unreadable, skipped, refresh_stopped = _refresh(db, path, scrub)
+            stopped = refresh_stopped
             budget.deadline = monotonic() + 1
             phrase = '"' + query.replace('"', '""') + '"'
             candidates = db.execute(
@@ -250,6 +253,8 @@ def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | No
     progress = f"Refreshed {refreshed} sessions, read {read:,} bytes for the index and checked {checked} index candidates."
     if unreadable or skipped or stopped:
         progress += f" Skipped {skipped} over budget and {unreadable} unreadable logs. Index coverage may be partial."
+    if skipped or refresh_stopped:
+        progress += " Some logs are not yet indexed."
     if capped:
         # Unchecked candidates are not counted, so a count would understate.
         hits.omitted = 0

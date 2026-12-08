@@ -379,10 +379,45 @@ class RecallTests(unittest.TestCase):
         matching = self.older()
         self.older(child=True, body=4_000)
         self.older(body=4_000)
-        with patch("wippen.tools.recall_index.PAST_BYTES", 3_000):
+        with patch("wippen.tools.recall_index.BUILD_BYTES", 3_000):
             result = self.ask(query="keyword", scope="past")
         self.assertIn(f"Session {matching}, sequence 2", result)
         self.assertIn("Skipped 1 over budget", result)
+
+    def test_index_accepts_a_large_header_at_its_build_budget(self):
+        from wippen.tools.recall_index import search_index
+
+        identifier = self.older(header=9 * 1024**2)
+        size = (self.log.path.parent / f"{identifier}.jsonl").stat().st_size
+        with patch("wippen.tools.recall_index.BUILD_BYTES", size):
+            result = search_index(self.log.path, "keyword", None, scrub=lambda text: text)
+        if result is None:
+            self.skipTest("SQLite build has no trigram index.")
+        self.assertIn(f"Session {identifier}, sequence 2", result)
+        self.assertIn("Refreshed 1 sessions", result)
+
+    def test_index_retries_a_revision_whose_projection_expires(self):
+        from wippen.tools.recall_index import search_index
+
+        identifier = self.older()
+        clock = [0.0]
+
+        def slow_scrub(text):
+            if text == str(self.root):
+                clock[0] = 10.0
+            return text
+
+        with (patch("wippen.tools.recall_index.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_past.monotonic", lambda: clock[0])):
+            expired = search_index(self.log.path, "keyword", None, scrub=slow_scrub)
+            if expired is None:
+                self.skipTest("SQLite build has no trigram index.")
+            self.assertNotIn(identifier, expired)
+            self.assertIn("not yet indexed", expired)
+            self.assertIn("Refreshed 0 sessions", expired)
+            retried = search_index(self.log.path, "keyword", None, scrub=lambda text: text)
+        self.assertIn(identifier, retried)
+        self.assertIn("Refreshed 1 sessions", retried)
 
     def test_past_scopes_project_and_propagates_a_late_marker(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="project")
