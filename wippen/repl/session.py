@@ -348,7 +348,7 @@ class Repl:
             return
         text = message.text
         # The log keeps what was sent, so a resumed session sends it again.
-        draft_fields = {"draft_attachment_count": len(self._attachments)} if self._attachments else {}
+        draft_fields = {"draft_attachment_count": len(self._attachments)}
         self.log.append("user.message", turn=self.turn + 1, text=text, typed=typed, **draft_fields,
                         **content_fields(message, self.log.attachments))
         input_sequence = self.log.sequence
@@ -481,6 +481,8 @@ class Repl:
         self._attachments[:] = draft.attachments if draft is not None else ()
         if draft is not None and draft.text is None:
             self.display.notice("The original typed input was not recorded and cannot be restored.")
+        elif draft is not None and draft.attachments_unknown:
+            self.display.notice("The typed text was restored, but its images and other attachments could not be put back.")
 
     def _confirm_attachment_retry(self) -> bool:
         """Use a separate prompt so Enter alone never authorizes withdrawal."""

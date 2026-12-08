@@ -87,11 +87,10 @@ def fork_session(source: EventLog, sequence: int, draft: InputDraft) -> Path:
                         data.update(task=None, interactive=True)
                     fields = {}
                     if draft.text is not None:
-                        fields["typed"] = draft.text
+                        fields.update(typed=draft.text, draft_attachment_count=len(draft.attachments))
                     if draft.attachments:
                         message = UserMessage.from_blocks((TextBlock(draft.text or ""), *draft.attachments))
-                        fields.update(text=message.text, draft_attachment_count=len(draft.attachments),
-                                      **content_fields(message, branch.attachments))
+                        fields.update(text=message.text, **content_fields(message, branch.attachments))
                         media.update(block["sha256"] for block in fields["content_blocks"] if block["type"] != "text")
                     data.update(forked_from_session_id=source.session_id, forked_from_sequence=sequence, forked_input=fields)
                 locations = tuple(block_locations(event, data))

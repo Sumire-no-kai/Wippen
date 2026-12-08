@@ -182,7 +182,7 @@ Read-only children also have no extra turn, token or session deadline by default
 
 ## Drafts and restore points
 
-When Wippen withdraws a rejected input, it puts your typed text back in the editor and keeps explicitly staged attachments. Sending it again rereads `@path` and uses the current custom command template. The draft survives reopening the session. If an older log has no recorded typed text, the editor stays empty and Wippen displays a notice.
+When Wippen withdraws a rejected input, it puts your typed text back in the editor and keeps explicitly staged attachments. Sending it again rereads `@path` and uses the current custom command template. The draft survives reopening the session. If an older log has no recorded typed text, the editor stays empty and Wippen displays a notice. If it has the typed text but not which attachments you staged, Wippen restores the text without attachments and says so.
 
 Run `/rewind`, pick a user input, and choose which state to restore.
 
