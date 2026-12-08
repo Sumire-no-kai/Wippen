@@ -153,6 +153,20 @@ class MemoryItemsTests(TestCase):
         self.assertLessEqual(sum(len(item.text) for item in items), LOADED_LIMIT)
         self.assertEqual(len(self.store.items("approved")), 22)
 
+    def test_items_left_out_by_the_caps_are_named_at_start_and_in_the_list(self):
+        for index in range(22):
+            item = self.store.propose(f"Fixture {index} " + "x" * 980, "all", self.project, "source", sequence=index + 1)
+            self.store.change("approve", item.id)
+        warning = "12 of 22 items that apply here did not load"
+        sent, _, _ = self.run_cli("Run once.")
+        self.assertIn(warning, self.stderr)
+        self.assertEqual(sent[0]["system"].count("- Fixture"), 10)
+        _, shown, _ = self.run_cli(keys="/memory\r/quit\r")
+        self.assertEqual(shown.count(warning), 2)
+        self.assertEqual(shown.count("over the load caps"), 12)
+        _, errors = self.memory_list()
+        self.assertTrue(any(warning in error for error in errors))
+
     def test_caps_and_control_characters_apply_to_the_stored_text(self):
         store = MemoryStore(self.config, ("private",))
         with self.assertRaisesRegex(MemoryItemError, "1,000"):

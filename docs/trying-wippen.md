@@ -288,7 +288,9 @@ an approved item. Each entry shows its scope, with the project of a
 project-scoped item, its size in characters, and the session and record
 or dreaming run it came from. An approved item also shows whether new
 sessions in this project load it, and the last line gives their totals
-against the load caps. The project is named from the source session's log
+against the load caps. When more approved items apply than the caps
+allow, a warning here and at the start of each new session says how many
+did not load. The project is named from the source session's log
 while that log is in the session directory. Approval and edits affect
 future sessions. A resumed session keeps the system prompt that was
 originally sent.

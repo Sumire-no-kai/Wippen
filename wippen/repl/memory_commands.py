@@ -77,6 +77,8 @@ def connect_memory(repl, store: MemoryStore, *, project: str, identity: str, rea
         size = sum(len(item.text) for item in load.items)
         session.display.notice(f"New sessions here load {len(load.items)}/{LOADED_COUNT} items · "
                                f"{size:,}/{LOADED_LIMIT:,} characters")
+        if (warning := load.cap_warning()) is not None:
+            session.display.error(warning)
 
     def command(session, arguments: str) -> None:
         if session.memory_temporary:

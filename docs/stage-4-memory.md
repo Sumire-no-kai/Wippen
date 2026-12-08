@@ -103,7 +103,8 @@ incompatible version and upgrades an older one at its next write. Rows are
 written by column name, so a compatible version can add a column.
 Approval moves a candidate atomically and retains its source. Each item is
 limited to 1,000 characters. New sessions can load up to 20 approved items and
-10,000 characters. A resume reuses the original prompt and recorded item IDs.
+10,000 characters, newest approval first. When more apply, a warning at session
+start and in `/memory` names how many did not load. A resume reuses the original prompt and recorded item IDs.
 Proposals can come from `propose_memory` or a user-approved dreaming run.
 
 An interactive start can offer a quoted dreaming run if it finds eligible idle

@@ -544,13 +544,16 @@ def _run_provider(
             fields["memory_temporary"] = True
             return fields
         try:
-            items = memory.loaded(memory_project, config.memory.read)
+            load = memory.load(memory_project, config.memory.read)
         except MemoryItemError as exc:
             report_memory(f"{exc} Starting without approved memory.")
             return fields
         except (OSError, DatabaseError):
             report_memory("Could not read approved memory. Starting without it.")
             return fields
+        if (warning := load.cap_warning()) is not None:
+            report_memory(warning)
+        items = load.items
         if items:
             fields["memory_loaded"] = [item.id for item in items]
             notes = "\n".join(f"- {item.text}" for item in items)
