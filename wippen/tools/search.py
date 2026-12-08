@@ -46,7 +46,7 @@ def _walk(
             # negation rules when applying parent specifications in order.
             # PathSpec 0.12.1 and gitignore(5), checked 2026-12-01.
             with open_text(workspace.resolve(str(ignore)), errors="surrogateescape") as stream:
-                spec += ((directory, GitIgnoreSpec.from_lines(stream)),)
+                spec += ((directory, _ignore_spec(stream)),)
         children = sorted(directory.iterdir(), key=lambda candidate: candidate.name)
     except (ReadError, OSError, UnicodeError, ValueError):
         return
@@ -72,6 +72,23 @@ def _walk(
             yield from _walk(workspace, path, spec, include_directories=include_directories)
         elif path.is_file():
             yield path
+
+
+def _ignore_spec(lines: Iterator[str]) -> GitIgnoreSpec:
+    """Compile each line alone, so one invalid pattern cannot hide or break the walk.
+
+    PathSpec rejects some patterns, such as `[z-a]` or one ending in a
+    backslash. Git 2.55.0 matched nothing with them and still applied the
+    file's other lines (observed 2026-12-08). Kept patterns stay in file
+    order for negation.
+    """
+    patterns = []
+    for line in lines:
+        try:
+            patterns.extend(GitIgnoreSpec.from_lines((line,)).patterns)
+        except (ValueError, re.error):
+            continue
+    return GitIgnoreSpec(patterns)
 
 
 def search(workspace: Workspace, args: dict) -> str:

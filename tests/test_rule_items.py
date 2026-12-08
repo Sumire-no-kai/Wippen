@@ -200,16 +200,37 @@ class RuleItemsTests(unittest.TestCase):
             {"event": "user.message", "sequence": 2, "data": {"text": "Request."}},
             {"event": "rules.changed", "data": self.load().change_fields() | {"chat_rules": [discarded]}},
             {"event": "conversation.rewound", "data": {"input_sequence": 2}},
+            # The REPL records the current files when they differ from the
+            # rules restored at the rewind boundary.
+            {"event": "rules.changed", "data": self.load().change_fields()},
         ]
         for target in (1, 2):
             with self.subTest(target=target):
-                events[-1]["data"]["input_sequence"] = target
+                events[-2]["data"]["input_sequence"] = target
                 note = restated_rules(events)
                 self.assertIn("All projects:\n- [same] Current file rule.", note)
                 self.assertIn("[retained] Keep this chat rule.", note)
                 self.assertIn("[discarded]", note)
                 self.assertNotIn("Rewound chat rule.", note)
                 self.assertNotIn("Original file rule.", note)
+
+    def test_rewind_restores_file_rules_that_match_the_current_files(self):
+        files = self.load()
+        files.all.write((Item.parse(instruction("same", "Original file rule.")),))
+        started = self.load()
+        files.all.write((Item.parse(instruction("same", "Edited file rule.")),))
+        events = [
+            {"event": "session.started", "data": {"task": "Initial task.", "rules": started.record()}},
+            {"event": "user.message", "sequence": 2, "data": {"text": "Request."}},
+            {"event": "rules.changed", "data": self.load().change_fields()},
+            # Suppose the file then returned to its start text outside this
+            # session: after the rewind the REPL has no difference to record.
+            {"event": "conversation.rewound", "data": {"input_sequence": 2}},
+        ]
+        self.assertNotIn("Edited file rule.", restated_rules(events))
+        # A difference from the restored boundary is recorded and restated.
+        events.append({"event": "rules.changed", "data": self.load().change_fields()})
+        self.assertIn("- [same] Edited file rule.", restated_rules(events))
 
     def test_resume_keeps_prefix_and_replays_exact_notice_once(self):
         first = Item.parse(instruction("a", "Original"))

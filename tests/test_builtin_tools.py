@@ -296,6 +296,18 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertIn("1 more matches", regex.text)
         self.assertTrue(self.call("search_files", {"mode": "regex", "pattern": "["}).is_error)
 
+    def test_invalid_gitignore_patterns_are_skipped_like_git(self):
+        # Git 2.55.0 matched nothing with these two patterns and still
+        # applied the file's other lines (observed 2026-12-08).
+        (self.project / ".gitignore").write_text("[z-a]\nfoo\\\n*.log\n")
+        (self.project / "notes.txt").write_text("needle")
+        (self.project / "debug.log").write_text("needle")
+        listed = self.call("search_files", {"mode": "glob", "pattern": "*"})
+        self.assertFalse(listed.is_error)
+        self.assertIn("notes.txt", listed.text)
+        self.assertNotIn("debug.log", listed.text)
+        self.assertIn("notes.txt", self.call("search_files", {"mode": "regex", "pattern": "needle"}).text)
+
     def test_regex_skips_long_lines_and_reports_exhausted_scan_budget(self):
         (self.project / "a.txt").write_text("needle " + "a" * 100 + "\nneedle\n")
         (self.project / "b.txt").write_text("needle\n")

@@ -324,20 +324,20 @@ def restated_rules(events: Iterable[dict]) -> str:
     active: set[str] = set()
     chat: list = []
     instructions: dict = {}
-    before_input: dict[int, list] = {}
+    before_input: dict[int, tuple] = {}
     for event in events:
         name, data = event["event"], event["data"]
         if name == "user.message":
-            before_input[event["sequence"]] = chat
+            before_input[event["sequence"]] = (chat, files, active, instructions)
         elif name == "conversation.rewound":
-            chat = before_input[data["input_sequence"]]
+            # Replay restores the rules of the selected boundary. The REPL then
+            # records any difference between the current files and that state.
+            chat, files, active, instructions = before_input[data["input_sequence"]]
         if name not in ("session.started", "rules.changed"):
             continue
         if "chat_rules" in data:
             chat = data["chat_rules"]
             seen.update(dict.fromkeys(record["id"] for record in chat))
-        if name == "session.started":
-            before_input[1] = chat
         if isinstance(snapshot := data.get("rules"), dict):
             files = snapshot
             active = {identifier for scope in FILE_SCOPES for identifier in snapshot.get(scope, {}).get("ids", ())}
@@ -346,6 +346,8 @@ def restated_rules(events: Iterable[dict]) -> str:
                 original = files
         if name == "rules.changed":
             instructions = data.get("file_instructions") or {}
+        else:  # session.started: what a rewind to the task restores.
+            before_input[1] = (chat, files, active, instructions)
     current = chat_items(chat)
     sections = []
     for scope in FILE_SCOPES:

@@ -54,6 +54,17 @@ class UserCompactionContextTests(TestCase):
         nested = "- Do not:\n  - change the report format.\n- Preserve spelling."
         self.assertEqual(validate_quotes(("Preserve spelling.",), (nested,), 100), ("Preserve spelling.",))
 
+    def test_prose_after_a_list_keeps_its_sentences(self):
+        text = ("Fix these bugs:\n- login crash\n- logout crash\n\nNever modify the database\nschema. Keep tests.\n\n"
+                "- Never do the following:\n\n  delete reports")
+        accepted = ("Never modify the database schema.", "Keep tests.", "Never modify the database schema. Keep tests.")
+        # Indented text continues a list item, and a line after an item
+        # without a blank line belongs to that item.
+        rejected = ("delete reports", "login crash", "schema.", "Never modify the database")
+        self.assertEqual(validate_quotes(accepted + rejected, (text,), 1_000), accepted)
+        lazy = "- Never\ndelete reports"
+        self.assertEqual(validate_quotes(("delete reports",), (lazy,), 100), ())
+
     def test_records_use_typed_text_and_exclude_withdrawn_input(self):
         with TemporaryDirectory() as directory, EventLog(Path(directory)) as log:
             log.append("session.started", task="Expanded task.", typed="Initial input.")

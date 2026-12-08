@@ -184,7 +184,7 @@ def is_whole_statement(quote: str, text: str) -> bool:
     lines = text.strip("\r\n").splitlines()
     first_list = next((index for index, line in enumerate(lines) if _LIST_MARKER.match(line)), len(lines))
     prose = "\n".join(lines[:first_list])
-    for paragraph in re.split(r"\n[^\S\n]*\n", prose):
+    for paragraph in (*re.split(r"\n[^\S\n]*\n", prose), *_paragraphs_after_list(lines[first_list:])):
         unit = " ".join(paragraph.split())
         if wanted == unit or wanted in _SENTENCE_END.split(unit):
             return True
@@ -194,6 +194,34 @@ def is_whole_statement(quote: str, text: str) -> bool:
         wanted in (item, _LIST_MARKER.sub("", item, count=1))
         for item in _standalone_list_items(lines[first_list:])
     )
+
+
+def _paragraphs_after_list(lines: list[str]) -> Iterator[str]:
+    """Yield prose that follows a list, so its own sentences stay quotable.
+
+    A paragraph starts after a blank line at or left of the list's margin.
+    Deeper text continues a list item, and a line directly below an item
+    without a blank line is a lazy continuation of that item.
+    """
+    if not lines:
+        return
+    first_line = lines[0].expandtabs()
+    margin = len(first_line) - len(first_line.lstrip())
+    paragraph: list[str] = []
+    blank = False
+    for line in lines:
+        if not line.strip() or _LIST_MARKER.match(line):
+            if paragraph:
+                yield "\n".join(paragraph)
+            paragraph = []
+            blank = not line.strip()
+            continue
+        expanded = line.expandtabs()
+        if paragraph or (blank and len(expanded) - len(expanded.lstrip()) <= margin):
+            paragraph.append(line)
+        blank = False
+    if paragraph:
+        yield "\n".join(paragraph)
 
 
 def _standalone_list_items(lines: list[str]) -> tuple[str, ...]:
