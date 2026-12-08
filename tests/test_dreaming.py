@@ -1,8 +1,9 @@
 """Check consolidation selection and execution with a local fake model."""
 
+import io
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,14 +13,23 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+import anthropic
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
+
+from catalog_fixture import cli_main
+from test_repl import MockAnthropic, sse
+from wippen import cli
 from wippen.core.context import PreparedTurn
-from wippen.core.dreaming import IDLE_SECONDS, DreamRun, plan_dream, select_sources
+from wippen.core.dreaming import IDLE_SECONDS, MAX_PROPOSALS, DreamRun, plan_dream, select_sources
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession
-from wippen.core.memory_items import MemoryStore, project_key
+from wippen.core.memory_items import PENDING_LIMIT, MemoryStore, project_key
 from wippen.core.messages import AssistantMessage, ModelReply
 from wippen.core.session_visibility import archive_marker
 from wippen.repl.audit import audit_rows
+from wippen.repl.session import Repl
 
 
 class DreamTests(TestCase):
@@ -188,3 +198,43 @@ class DreamTests(TestCase):
         self.assertEqual(run.status, "completed")
         self.assertEqual([item.text for item in self.store.items("pending")], ["Keep batches small."])
         self.assertEqual(self.selection(), ())
+
+
+class DreamStartupTests(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.config = self.root / "config" / "wippen"
+        self.config.mkdir(parents=True)
+        (self.config / "config.json").write_text('{"shell_sandbox":false}')
+        self.logs = self.root / "logs"
+
+    def test_no_paid_run_is_offered_when_the_approval_list_cannot_take_its_reply(self):
+        store = MemoryStore(self.config)
+        project = project_key(str(self.work))
+        for number in range(PENDING_LIMIT - MAX_PROPOSALS + 1):
+            store.propose(f"Fixture candidate {number}.", "project", project, "source", sequence=1)
+        with EventLog(self.logs) as source:
+            source.append("session.started", task="Check the signed manifest.", workdir=str(self.work),
+                          provider="anthropic", model="claude-haiku-5-5")
+        os.utime(source.path, (time() - IDLE_SECONDS - 2,) * 2)
+        mock = MockAnthropic(sse("end_turn", text="Done."))
+        shown = io.StringIO()
+        with create_pipe_input() as keyboard:
+            keyboard.send_text("/quit\r")
+            with (
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parent),
+                                       "ANTHROPIC_API_KEY": "fixture-secret-token"}, clear=True),
+                patch.object(cli, "load_dotenv"), patch.object(anthropic, "Anthropic", return_value=mock.client),
+                patch("wippen.repl.session.Repl", side_effect=lambda settings: Repl(
+                    settings, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(shown))),
+                patch("wippen.repl.provider_dialog.confirm", return_value=True) as confirm,
+                patch.object(DreamRun, "start") as start,
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+            ):
+                code = cli_main(["--provider", "anthropic", "--workdir", str(self.work), "--log-dir", str(self.logs)])
+        self.assertEqual(code, 0)
+        confirm.assert_not_called()
+        start.assert_not_called()
+        self.assertIn("approval list is nearly full", shown.getvalue())

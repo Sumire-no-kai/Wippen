@@ -868,7 +868,8 @@ def _run_provider(
         from .repl.rules_commands import connect_rules
         from .repl.memory_commands import connect_memory, memory_notice
         from .repl.lifecycle_commands import connect_lifecycle
-        from .core.dreaming import DreamRun, OUTPUT_TOKENS, plan_dream, select_sources
+        from .core.dreaming import DreamRun, MAX_PROPOSALS, OUTPUT_TOKENS, plan_dream, select_sources
+        from .core.memory_items import PENDING_LIMIT
         from .providers.pricing import estimate_request_cost
 
         relaunch = None
@@ -883,10 +884,17 @@ def _run_provider(
                 return
             try:
                 sources = select_sources(directory, memory, config.memory.write, memory_project)
+                # A full approval list refuses the candidates only after the
+                # request has been paid for, so leave room for a whole reply.
+                full = bool(sources) and len(memory.items("pending")) + MAX_PROPOSALS > PENDING_LIMIT
             except (OSError, DatabaseError, MemoryItemError):
                 session.display.error("Could not check sessions for dreaming.")
                 return
             if not sources:
+                return
+            if full:
+                session.display.notice("Dreaming was skipped because the approval list is nearly full. "
+                                       "Review it with /memory.")
                 return
             plan = plan_dream(
                 sources, lambda inputs, outputs: estimate_request_cost(args.provider, origin, model, inputs, outputs),
