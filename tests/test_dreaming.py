@@ -19,7 +19,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
-from catalog_fixture import cli_main
+from catalog_fixture import _WINDOWS_RUNTIME, cli_main
 from test_repl import MockAnthropic, sse
 from wippen import cli
 from wippen.core.context import PreparedTurn
@@ -291,8 +291,10 @@ class DreamStartupTests(TestCase):
         with create_pipe_input() as keyboard:
             keyboard.send_text("/quit\r")
             with (
-                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parent),
-                                       "ANTHROPIC_API_KEY": "fixture-secret-token"}, clear=True),
+                # The relaunch path calls the CLI directly, so keep the Windows
+                # locations that cli_main would otherwise restore.
+                patch.dict(os.environ, {**_WINDOWS_RUNTIME, "XDG_CONFIG_HOME": str(self.config.parent),
+                                        "ANTHROPIC_API_KEY": "fixture-secret-token"}, clear=True),
                 patch.object(cli, "load_dotenv"),
                 patch.object(anthropic, "Anthropic", return_value=client),
                 patch("wippen.repl.session.Repl", side_effect=lambda settings: Repl(
