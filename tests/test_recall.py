@@ -171,7 +171,8 @@ class RecallTests(unittest.TestCase):
         directory.mkdir()
         (directory / "config.json").write_text('{"memory":{"recall_past_sessions":true}}')
         with patch("wippen.config._user_directory", return_value=directory):
-            self.assertEqual(load_config(self.root, {}).memory.read, "project")
+            settings = load_config(self.root, {}).memory
+            self.assertEqual((settings.read, settings.write), ("all", "all"))
             project = self.root / ".wippen"
             project.mkdir()
             (project / "config.json").write_text('{"memory":{"recall_past_sessions":true}}')
@@ -187,12 +188,17 @@ class RecallTests(unittest.TestCase):
         with patch("wippen.config._user_directory", return_value=directory):
             settings = load_config(self.root, {}).memory
             self.assertEqual((settings.read, settings.write), ("all", "all"))
-            config.write_text('{"memory":{"recall_past_sessions":false,"write":"project"}}')
-            settings = load_config(self.root, {}).memory
-            self.assertEqual((settings.read, settings.write), ("off", "project"))
-            config.write_text('{"memory":{"read":"project","write":"off"}}')
-            settings = load_config(self.root, {}).memory
-            self.assertEqual((settings.read, settings.write), ("project", "off"))
+            for value, expected in (
+                ({"recall_past_sessions": False}, ("off", "off")),
+                ({"recall_past_sessions": False, "write": "project"}, ("off", "project")),
+                ({"recall_past_sessions": False, "read": "project"}, ("project", "off")),
+                ({"recall_past_sessions": True, "read": "off", "write": "project"}, ("off", "project")),
+                ({"read": "project", "write": "off"}, ("project", "off")),
+            ):
+                with self.subTest(memory=value):
+                    config.write_text(json.dumps({"memory": value}), encoding="utf-8")
+                    settings = load_config(self.root, {}).memory
+                    self.assertEqual((settings.read, settings.write), expected)
 
     def test_all_projects_bm25_checks_the_original_record_and_latest_trust(self):
         import sqlite3
