@@ -178,3 +178,43 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn(expected, stderr.getvalue())
                 client.assert_not_called()
+
+
+class FixtureIsolationTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "Needs POSIX permissions that bind the current user")
+    def test_cli_fixture_never_reaches_the_account_home(self):
+        import anthropic
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from prompt_toolkit.output.plain_text import PlainTextOutput
+
+        from test_repl import MockAnthropic, sse
+        from wippen.repl.session import Repl
+
+        # Fixtures often clear the environment. Without XDG variables Wippen
+        # would fall back to the account's home, here an unreadable stand-in.
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        home, work = root / "home", root / "work"
+        home.mkdir(mode=0o000)
+        self.addCleanup(home.chmod, 0o700)
+        work.mkdir()
+        for keys, task in ((None, ["Run once."]), ("Hello.\r/quit\r", [])):
+            with self.subTest(interactive=keys is not None):
+                mock = MockAnthropic(sse("end_turn", text="Done."))
+                with (
+                    create_pipe_input() as keyboard,
+                    patch.dict(os.environ, {"ANTHROPIC_API_KEY": "fixture-key"}, clear=True),
+                    patch("pathlib.Path.home", return_value=home),
+                    patch.object(cli, "load_dotenv"), patch.object(anthropic, "Anthropic", return_value=mock.client),
+                    patch("wippen.repl.session.Repl", side_effect=lambda settings: Repl(
+                        settings, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(io.StringIO()))),
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr,
+                ):
+                    if keys is not None:
+                        keyboard.send_text(keys)
+                    code = cli_main(["--provider", "anthropic", "--workdir", str(work), *task])
+                self.assertEqual(code, 0, stderr.getvalue())
+                self.assertEqual(len(mock.requests), 1)
+                home.chmod(0o700)
+                self.assertEqual(list(home.iterdir()), [])
+                home.chmod(0o000)

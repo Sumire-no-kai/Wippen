@@ -20,6 +20,12 @@ from wippen.repl import provider_dialog
 FIXTURE_KEY = "synthetic-key-for-release-tests"
 
 
+def private_environment(directory: str) -> dict[str, str]:
+    """Keep configuration, session logs and caches out of the account's home."""
+    return {"XDG_CONFIG_HOME": directory, "XDG_STATE_HOME": str(Path(directory, "state")),
+            "XDG_CACHE_HOME": str(Path(directory, "cache"))}
+
+
 class ReleaseTests(unittest.TestCase):
     def test_version_and_setup_help_exit_before_loading_project_config(self):
         for arguments, expected in ((["--version"], "wippen "), (["setup", "--help"], "wippen setup"),
@@ -145,7 +151,7 @@ class SetupTests(unittest.TestCase):
         output = io.StringIO()
         with (
             TemporaryDirectory() as directory,
-            patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True),
+            patch.dict(os.environ, private_environment(directory), clear=True),
             patch.object(credentials, "load_saved_key", return_value=FIXTURE_KEY) as key,
             redirect_stderr(output),
             self.assertRaises(SystemExit) as error,
@@ -159,7 +165,7 @@ class SetupTests(unittest.TestCase):
     def test_official_sdk_receives_saved_key_without_redirects(self):
         with (
             TemporaryDirectory() as directory,
-            patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True),
+            patch.dict(os.environ, private_environment(directory), clear=True),
             patch.object(credentials, "load_saved_key", return_value=FIXTURE_KEY) as key,
             patch.object(cli, "configure_model_catalog", return_value=None),
             patch("anthropic.DefaultHttpxClient") as http,
@@ -176,7 +182,7 @@ class SetupTests(unittest.TestCase):
     def test_interactive_start_opens_settings_without_a_model_key(self):
         with (
             TemporaryDirectory() as directory,
-            patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True),
+            patch.dict(os.environ, private_environment(directory), clear=True),
             patch.object(sys.stdin, "isatty", return_value=True),
             patch.object(credentials, "load_saved_key", return_value=None),
             patch.object(provider_dialog, "connection_settings", return_value=provider_dialog.ConnectionInput(
@@ -268,7 +274,7 @@ class SetupTests(unittest.TestCase):
 
         with (
             TemporaryDirectory() as directory, TemporaryDirectory() as added,
-            patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True),
+            patch.dict(os.environ, private_environment(directory), clear=True),
             patch.object(sys.stdin, "isatty", return_value=True),
             patch.object(credentials, "load_saved_key", return_value=None),
             patch.object(credentials, "_credential_store", return_value=Mock()),
@@ -294,7 +300,7 @@ class SetupTests(unittest.TestCase):
     def test_custom_origin_without_an_environment_key_explains_instead_of_opening_settings(self):
         with (
             TemporaryDirectory() as directory,
-            patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True),
+            patch.dict(os.environ, private_environment(directory), clear=True),
             patch.object(sys.stdin, "isatty", return_value=True),
             patch.object(credentials, "load_saved_key", return_value=FIXTURE_KEY) as key,
             patch.object(provider_dialog, "connection_settings") as choose,
@@ -478,7 +484,7 @@ class ProviderDialogTests(unittest.TestCase):
     def test_cancelling_first_time_settings_exits(self):
         with (
             TemporaryDirectory() as directory,
-            patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True),
+            patch.dict(os.environ, private_environment(directory), clear=True),
             patch.object(sys.stdin, "isatty", return_value=True),
             patch.object(credentials, "load_saved_key", return_value=None),
             patch.object(provider_dialog, "connection_settings", return_value=None),
