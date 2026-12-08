@@ -285,13 +285,16 @@ class DreamStartupTests(TestCase):
     def start(self, *, accept=False, relaunch=None):
         """Open the REPL once and quit, recording the dreaming offer."""
         shown = io.StringIO()
+        # Build the SDK client before the environment is cleared: on Windows
+        # the SDK needs USERPROFILE to find the home directory.
+        client = MockAnthropic(sse("end_turn", text="[]")).client
         with create_pipe_input() as keyboard:
             keyboard.send_text("/quit\r")
             with (
                 patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parent),
                                        "ANTHROPIC_API_KEY": "fixture-secret-token"}, clear=True),
                 patch.object(cli, "load_dotenv"),
-                patch.object(anthropic, "Anthropic", return_value=MockAnthropic(sse("end_turn", text="[]")).client),
+                patch.object(anthropic, "Anthropic", return_value=client),
                 patch("wippen.repl.session.Repl", side_effect=lambda settings: Repl(
                     settings, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(shown))),
                 patch("wippen.repl.provider_dialog.confirm", return_value=accept) as confirm,
