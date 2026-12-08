@@ -236,7 +236,9 @@ Read the trial result for `agent_result.n_input_tokens`,
 charges when usage is incomplete. In that case,
 `agent_result.metadata.wippen_known_tokens` keeps the subtotals from calls
 with reported token usage. Harbor's totals stay null when some usage is missing.
-`agent_result.metadata.wippen_compactions` counts the context compactions in the primary log and in its children. The original JSONL, saved outputs and
+`agent_result.metadata.wippen_compactions` counts completed context
+compactions in the primary log and in its children. Failed attempts still
+contribute any recorded usage and cost. The original JSONL, saved outputs and
 attachments are under `agent/wippen/`, and `agent/wippen.audit.txt` is
 derived after log sync. The adapter reads the complete prefix if the runtime
 interrupts the final record. If the host cannot read the logs, the metrics
