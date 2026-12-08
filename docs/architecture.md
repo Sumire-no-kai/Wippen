@@ -156,14 +156,30 @@ instructions. When the first input would be displaced, it
 gets up to 1,024 estimated tokens of the 4,096-token pin budget.
 [Session format](session-format.md)
 
-The primary session's `recall` capability scans its event log and referenced
-text archives for literal, NFKC-normalized, case-folded text. The user-only
-past-session option scopes other sessions' logs by project identity, drops tool
-output from that view, and limits bytes and time. Lookup checks each returned
-log through its last complete record for provenance. The session writer
-records the first untrusted marker before committing a result that carries
-it. Recall results follow the ordinary tool-result replay path.
-[Rules and recall design](stage-4-memory.md)
+The primary session's `recall` capability scans its own event log and
+referenced text archives for literal, NFKC-normalized, case-folded text.
+Past recall searches across projects by default and excludes tool output.
+The bounded scan handles project-only and very short queries. The
+rebuildable SQLite trigram index ranks cross-project matches by BM25 and
+validates them against the source record in the revision checked for trust.
+The writer records provenance before committing an untrusted result.
+Recall results follow the ordinary tool-result replay path.
+
+The CLI loads approved memory once after personal rules and records the
+item IDs alongside the exact system prompt. Pending proposals live in a
+private local queue. A serial primary-session capability can queue a
+sanitized candidate, and `/memory` is the approval boundary. A resumed
+session reuses the saved prefix, even after memory edits.
+
+Interactive startup can offer one background dreaming request after
+estimating spend. It selects unlocked, idle, trusted logs. The worker
+holds source locks, owns its model client and event log, and commits the
+candidates and a digest of each source's conversation in one transaction, so only new
+input, replies or summaries make a session eligible again. It does not add
+messages to the interactive conversation. Archive and deletion markers
+are outside the logs. The picker and both recall paths check the same
+markers, and a reopened writer rechecks after acquiring its lock.
+[Rules, recall and memory design](stage-4-memory.md)
 
 ## How the event log supports replay and evaluation
 

@@ -48,6 +48,24 @@ def price_is_known(provider: str, origin: str, model: str) -> bool:
     return True
 
 
+def estimate_request_cost(provider: str, origin: str, model: str, inputs: int, outputs: int) -> Decimal | None:
+    """Quote one standard request conservatively before it is admitted."""
+    entry = (_catalog or _bundled_catalog()).lookup(provider, origin, model) or {}
+    base = entry.get("cost")
+    if not isinstance(base, Mapping):
+        return None
+    try:
+        rates = _context_prices(base, inputs)
+        input_rate = max(_rate(rates[key]) for key in ("input", "cache_write") if key in rates)
+        output_rate = max(_rate(rates[key]) for key in ("output", "reasoning") if key in rates)
+        quote = (input_rate * inputs + output_rate * outputs) / 1_000_000
+        # price_call applies the 1.1x US-only inference rate when a reply
+        # reports it, so the quote assumes it for every Anthropic request.
+        return quote * Decimal("1.1") if provider == "anthropic" else quote
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class Usage:
     """Billable categories sent to models.dev pricing, without overlapping counts."""

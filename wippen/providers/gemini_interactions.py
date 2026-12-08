@@ -29,6 +29,15 @@ from ..core.tool_registry import ToolDefinition
 from ..tools.file_tools import DEFAULT_TOOL_DEFINITIONS
 
 REQUEST_OPTIONS = {"store": False, "stream": True}
+# The lowest `thinking_level` each model documents. Models that do not think by
+# default, or that are not listed, are left at their default.
+# https://ai.google.dev/gemini-api/docs/thinking#thinking-levels (checked 2026-12-08)
+LOWEST_THINKING_LEVELS = {
+    "gemini-4-carbon": "low", "gemini-4-argon": "low", "gemini-4-neon": "low", "gemini-4-hydrogen": "low",
+    "gemini-3.8-flash": "low", "gemini-3.6-flash": "minimal", "gemini-3.5-flash-lite": "minimal",
+    "gemini-3.1-pro-preview": "low", "gemini-3.1-flash-lite": "minimal", "gemini-3.1-flash-lite-image": "minimal",
+    "gemini-3-flash-preview": "minimal", "gemini-3-pro-preview": "low", "gemini-robotics-er-2-preview": "minimal",
+}
 _LOG = logging.getLogger(__name__)
 
 
@@ -122,6 +131,12 @@ class GeminiSession(SessionMedia):
                 **self._thinking_config,
             },
         }
+        if not self.tools:
+            # A request without tools leaves out `tools` and the tool choice.
+            # Both are optional in the Interactions reference
+            # (https://ai.google.dev/api/interactions-api, checked 2026-12-08).
+            # Requests with tools are unchanged.
+            del request["tools"], request["generation_config"]["tool_choice"]
         return PreparedTurn(
             self._output_tokens, None, partial(self._send, request),
             send_at_limit=lambda limit, mark, show: self._send(

@@ -1,4 +1,4 @@
-"""Bound same-project history scans and propagate the source session's marker."""
+"""Bound past-session history scans and propagate the source session's marker."""
 
 import json
 import os
@@ -8,6 +8,7 @@ import stat
 from time import monotonic
 
 from ..core.rule_items import project_identity
+from ..core.session_visibility import is_hidden
 from ..core.sessions import HistoryTrust, ResumeError
 from .recall import Hits, matching_excerpt, record_text
 
@@ -61,6 +62,18 @@ class ScanBudget:
         return record
 
 
+def past_text(record: dict, scrub) -> str:
+    """Project a record for past recall. A damaged log fails here as unreadable.
+
+    The scrub replaces configured credentials with str.replace, which would
+    otherwise raise an error the per-log handling does not expect.
+    """
+    text = record_text(record, tool_output=False)
+    if not isinstance(text, str):
+        raise ValueError("Expected text in a session record.")
+    return scrub(text)
+
+
 def _project(started: dict) -> str | None:
     if isinstance(identity := started.get("project_identity"), str):
         return identity
@@ -81,7 +94,8 @@ def _candidates(path: Path, budget: ScanBudget) -> list[Path]:
     with os.scandir(path.parent) as directory:
         for entry in directory:
             budget.check()
-            if entry.name != path.name and entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False):
+            if (entry.name != path.name and entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False)
+                    and not is_hidden(path.parent / entry.name)):
                 entries.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.name))
     return [path.parent / name for _, name in sorted(entries, reverse=True)]
 
@@ -97,22 +111,25 @@ def _open_history(path: Path):
         raise
 
 
-def _scan_one(stream, first: dict, query: str, budget: ScanBudget) -> tuple[Hits, bool]:
+def _scan_one(stream, first: dict, query: str, budget: ScanBudget, project: str, scrub) -> tuple[Hits, bool]:
     hits = Hits()
     trust = HistoryTrust()
     identifier = first["session_id"]
     record = first
     while record is not None:
         trust.advance(record["event"], record["data"])
-        if excerpt := matching_excerpt(record_text(record, tool_output=False), query):
-            hits.add(f"Session {identifier}, sequence {record['sequence']}", excerpt[1])
+        if excerpt := matching_excerpt(past_text(record, scrub), query):
+            hits.add(f"Project {scrub(project)}\nSession {identifier}, sequence {record['sequence']}", excerpt[1])
         record = budget.read_record(stream)
     return hits, trust.untrusted
 
 
-def search_past(path: Path, query: str, report_untrusted) -> str:
+def search_past(path: Path, query: str, report_untrusted, *, scope="project", scrub=None) -> str:
     """Return only sessions checked through EOF, so a late marker cannot be missed."""
     budget = ScanBudget(monotonic() + PAST_SECONDS, PAST_BYTES)
+    if scrub is None:
+        from ..core.memory_privacy import redact_memory
+        scrub = redact_memory
     hits = Hits()
     checked = searched = skipped = unreadable = 0
     stopped = False
@@ -134,7 +151,11 @@ def search_past(path: Path, query: str, report_untrusted) -> str:
                     data = row["data"]
                     # A copy or link of this session's log under another name
                     # is still this session.
-                    if row["session_id"] == own or data.get("parent_session_id") or _project(data) != project:
+                    source = _project(data)
+                    if (row["session_id"] == own or is_hidden(candidate, row["session_id"])
+                            or data.get("parent_session_id") or data.get("memory_temporary")
+                            or data.get("memory_dream")
+                            or source is None or scope == "project" and source != project):
                         continue
                     # Skip a log that cannot fit as a whole. Its matches would
                     # be withheld after a partial scan anyway, and reading it
@@ -143,7 +164,9 @@ def search_past(path: Path, query: str, report_untrusted) -> str:
                         skipped += 1
                         continue
                     budget.bytes_left -= stream.tell()
-                    results, marked = _scan_one(stream, row, query, budget)
+                    results, marked = _scan_one(stream, row, query, budget, source, scrub)
+                    if is_hidden(candidate, row["session_id"]):
+                        continue
                     searched += 1
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, ResumeError):
                 unreadable += 1
@@ -158,8 +181,9 @@ def search_past(path: Path, query: str, report_untrusted) -> str:
         stopped = True
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return hits.result("Project history could not be read.")
-    progress = (f"Searched {searched} prior project sessions and skipped {skipped} larger than the remaining byte "
-                f"budget; checked {checked} logs and read {PAST_BYTES - budget.bytes_left:,} bytes of project logs.")
+    label = "project" if scope == "project" else "cross-project"
+    progress = (f"Searched {searched} prior {label} sessions and skipped {skipped} larger than the remaining byte "
+                f"budget; checked {checked} logs and read {PAST_BYTES - budget.bytes_left:,} bytes of {label} logs.")
     if unreadable:
         progress += f" {unreadable} logs could not be read."
     if stopped:

@@ -255,21 +255,91 @@ saved-output ID and byte offset. The model can read a record with `recall`
 by sequence, in pages continued by offset, or page through archived text with
 `read_saved_output`.
 
-Earlier sessions are opt-in. Add this to your user `config.json` and start
-a session that advertises the tool with past-session search enabled.
+Past-session search is on by default across projects. Each hit identifies
+its source project, session and record. Set `memory.read` or `memory.write`
+independently in your user `config.json`. Each accepts `all`, `project` or
+`off`. Writing controls proposals and consolidation when those features
+are available.
 
 ```json
 {
-  "memory": {"recall_past_sessions": true}
+  "memory": {"read": "project", "write": "off"}
 }
 ```
 
-Then ask Wippen to use `recall` with `scope: "past"`. It reads user and
-assistant text and summaries from the project's other sessions, most
-recently written first, including sessions opened after a resumed session
-first started.
+An existing `memory.recall_past_sessions` setting keeps its behavior:
+`true` reads the current project and `false` turns past reads off. Replace
+that key when moving to `memory.read`.
+
+Ask Wippen to use `recall` with `scope: "past"`. It searches user and
+assistant text and summaries. Cross-project queries use a local FTS5
+index and verify hits against the original log. Short queries and
+installations without trigram support use the bounded substring scan.
 Matching excerpts become tool results in the current model request. A result
 from a marked session carries the untrusted marker into the current session.
+
+## Review saved memory
+
+Run `/memory` to see pending candidates and approved items. Use
+`/memory approve ID [all|project]` to approve a candidate and optionally
+change its scope. `/memory edit ID TEXT` edits either kind of item.
+`/memory reject ID` removes a candidate, and `/memory delete ID` removes
+an approved item. Each entry shows its scope, with the project of a
+project-scoped item, its size in characters, and the session and record
+or dreaming run it came from. An approved item also shows whether new
+sessions in this project load it, and the last line gives their totals
+against the load caps. When more approved items apply than the caps
+allow, a warning here and at the start of each new session says how many
+did not load. The project is named from the source session's log
+while that log is in the session directory. Approval and edits affect
+future sessions. A resumed session keeps the system prompt that was
+originally sent.
+
+At interactive startup, Wippen announces pending candidates without
+opening a confirmation prompt. One-shot runs can load approved items and
+never prompt for approval. Use `--temporary` to start without
+cross-session memory. Its own log remains available for current-session
+recall and replay.
+
+At interactive startup, dreaming can consolidate closed sessions that
+have been idle for at least 12 hours and whose conversation has changed
+since it was last consolidated. Resuming a session without adding input
+does not make it eligible again. Temporary sessions, child sessions,
+sessions influenced by untrusted content and logs over 2 MiB are
+excluded. A run takes up to four sessions and sends the last 6,000
+characters of each one's typed input, replies and summaries, after
+removing recognizable credentials. It is not offered while the approval
+list is nearly full. Before any request, Wippen lists each session it
+would send, with its first input, project and age, and an upper-bound
+token and USD estimate. After you decline, it asks again only once the eligible sessions
+change, and a connection change through `/settings` does not ask again. If you confirm, one bounded request runs in the background at
+the lowest reasoning effort the model documents. Its candidates await
+review like other proposals. A candidate that is malformed, names another
+session or exceeds 1,000 characters after credentials are removed is
+dropped on its own, and so is any beyond the first eight. `/usage` shows
+the run, its log and the number dropped, and `/audit dream` shows the
+recorded charge. The run's own log
+keeps the excerpts it sent. Set `memory.write` to `off` to disable both
+proposals and dreaming.
+
+## Archive or delete a session
+
+Use `/archive ID` to hide a closed session from the picker, recall and
+dreaming while keeping its files. `/restore` lists archived sessions with
+their first input, project and date, and `/restore ID` makes one
+available again.
+Neither command rewrites the log.
+
+`/delete ID` shows the session's first input and date, and asks before
+removing the session log, attachments, saved outputs, file copies and
+pending candidates drawn from that session.
+Child logs, independent branches and the logs of dreaming runs that
+read the session are kept. If the session contributed
+approved memory, choose whether to keep or delete each item. The command
+refuses an open session, even in another process. A partially deleted
+session stays hidden and `/delete ID` can finish its cleanup.
+After deletion, an empty ID marker prevents an older local copy from
+reappearing.
 
 ## Configuration
 
@@ -280,7 +350,7 @@ Wippen reads two JSON files:
 
 From lowest to highest precedence: built-in defaults, the user file, added directories (only with `--load-dir-config`, in `--add-dir` order), the project file, command-line flags.
 
-The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false; unset caches on Anthropic's own endpoint only), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, `hooks`, `mcp_servers`, and user-only `memory.recall_past_sessions`. An unknown or repeated key stops Wippen with an error.
+The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false; unset caches on Anthropic's own endpoint only), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, `hooks`, `mcp_servers`, and user-only `memory`. An unknown or repeated key stops Wippen with an error.
 
 Choose `default`, `auto-accept-edits`, or `plan` with `permission_mode` in the user file. Auto-accept applies to in-scope `edit_file` and `write_file`. Plan mode refuses side-effecting tools, including the host shell and MCP tools. It still permits the agent's session todo list.
 
@@ -388,7 +458,7 @@ Plainly written forced removes, hard Git resets, forced Git clean and forced Git
 
 Each session writes one JSONL file, named after its session ID, to `$XDG_STATE_HOME/wippen/` (by default `~/.local/state/wippen/`) or to `--log-dir`. All projects share this directory, and child sessions write their own files there. Each file is created readable only by you.
 
-A session can own sibling `<session_id>.attachments/`, `<session_id>.outputs/`, and `<session_id>.file-copies/` directories. Close the session before deleting it, then delete the JSONL file followed by its archive directories. [Session format](session-format.md)
+A session can own sibling `<session_id>.attachments/`, `<session_id>.outputs/`, and `<session_id>.file-copies/` directories. [`/delete ID`](#archive-or-delete-a-session) removes them together with the log and the pending memory candidates drawn from it. To delete by hand, close the session first, then delete the JSONL file followed by its archive directories. [Session format](session-format.md)
 
 A log holds the system prompt with `AGENTS.md` and personal instructions, every message as sent (including the full text of `@` references), tool arguments and results (file contents and command output), and the model's replies, with usage and timings. Wippen does not write API keys to it. Treat a log like the repository it came from. `/usage` prints the current log's path, and a one-shot run returns it as `event_log` in its JSON.
 

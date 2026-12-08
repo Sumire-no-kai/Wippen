@@ -1,15 +1,15 @@
-# Stage 4: rules and recall
+# Stage 4: rules, recall and memory
 
-Design for rules the author writes as items, and for `recall`. The direction is decided: the [decision record](plan.md#decision-record) rows of 2026-12-05 (rules as items), 2026-12-06 (`recall` over the current session's compacted history) and 2026-12-07 (stage 4 decisions). This page turns it into a buildable design. The author accepted its five choices, listed at the end, on 2026-12-07. Evidence about other harnesses is in [stage 4 research](stage-4-research.md#rules-and-memory); Claude Code's memory page was checked again on 2026-12-07.
+The [decision record](plan.md#decision-record) covers rules as items, recall over compacted history and the December 8 update to memory across sessions. This page describes the implementation. The [stage 4 research](stage-4-research.md#rules-and-memory) records the earlier comparison with other harnesses.
 
 ## Already decided
 
 - Rules have three scopes: all my projects, this project for me only (stored outside the repository), and this conversation (stored in its event log). Rules shared with a project stay in `AGENTS.md`.
 - Items load once at session start. A change mid-conversation is appended as a message, because what was sent is reused byte for byte. A removed rule disappears fully only in the next session, and the interface says so.
 - Conversation rules survive compaction. A rule that restricts tools becomes a permission rule, because instructions are context rather than enforcement.
-- At first only the author adds items. An item the model proposes needs approval, and it is never written from a session that untrusted content influenced. The interface shows the number and size of the items, and they are capped.
-- `recall` over the current session is on by default. Memory across sessions, meaning past sessions in `recall` and the consolidation step that proposes items, is off by default.
-- Past sessions are searched by scanning their logs, over user and assistant text and summaries, not tool output. An SQLite FTS5 index with the `trigram` tokenizer comes only if scanning is measured too slow, so the search works for every language.
+- The user writes personal rules. Model memory proposals enter a separate review queue. An untrusted session cannot propose memory.
+- Reading and writing memory across projects are on by default. They can be configured independently, and a temporary session disables both.
+- Past-session recall searches user and assistant text and summaries. A measured scan limit led to a rebuildable SQLite FTS5 trigram index.
 - Text recalled from the current session does not change the untrusted marker.
 
 ## Items
@@ -53,14 +53,14 @@ The model cannot run these commands. A change writes the file for a file scope, 
 A built-in, read-only tool.
 
 - `query`: text matched as a literal substring after Unicode normalization and case folding, so it works for every language and script.
-- `scope`: `session` (default) or `past`. `past` is offered only when memory across sessions is turned on.
+- `scope`: `session` (default) or `past`. Access to past-session text follows the current memory-read setting.
 - `sequence`: instead of a query, return the full text of one record of this session, bounded like `read_file`.
 
 **This session.** It scans the session's own log: the user's typed text, assistant text, tool results, compaction summaries and notes. It also scans the session's saved outputs, so text from the part of a command's output the model never saw can be found. Each hit is a short excerpt with its sequence number, or with a saved output ID and byte offset to continue with `read_saved_output`. All hits together fit in one tool result of at most 10,000 bytes. Linked child sessions are not searched.
 
-**Past sessions.** It scans the logs of the project's other sessions, most recently written first, over user and assistant text and summaries only. A scan stops after a fixed budget of time and bytes and says how far it got.
+**Past sessions.** When memory reading covers all projects, the SQLite FTS5 trigram index ranks candidates with BM25. A hit is checked against the original event and the complete source's trust state before return. Reading limited to the current project, a query shorter than three characters and missing FTS5 trigram support use a bounded scan. Maintenance has its own three-second and 64 MiB limits, and skips a log larger than 8 MiB. See the [retrieval experiment](retrieval-experiment.md) for why the index was added and why vector retrieval remains experimental.
 
-**Logging.** A `recall` call and its result use the ordinary tool events. Hits from a marked past session can set the existing `security.context_marked` event with source `recall`.
+**Logging.** A `recall` call and its result use the ordinary tool events. A hit from an untrusted source marks the current context untrusted, including when the source belongs to another project.
 
 ## Implementation status
 
@@ -84,28 +84,44 @@ A built-in, read-only tool.
   matched together with the lines a query can span. A sequence lookup reads a record
   in pages within the result limit, continued by character offset as with
   `read_file`.
-- The past scan uses one second and 8 MiB. Only logs of this project count
-  toward the 8 MiB, so the first records of other projects' and child logs do
-  not use it up. A project log larger than the remaining bytes is skipped
-  whole and counted in the result. The scan withholds matches from a log that
-  it could not finish, since an untrusted marker can appear after the matching
-  text. Logs without a stored project identity use the recorded start
-  directory when it still resolves.
-- Apart from child logs, the scan skips only this session, matched by its
-  session ID so that a copy of its log is skipped too. A resumed session
-  therefore also finds sessions opened after it first started. A log that
-  another process is still writing can end in a partial record. It then
-  counts as unreadable and gives no matches.
+- The fallback scan uses one second and 8 MiB. A qualifying log larger than
+  the remaining bytes is skipped whole. Partial or unreadable logs withhold
+  all matches because an untrusted marker can follow the matching event.
+  Older logs use their recorded start directory when it still resolves.
+- Past recall excludes the current session by its logged ID, along with
+  child, temporary, dreaming, archived and deleted sessions.
 
 The [user guide](trying-wippen.md#personal-rules) covers the commands and the
 [past-session setting](trying-wippen.md#look-up-earlier-details).
 
-## Not in the first build
+## Approved memory and dreaming
 
-- The consolidation step that proposes items for approval.
-- The FTS5 index and any vector retrieval.
-- `recall` over child sessions.
-- Command-line management of items, such as `wippen rules`.
+`/memory` reviews pending candidates and manages approved items. Candidates
+and approved items live in a private SQLite database beside the rule files.
+The database records a schema version. Wippen refuses a store from a newer,
+incompatible version and upgrades an older one at its next write. Rows are
+written by column name, so a compatible version can add a column.
+Approval moves a candidate atomically and retains its source. Each item is
+limited to 1,000 characters. New sessions can load up to 20 approved items and
+10,000 characters, newest approval first. When more apply, a warning at session
+start and in `/memory` names how many did not load. A resume reuses the original prompt and recorded item IDs.
+Proposals can come from `propose_memory` or a user-approved dreaming run.
+
+An interactive start can offer a quoted dreaming run if it finds eligible idle
+sessions and can estimate cost. The run needs fresh consent. It makes one
+background request without tools over up to four trusted sessions, each idle
+for at least 12 hours, and queues deduplicated candidates after revalidating
+the sources. Its log and accounting are available through `/audit dream` and
+`/usage`. See the [memory controls and commands](trying-wippen.md#review-saved-memory).
+
+## Session lifecycle
+
+Archiving hides a closed session from the normal picker, past recall and
+dreaming. Restoring makes it available again. Deleting removes the selected
+session and its sidecars, and offers a separate choice about approved memory
+from that source. Archived and deleted state is checked by the logged session
+ID, including for copied logs in the same log directory. See the
+[session lifecycle commands](trying-wippen.md#archive-or-delete-a-session).
 
 ## Decisions for the author
 
@@ -113,4 +129,4 @@ The [user guide](trying-wippen.md#personal-rules) covers the commands and the
 2. **Caps.** **Recommended:** 1,000 characters per item and 10,000 characters for all instruction items loaded together, the same limit as `AGENTS.md`. Adding past the cap is refused with the current sizes. Claude Code loads the first 200 lines or 25 KB of its auto memory index at start ([memory](https://code.claude.com/docs/en/memory)).
 3. **Restrictions only narrow.** **Recommended:** `ask` or `deny`, never `allow`.
 4. **Children.** **Recommended:** a child receives the parent's active instruction items and restrictions.
-5. **Past-session results from an untrusted session.** **Recommended:** search only the same project, and mark this session as untrusted when a result comes from a session that carried the marker, as an MCP result would.
+5. **Past-session results from an untrusted session.** The December 8 decision allows cross-project recall by default. A result from an untrusted source marks the receiving session untrusted.

@@ -3,6 +3,7 @@
 from bisect import bisect_left
 from collections import deque
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -137,18 +138,22 @@ def sequence_result(records: Iterator[dict], sequence: int, offset: int = 0) -> 
 @dataclass(frozen=True)
 class Recall:
     parallel_safe = True
-    past_sessions: bool = False
+    past_scope: str = "off"
+    secrets: tuple[str, ...] = ()
+    # Set in a --temporary run, which reads no memory in any session it opens.
+    temporary: bool = False
 
     @property
     def definition(self) -> ToolDefinition:
-        scopes = ["session", "past"] if self.past_sessions else ["session"]
+        scopes = ["session", "past"] if self.past_scope != "off" else ["session"]
         return ToolDefinition(
             "recall",
             "Search this session's history and saved tool output. Use recall when a summary lacks an exact detail, "
             "such as an error message, a path, a number or a user requirement. Pass either a query, "
             "or a sequence to read one record of this session, with the returned next_offset as offset for the "
             "next page."
-            + (" Use scope past to search earlier sessions of this project." if self.past_sessions else ""),
+            + (" Use scope past to search earlier sessions under the user's memory settings."
+               if self.past_scope != "off" else ""),
             # A plain object schema: the Anthropic Messages API rejects oneOf,
             # anyOf and allOf at the top level of input_schema, so invoke
             # checks that exactly one of query and sequence is given.
@@ -177,11 +182,30 @@ class Recall:
                             "after normalization. Search for a shorter, distinctive part.")
         store = context.output_store
         if call.arguments.get("scope") == "past":
-            if not self.past_sessions:
+            if self.temporary:
+                raise ToolError("Past-session recall is disabled in a temporary session.")
+            if self.past_scope == "off":
                 raise ToolError("Past-session recall is disabled in user settings.")
+            from functools import partial
+            from ..core.memory_privacy import redact_memory
             from .recall_past import search_past
 
-            return search_past(store.log_path, query, context.report_untrusted)
+            try:
+                with closing(log_records(store.log_path)) as rows:
+                    first = next(rows)
+                    temporary = first["data"].get("memory_temporary") if first["event"] == "session.started" else True
+            except (OSError, ValueError, KeyError, StopIteration) as exc:
+                raise ToolError("The session's memory mode could not be checked.") from exc
+            if temporary:
+                raise ToolError("Past-session recall is disabled in a temporary session.")
+            scrub = partial(redact_memory, secrets=self.secrets)
+            if self.past_scope == "all" and len(query) >= 3 and "\0" not in query:
+                from .recall_index import search_index
+
+                indexed = search_index(store.log_path, query, context.report_untrusted, scrub=scrub)
+                if indexed is not None:
+                    return indexed
+            return search_past(store.log_path, query, context.report_untrusted, scope=self.past_scope, scrub=scrub)
         records = log_records(store.log_path)
         try:
             if query is None:
