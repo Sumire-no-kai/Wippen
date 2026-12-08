@@ -180,6 +180,11 @@ When AGENTS.md changes, append its latest instructions once, after the saved his
 
 If a process stopped during a recorded tool batch, resume writes one `tool.batch_recovered` event. It keeps the input and the results already in the log. An unmatched start receives the error `Interrupted: this call may or may not have run. Check before repeating it.` Unresolved siblings get an error too, so the full batch can be replayed. No tool or provider request runs on resume itself. Known tokens still count if an interrupted input was rolled back. Without a one-shot summary, resume uses the complete events to recover the answer and known token count. Unknown events and additional fields are ignored. A malformed complete record or a gap in record numbers prevents resume. An unterminated final write is ignored during replay. A writer that claims the unchanged log removes it together with its first new record, usually `tool.batch_recovered`, `input.tool_progress_retained` or `session.resumed`, which records the removed length in `discarded_tail_bytes`. A writer that stops before appending leaves the bytes in place.
 
+A handled MCP timeout is a paired `tool.finished` error whose text records
+an unknown outcome. Replay carries that error as written. A continuation can
+request a read-only service lookup using the original operation ID when the
+service supports it.
+
 Each session log holds an exclusive lock (`flock`) while it is being written, so a session has only one writer at a time. A session that another process is writing does not appear in the list, and forcing a resume raises an error. On reopening, the file length is also checked, and resume is refused if it differs from the length at read time. Child sessions (whose `session.started` has `parent_session_id`) do not appear in the list.
 
 ## Chat Completions compatibility scope

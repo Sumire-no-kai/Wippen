@@ -58,7 +58,7 @@ A built-in, read-only tool.
 
 **This session.** It scans the session's own log: the user's typed text, assistant text, tool results, compaction summaries and notes. It also scans the session's saved outputs, so text from the part of a command's output the model never saw can be found. Each hit is a short excerpt with its sequence number, or with a saved output ID and byte offset to continue with `read_saved_output`. All hits together fit in one tool result of at most 10,000 bytes. Linked child sessions are not searched.
 
-**Past sessions.** When memory reading covers all projects, the SQLite FTS5 trigram index ranks candidates with BM25. A hit is checked against the original event and the complete source's trust state before return. Reading limited to the current project, a query shorter than three characters and missing FTS5 trigram support use a bounded scan. Maintenance has its own three-second and 64 MiB limits, and skips a log larger than 8 MiB. See the [retrieval experiment](retrieval-experiment.md) for why the index was added and why vector retrieval remains experimental.
+**Past sessions.** When memory reading covers all projects, the SQLite FTS5 trigram index ranks candidates with BM25. A hit is checked against the original event and the complete source's trust state before return. Reading limited to the current project, a query shorter than three characters and missing FTS5 trigram support use a bounded scan. An index refresh has three seconds and 64 MiB of source input. One log can use the full byte budget. Logs that cannot finish within the refresh budget are reported as not yet indexed and retried on a later refresh. See the [retrieval experiment](retrieval-experiment.md) for why the index was added and why vector retrieval remains experimental.
 
 **Logging.** A `recall` call and its result use the ordinary tool events. A hit from an untrusted source marks the current context untrusted, including when the source belongs to another project.
 
@@ -104,22 +104,33 @@ written by column name, so a compatible version can add a column.
 Approval moves a candidate atomically and retains its source. Each item is
 limited to 1,000 characters. New sessions can load up to 20 approved items and
 10,000 characters, newest approval first. When more apply, a warning at session
-start and in `/memory` names how many did not load. A resume reuses the original prompt and recorded item IDs.
-Proposals can come from `propose_memory` or a user-approved dreaming run.
+start and in `/memory` names how many did not load. Reading scoped to the current
+project loads global items and items scoped to that project. A resume reuses the
+original prompt and recorded item IDs. A new child inherits the snapshot from
+its parent and saves it for its own resume. The primary session's
+`propose_memory` tool and confirmed dreaming runs can queue candidates.
 
 An interactive start can offer a quoted dreaming run if it finds eligible idle
 sessions and can estimate cost. The run needs fresh consent. It makes one
 background request without tools over up to four trusted sessions, each idle
-for at least 12 hours, and queues deduplicated candidates after revalidating
-the sources. Its log and accounting are available through `/audit dream` and
+for at least 12 hours. Logs up to 8 MiB qualify. Each source contributes up to
+20,000 characters after credential redaction. Typed inputs and compaction
+summaries take priority, followed by assistant replies in chronological order.
+The worker revalidates the sources before queueing deduplicated candidates.
+When an interactive exit or settings relaunch finds a request in flight,
+Wippen offers to wait or abandon it. An abandoned request has an unknown
+charge. The dream log and accounting are available through `/audit dream` and
 `/usage`. See the [memory controls and commands](trying-wippen.md#review-saved-memory).
 
 ## Session lifecycle
 
 Archiving hides a closed session from the normal picker, past recall and
 dreaming. Restoring makes it available again. Deleting removes the selected
-session and its sidecars, and offers a separate choice about approved memory
-from that source. Archived and deleted state is checked by the logged session
+session, its recursive child sessions and their sidecars, and dreaming logs that
+quoted any of them. A shared dream log is derived data, so deletion removes it
+even when it quoted other sessions. The confirmation lists all affected files.
+Independent branches remain available. The user decides separately what to do
+with approved memory from the selected source. Archived and deleted state is checked by the logged session
 ID, including for copied logs in the same log directory. See the
 [session lifecycle commands](trying-wippen.md#archive-or-delete-a-session).
 

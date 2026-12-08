@@ -166,7 +166,9 @@ The writer records provenance before committing an untrusted result.
 Recall results follow the ordinary tool-result replay path.
 
 The CLI loads approved memory once after personal rules and records the
-item IDs alongside the exact system prompt. Pending proposals live in a
+item IDs and rendered memory section alongside the exact system prompt.
+New children inherit the recorded section and save it for their own resume.
+Pending proposals live in a
 private local queue. A serial primary-session capability can queue a
 sanitized candidate, and `/memory` is the approval boundary. A resumed
 session reuses the saved prefix, even after memory edits.
@@ -175,11 +177,35 @@ Interactive startup can offer one background dreaming request after
 estimating spend. It selects unlocked, idle, trusted logs. The worker
 holds source locks, owns its model client and event log, and commits the
 candidates and a digest of each source's conversation in one transaction, so only new
-input, replies or summaries make a session eligible again. It does not add
-messages to the interactive conversation. Archive and deletion markers
+input, replies or summaries make a session eligible again. Each redacted
+excerpt is capped at 20,000 characters. The model call stays in its own
+session. An exit with that call in flight offers a wait or an abandonment
+with unknown usage. Archive and deletion markers
 are outside the logs. The picker and both recall paths check the same
 markers, and a reopened writer rechecks after acquiring its lock.
 [Rules, recall and memory design](stage-4-memory.md)
+
+### Tool recovery and model retries
+
+Resume rebuilds an interrupted tool batch from the written results. If a
+call started without a result, replay adds an error that preserves the
+uncertainty. A handled MCP timeout records an equivalent warning. A
+read-only service lookup can then establish an outcome by stable operation
+ID. An offline ticket fixture verifies that continuation can retrieve the
+original ticket while issuing a single create across the restart.
+
+The tool scheduler tracks consecutive failures for each input. Identical
+neighboring invocations complete in order so a third failure can stop
+further dispatch. Interactive mode asks whether to continue before another
+model request. An unattended run stops with its paired results and usage.
+The decision and any skipped siblings are durable in the log.
+
+Provider retries are separate from tool recovery. Generation, token counting
+and compaction add at most one second or 25% of the base wait, whichever is
+smaller. The base is the larger of the exponential delay and `Retry-After`.
+Planned waits remain within the 120-second cap. The retry record tracks
+elapsed time and indicates whether the wait was interrupted.
+[Session format](session-format.md#v1-events)
 
 ## How the event log supports replay and evaluation
 

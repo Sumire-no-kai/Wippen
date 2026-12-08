@@ -76,6 +76,23 @@ wippen --provider anthropic --workdir ~/code/my-project --resume 3f2a
 
 An explicit ID restores its saved directory, provider, preset and model unless you supply an explicit route or model that differs, which produces an error. A matching prefix in the current directory wins if it identifies one session there. Resume restores the recorded system prompt and tool definitions. Use the original endpoint and log directory. At startup a refused resume opens a new session. A session that another Wippen process has open is not listed.
 
+### Recover from tool failures
+
+When Wippen stopped before an external tool returned or an MCP request timed
+out, the service may already have committed the action. Use a read-only
+lookup with the original operation ID when the service provides one. If the
+lookup cannot establish the result, treat the outcome as unknown.
+
+After three consecutive failures of the same tool name and arguments within
+one message, the interactive session asks whether to continue. Stop keeps
+the partial reply. Continue starts a fresh count for that message. A one-shot
+run keeps its results and returns `repeated_tool_failure` with exit status 1.
+Resuming uses the recorded tool results and keeps the previous decision in the log.
+
+Transient model failures before output can retry with bounded random delays.
+The wait respects the provider's `Retry-After`. The log records the elapsed wait.
+[Session format](session-format.md#v1-events)
+
 ## What the model can do, and what asks first
 
 | Tool | What it does | Asks first |
@@ -267,13 +284,15 @@ are available.
 }
 ```
 
-An existing `memory.recall_past_sessions` setting keeps its behavior:
-`true` reads the current project and `false` turns past reads off. Replace
-that key when moving to `memory.read`.
+For the legacy `memory.recall_past_sessions` key, `true` sets reading and writing
+to `all`, and `false` sets both to `off`. Each explicit `memory.read` or
+`memory.write` setting overrides the legacy value for that setting.
 
 Ask Wippen to use `recall` with `scope: "past"`. It searches user and
 assistant text and summaries. Cross-project queries use a local FTS5
-index and verify hits against the original log. Short queries and
+index and verify hits against the original log. A refresh can index an
+individual log up to 64 MiB within its scan budget. Logs left out of the
+refresh are reported as not yet indexed. Short queries and
 installations without trigram support use the bounded substring scan.
 Matching excerpts become tool results in the current model request. A result
 from a marked session carries the untrusted marker into the current session.
@@ -293,7 +312,9 @@ allow, a warning here and at the start of each new session says how many
 did not load. The project is named from the source session's log
 while that log is in the session directory. Approval and edits affect
 future sessions. A resumed session keeps the system prompt that was
-originally sent.
+originally sent. With `memory.read: "project"`, global items and items
+scoped to the current project apply. Children reuse the memory snapshot
+their parent loaded. Memory proposals remain a primary-session tool.
 
 At interactive startup, Wippen announces pending candidates without
 opening a confirmation prompt. One-shot runs can load approved items and
@@ -305,10 +326,11 @@ At interactive startup, dreaming can consolidate closed sessions that
 have been idle for at least 12 hours and whose conversation has changed
 since it was last consolidated. Resuming a session without adding input
 does not make it eligible again. Temporary sessions, child sessions,
-sessions influenced by untrusted content and logs over 2 MiB are
-excluded. A run takes up to four sessions and sends the last 6,000
-characters of each one's typed input, replies and summaries, after
-removing recognizable credentials. It is not offered while the approval
+sessions influenced by untrusted content and logs over 8 MiB are
+excluded. A run takes up to four sessions. It removes recognizable
+credentials before taking up to 20,000 characters per source. Typed
+inputs and compaction summaries take priority, then assistant replies
+appear oldest to newest. Dreaming is unavailable while the approval
 list is nearly full. Before any request, Wippen lists each session it
 would send, with its first input, project and age, and an upper-bound
 token and USD estimate. After you decline, it asks again only once the eligible sessions
@@ -318,9 +340,13 @@ review like other proposals. A candidate that is malformed, names another
 session or exceeds 1,000 characters after credentials are removed is
 dropped on its own, and so is any beyond the first eight. `/usage` shows
 the run, its log and the number dropped, and `/audit dream` shows the
-recorded charge. The run's own log
-keeps the excerpts it sent. Set `memory.write` to `off` to disable both
-proposals and dreaming.
+recorded charge. The dream log keeps the excerpts it sent. Set
+`memory.write` to `off` to disable proposals and dreaming.
+
+If you quit or start a new chat through `/settings` while the request is
+in flight, Wippen offers Wait or Abandon. Wait shows when it is waiting,
+and Ctrl+C abandons the request while you wait. Abandon leaves the charge
+unknown because the provider may still finish the request.
 
 ## Archive or delete a session
 
@@ -332,10 +358,12 @@ Neither command rewrites the log.
 
 `/delete ID` shows the session's first input and date, and asks before
 removing the session log, attachments, saved outputs, file copies and
-pending candidates drawn from that session.
-Child logs, independent branches and the logs of dreaming runs that
-read the session are kept. If the session contributed
-approved memory, choose whether to keep or delete each item. The command
+pending candidates drawn from that session. The confirmation also lists
+its child and descendant logs, their artifacts, and dreaming logs that
+quoted any of these sessions. A shared dream log is removed as derived
+data, even when it quoted other sessions. Independent branches are kept.
+If the session contributed approved memory, choose whether to keep or
+delete each item. The command
 refuses an open session, even in another process. A partially deleted
 session stays hidden and `/delete ID` can finish its cleanup.
 After deletion, an empty ID marker prevents an older local copy from

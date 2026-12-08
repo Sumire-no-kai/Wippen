@@ -31,8 +31,9 @@ The core uses an append-only JSONL event log to record model and tool calls, too
 
 The development checkout also includes:
 
-- Personal rules, cross-project recall, approved memory and confirmed background dreaming.
-- Archive, restore and confirmed deletion for closed sessions.
+- Personal rules, cross-project recall, approved memory inherited by children and confirmed background dreaming.
+- Archive, restore and confirmed deletion of closed sessions and their derived logs.
+- Resumable tool results, repeated-failure stops and bounded model retry delays. [Error recovery](docs/trying-wippen.md#recover-from-tool-failures)
 - Typed draft recovery, file checkpoints and interactive `/rewind` and `/branch`.
 - Container-trusted one-shot runs and an installed Harbor agent for Terminal-Bench 4.1.
 
