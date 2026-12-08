@@ -185,7 +185,7 @@ def compact_context(
                            elapsed_ns=monotonic_ns() - attempt_started, billing=billing_failure(exc),
                            stop_reason=None, usage=None, tokens=None, error=str(exc))
                 attempt_open = False
-                wait_for_retry(delay, should_cancel, log, "context.retry", turn=turn, operation="compaction",
+                wait_for_retry(delay, should_cancel, log, turn=turn, operation="compaction",
                                attempt=attempt + 1, error_class=exc.kind)
                 attempt += 1
     except (KeyboardInterrupt, ModelError) as exc:
@@ -287,7 +287,7 @@ def count_with_retries(
             delay = retry_delay(exc, attempt)
             if delay is None:
                 raise
-            wait_for_retry(delay, should_cancel, log, "context.retry", turn=turn, operation="token_count",
+            wait_for_retry(delay, should_cancel, log, turn=turn, operation="token_count",
                            attempt=attempt + 1, error_class=exc.kind)
     raise AssertionError("Retry loop must return or raise")
 

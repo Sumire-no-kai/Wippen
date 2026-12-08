@@ -340,7 +340,7 @@ def run(
                         retried_unpriced += 1
                     if cost_stop():
                         raise ModelError(model_error or "The cost limit was reached.") from exc
-                    wait_for_retry(delay, should_cancel, log, "model.retry", turn=turn, attempt=attempt + 1,
+                    wait_for_retry(delay, should_cancel, log, turn=turn, attempt=attempt + 1,
                                    error_class=exc.kind)
                     attempt += 1
         except (KeyboardInterrupt, ModelError) as exc:

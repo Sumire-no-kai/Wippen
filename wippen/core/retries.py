@@ -21,12 +21,14 @@ def retry_delay(error: RetryableModelError, attempt: int) -> float | None:
 
 
 def wait_for_retry(
-    delay: float, should_cancel: Callable[[], bool] | None, log: EventLog, event: str, **fields,
+    delay: float, should_cancel: Callable[[], bool] | None, log: EventLog, *,
+    turn: int, attempt: int, error_class: str, operation: str | None = None,
 ) -> None:
     """Wait before the next attempt and record the elapsed delay, including an interrupted wait."""
     if should_cancel is not None and should_cancel():
         raise KeyboardInterrupt
     started = monotonic()
+    interrupted = False
     try:
         if should_cancel is None:
             sleep(delay)
@@ -37,10 +39,16 @@ def wait_for_retry(
                 if should_cancel():
                     raise KeyboardInterrupt
     except KeyboardInterrupt:
-        log.append(event, **fields, delay_seconds=monotonic() - started, interrupted=True)
+        interrupted = True
         raise
-    else:
-        log.append(event, **fields, delay_seconds=monotonic() - started)
+    finally:
+        fields = {"turn": turn, "attempt": attempt, "error_class": error_class, "delay_seconds": monotonic() - started}
+        if interrupted:
+            fields["interrupted"] = True
+        if operation is None:
+            log.append("model.retry", **fields)
+        else:
+            log.append("context.retry", operation=operation, **fields)
 
 
 def billing_failure(error: BaseException) -> str:

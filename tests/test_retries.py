@@ -27,14 +27,15 @@ class RetryTests(unittest.TestCase):
             self.assertRaises(KeyboardInterrupt),
         ):
             checks = iter((False, True))
-            wait_for_retry(3.0, lambda: next(checks), log, "context.retry", operation="token_count", attempt=2)
+            wait_for_retry(3.0, lambda: next(checks), log, operation="token_count",
+                           turn=1, attempt=2, error_class="rate_limit")
         sleep.assert_called_once_with(0.1)
-        log.append.assert_called_once_with("context.retry", operation="token_count", attempt=2,
-                                           delay_seconds=0.1, interrupted=True)
+        log.append.assert_called_once_with("context.retry", operation="token_count", turn=1, attempt=2,
+                                           error_class="rate_limit", delay_seconds=0.1, interrupted=True)
 
     def test_already_cancelled_does_not_log_or_wait_for_a_retry(self):
         log = Mock()
         with patch("wippen.core.retries.sleep") as sleep, self.assertRaises(KeyboardInterrupt):
-            wait_for_retry(3.0, lambda: True, log, "model.retry", attempt=2)
+            wait_for_retry(3.0, lambda: True, log, turn=1, attempt=2, error_class="rate_limit")
         sleep.assert_not_called()
         log.append.assert_not_called()
