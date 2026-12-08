@@ -58,7 +58,7 @@ A built-in, read-only tool.
 
 **This session.** It scans the session's own log: the user's typed text, assistant text, tool results, compaction summaries and notes. It also scans the session's saved outputs, so text from the part of a command's output the model never saw can be found. Each hit is a short excerpt with its sequence number, or with a saved output ID and byte offset to continue with `read_saved_output`. All hits together fit in one tool result of at most 10,000 bytes. Linked child sessions are not searched.
 
-**Past sessions.** The SQLite FTS5 trigram index ranks candidates with BM25. A hit is checked against the original event and the complete source's trust state before return. Missing FTS5 support or a query the tokenizer cannot handle uses a bounded scan. Maintenance has its own three-second and 64 MiB limits. See the [retrieval experiment](retrieval-experiment.md) for why the index was added and why vector retrieval remains experimental.
+**Past sessions.** When memory reading covers all projects, the SQLite FTS5 trigram index ranks candidates with BM25. A hit is checked against the original event and the complete source's trust state before return. Reading limited to the current project, a query shorter than three characters and missing FTS5 trigram support use a bounded scan. Maintenance has its own three-second and 64 MiB limits, and skips a log larger than 8 MiB. See the [retrieval experiment](retrieval-experiment.md) for why the index was added and why vector retrieval remains experimental.
 
 **Logging.** A `recall` call and its result use the ordinary tool events. A hit from an untrusted source marks the current context untrusted, including when the source belongs to another project.
 
