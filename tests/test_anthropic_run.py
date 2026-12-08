@@ -4,6 +4,7 @@ import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -74,30 +75,43 @@ class AnthropicRunTests(unittest.TestCase):
             httpx2.Response(503, json={"error": {"message": "Unavailable"}}),
         ]
         success = stream({"type": "text", "text": ""}, "end_turn")
-        with patch("wippen.core.loop.sleep") as sleep:
+        elapsed = 0.0
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (
+            patch("wippen.core.retries.sleep", side_effect=wait) as sleep,
+            patch("wippen.core.retries.monotonic", side_effect=lambda: elapsed),
+            patch("wippen.core.retries.uniform", side_effect=Random(275).uniform),
+        ):
             code, output, requests, events, _ = self.run_cli([*failures, success])
         self.assertEqual((code, output["answer"]), (0, "78.75"))
         self.assertEqual(requests, [requests[0]] * 3)
-        self.assertEqual([call.args for call in sleep.call_args_list], [(3.0,), (2,)])
+        waits = [call.args[0] for call in sleep.call_args_list]
+        self.assertTrue(3.0 < waits[0] <= 3.75)
+        self.assertTrue(2.0 < waits[1] <= 2.5)
         retries = [row["data"] for row in events if row["event"] == "model.retry"]
-        self.assertEqual([(r["attempt"], r["error_class"], r["delay_seconds"]) for r in retries],
-                         [(2, "rate_limit", 3.0), (3, "server_error", 2)])
+        self.assertEqual([(r["attempt"], r["error_class"]) for r in retries], [(2, "rate_limit"), (3, "server_error")])
+        for retry, seconds in zip(retries, waits):
+            self.assertAlmostEqual(retry["delay_seconds"], seconds)
         for name in ("model.started", "model.finished"):
             self.assertEqual([row["data"]["attempt"] for row in events if row["event"] == name], [1, 2, 3])
 
     def test_four_retries_is_the_limit_and_partial_output_is_never_retried(self):
         failures = [httpx2.Response(503, json={"error": {"message": "Unavailable"}}) for _ in range(5)]
-        with patch("wippen.core.loop.sleep") as sleep:
+        with patch("wippen.core.retries.sleep") as sleep:
             code, _, requests, _, _ = self.run_cli(failures)
         self.assertEqual((code, len(requests), sleep.call_count), (1, 5, 4))
         incomplete = stream({"type": "text", "text": ""}, "end_turn", finished=False)
-        with patch("wippen.core.loop.sleep") as sleep:
+        with patch("wippen.core.retries.sleep") as sleep:
             code, _, requests, _, _ = self.run_cli([incomplete])
         self.assertEqual((code, len(requests), sleep.call_count), (1, 1, 0))
 
     def test_long_retry_after_fails_immediately_and_http_rejection_costs_zero(self):
         rejection = httpx2.Response(429, headers={"Retry-After": "121"}, json={"error": {"message": "retry later"}})
-        with patch("wippen.core.loop.sleep") as wait:
+        with patch("wippen.core.retries.sleep") as wait:
             code, output, requests, events, _ = self.run_cli([rejection])
         self.assertEqual((code, len(requests), output["cost"]["total_usd"]), (1, 1, "0"))
         wait.assert_not_called()
@@ -108,11 +122,12 @@ class AnthropicRunTests(unittest.TestCase):
         body = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"omitted"}}\n\n'
         failed = httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
         success = stream({"type": "text", "text": "ok"}, "end_turn")
-        with patch("wippen.core.loop.sleep") as wait:
+        with patch("wippen.core.retries.sleep") as wait:
             code, output, requests, events, _ = self.run_cli([failed, success])
         self.assertEqual((code, len(requests), output["answer"]), (0, 2, "ok78.75"))
         self.assertEqual(requests[0], requests[1])
-        wait.assert_called_once_with(1.0)
+        wait.assert_called_once()
+        self.assertTrue(1.0 <= wait.call_args.args[0] <= 1.25)
         first = next(event["data"] for event in events if event["event"] == "model.finished")
         self.assertEqual(first["billing"], "unknown")
 

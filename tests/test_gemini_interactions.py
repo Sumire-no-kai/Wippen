@@ -137,11 +137,12 @@ class GeminiInteractionsTests(unittest.TestCase):
             stream(event("error", error={"code": "resource_exhausted"})),
             answer("Done."),
         ])
-        with patch("wippen.core.loop.sleep") as wait:
+        with patch("wippen.core.retries.sleep") as wait:
             code, raw = self.run_cli("Check the fixture.")
         self.assertEqual((code, json.loads(raw)["answer"]), (0, "Done."))
         self.assertEqual(self.requests[0], self.requests[1])
-        wait.assert_called_once_with(1.0)
+        wait.assert_called_once()
+        self.assertTrue(1.0 <= wait.call_args.args[0] <= 1.25)
 
         self.responses.append(answer("Summary."))
         with CLIENT(base_url=BASE_URL, transport=httpx2.MockTransport(self.handle)) as client:

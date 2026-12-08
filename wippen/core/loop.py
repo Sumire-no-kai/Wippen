@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal
 from itertools import count
 from pathlib import Path
-from time import monotonic_ns, sleep
+from time import monotonic_ns
 from typing import Protocol
 
 from .context import CompactedTurn, ContextLimits, ContextMeter, ContextPolicy, InputCount, PreparedTurn
@@ -340,11 +340,8 @@ def run(
                         retried_unpriced += 1
                     if cost_stop():
                         raise ModelError(model_error or "The cost limit was reached.") from exc
-                    log.append("model.retry", turn=turn, attempt=attempt + 1, error_class=exc.kind, delay_seconds=delay)
-                    if should_cancel is None:
-                        sleep(delay)
-                    else:
-                        wait_for_retry(delay, should_cancel)
+                    wait_for_retry(delay, should_cancel, log, "model.retry", turn=turn, attempt=attempt + 1,
+                                   error_class=exc.kind)
                     attempt += 1
         except (KeyboardInterrupt, ModelError) as exc:
             model_ns = monotonic_ns() - model_started - display_ns
