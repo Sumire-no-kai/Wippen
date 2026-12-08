@@ -90,6 +90,8 @@ class HarborWiringTests(unittest.TestCase):
                     event_log.append("model.started")
                     event_log.append("model.finished", usage={"input_tokens": 20, "output_tokens": 8,
                                                             "input_tokens_details": {"cached_tokens": 6}})
+                for event_log in (main, main, child, unrelated):
+                    event_log.append("context.compacted", trigger="automatic", request_sent=False)
                 main.append("subagent.linked", child_session_id=child.session_id, cost=child.cost.record())
             with main.path.open("ab") as stream:
                 stream.write(b'{"partial":')
@@ -97,6 +99,7 @@ class HarborWiringTests(unittest.TestCase):
             self.assertEqual(path, main.path)
             self.assertEqual((result["n_input_tokens"], result["n_cache_tokens"], result["n_output_tokens"],
                               result["cost_usd"]), (60, 18, 24, .03))
+            self.assertEqual(result["metadata"]["wippen_compactions"], {"primary": 2, "children": 1})
             self.assertIn("container-trusted mode (docker)", audit_rows(path, limit=None, allow_partial=True)[0])
 
     def test_unreadable_logs_never_block_the_verifier(self):
