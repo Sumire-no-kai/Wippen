@@ -267,6 +267,26 @@ class ResumeTests(unittest.TestCase):
                                  version=restored.version) as reopened:
                 reopened.append("session.resumed", after_sequence=restored.sequence)
 
+    def test_missing_one_shot_summary_keeps_the_last_complete_answer_after_a_failed_stream(self):
+        from test_subagents import Session, reply
+        from wippen.core.messages import ModelError
+
+        def failed_stream(_on_output, show):
+            show("Partial text of a failed stream")
+            raise ModelError("The stream ended early.")
+
+        call = ToolCall("c1", "check", {})
+        model = Session(reply("Checked the file.", (call,)), failed_stream)
+        tool = Tool(ToolDefinition("check", "Check", {"type": "object"}), lambda _: "ok")
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Hello", **STARTED)
+            result = run(model, log, self.root, conversation=Conversation.start("Hello"),
+                         context_limits=ContextLimits(100_000), max_turns=3, token_budget=None,
+                         on_text=lambda _: None, registry=ToolRegistry((tool,)))
+        # The process stopped before the one-shot summary was written.
+        self.assertEqual((result.stop_reason, result.answer), ("error", "Checked the file."))
+        self.assertEqual(restore(log.path, STARTED).answer, result.answer)
+
     def test_resume_rejects_a_changed_endpoint_without_echoing_either_origin(self):
         with EventLog(self.root / "logs") as log:
             log.append("session.started", task="Hello", **STARTED, configuration={"endpoint_origin": "https://original.example"})

@@ -581,7 +581,10 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             elif event == "model.finished":
                 saved_message = _field(data, "message", dict, NoneType)
                 if saved_message is None:
-                    if one_shot_open and legacy_recovery is None:
+                    # As in the loop, the text of a complete reply that cannot be
+                    # sent back is the answer. A failed attempt, which records
+                    # its `error` in every log version, leaves the answer as it was.
+                    if one_shot_open and legacy_recovery is None and "error" not in data:
                         one_shot_answer = _field(data, "partial_text", str, NoneType, default=None) or one_shot_answer
                     continue  # This model attempt supplied no replayable reply.
                 withdrawable, media_sequences = None, {}
