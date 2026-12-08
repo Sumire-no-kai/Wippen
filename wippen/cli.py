@@ -433,7 +433,7 @@ def _run_provider(
         from anthropic import Anthropic as Client, DefaultHttpxClient
 
         from .providers.anthropic_messages import (
-            OPENROUTER_REASONING_OPTIONS, REQUEST_OPTIONS, AnthropicSession as Session,
+            EFFORT_MODELS, OPENROUTER_REASONING_OPTIONS, REQUEST_OPTIONS, AnthropicSession as Session,
         )
 
         prompt_cache = args.anthropic_prompt_cache
@@ -441,24 +441,34 @@ def _run_provider(
             prompt_cache = endpoint.rstrip("/") == "https://api.anthropic.com"
         session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": prompt_cache,
                            "protect_clear_tools": args.clear_old_at is not None}
+        # Dreaming asks for the lowest documented reasoning effort.
+        dream_effort = {"output_config": {"effort": "low"}} if model in EFFORT_MODELS else {}
     elif args.provider == "openai":
         from openai import OpenAI as Client, DefaultHttpxClient
 
         from .providers.openai_responses import REQUEST_OPTIONS, ResponsesSession as Session
 
         session_options = {}
+        # Supported efforts are model-dependent. `low` is the lowest level the
+        # reasoning guide does not list as rejected by a current model
+        # (https://developers.openai.com/api/docs/guides/reasoning, checked 2026-12-08).
+        dream_effort = {"reasoning": REQUEST_OPTIONS["reasoning"] | {"effort": "low"}}
     elif args.provider == "gemini":
         import httpx2
 
-        from .providers.gemini_interactions import REQUEST_OPTIONS, GeminiSession as Session
+        from .providers.gemini_interactions import LOWEST_THINKING_LEVELS, REQUEST_OPTIONS, GeminiSession as Session
 
         session_options = {}
+        dream_effort = ({"generation_config": {"thinking_level": LOWEST_THINKING_LEVELS[model]}}
+                        if model in LOWEST_THINKING_LEVELS else {})
     else:
         from openai import OpenAI as Client, DefaultHttpxClient
 
         from .providers.chat_completions import REQUEST_OPTIONS, ChatCompletionsSession as Session
 
         session_options = {}
+        # Chat Completions has no effort field shared by the compatible services.
+        dream_effort = {}
 
     ask_user = AskUser(
         (lambda questions: repl.ask_questions(questions)) if args.task is None and sys.stdin.isatty() else None,
@@ -877,7 +887,7 @@ def _run_provider(
         @contextmanager
         def dream_model(prompt, output):
             with open_client() as dream_client:
-                yield Session(dream_client, model, prompt, output, tools=(), request_options=REQUEST_OPTIONS)
+                yield Session(dream_client, model, prompt, output, tools=(), request_options=REQUEST_OPTIONS | dream_effort)
 
         def offer_dream(session):
             if session.memory_temporary or config.memory.write == "off":
@@ -896,9 +906,11 @@ def _run_provider(
                 session.display.notice("Dreaming was skipped because the approval list is nearly full. "
                                        "Review it with /memory.")
                 return
+            output = min(OUTPUT_TOKENS, limits.max_output_tokens or OUTPUT_TOKENS)
             plan = plan_dream(
                 sources, lambda inputs, outputs: estimate_request_cost(args.provider, origin, model, inputs, outputs),
-                max_cost=args.max_cost, token_budget=args.token_budget, input_limit=limits.allowed_input(OUTPUT_TOKENS),
+                max_cost=args.max_cost, token_budget=args.token_budget, input_limit=limits.allowed_input(output),
+                output_tokens=output,
             )
             if plan is None:
                 session.display.notice("Dreaming was skipped because known pricing and sufficient budget are required.")

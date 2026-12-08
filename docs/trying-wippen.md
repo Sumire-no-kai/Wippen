@@ -302,9 +302,13 @@ excluded. A run takes up to four sessions and sends the last 6,000
 characters of each one's typed input, replies and summaries, after
 removing recognizable credentials. It is not offered while the approval
 list is nearly full. Wippen shows a token and USD estimate before any
-request. If you confirm, one bounded request runs in the background. Its
-candidates await review like other proposals. `/usage` shows the run and
-its log, and `/audit dream` shows the recorded charge. The run's own log
+request. If you confirm, one bounded request runs in the background at
+the lowest reasoning effort the model documents. Its candidates await
+review like other proposals. A candidate that is malformed, names another
+session or exceeds 1,000 characters after credentials are removed is
+dropped on its own, and so is any beyond the first eight. `/usage` shows
+the run, its log and the number dropped, and `/audit dream` shows the
+recorded charge. The run's own log
 keeps the excerpts it sent. Set `memory.write` to `off` to disable both
 proposals and dreaming.
 

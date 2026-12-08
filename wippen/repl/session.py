@@ -1100,7 +1100,8 @@ def _usage(repl: Repl, args: str) -> None:
     repl.display.notice(f"log        {_home(repl._log.path)}")
     dream = getattr(repl, "dream_run", None)
     if dream is not None and not repl.memory_temporary:
-        repl.display.notice(f"dreaming   {dream.status} · {dream.log.cost.display()} · {_home(dream.log.path)}")
+        dropped = f" · {dream.dropped} invalid candidates dropped" if dream.dropped else ""
+        repl.display.notice(f"dreaming   {dream.status}{dropped} · {dream.log.cost.display()} · {_home(dream.log.path)}")
     repl.display.line()
 
 

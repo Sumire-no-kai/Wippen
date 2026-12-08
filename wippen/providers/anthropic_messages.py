@@ -30,6 +30,15 @@ CLEAR_BETA = "context-management-2025-06-27"
 COMPACTION_BETA = "compact-2026-09-04"
 INLINE_TOOLS_BETA = "inline-tools-2026-09-15"
 INLINE_TOOL_MODELS = {"claude-haiku-5-5"}
+# Models that accept `output_config.effort`, all of which accept `low`, its
+# lowest level. Other models return an error for the field.
+# https://platform.claude.com/docs/en/build-with-claude/effort (checked 2026-12-08)
+EFFORT_MODELS = frozenset({
+    "claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-1", "claude-mythos-5-1", "claude-fable-5",
+    "claude-mythos-5", "claude-mythos-preview", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5",
+    "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+    "claude-sonnet-4-6", "claude-opus-4-5-20251101",
+})
 OPENROUTER_REASONING_OPTIONS = {
     "thinking": {"type": "adaptive", "display": "updates"},
     "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},

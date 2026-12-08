@@ -81,7 +81,9 @@ def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | No
                 entries.append(f"{prefix} · context marked untrusted ({_text(data.get('source'))})")
             elif event == "memory.dreamed":
                 cost = SessionCost.from_record(data.get("cost"))
-                entries.append(f"{label}#{row['sequence']} · dreaming {_text(data.get('status'))} · "
+                dropped = data.get("dropped_candidates")
+                dropped = f" · {dropped} invalid candidates dropped" if type(dropped) is int and dropped > 0 else ""
+                entries.append(f"{label}#{row['sequence']} · dreaming {_text(data.get('status'))}{dropped} · "
                                f"USD {cost.known_usd} known · {cost.unpriced_calls} unpriced")
             elif event == "hook.finished":
                 failure = f" ({_text(data['failure'])})" if isinstance(data.get("failure"), str) else ""
