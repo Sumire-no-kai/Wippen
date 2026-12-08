@@ -93,6 +93,8 @@ def fork_session(source: EventLog, sequence: int, draft: InputDraft, unread: tup
                         fields.update(text=message.text, **content_fields(message, branch.attachments))
                         media.update(block["sha256"] for block in fields["content_blocks"] if block["type"] != "text")
                     data.update(forked_from_session_id=source.session_id, forked_from_sequence=sequence, forked_input=fields)
+                    # Replace any list this start record inherited from an earlier branch.
+                    data.pop("forked_unread_files", None)
                     if unread:
                         data["forked_unread_files"] = list(unread)
                 locations = tuple(block_locations(event, data))

@@ -136,6 +136,10 @@ class BranchTests(unittest.TestCase):
             self.assertEqual(versions[str(self.path)], hashlib.sha256(b"before").hexdigest())
             self.assertNotIn(versions[str(later)], {None, hashlib.sha256(b"new").hexdigest()})
             self.assertEqual(restore(repl.log.path, repl.settings.started).file_versions, versions)
+            unread = versions[str(later)]
+            self.branch(repl, "1")  # A branch of the branch keeps both files unread.
+            self.assertEqual(repl.log.file_versions, {str(later): unread, str(self.path): unread})
+            self.assertEqual(restore(repl.log.path, repl.settings.started).file_versions, repl.log.file_versions)
         finally:
             repl._close_session()
 

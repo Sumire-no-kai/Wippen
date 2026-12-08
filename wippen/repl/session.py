@@ -53,7 +53,7 @@ from ..core.session_open import CurrentLog, open_session
 from ..core.rule_items import RuleError, SessionRules
 from ..core.branching import fork_session
 from ..core.input_draft import InputDraft, input_draft
-from ..core.file_versions import earlier_file_versions
+from ..core.file_versions import UNREAD_VERSION, earlier_file_versions
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore, restore_before_input
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
 from ..safety.policy import EDIT_ACTIONS
@@ -575,8 +575,10 @@ class Repl:
             raise ResumeError("Branching requires a private log directory outside the workspace.")
         boundary = self.rewind_boundary(sequence)
         assert boundary.draft is not None
-        # Files first read or written after the cut must be read again in the branch.
-        unread = tuple(path for path in self.log.file_versions if path not in boundary.file_versions)
+        # Files without a read record at the cut must be read again in the branch.
+        # That includes files the source itself inherited as unread from a branch.
+        unread = tuple(path for path in self.log.file_versions
+                       if boundary.file_versions.get(path, UNREAD_VERSION) == UNREAD_VERSION)
         path = fork_session(self.log, sequence, boundary.draft, unread)
         return self._switch_session(self._restore(path))
 
