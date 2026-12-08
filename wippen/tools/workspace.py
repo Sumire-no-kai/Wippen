@@ -457,16 +457,16 @@ def open_parent(target: Path):
 
 
 @contextmanager
-def open_text(target: Path, *, newline=None):
+def open_text(target: Path, *, newline=None, errors="strict"):
     """Open a checked file by its directory handle and inspect the opened object before reading."""
     if sys.platform == "win32":
         with windows_paths.open_directory(target.parent) as parent:
-            with os.fdopen(parent.open_file(target.name), encoding="utf-8", newline=newline) as stream:
+            with os.fdopen(parent.open_file(target.name), encoding="utf-8", newline=newline, errors=errors) as stream:
                 yield stream
         return
     with open_parent(target) as parent:
         descriptor = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with os.fdopen(descriptor, encoding="utf-8", newline=newline) as stream:
+        with os.fdopen(descriptor, encoding="utf-8", newline=newline, errors=errors) as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ReadError("Path must name a regular file.")
             yield stream

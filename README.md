@@ -29,6 +29,14 @@ The core uses an append-only JSONL event log to record model and tool calls, too
 
 **In development · Stage 4.** Stage 3, safety, reached its milestone on 2026-12-06. The `wippen` package runs tasks through four protocols. By default it asks before edits and shell commands. On macOS and Linux, approved commands run in a sandbox by default and reach the network only through approved destinations. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
 
+The development checkout also includes:
+
+- Personal rules and history lookup across saved sessions.
+- Typed draft recovery, file checkpoints and interactive `/rewind` and `/branch`.
+- Container-trusted one-shot runs and an installed Harbor agent for Terminal-Bench 4.1.
+
+[User guide](docs/trying-wippen.md) · [Benchmark runbook](bench/harbor/README.md)
+
 ## The name
 
 A wippen is the lever assembly in a piano action that passes the motion of a key to the hammer. A harness plays the same part between a person and a model: the model proposes a tool call, and the harness turns it into execution that stays within its rules. The logo is five piano keys forming a W, with the middle key pressed.
@@ -253,7 +261,7 @@ from your command directories appear as slash commands.
 To pick up where you left off, `--continue` opens the latest session for the
 same directory and model, `--resume` lists earlier sessions to choose from, and
 `/resume` switches sessions from inside the REPL. The conversation is rebuilt
-from the session's event log, and new events are appended to the same log.
+from the session's event log, and new events are appended to the same log. In the development checkout, use `/rewind` to restore the conversation or recorded file changes, and `/branch` to start a session from before a selected input. [Drafts and restore points](docs/trying-wippen.md#drafts-and-restore-points)
 
 ## Layered configuration
 

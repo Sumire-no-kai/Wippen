@@ -24,14 +24,15 @@ def _text(value, fallback="unknown") -> str:
     return ascii(value[:300])[1:-1]
 
 
-def audit_rows(path: Path, limit: int) -> tuple[str, ...]:
+def audit_rows(path: Path, limit: int | None, *, allow_partial: bool = False) -> tuple[str, ...]:
     """Keep a bounded tail of safe summaries from this log and the child logs it links."""
     entries = deque(maxlen=limit)
-    _project(path, entries, {})
+    _project(path, entries, {}, allow_partial=allow_partial)
     return tuple(entries)
 
 
-def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | None = None, lineage: str = "") -> None:
+def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | None = None, lineage: str = "",
+             *, allow_partial: bool = False) -> None:
     """Add one log's decisions, with each linked child's decisions where the parent linked it.
 
     Child logs sit beside the parent's log, as resume finds them. `shown`
@@ -42,7 +43,8 @@ def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | No
     label = f"child {lineage} " if lineage else ""
     active = {}
     with path.open("rb") as stream:
-        for row in _records(stream):
+        lines = (line for line in stream if line.endswith(b"\n")) if allow_partial else stream
+        for row in _records(lines):
             event, data, session_id = row["event"], row["data"], row["session_id"]
             # Follow a link only to the child that names this parent, as resume does.
             if row["sequence"] == 1 and parent is not None and (
@@ -54,7 +56,9 @@ def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | No
             shown[session_id] = row["sequence"]
             call = _text(data.get("call_id"), "unknown call")
             prefix = f"{label}#{row['sequence']} {call}"
-            if event == "turn.started":
+            if event == "session.started" and isinstance(data.get("container_trusted"), str):
+                entries.append(f"{label}#{row['sequence']} · container-trusted mode ({_text(data['container_trusted'])})")
+            elif event == "turn.started":
                 active.clear()
             elif event == "tool.started":
                 active[call] = _text(data.get("name"), "tool")
@@ -89,7 +93,8 @@ def _project(path: Path, entries: deque, shown: dict[str, int], parent: str | No
                 if isinstance(child, str) and SESSION_ID.fullmatch(child):
                     nested = f"{lineage}/{child[:8]}" if lineage else child[:8]
                     try:
-                        _project(path.with_name(f"{child}.jsonl"), entries, shown, session_id, nested)
+                        _project(path.with_name(f"{child}.jsonl"), entries, shown, session_id, nested,
+                                 allow_partial=allow_partial)
                     except (OSError, ResumeError):
                         entries.append(f"{prefix} · child {nested} · history could not be read")
             elif event == "session.finished" and parent is not None:

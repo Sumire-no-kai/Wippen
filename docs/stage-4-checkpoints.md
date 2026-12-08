@@ -82,6 +82,16 @@ The author accepted every recommendation on 2026-12-06 (decision record in the [
 
 **With the context management work.** Rewind and branch replay the log to a point, so events added by the context management layers are replayed with everything else. Neither needs changes to the compaction code.
 
+## Implementation status
+
+The stage 4 checkpoint work captures built-in edits as file pre-images and confirmed write digests in private sibling archives. Each file copy is bounded at 16 MiB. The initial session cap is 64 MiB pending measurements. Run `python -m scripts.measure_file_copies` from this checkout to measure local logs. The script counts observed digest drift after shell execution, because shell tool results cannot identify every path or its writer. Close the session and delete the JSONL and its archive directories as a unit.
+
+File restoration commits one path at a time and records inverse copies. A path is skipped if the current state cannot be copied, so every completed mutation has an undo record. A killed process can leave a pre-write record without a confirmed digest. That record alone is insufficient to claim that the write took place.
+
+Conversation rewind retains cumulative usage, turn numbers and the sticky untrusted marker. Branching keeps the copied history and creates fresh approvals. Each branch archives the blobs directly referenced by its copied records. Linked child sessions retain their original parent ownership. The optional file restore when branching reads the original lineage and journals its effects in the branch. Worktree isolation remains deferred.
+
+[User guide](trying-wippen.md#drafts-and-restore-points) · [Event format](session-format.md#branch-lineage)
+
 [cx1]: https://github.com/openai/codex/blob/4a7cc49a2350e06aed1fcda8125a043bc18ed36b/codex-rs/features/src/lib.rs#L583-L585
 [cx2]: https://github.com/openai/codex/blob/4a7cc49a2350e06aed1fcda8125a043bc18ed36b/codex-rs/core/src/config/mod.rs#L262-L264
 [cx5]: https://github.com/openai/codex/blob/4a7cc49a2350e06aed1fcda8125a043bc18ed36b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L1369-L1379

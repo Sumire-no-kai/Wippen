@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
+from contextvars import copy_context
 from dataclasses import asdict, dataclass, field, replace
 from queue import Empty, SimpleQueue
 from threading import Event, Lock
@@ -9,6 +10,7 @@ from time import monotonic_ns
 
 from .cost import SessionCost, SharedCostAllowance
 from .events import EventLog
+from .file_checkpoints import FileCheckpoints
 from .file_versions import FileTracking, FileVersion
 from .saved_outputs import OutputStore, SavedOutput
 from .messages import ToolCall, ToolResult, result_record
@@ -146,7 +148,9 @@ def execute_tool_batch(
     available_tokens: int | None = None,
     normalize_result: Callable[[ToolResult, Sequence[ToolResult]], ToolResult] | None = None,
     cost_allowance: SharedCostAllowance | None = None,
+    cost_stop: Callable[[], str | None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    checkpoints: FileCheckpoints | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
     eligible = tuple(registry.can_run_concurrently(call.name) for call in calls)
@@ -176,8 +180,13 @@ def execute_tool_batch(
             outcomes.extend(record_skipped(log, turn, calls[group[0]:], "Run cancelled before execution."))
             return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns,
                                    True, child_tokens, approval_ns, media_sequences)
-        if budget is not None and budget.exhausted():
-            outcomes.extend(record_skipped(log, turn, calls[group[0]:], "Tool skipped: token_budget."))
+        # The preceding group has published its child charges. Apply them
+        # before dispatching another group whose results need a model turn.
+        limit = cost_stop() if cost_stop is not None else None
+        if limit is None and budget is not None and budget.exhausted():
+            limit = "token_budget"
+        if limit is not None:
+            outcomes.extend(record_skipped(log, turn, calls[group[0]:], f"Tool skipped: {limit}."))
             break
         if len(group) == 1:
             call = calls[group[0]]
@@ -193,11 +202,17 @@ def execute_tool_batch(
                 finally:
                     invocation.approval_ns += monotonic_ns() - started
 
+            def report_file(version: FileVersion) -> None:
+                if checkpoints is not None and version.operation in {"created", "wrote"}:
+                    checkpoints.written(version.path, version.sha256)
+                invocation.report_file_version(version)
+
             context = ToolContext(log.session_id, turn, cancelled_by_parent, invocation.report_child, budget,
                                   report_child_cost=invocation.report_child_cost, cost_allowance=cost_allowance,
                                   approve_child=timed_approve if approve is not None else None,
                                   report_approval_wait=invocation.report_approval_wait, child_calls=child_calls,
-                                  file_tracking=FileTracking(log.file_versions, invocation.report_file_version),
+                                  file_tracking=FileTracking(log.file_versions, report_file,
+                                                             checkpoints.capture if checkpoints is not None else None),
                                   report_execution_failure=invocation.report_execution_failure,
                                   untrusted=log.untrusted, report_untrusted=invocation.report_untrusted,
                                   report_hook=invocation.hooks.append, output_store=log.output_store,
@@ -334,7 +349,9 @@ def _run_read_group(
 
     executor = ThreadPoolExecutor(max_workers=min(registry.worker_limit(calls, MAX_READ_WORKERS), len(calls)))
     try:
-        pending = {executor.submit(read, invocation) for invocation in invocations}
+        # Each worker inherits the invoking session's settings, including its
+        # provider deadline. A context cannot run in two threads at once.
+        pending = {executor.submit(copy_context().run, read, invocation) for invocation in invocations}
         if approve is None and should_cancel is None:
             for future in as_completed(pending):
                 future.result()

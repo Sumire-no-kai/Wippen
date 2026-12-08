@@ -189,22 +189,22 @@ class FeatureRepl(unittest.TestCase):
         self.assertEqual(parts[0]["text"], "Review the paste.")
         self.assertEqual(len(self.logs()), 2)
 
-    def test_an_unattributed_http_refusal_can_withdraw_and_retry_without_media(self):
+    def test_an_unattributed_http_refusal_can_withdraw_and_retry_after_removing_reference(self):
         (self.root / "work" / "readme.pdf").write_bytes(b"%PDF-1.4\nfixture")
         refusal = httpx2.Response(400, json={"error": {"type": "invalid_request_error", "message": "invalid input"}})
         repl, _, requests, shown = self.run_repl(
-            "Review @readme.pdf.\ry\r\r/exit\r", refusal, sse("end_turn", text="Text only."),
+            "Review @readme.pdf.\ry\r\x15Review the notes.\r/exit\r", refusal, sse("end_turn", text="Text only."),
         )
         self.assertEqual(len(requests), 2)
-        self.assertEqual(requests[1]["messages"], [{"role": "user", "content": "Review @readme.pdf."}])
-        self.assertIn("Attachments dropped.", shown)
+        self.assertEqual(requests[1]["messages"], [{"role": "user", "content": "Review the notes."}])
+        self.assertIn("The message was not added.", shown)
         rows = events_of(self.logs()[0])
         submitted = next(row for row in rows if row["event"] == "user.message")
         withdrawal = next(row for row in rows if row["data"].get("input_disposition") == "withdrawn")
         self.assertEqual(withdrawal["data"]["input_sequence"], submitted["sequence"])
         reopened = restore(self.logs()[0], repl.settings.started)
         self.assertEqual(reopened.conversation, repl.conversation)
-        self.assertEqual(reopened.exchanges, (("Review @readme.pdf.", "Text only."),))
+        self.assertEqual(reopened.exchanges, (("Review the notes.", "Text only."),))
 
     def test_an_unattributed_http_refusal_keeps_the_input_when_user_declines(self):
         (self.root / "work" / "readme.pdf").write_bytes(b"%PDF-1.4\nfixture")

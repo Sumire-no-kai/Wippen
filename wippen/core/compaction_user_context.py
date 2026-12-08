@@ -16,15 +16,17 @@ CONSTRAINT_SOURCE_TOKENS = 2_048
 CONSTRAINT_HEADING = "Constraints and requirements"
 EXTRACTION = (
     "\nAdd a '## Constraints and requirements' section with explicit requirements from the "
-    "separate excerpts of user input below. Put one exact quotation of a whole sentence or line "
-    "per line, as a Markdown bullet containing a JSON string. Leave the section empty when there "
-    "are no quotations."
+    "separate excerpts of user input below. Put one exact quotation per line, as a Markdown bullet "
+    "containing a JSON string. Quote a whole sentence, paragraph, or standalone list item. "
+    "When a list depends on surrounding text, quote the source input as a whole. "
+    "Leave the section empty when there are no quotations."
 )
 
 
 # ASCII . ! ? end a sentence only before whitespace, so "3.12" or "setup.py"
 # stay whole. Full-width forms end one directly, as no space follows them.
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[\u3002\uff0e\uff01\uff1f])")
+_LIST_MARKER = re.compile(r"\s*(?:[-*+]|\d+[.)])\s+")
 
 
 @dataclass(frozen=True)
@@ -53,19 +55,30 @@ def recorded_user_inputs(path: Path, through_sequence: int | None = None) -> tup
     replacement during the input keeps it, as replay does. The input still open
     at the end of the read is the one being worked on, so it counts.
 
-    The REPL offers a withdrawn input again as a draft of its expanded text.
-    Before 0.1.0b4, sending that draft unchanged logged it without `typed`, so
+    Older REPLs offered withdrawn input as expanded text. Before 0.1.0b4,
+    sending that draft unchanged logged it without `typed`, so
     such a resend takes the withdrawn input's own words, which a start record
     without `typed` does not have.
     """
     inputs = {}
+    targets = {
+        row["data"]["input_sequence"]
+        for row in recorded_events(path, through_sequence)
+        if row["event"] == "conversation.rewound"
+    }
+    before_input = {}
     sent = {}  # The expanded text each input recorded, to recognize a resent draft.
     draft = None  # (expanded text, own words) of a withdrawn input, until the next input.
     open_input = None
     replaced = False
     for event in recorded_events(path, through_sequence):
         name, data = event["event"], event["data"]
-        if name == "session.started":
+        if event["sequence"] in targets:
+            before_input[event["sequence"]] = inputs.copy()
+        if name == "conversation.rewound":
+            inputs = before_input[data["input_sequence"]].copy()
+            open_input, replaced, draft = None, False, None
+        elif name == "session.started":
             if "parent_session_id" in data:
                 return ()  # Child requests come from the parent model.
             # Without `typed`, an older one-shot log has only the expanded task,
@@ -160,19 +173,48 @@ def split_constraint_section(summary: str) -> tuple[str, tuple[str, ...]]:
 
 
 def is_whole_statement(quote: str, text: str) -> bool:
-    """Accept a quotation only as a whole line or a whole sentence of the user's text.
+    """Accept a complete statement without separating a list from its context."""
 
-    A substring check would let a summary cut "Never touch migrations/." down to
-    "touch migrations/." and carry the reversed meaning as a requirement. Lines
-    and sentences are compared with whitespace runs collapsed, because a summary
-    reflows text and a sentence can be wrapped across lines.
-    """
     wanted = " ".join(quote.split())
     if not wanted:
         return False
-    lines = text.splitlines()
-    units = (*lines, *(part for unit in (*lines, " ".join(text.split())) for part in _SENTENCE_END.split(unit)))
-    return any(" ".join(unit.split()) == wanted for unit in units)
+    if wanted == " ".join(text.split()):
+        return True
+
+    lines = text.strip("\r\n").splitlines()
+    first_list = next((index for index, line in enumerate(lines) if _LIST_MARKER.match(line)), len(lines))
+    prose = "\n".join(lines[:first_list])
+    for paragraph in re.split(r"\n[^\S\n]*\n", prose):
+        unit = " ".join(paragraph.split())
+        if wanted == unit or wanted in _SENTENCE_END.split(unit):
+            return True
+    # A list introduced by prose can depend on its meaning. Retain it only
+    # together with the source input, rather than guessing from the wording.
+    return not prose.strip() and first_list < len(lines) and any(
+        wanted in (item, _LIST_MARKER.sub("", item, count=1))
+        for item in _standalone_list_items(lines[first_list:])
+    )
+
+
+def _standalone_list_items(lines: list[str]) -> tuple[str, ...]:
+    """Keep subordinate list items with their enclosing top-level item."""
+    first_line = lines[0].expandtabs()
+    margin = len(first_line) - len(first_line.lstrip())
+    items: list[list[str]] = []
+    blank = False
+    for line in lines:
+        if not line.strip():
+            blank = True
+            continue
+        expanded = line.expandtabs()
+        depth = len(expanded) - len(expanded.lstrip())
+        if depth <= margin and _LIST_MARKER.match(line):
+            items.append([])
+        elif blank and depth <= margin:
+            return ()  # A following paragraph can qualify the list too.
+        items[-1].append(line)
+        blank = False
+    return tuple(" ".join(" ".join(item).split()) for item in items)
 
 
 def validate_quotes(candidates: tuple[str, ...], inputs: tuple[str, ...], tokens: int) -> tuple[str, ...]:

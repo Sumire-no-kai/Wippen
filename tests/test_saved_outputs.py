@@ -22,6 +22,23 @@ from wippen.tools.workspace import TEXT_LIMIT, Workspace
 
 
 class SavedOutputTests(TestCase):
+    def test_pages_preserve_utf8_even_when_the_requested_length_is_one_byte(self):
+        with TemporaryDirectory() as directory:
+            with EventLog(Path(directory)) as log:
+                store = OutputStore(log.path)
+                with store.capture() as capture:
+                    capture.add("A中🙂B".encode() + b"\xff")
+                    output = capture.finish()
+                log.append("tool.finished", **result_record(ToolResult("fixture", "", saved_output=output)))
+            for offset, length, end, text in (
+                (0, 2, 1, "A"), (1, 1, 4, "中"), (2, 2, 4, "中"),
+                (4, 1, 8, "🙂"), (8, 2, 10, "B\ufffd"),
+            ):
+                with self.subTest(offset=offset, length=length):
+                    result = read_range(store, {"id": output.id, "offset": offset, "length": length})
+                    self.assertIn(f"Next offset: {end}.", result)
+                    self.assertEqual(result.split("\n", 1)[1], text)
+
     def test_shell_round_trip_survives_resume_and_rejects_other_session(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()

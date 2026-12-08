@@ -23,7 +23,7 @@ class FileVersion:
         if (not isinstance(path, str) or "\0" in path or not Path(path).is_absolute()
                 or (digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)))):
             raise ValueError("Invalid tool file version.")
-        return cls(path, digest)
+        return cls(path, digest, data.get("operation"))
 
 
 @dataclass(frozen=True)
@@ -32,3 +32,4 @@ class FileTracking:
 
     last_seen: Mapping[str, str | None]
     report: Callable[[FileVersion], None]
+    capture: Callable[[str, int | None, Callable[[], bytes]], str] | None = None
