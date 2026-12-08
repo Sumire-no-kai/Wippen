@@ -144,6 +144,40 @@ harbor run -d "$TB_DATASET" --env docker -a codex --ak version=0.169.0 \
   -n "${HARBOR_CONCURRENCY:-1}" --job-name codex-subset-sol
 ```
 
+The Gemini reference rows use Antigravity CLI. Use the same section 3 job
+lookup procedure with these IDs before attempting a comparison:
+
+| Row | Effort | Reference job |
+| --- | --- | --- |
+| Gemini 4 Carbon | `high` | `67143d52-f46c-5074-8f6b-90416e627c2b` |
+| Gemini 4 Hydrogen | `high` | `67e8bb27-fed1-5143-b7d5-58f7a2a1d6af` |
+| Gemini 4 Argon | `high` | `08384265-9b85-5534-b330-6f25f7d5d1fb`, `5b18d89c-7bc2-50be-b461-a87f9df68364` |
+| Gemini 4 Neon | `xhigh` | `dc187a75-4c76-52ea-8616-eb89847d4542` |
+
+The reference agent forwards the effort unchanged as Antigravity CLI's
+`--effort`. Wippen requests that effort at
+`generation_config.thinking_level` in Gemini Interactions. Google lists
+`high` for the three first models and `xhigh` for Neon. The commands below
+are one-task probes for use after separate approval. The request bodies
+were verified offline. Provider acceptance and reference-job download
+remain runtime checks.
+[Reference submissions at 9e0eb83](https://github.com/harbor-framework/terminal-bench/tree/9e0eb83d84c68ae926184f8922112411b15c7692/leaderboard/submissions) ·
+[Harbor Antigravity CLI, checked 2026-12-08](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/agents/installed/antigravity_cli.py#L1668-L1697) ·
+[Gemini thinking levels, checked 2026-12-08](https://aistudio.google.com/docs/thinking#thinking-levels)
+
+```sh
+gemini_trial() {
+  harbor run -d "$TB_DATASET" --env docker \
+    -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
+    -m "gemini/$1" --effort "$2" --ae 'GEMINI_API_KEY=${GEMINI_API_KEY}' \
+    -i terminal-bench/bun-sourcemap-leak --job-name "wippen-one-$1"
+}
+gemini_trial gemini-4-carbon high
+gemini_trial gemini-4-hydrogen high
+gemini_trial gemini-4-argon high
+gemini_trial gemini-4-neon xhigh
+```
+
 ## 4. Run the oracle on three of the tasks
 
 The oracle executes the dataset reference solution and checks the verifier.
@@ -221,7 +255,8 @@ verified. It emits no ATIF trajectory.
 | `kimi/`, `moonshot/` | `moonshot/kimi-k3.1-pro` | `MOONSHOT_API_KEY`, optional `MOONSHOT_BASE_URL` |
 | `chat-completions/` | `chat-completions/organization/model` | `WIPPEN_CHAT_API_KEY` and `WIPPEN_CHAT_BASE_URL`. Pass `--ak context_window=NUMBER` for a model with an unknown window. |
 
-Explicit `--effort` is supported for Messages and Responses. The compared
+Explicit `--effort` is supported for Messages, Responses and the four
+Gemini pairs in section 3. The compared
 Haiku and Sol rows both specify `max`. Responses uses `reasoning.effort`.
 Messages uses `output_config.effort`.
 [Leaderboard, checked 2026-12-07](https://www.tbench.ai/leaderboard) ·

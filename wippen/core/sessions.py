@@ -385,12 +385,15 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         options = first.get("request_options", {})
         for key, types in (
             ("max_tokens", (int,)), ("max_output_tokens", (int,)), ("stream_options", (dict,)),
-            ("reasoning", (dict,)), ("include", (list,)), ("output_config", (dict,)),
+            ("reasoning", (dict,)), ("include", (list,)), ("output_config", (dict,)), ("generation_config", (dict,)),
         ):
             if key in options:
                 value = _field(options, key, *types)
                 if key.startswith("max_") and value < 1:
                     raise ResumeError(f"Invalid output reservation '{key}'.")
+        generation = options.get("generation_config", {})
+        if "thinking_level" in generation:
+            _field(generation, "thinking_level", str)
         recorded_origin = _field(first, "configuration", dict, default={}).get("endpoint_origin")
         if recorded_origin is not None and recorded_origin != started.get("configuration", {}).get("endpoint_origin"):
             raise ResumeError("The API origin differs from the saved session. Restore it or start a new session.")

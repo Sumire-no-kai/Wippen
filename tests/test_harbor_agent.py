@@ -51,6 +51,17 @@ class HarborWiringTests(unittest.TestCase):
         # make the files it creates in the task unreadable to other users.
         self.assertNotIn("umask", cmd)
 
+    def test_gemini_effort_matches_verified_rows(self):
+        for provider in ("gemini", "google"):
+            for model, effort in (("gemini-4-carbon", "high"), ("gemini-4-hydrogen", "high"),
+                                  ("gemini-4-argon", "high"), ("gemini-4-neon", "xhigh")):
+                self.assertEqual(model_flags(f"{provider}/{model}", effort),
+                                 ("--provider", "gemini", "--model", model, "--reasoning-effort", effort))
+        for model, effort in (("gemini-4-carbon", "xhigh"), ("gemini-4-neon", "max"),
+                              ("gemini-3.8-flash", "high")):
+            with self.assertRaisesRegex(ValueError, "does not support reasoning effort"):
+                model_flags(f"gemini/{model}", effort)
+
     def test_every_provider_accepts_an_environment_base_url(self):
         config = SimpleNamespace(sources={"base_url": "default"})
         for provider, preset, key in (
