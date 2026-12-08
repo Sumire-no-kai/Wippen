@@ -4,6 +4,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import json
 import os
 import re
@@ -231,6 +232,22 @@ class RecallTests(unittest.TestCase):
             cached, = db.execute("SELECT text FROM searchable").fetchone()
         self.assertNotIn(secret, cached)
         self.assertNotIn("unknown-synthetic-value", cached)
+
+    def test_index_uses_handle_revisions_when_path_ctime_differs(self):
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        source = self.older()
+        original = Path.lstat
+
+        def path_metadata(path):
+            info = original(path)
+            if path.stem == source:
+                return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                                       st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                                       st_ctime_ns=info.st_ctime_ns + 1)
+            return info
+
+        with patch.object(Path, "lstat", path_metadata):
+            self.assertIn(f"Session {source}, sequence 2", self.ask(query="keyword", scope="past"))
 
     def test_past_scopes_project_and_propagates_a_late_marker(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="project")

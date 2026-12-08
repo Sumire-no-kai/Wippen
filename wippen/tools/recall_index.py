@@ -95,14 +95,19 @@ def _refresh(db, path, scrub):
                 budget.check()
                 try:
                     info = source.lstat()
-                    stamp = revision(info)
-                    if snapshots.get(source.name) == stamp:
-                        continue
-                    if info.st_size > min(PAST_BYTES, budget.bytes_left):
-                        skipped += 1
+                    if not stat.S_ISREG(info.st_mode):
                         continue
                     with _open_history(source) as stream:
-                        if revision(os.fstat(stream.fileno())) != stamp:
+                        opened = os.fstat(stream.fileno())
+                        if not os.path.samestat(info, opened):
+                            continue
+                        # On Windows, lstat and fstat can report different
+                        # meanings for ctime. Compare revisions from handles.
+                        stamp = revision(opened)
+                        if snapshots.get(source.name) == stamp:
+                            continue
+                        if opened.st_size > min(PAST_BYTES, budget.bytes_left):
+                            skipped += 1
                             continue
                         parsed = _read_source(stream, budget, scrub)
                         if revision(os.fstat(stream.fileno())) != stamp:
