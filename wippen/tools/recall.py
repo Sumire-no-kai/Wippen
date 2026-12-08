@@ -140,6 +140,8 @@ class Recall:
     parallel_safe = True
     past_scope: str = "off"
     secrets: tuple[str, ...] = ()
+    # Set in a --temporary run, which reads no memory in any session it opens.
+    temporary: bool = False
 
     @property
     def definition(self) -> ToolDefinition:
@@ -180,6 +182,8 @@ class Recall:
                             "after normalization. Search for a shorter, distinctive part.")
         store = context.output_store
         if call.arguments.get("scope") == "past":
+            if self.temporary:
+                raise ToolError("Past-session recall is disabled in a temporary session.")
             if self.past_scope == "off":
                 raise ToolError("Past-session recall is disabled in user settings.")
             from functools import partial

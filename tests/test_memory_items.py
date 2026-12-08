@@ -37,8 +37,8 @@ class MemoryItemsTests(TestCase):
         self.project = project_key(str(self.work))
         self.store = MemoryStore(self.config, ("fixture-secret-token",))
 
-    def run_cli(self, *args, keys=None):
-        mock = MockAnthropic(sse("end_turn", text="Done."))
+    def run_cli(self, *args, keys=None, replies=()):
+        mock = MockAnthropic(*(replies or (sse("end_turn", text="Done."),)))
         stdout, stderr, shown = io.StringIO(), io.StringIO(), io.StringIO()
         with create_pipe_input() as keyboard:
             if keys is not None:
@@ -282,6 +282,20 @@ class MemoryItemsTests(TestCase):
         recall = next(tool for tool in temporary[0]["tools"] if tool["name"] == "recall")
         self.assertEqual(recall["input_schema"]["properties"]["scope"]["enum"], ["session"])
         self.assertNotIn("propose_memory", {tool["name"] for tool in temporary[0]["tools"]})
+
+    def test_a_temporary_run_names_itself_when_a_resumed_session_asks_for_past_recall(self):
+        import httpx2
+
+        self.run_cli(keys="Start.\r/quit\r")
+        first, = self.starts()
+        call = sse("tool_use", tool=("past", {"query": "Start", "scope": "past"}))
+        call = httpx2.Response(200, headers=call.headers, text=call.text.replace('"read_file"', '"recall"'))
+        sent, _, _ = self.run_cli("--temporary", keys=f"/resume {first['session_id']}\rLook back.\r/quit\r",
+                                  replies=(call, sse("end_turn", text="Done.")))
+        result, = sent[1]["messages"][-1]["content"]
+        self.assertTrue(result["is_error"])
+        self.assertIn("temporary session", result["content"])
+        self.assertNotIn("user settings", result["content"])
 
     def test_writing_can_be_disabled_without_disabling_reading(self):
         (self.config / "config.json").write_text('{"shell_sandbox":false,"memory":{"write":"off"}}')

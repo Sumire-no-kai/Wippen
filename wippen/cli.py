@@ -957,6 +957,15 @@ def _run_provider(
                 def resume_session(restored, current_registry=registry):
                     saved = restored.started
                     available = recorded_registry(current_registry, restored)
+                    names = {definition.name for definition in available.definitions}
+                    if args.temporary and "recall" in names:
+                        # A session resumed in a temporary run keeps the recall
+                        # schema it was given, which can offer the past scope.
+                        # Accept that scope so the refusal names the temporary run.
+                        from .tools.recall import Recall
+
+                        available = available.restrict(names - {"recall"}).with_tools(
+                            (Recall("project", (api_key,), temporary=True),))
                     resumed, request_options, options = replay_model(client, available.definitions, restored, primary=True)
                     fields = {
                         **started, **{key: saved[key] for key in (
