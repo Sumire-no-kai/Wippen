@@ -280,7 +280,7 @@ Wippen reads two JSON files:
 
 From lowest to highest precedence: built-in defaults, the user file, added directories (only with `--load-dir-config`, in `--add-dir` order), the project file, command-line flags.
 
-The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, `hooks`, `mcp_servers`, and user-only `memory.recall_past_sessions`. An unknown or repeated key stops Wippen with an error.
+The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false; unset caches on Anthropic's own endpoint only), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, `hooks`, `mcp_servers`, and user-only `memory.recall_past_sessions`. An unknown or repeated key stops Wippen with an error.
 
 Choose `default`, `auto-accept-edits`, or `plan` with `permission_mode` in the user file. Auto-accept applies to in-scope `edit_file` and `write_file`. Plan mode refuses side-effecting tools, including the host shell and MCP tools. It still permits the agent's session todo list.
 

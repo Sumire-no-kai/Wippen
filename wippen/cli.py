@@ -433,7 +433,10 @@ def _run_provider(
             OPENROUTER_REASONING_OPTIONS, REQUEST_OPTIONS, AnthropicSession as Session,
         )
 
-        session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": args.anthropic_prompt_cache,
+        prompt_cache = args.anthropic_prompt_cache
+        if prompt_cache is None:
+            prompt_cache = endpoint.rstrip("/") == "https://api.anthropic.com"
+        session_options = {"clear_old_at": args.clear_old_at, "prompt_cache": prompt_cache,
                            "protect_clear_tools": args.clear_old_at is not None}
     elif args.provider == "openai":
         from openai import OpenAI as Client, DefaultHttpxClient
