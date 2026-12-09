@@ -5,7 +5,7 @@ Wippen should keep as much of the original conversation available as it can whil
 ## Wippen today
 
 - **Native or own summary.** Anthropic Messages and OpenAI Responses use the provider's compaction endpoint. Chat Completions (DeepSeek, Kimi) and Gemini have none, so Wippen asks the same model, without tools, for a structured handoff: objective and constraints, decisions and reasons, completed work and verification, open work and the next action, and files and evidence needed to resume ([prompt](../wippen/core/compaction.py)).
-- **Trigger.** Before each model request, at 90% of the usable input by default (`--compact-at`, `--compact-after-turn`), when the provider rejects a request as too long, and on `/compact`. Automatic compaction is skipped if the window grew by less than a tenth of the usable input since the last compaction ([loop](../wippen/core/loop.py)).
+- **Trigger.** Before each model request, at 90% of the usable input by default (`--compact-at`, `--compact-after-turn`), when the provider rejects a request as too long, and on `/compact`. Automatic compaction is skipped if the window grew by less than a tenth of the threshold since the last compaction ([loop](../wippen/core/loop.py)).
 - **Kept verbatim.** The author's rules keep the latest exchange, the final answer alone, or the last tool call with its results, depending on how the window ends ([plan](../wippen/core/manual_compaction.py)).
 - **Repeated compaction.** The previous handoff stays in the window as a message and is summarized again with the newer turns.
 - **Losses** (source):

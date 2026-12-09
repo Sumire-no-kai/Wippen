@@ -570,7 +570,7 @@ def _prepare_turn(
             operation = prepared.compact
         raw_input = (count.compaction_tokens if count.compaction_tokens is not None else count.tokens) if count else input_tokens
         baseline = meter.last_compaction_tokens
-        if reason == "automatic" and baseline is not None and input_tokens - baseline < max(1, allowed // 10):
+        if reason == "automatic" and baseline is not None and input_tokens - baseline < policy.cooldown(allowed):
             reason = None
         if compact_now and reason is not None:
             replacement = compact_context(

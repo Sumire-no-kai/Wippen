@@ -413,3 +413,32 @@ Compare it with the pilot's five trials on the same task: rewards,
 tokens, and the cost of the compaction requests themselves. This is a
 control on Wippen alone. It changes no comparison row, where each harness
 keeps its own compaction policy.
+
+The control ran on 2026-12-09 on the pilot's host, with the adapter at
+`f1c7bdb`. All five trials passed, as in the pilot. Their `cost_usd` came to
+USD 1.52 against the pilot's USD 3.14, including USD 0.25 for eight
+compaction requests. Requests above 100,000 tokens fell from 208 to 53
+(50 model requests and 3 compaction requests), and their share of the cost
+from 90% to 53%. Each of those 50 model requests came after a compaction,
+while Wippen waited for the window to grow by a tenth of the usable input,
+about 100,000 tokens on this model, before compacting again. In two trials
+the first summary barely shrank the window, because the retained tool batch
+was a turn that had produced 70,000 to 78,000 output tokens, nearly all of
+them thinking.
+
+That wait is now a tenth of the threshold, 8,000 tokens here, so later runs
+of this control install a commit that includes the change. Wippen's runtime
+code has not otherwise changed since 0.1.0b5, and the pilot never compacted,
+so the threshold remains the only difference from the pilot. The next run is
+`nextjs-performance`:
+
+```sh
+harbor run -d "$TB_DATASET" --env docker \
+  -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" --ak compact_at=80000 \
+  -m anthropic/claude-haiku-5-5 --effort max --ae 'ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}' \
+  -i terminal-bench/nextjs-performance \
+  -k 5 -n "${HARBOR_CONCURRENCY:-1}" --job-name wippen-haiku-compact-80k-nextjs
+```
+
+Compare it with the pilot's five `nextjs-performance` trials in the same
+way.

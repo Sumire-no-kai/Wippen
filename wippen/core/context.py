@@ -107,6 +107,16 @@ class ContextPolicy:
     def threshold(self, allowed_input: int) -> int:
         return min(self.compact_at, allowed_input) if self.compact_at is not None else max(1, allowed_input * 9 // 10)
 
+    def cooldown(self, allowed_input: int) -> int:
+        """Growth since the last compacted window before another automatic compaction.
+
+        A summary that cannot shrink the window below the threshold, for example
+        because the retained tool batch is large, would otherwise compact again on
+        every turn. The wait scales with the threshold rather than the window, so a
+        `compact_at` far below the window still holds after the first compaction.
+        """
+        return max(1, self.threshold(allowed_input) // 10)
+
 
 class ContextMeter:
     """Anchor a local estimate to the last known input size in this conversation."""
