@@ -69,6 +69,35 @@ class ScriptedSession(ModelSession):
         return InputCount(300)
 
 
+class GrowingSession(ModelSession):
+    """Read once per turn while the provider reports scripted window sizes.
+
+    `sizes[c][r]` is the counted input after `c` compactions and `r` reads since the
+    last one. The run answers once the window has been compacted twice.
+    """
+
+    def __init__(self, sizes):
+        self.sizes = sizes
+        self.compacted = 0
+        self.reads = 0
+
+    def prepare(self, conversation, *, allow_tools):
+        size = self.sizes[self.compacted][sum(isinstance(m, ToolMessage) for m in conversation.messages)]
+        return PreparedTurn(100, lambda: InputCount(size), self.reply, self.compact)
+
+    def reply(self, on_output, on_text):
+        if self.compacted == 2:
+            return ModelReply(AssistantMessage("done"), "end_turn", "end_turn", {"input": 1}, 1)
+        self.reads += 1
+        call = ToolCall(f"read-{self.reads}", "read_file", {"path": "file.txt"})
+        return ModelReply(AssistantMessage("", (call,)), "tool_use", "tool_use", {"input": 1}, 1)
+
+    def compact(self):
+        self.compacted += 1
+        conversation = Conversation("Read file.txt.", (), NativeContent("openai", ({"type": "summary"},)))
+        return CompactedTurn(self.prepare(conversation, allow_tools=True), conversation, {"input": 1}, 1, "compaction")
+
+
 class CompactionTests(unittest.TestCase):
     def exercise(self, policy, session, *, budget=10_000, max_turns=2):
         with TemporaryDirectory() as directory:
@@ -179,6 +208,32 @@ class CompactionTests(unittest.TestCase):
         session = ScriptedSession(raw_count=900)
         result, _ = self.exercise(ContextPolicy(compact_at=700), session, max_turns=3)
         self.assertEqual((result.answer, session.compacted), ("result", 1))
+
+    def test_cooldown_after_compaction_scales_with_an_explicit_threshold(self):
+        # The window is about 99,000 usable tokens and the threshold 10,000. The
+        # first summary leaves 10,500, still over the threshold, as a large retained
+        # tool batch did in the Haiku runs. Growth of 600 waits; growth of 1,200
+        # passes a tenth of the threshold, though not a tenth of the window.
+        session = GrowingSession([(100, 12_000), tuple(10_500 + 600 * reads for reads in range(6)), (2_000,)])
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "file.txt").write_text("fixture")
+            with EventLog(root / "logs") as log:
+                result = run(
+                    session, log, root, conversation=Conversation.start("Read file.txt."),
+                    context_limits=ContextLimits(100_000), max_turns=6, token_budget=None,
+                    on_text=lambda _: None, context_policy=ContextPolicy(compact_at=10_000),
+                    registry=ToolRegistry((read_file_tool(root),)),
+                )
+            events = [json.loads(line) for line in log.path.read_text().splitlines()]
+        compacted = [(e["data"]["turn"], e["data"]["input_tokens_before"]) for e in events if e["event"] == "context.compacted"]
+        self.assertEqual(compacted, [(2, 12_000), (4, 11_700)])
+        self.assertEqual(result.answer, "done")
+
+    def test_cooldown_is_a_tenth_of_the_threshold(self):
+        self.assertEqual(ContextPolicy(compact_at=80_000).cooldown(998_976), 8_000)
+        self.assertEqual(ContextPolicy().cooldown(998_976), 89_907)
+        self.assertEqual(ContextPolicy(compact_at=5).cooldown(998_976), 1)
 
     def test_raw_input_beyond_hard_limit_is_not_sent_to_compaction(self):
         for cleared_count in (None, 950):
