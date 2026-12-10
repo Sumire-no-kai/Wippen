@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import TestCase, skipIf
 from unittest.mock import Mock, patch
 
 from wippen.core.dreaming import IDLE_SECONDS, select_sources
@@ -89,6 +89,33 @@ class SessionLifecycleTests(TestCase):
         self.assertTrue(all(log.path.exists() for log in (branch, other, unrelated_dream)))
         self.assertEqual(self.store.items("pending"), ())
         self.assertEqual([item.id for item in self.store.items("approved")], [keep.id])
+
+    def test_delete_refuses_a_child_or_dream_log_with_a_writer(self):
+        source = self.add()
+        for fields in ({"parent_session_id": source.session_id},
+                       {"memory_dream": True, "dream_sources": [source.session_id]}):
+            with self.subTest(fields=fields), EventLog(self.logs) as related:
+                related.append("session.started", task="Still writing.", **(self.fields | fields))
+                with self.assertRaisesRegex(LifecycleError, "open"):
+                    delete(source.path, self.store, (), frozenset())
+                self.assertTrue(source.path.exists())
+                self.assertFalse(is_hidden(source.path) or is_hidden(related.path))
+
+    @skipIf(os.name == "nt", "The descriptor limit is set through the POSIX resource module.")
+    def test_delete_holds_no_descriptor_per_child(self):
+        import resource
+
+        source = self.add()
+        children = [self.add(parent_session_id=source.session_id) for _ in range(100)]
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        # Leave room for the store, the index and the locks this process
+        # needs, but not for one open descriptor per child.
+        resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/dev/fd")) + 40, hard))
+        try:
+            delete(source.path, self.store, (), frozenset())
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertFalse(any(log.path.exists() for log in (source, *children)))
 
     def test_changed_approval_list_does_not_remove_a_session(self):
         source = self.add()

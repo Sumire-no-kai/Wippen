@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 from time import time
 from types import SimpleNamespace
 from unittest import TestCase
@@ -29,6 +29,7 @@ from wippen.core.dreaming import (
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession
 from wippen.core.memory_items import ITEM_LIMIT, PENDING_LIMIT, MemoryStore, project_key
+from wippen.core.memory_privacy import redact_memory
 from wippen.core.messages import AssistantMessage, ModelReply
 from wippen.core.session_visibility import archive_marker
 from wippen.providers.pricing import estimate_request_cost, price_call
@@ -92,7 +93,7 @@ class DreamTests(TestCase):
         self.assertEqual([item.path for item in sources], [source])
         self.assertNotIn("unterminated", sources[0].text)
 
-    def test_source_prefers_early_typed_inputs_and_summaries_to_replies(self):
+    def test_source_labels_early_typed_inputs_and_summaries_before_replies(self):
         with EventLog(self.logs) as log:
             log.append("session.started", task="Expanded first input", typed="First input", **self.fields)
             log.append("model.finished", message={"text": "First reply"})
@@ -103,19 +104,37 @@ class DreamTests(TestCase):
             log.append("model.finished", message={"text": "Latest reply"})
         os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
         source, = self.selection()
-        self.assertEqual(source.text, "First input\nSecond input\nCompaction summary\nFirst reply\nLatest reply")
+        self.assertEqual(source.text, "User inputs:\nFirst input\nSecond input\n"
+                                      "Compaction summaries:\nCompaction summary\n"
+                                      "Assistant replies:\nFirst reply\nLatest reply")
+
+    def test_a_long_early_paste_keeps_the_newest_summary(self):
+        with EventLog(self.logs) as log:
+            log.append("session.started", typed="pasted log line\n" * 1_300, **self.fields)
+            for summary in ("Older summary.", "Newest summary: the user prefers pytest -q."):
+                log.append("model.finished", message={"text": "reply"})
+                log.append("context.compacted", window={"checkpoint": None, "messages": [
+                    {"role": "user", "kind": "compaction_resume", "text": summary},
+                ]})
+            log.append("model.finished", message={"text": "Latest reply"})
+        os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
+        source, = self.selection()
+        self.assertEqual(len(source.text), 20_000)
+        self.assertTrue(source.text.startswith("User inputs:\npasted log line\n"))
+        self.assertTrue(source.text.endswith("\nCompaction summaries:\nNewest summary: the user prefers pytest -q."))
+        self.assertNotIn("Older summary.", source.text)
 
     def test_source_cap_applies_to_redacted_text_and_keeps_newest_reply_last(self):
         secret = "exact-fixture-secret-" * 25
         self.store = MemoryStore(self.root / "config", (secret,))
         with EventLog(self.logs) as log:
-            log.append("session.started", typed=secret + " " + "α" * 19_960, **self.fields)
+            log.append("session.started", typed=secret + " " + "α" * 19_900, **self.fields)
             log.append("model.finished", message={"text": "old reply " * 40})
             log.append("model.finished", message={"text": "newest reply"})
         os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
         source, = self.selection()
         self.assertEqual(len(source.text), 20_000)
-        self.assertTrue(source.text.startswith("[credential removed] α"))
+        self.assertTrue(source.text.startswith("User inputs:\n[credential removed] α"))
         self.assertTrue(source.text.endswith("newest reply"))
         plan = plan_dream((source,), lambda inputs, outputs: Decimal(inputs + outputs))
         self.assertGreater(plan.input_tokens, len((PROMPT + plan.task).encode("utf-8")))
@@ -132,6 +151,57 @@ class DreamTests(TestCase):
             large.append("fixture.padding", data="x" * (8 * 1024**2))
         os.utime(large.path, (self.now - IDLE_SECONDS - 1,) * 2)
         self.assertEqual([entry.path for entry in self.selection()], [log.path])
+
+    @contextmanager
+    def clock(self, *, per_reading=0.0, per_character=0.0):
+        """Run discovery on a simulated clock, so timing does not depend on this machine.
+
+        Each reading of the clock advances it by `per_reading` seconds, which
+        stands for reading one record, and each redacted character by
+        `per_character`.
+        """
+        from wippen.core import dreaming
+
+        now = 0.0
+
+        def monotonic():
+            nonlocal now
+            now += per_reading
+            return now
+
+        def redact(text, secrets):
+            nonlocal now
+            now += len(text) * per_character
+            return redact_memory(text, secrets)
+
+        with patch.object(dreaming, "monotonic", monotonic), patch.object(dreaming, "redact_memory", redact):
+            yield
+
+    def test_several_mib_of_conversation_are_read_within_the_budget(self):
+        older = self.add(age=IDLE_SECONDS + 100)
+        with EventLog(self.logs) as log:
+            log.append("session.started", typed="First input.", **self.fields)
+            for number in range(700):
+                log.append("user.message", text=f"Input {number}.")
+                log.append("model.finished", message={"text": f"Reply {number}. " + "detail " * 600})
+        os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
+        self.assertGreater(log.path.stat().st_size, 3 * 1024**2)
+        # Redaction ran at one to two million characters a second in review.
+        with self.clock(per_character=1e-6):
+            sources = self.selection()
+        self.assertEqual([source.path for source in sources], [log.path, older])
+        self.assertTrue(sources[0].text.startswith("User inputs:\nFirst input.\nInput 0."))
+        self.assertTrue(sources[0].text.endswith("Reply 699. " + "detail " * 600))
+
+    def test_a_slow_log_leaves_time_for_older_logs(self):
+        older = self.add(age=IDLE_SECONDS + 100)
+        with EventLog(self.logs) as log:
+            log.append("session.started", typed="A long session.", **self.fields)
+            for _ in range(2_000):
+                log.append("session.resumed")
+        os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
+        with self.clock(per_reading=0.001):
+            self.assertEqual([source.path for source in self.selection()], [older])
 
     def test_budget_and_project_scope(self):
         other = self.root / "other"
@@ -269,7 +339,7 @@ class DreamTests(TestCase):
         try:
             self.assertTrue(entered.wait(3))
             self.assertFalse(run.cancel_if_idle())
-            run.abandon()
+            self.assertTrue(run.abandon())
         finally:
             release.set()
             run.worker.join(3)
@@ -279,6 +349,112 @@ class DreamTests(TestCase):
         records = [json.loads(line) for line in run.log.path.read_bytes().splitlines()]
         self.assertEqual([row["event"] for row in records],
                          ["session.started", "model.started", "memory.dreamed", "session.finished"])
+
+    def dream_run(self, respond, opened=lambda: None):
+        """A run over the eligible sessions whose model answers with `respond`.
+
+        `opened` runs when the worker opens its model, before the request.
+        """
+        plan = plan_dream(self.selection(), lambda *_: Decimal(".01"))
+
+        class Fake(ModelSession):
+            def prepare(self, conversation, *, allow_tools):
+                return PreparedTurn(1_024, None, respond)
+
+        @contextmanager
+        def open_model(prompt, output):
+            opened()
+            yield Fake()
+
+        return DreamRun(plan, self.store, self.logs, self.fields, open_model, lambda *_args, **_kw: Decimal(".002"),
+                        "project")
+
+    def test_an_exit_waits_for_a_reply_being_committed_without_asking(self):
+        source = self.add()
+        answer = json.dumps([{"session_id": source.stem, "scope": "project", "text": "Keep batches small."}])
+        committing, release = Event(), Event()
+        self.addCleanup(release.set)
+        commit_dream = self.store.commit_dream
+
+        def slow_commit(*args):
+            committing.set()
+            if not release.wait(3):
+                raise RuntimeError("Offline fixture was not released.")
+            return commit_dream(*args)
+
+        run = self.dream_run(lambda *_: ModelReply(AssistantMessage(answer), "end_turn", "fixture",
+                                                   {"input_tokens": 15}, 20))
+        with patch.object(self.store, "commit_dream", slow_commit):
+            run.start()
+            try:
+                self.assertTrue(committing.wait(3))
+                # The reply has been paid for: quitting must wait, and cannot abandon it.
+                self.assertFalse(run.cancel_if_idle())
+                self.assertFalse(run.abandon())
+                self.assertTrue(run.committing)
+            finally:
+                release.set()
+                run.worker.join(3)
+        self.assertEqual(run.status, "completed")
+        self.assertFalse(run.committing)
+        self.assertTrue(run.cancel_if_idle())
+        self.assertEqual([item.text for item in self.store.items("pending")], ["Keep batches small."])
+        records = [json.loads(line) for line in run.log.path.read_bytes().splitlines()]
+        self.assertEqual([row["event"] for row in records],
+                         ["session.started", "model.started", "model.finished", "memory.dreamed", "session.finished"])
+        self.assertEqual(records[3]["data"]["status"], "completed")
+
+    def test_an_exit_before_the_request_cancels_it_without_waiting(self):
+        self.add()
+        requests = []
+
+        def respond(*_):
+            requests.append(True)
+            return ModelReply(AssistantMessage("[]"), "end_turn", "fixture", {"input_tokens": 15}, 20)
+
+        with self.subTest("the worker has not reached the request"):
+            opened, release = Event(), Event()
+            self.addCleanup(release.set)
+
+            def wait_for_exit():
+                opened.set()
+                if not release.wait(3):
+                    raise RuntimeError("Offline fixture was not released.")
+
+            run = self.dream_run(respond, wait_for_exit)
+            run.start()
+            try:
+                self.assertTrue(opened.wait(3))
+                self.assertTrue(run.cancel_if_idle())
+            finally:
+                release.set()
+                run.worker.join(3)
+            self.assertEqual((run.status, requests), ("cancelled", []))
+            records = [json.loads(line) for line in run.log.path.read_bytes().splitlines()]
+            self.assertEqual([row["event"] for row in records],
+                             ["session.started", "memory.dreamed", "session.finished"])
+            self.assertEqual(records[1]["data"]["status"], "cancelled")
+
+        with self.subTest("the exit check races the worker's last check"):
+            run = self.dream_run(respond)
+            answers = []
+            exit_check = Thread(target=lambda: answers.append(run.cancel_if_idle()))
+            append = run.log.append
+
+            def check_exit_while_starting(event, **data):
+                if event == "model.started":
+                    # The exit check runs on another thread, as in the REPL. It
+                    # must wait until the request counts as in flight, or the
+                    # request would start after the exit was cleared.
+                    exit_check.start()
+                    exit_check.join(0.5)
+                return append(event, **data)
+
+            run.log.append = check_exit_while_starting
+            run.start()
+            run.worker.join(3)
+            exit_check.join(3)
+            self.assertEqual((run.status, requests, answers), ("completed", [True], [False]))
 
     def append(self, path, event, data):
         last = json.loads(path.read_bytes().splitlines()[-1])
