@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 from time import time
 from types import SimpleNamespace
 from unittest import TestCase
@@ -339,7 +339,7 @@ class DreamTests(TestCase):
         try:
             self.assertTrue(entered.wait(3))
             self.assertFalse(run.cancel_if_idle())
-            run.abandon()
+            self.assertTrue(run.abandon())
         finally:
             release.set()
             run.worker.join(3)
@@ -349,6 +349,112 @@ class DreamTests(TestCase):
         records = [json.loads(line) for line in run.log.path.read_bytes().splitlines()]
         self.assertEqual([row["event"] for row in records],
                          ["session.started", "model.started", "memory.dreamed", "session.finished"])
+
+    def dream_run(self, respond, opened=lambda: None):
+        """A run over the eligible sessions whose model answers with `respond`.
+
+        `opened` runs when the worker opens its model, before the request.
+        """
+        plan = plan_dream(self.selection(), lambda *_: Decimal(".01"))
+
+        class Fake(ModelSession):
+            def prepare(self, conversation, *, allow_tools):
+                return PreparedTurn(1_024, None, respond)
+
+        @contextmanager
+        def open_model(prompt, output):
+            opened()
+            yield Fake()
+
+        return DreamRun(plan, self.store, self.logs, self.fields, open_model, lambda *_args, **_kw: Decimal(".002"),
+                        "project")
+
+    def test_an_exit_waits_for_a_reply_being_committed_without_asking(self):
+        source = self.add()
+        answer = json.dumps([{"session_id": source.stem, "scope": "project", "text": "Keep batches small."}])
+        committing, release = Event(), Event()
+        self.addCleanup(release.set)
+        commit_dream = self.store.commit_dream
+
+        def slow_commit(*args):
+            committing.set()
+            if not release.wait(3):
+                raise RuntimeError("Offline fixture was not released.")
+            return commit_dream(*args)
+
+        run = self.dream_run(lambda *_: ModelReply(AssistantMessage(answer), "end_turn", "fixture",
+                                                   {"input_tokens": 15}, 20))
+        with patch.object(self.store, "commit_dream", slow_commit):
+            run.start()
+            try:
+                self.assertTrue(committing.wait(3))
+                # The reply has been paid for: quitting must wait, and cannot abandon it.
+                self.assertFalse(run.cancel_if_idle())
+                self.assertFalse(run.abandon())
+                self.assertTrue(run.committing)
+            finally:
+                release.set()
+                run.worker.join(3)
+        self.assertEqual(run.status, "completed")
+        self.assertFalse(run.committing)
+        self.assertTrue(run.cancel_if_idle())
+        self.assertEqual([item.text for item in self.store.items("pending")], ["Keep batches small."])
+        records = [json.loads(line) for line in run.log.path.read_bytes().splitlines()]
+        self.assertEqual([row["event"] for row in records],
+                         ["session.started", "model.started", "model.finished", "memory.dreamed", "session.finished"])
+        self.assertEqual(records[3]["data"]["status"], "completed")
+
+    def test_an_exit_before_the_request_cancels_it_without_waiting(self):
+        self.add()
+        requests = []
+
+        def respond(*_):
+            requests.append(True)
+            return ModelReply(AssistantMessage("[]"), "end_turn", "fixture", {"input_tokens": 15}, 20)
+
+        with self.subTest("the worker has not reached the request"):
+            opened, release = Event(), Event()
+            self.addCleanup(release.set)
+
+            def wait_for_exit():
+                opened.set()
+                if not release.wait(3):
+                    raise RuntimeError("Offline fixture was not released.")
+
+            run = self.dream_run(respond, wait_for_exit)
+            run.start()
+            try:
+                self.assertTrue(opened.wait(3))
+                self.assertTrue(run.cancel_if_idle())
+            finally:
+                release.set()
+                run.worker.join(3)
+            self.assertEqual((run.status, requests), ("cancelled", []))
+            records = [json.loads(line) for line in run.log.path.read_bytes().splitlines()]
+            self.assertEqual([row["event"] for row in records],
+                             ["session.started", "memory.dreamed", "session.finished"])
+            self.assertEqual(records[1]["data"]["status"], "cancelled")
+
+        with self.subTest("the exit check races the worker's last check"):
+            run = self.dream_run(respond)
+            answers = []
+            exit_check = Thread(target=lambda: answers.append(run.cancel_if_idle()))
+            append = run.log.append
+
+            def check_exit_while_starting(event, **data):
+                if event == "model.started":
+                    # The exit check runs on another thread, as in the REPL. It
+                    # must wait until the request counts as in flight, or the
+                    # request would start after the exit was cleared.
+                    exit_check.start()
+                    exit_check.join(0.5)
+                return append(event, **data)
+
+            run.log.append = check_exit_while_starting
+            run.start()
+            run.worker.join(3)
+            exit_check.join(3)
+            self.assertEqual((run.status, requests, answers), ("completed", [True], [False]))
 
     def append(self, path, event, data):
         last = json.loads(path.read_bytes().splitlines()[-1])

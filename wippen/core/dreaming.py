@@ -339,8 +339,11 @@ class DreamRun:
         self.started, self.open_model, self.price, self.scope = started, open_model, price, scope
         self.cancelled = Event()
         self._request_lock = Lock()
-        self._in_flight = False
-        self._abandoned = False
+        # Changed under the lock: "pending" until the request is sent,
+        # "requesting" while it is in flight, "committing" once it has ended
+        # and only local writes remain, then "done" after the records are
+        # written. Abandoning turns "requesting" into "abandoned".
+        self._phase = "pending"
         self.log = EventLog(directory, price=price)
         self.worker = Thread(target=self.run, daemon=True, name="wippen-dream")
         self.status = "pending"
@@ -353,24 +356,51 @@ class DreamRun:
         self.cancelled.set()
 
     def cancel_if_idle(self):
-        """Prevent a new request from starting after the exit check."""
+        """Whether an exit need not wait for this run.
+
+        True if no request was sent, and then none will be, or if the run has
+        written its records. False while a request is in flight or its
+        result is being committed.
+        """
         with self._request_lock:
-            if self._in_flight:
+            if self._phase in ("requesting", "committing"):
                 return False
             self.close()
             return True
 
+    @property
+    def committing(self):
+        """Whether the request has ended and only local writes remain.
+
+        An exit then waits for the worker without asking: the reply has been
+        paid for and the commit is local.
+        """
+        return self._phase == "committing"
+
     def abandon(self):
+        """Stop waiting for an in-flight request, leaving its charge unknown.
+
+        Returns False if the request has already ended. Its result is then
+        being committed, and the caller should wait for the worker.
+        """
         with self._request_lock:
-            if self._in_flight:
-                self._abandoned = True
+            if self._phase == "committing":
+                return False
+            if self._phase == "requesting":
+                self._phase = "abandoned"
                 self.status = "abandoned"
+            self.close()
+            return True
 
     def run(self):
         try:
             self._run()
         except (OSError, MemoryItemError, sqlite3.Error):
             self.status = "error"
+        finally:
+            with self._request_lock:
+                if self._phase != "abandoned":
+                    self._phase = "done"
 
     def _run(self):
         with ExitStack() as resources:
@@ -404,6 +434,7 @@ class DreamRun:
             tokens = 0
             candidate_ids = ()
             reason = "error"
+            abandoned = False
             try:
                 model = resources.enter_context(self.open_model(PROMPT, self.plan.output_tokens))
                 prepared = model.prepare_handoff(Conversation.start(UserMessage(task)))
@@ -412,16 +443,20 @@ class DreamRun:
                         self.status = reason = "cancelled"
                         return
                     log.append("model.started", turn=1, attempt=1, max_output_tokens=self.plan.output_tokens)
-                    self._in_flight = True
-                reply = prepared.with_output_limit(self.plan.output_tokens).send(lambda: None, lambda _: None)
-                with self._request_lock:
-                    self._in_flight = False
-                    if self._abandoned:
-                        return
-                    tokens = reply.tokens or 0
-                    log.append("model.finished", turn=1, attempt=1, stop_reason=reply.provider_stop_reason,
-                               normalized_stop_reason=reply.stop_reason, usage=reply.usage, tokens=reply.tokens,
-                               service_tier=reply.service_tier)
+                    self._phase = "requesting"
+                try:
+                    reply = prepared.with_output_limit(self.plan.output_tokens).send(lambda: None, lambda _: None)
+                finally:
+                    with self._request_lock:
+                        abandoned = self._phase == "abandoned"
+                        if not abandoned:
+                            self._phase = "committing"
+                if abandoned:
+                    return
+                tokens = reply.tokens or 0
+                log.append("model.finished", turn=1, attempt=1, stop_reason=reply.provider_stop_reason,
+                           normalized_stop_reason=reply.stop_reason, usage=reply.usage, tokens=reply.tokens,
+                           service_tier=reply.service_tier)
                 if reply.stop_reason == "end_turn" and not reply.message.calls:
                     candidates, self.dropped = proposals_from(reply.message.text, sources, self.scope, self.store._text)
                     candidate_ids = self.store.commit_dream(log.session_id, sources, candidates)
@@ -429,12 +464,10 @@ class DreamRun:
             except (ModelError, OSError, MemoryItemError, sqlite3.Error, ValueError):
                 self.status = "error"
             finally:
-                with self._request_lock:
-                    self._in_flight = False
-                    if self._abandoned:
-                        self.status = reason = "abandoned"
-                    elif self.status == "running":
-                        self.status = "error"
+                if abandoned:
+                    self.status = reason = "abandoned"
+                elif self.status == "running":
+                    self.status = "error"
                 log.append("memory.dreamed", status=reason, sources=list(sources), candidate_ids=list(candidate_ids),
                            dropped_candidates=self.dropped, cost=log.cost.record())
                 log.append("session.finished", answer="", stop_reason=reason, tokens=tokens)
