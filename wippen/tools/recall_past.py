@@ -64,7 +64,7 @@ class ScanBudget:
         return record
 
 
-def past_text(record: dict, scrub) -> str:
+def past_projection(record: dict) -> str:
     """Project a record for past recall. A damaged log fails here as unreadable.
 
     The scrub replaces configured credentials with str.replace, which would
@@ -73,7 +73,11 @@ def past_text(record: dict, scrub) -> str:
     text = record_text(record, tool_output=False)
     if not isinstance(text, str):
         raise ValueError("Expected text in a session record.")
-    return scrub(text)
+    return text
+
+
+def past_text(record: dict, scrub) -> str:
+    return scrub(past_projection(record))
 
 
 def _project(started: dict) -> str | None:
