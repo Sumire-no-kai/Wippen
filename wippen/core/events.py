@@ -7,7 +7,7 @@ import sys
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from functools import cached_property
 from typing import TextIO
@@ -130,6 +130,9 @@ class EventLog:
         self._sequence = 0
         self.file_versions: dict[str, str | None] = {}
         self.untrusted = False
+        # Identities of calls whose outcome is unknown (see call_identity).
+        # Resume rebuilds the set from the log.
+        self.unknown_outcomes: set[tuple[str, str]] = set()
         self._file: TextIO | None = None
         self._listeners = tuple(listeners)
         self._read_size: int | None = None
@@ -141,7 +144,7 @@ class EventLog:
         listeners: Sequence[Callable[[str, dict], None]] = (), *, version: int | None = None,
         cost: SessionCost = SessionCost(), price: PriceCall | None = None,
         file_versions: dict[str, str | None] | None = None, untrusted: bool = False,
-        torn_tail: TornLogTail | None = None,
+        torn_tail: TornLogTail | None = None, unknown_outcomes: Iterable[tuple[str, str]] = (),
     ) -> "EventLog":
         """Continue a session's own log after it was read up to `read_size` bytes."""
         log = cls(path.parent, listeners, price=price)
@@ -155,6 +158,7 @@ class EventLog:
         log._costs = CostLedger(total=cost, price=price)
         if file_versions is not None:
             log.file_versions.update(file_versions)
+        log.unknown_outcomes.update(unknown_outcomes)
         return log
 
     @property
