@@ -1,11 +1,20 @@
 """Translate provider transport diagnostics into portable retry decisions."""
 
+import errno
+import socket
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from math import isfinite
 
+import httpx2
+
 from ..core.messages import RetryableModelError
+
+
+_DNS_ERRORS = {value: name for name, value in vars(socket).items()
+               if name.startswith("EAI_") and isinstance(value, int)}
+_DNS_ERRORS[socket.EAI_NONAME] = "EAI_NONAME"
 
 
 def http_retry(status: int, headers: Mapping[str, str], *, operation: str = "generation") -> RetryableModelError | None:
@@ -27,10 +36,33 @@ def stream_retry(code: str | None) -> RetryableModelError | None:
     return None
 
 
-def transport_retry(*, timeout: bool, message: str | None = None) -> RetryableModelError:
+def transport_retry(exc: Exception | None = None, *, timeout: bool, message: str | None = None) -> RetryableModelError:
+    cause = _transport_cause(exc) if exc is not None else None
     if timeout:
-        return RetryableModelError("timeout", message or "The provider connection timed out.")
-    return RetryableModelError("connection", message or "The provider connection failed.")
+        return RetryableModelError("timeout", message or "The provider connection timed out.", transport_cause=cause)
+    return RetryableModelError("connection", message or "The provider connection failed.", transport_cause=cause)
+
+
+def _transport_cause(exc: Exception) -> dict[str, str]:
+    """Read only exception types and numeric OS codes from explicit causes."""
+    transport = None
+    os_error = None
+    current: BaseException | None = exc
+    for _ in range(8):
+        if current is None:
+            break
+        if transport is None and isinstance(current, httpx2.TransportError):
+            transport = current
+        if os_error is None and isinstance(current, OSError):
+            # Resolver codes are a separate number space from errno.
+            names = _DNS_ERRORS if isinstance(current, socket.gaierror) else errno.errorcode
+            if isinstance(current.errno, int):
+                os_error = names.get(current.errno)
+        current = current.__cause__
+    result = {"exception": type(transport if transport is not None else exc).__name__}
+    if os_error is not None:
+        result["os_error"] = os_error
+    return result
 
 
 def _retry_after(value: str | None) -> float | None:

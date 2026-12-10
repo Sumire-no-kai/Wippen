@@ -210,7 +210,7 @@ class GeminiSession(SessionMedia):
                         # Decode at completion, when we know whether truncation is expected.
                         steps[index].closed = True
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
-            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException)) from exc
         except httpx2.HTTPError as exc:
             raise ModelError(f"Gemini request failed ({type(exc).__name__}).") from exc
         raise transport_retry(timeout=False, message="Gemini stream ended before the completion event.")

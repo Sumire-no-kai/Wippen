@@ -330,6 +330,7 @@ def run(
                         "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason="error",
                         message=None, partial_text="", usage=None, tokens=None, error=str(exc), billing=billing_failure(exc),
                         elapsed_ns=monotonic_ns() - attempt_started, first_output_ns=None, first_text_ns=None,
+                        **({"transport_cause": exc.transport_cause} if exc.transport_cause is not None else {}),
                     )
                     attempt_open = False
                     if should_cancel is not None and should_cancel():
@@ -341,7 +342,7 @@ def run(
                     if cost_stop():
                         raise ModelError(model_error or "The cost limit was reached.") from exc
                     wait_for_retry(delay, should_cancel, log, turn=turn, attempt=attempt + 1,
-                                   error_class=exc.kind)
+                                   error_class=exc.kind, transport_cause=exc.transport_cause)
                     attempt += 1
         except (KeyboardInterrupt, ModelError) as exc:
             model_ns = monotonic_ns() - model_started - display_ns
@@ -353,6 +354,7 @@ def run(
                 stop = "error"
                 model_error = str(exc)
             if attempt_open:
+                cause = exc.transport_cause if isinstance(exc, RetryableModelError) else None
                 log.append(
                     "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason=stop,
                     message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
@@ -360,6 +362,7 @@ def run(
                     elapsed_ns=monotonic_ns() - attempt_started - display_ns,
                     first_output_ns=first_output_ns - (attempt_started - model_started) if first_output_ns is not None else None,
                     first_text_ns=first_text_ns - (attempt_started - model_started) if first_text_ns is not None else None,
+                    **({"transport_cause": cause} if cause is not None else {}),
                 )
             if isinstance(exc, MediaRejected) and first_output_ns is None:
                 stop, conversation = recover_rejected_media(

@@ -89,10 +89,12 @@ class ContextWindowError(ModelError):
 class RetryableModelError(ModelError):
     """A transport failure that can be retried before any output is observed."""
 
-    def __init__(self, kind: str, message: str, retry_after: float | None = None):
+    def __init__(self, kind: str, message: str, retry_after: float | None = None, *,
+                 transport_cause: dict[str, str] | None = None):
         super().__init__(message)
         self.kind = kind
         self.retry_after = retry_after
+        self.transport_cause = transport_cause
 
 
 class CompactionError(ModelError):

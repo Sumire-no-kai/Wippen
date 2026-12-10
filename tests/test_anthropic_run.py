@@ -1,6 +1,8 @@
+import errno
 import io
 import json
 import os
+import socket
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -109,6 +111,47 @@ class AnthropicRunTests(unittest.TestCase):
             code, _, requests, _, _ = self.run_cli([incomplete])
         self.assertEqual((code, len(requests), sleep.call_count), (1, 1, 0))
 
+    def test_transport_cause_distinguishes_refusal_dns_and_read_timeout_without_request_data(self):
+        private = "https://fixture:private-password@example.test/ private-header private-body"
+        refused = httpx2.ConnectError(private)
+        refused.__cause__ = ConnectionRefusedError(errno.ECONNREFUSED, private)
+        dns = httpx2.ConnectError(private)
+        dns.__cause__ = socket.gaierror(socket.EAI_NONAME, private)
+        timed_out = httpx2.ReadTimeout(private)
+        success = stream({"type": "text", "text": ""}, "end_turn")
+
+        with patch("wippen.core.retries.sleep"):
+            code, output, requests, events, stderr = self.run_cli([refused, dns, timed_out, success])
+        self.assertEqual((code, output["stop_reason"], len(requests)), (0, "end_turn", 4))
+        expected = [
+            {"exception": "ConnectError", "os_error": "ECONNREFUSED"},
+            {"exception": "ConnectError", "os_error": "EAI_NONAME"},
+            {"exception": "ReadTimeout"},
+        ]
+        attempts = [row["data"] for row in events if row["event"] == "model.finished"]
+        retries = [row["data"] for row in events if row["event"] == "model.retry"]
+        self.assertEqual([row.get("transport_cause") for row in attempts], expected + [None])
+        self.assertEqual([row.get("transport_cause") for row in retries], expected)
+        for secret in ("private-password", "example.test", "private-header", "private-body"):
+            self.assertNotIn(secret, json.dumps(events) + stderr)
+
+    def test_exhausted_transport_retries_keep_terminal_cause(self):
+        failures = [httpx2.ReadTimeout("fixture request body")] * 5
+        with patch("wippen.core.retries.sleep"):
+            code, output, requests, events, stderr = self.run_cli(failures)
+        self.assertEqual((code, output["stop_reason"], len(requests)), (1, "error", 5))
+        attempts = [row["data"] for row in events if row["event"] == "model.finished"]
+        self.assertEqual(attempts[-1].get("transport_cause"), {"exception": "ReadTimeout"})
+        self.assertNotIn("fixture request body", json.dumps(events) + stderr)
+
+    def test_connection_error_stderr_uses_one_final_period(self):
+        failures = [httpx2.ReadTimeout("fixture")] * 5
+        with patch("wippen.core.retries.sleep"):
+            code, _, _, _, stderr = self.run_cli(failures)
+        self.assertEqual(code, 1)
+        self.assertIn("The provider connection timed out. See ", stderr)
+        self.assertNotIn("timed out..", stderr)
+
     def test_long_retry_after_fails_immediately_and_http_rejection_costs_zero(self):
         rejection = httpx2.Response(429, headers={"Retry-After": "121"}, json={"error": {"message": "retry later"}})
         with patch("wippen.core.retries.sleep") as wait:
@@ -166,7 +209,10 @@ class AnthropicRunTests(unittest.TestCase):
                 return httpx2.Response(200, json={"input_tokens": counted_tokens})
             self.assertEqual(str(request.url), "http://tapedeck.test/v1/messages")
             requests.append(json.loads(request.content))
-            return next(queue)
+            response = next(queue)
+            if isinstance(response, Exception):
+                raise response
+            return response
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
