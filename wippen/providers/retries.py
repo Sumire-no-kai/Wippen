@@ -44,7 +44,7 @@ def transport_retry(exc: Exception | None = None, *, timeout: bool, message: str
 
 
 def _transport_cause(exc: Exception) -> dict[str, str]:
-    """Read only exception types and numeric OS codes from explicit causes."""
+    """Read only exception types and numeric OS codes from wrapped exceptions."""
     transport = None
     os_error = None
     current: BaseException | None = exc
@@ -58,7 +58,12 @@ def _transport_cause(exc: Exception) -> dict[str, str]:
             names = _DNS_ERRORS if isinstance(current, socket.gaierror) else errno.errorcode
             if isinstance(current.errno, int):
                 os_error = names.get(current.errno)
-        current = current.__cause__
+        cause = current.__cause__
+        # The HTTP connection pool can clear __cause__ when re-raising, but
+        # its transport error still wraps the original OSError as one object.
+        if cause is None and len(current.args) == 1 and isinstance(current.args[0], OSError):
+            cause = current.args[0]
+        current = cause
     result = {"exception": type(transport if transport is not None else exc).__name__}
     if os_error is not None:
         result["os_error"] = os_error

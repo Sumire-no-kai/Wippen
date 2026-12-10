@@ -1,12 +1,33 @@
+import errno
+import socket
 import unittest
 from random import Random
 from unittest.mock import Mock, patch
 
+import httpx2
+
 from wippen.core.messages import RetryableModelError
 from wippen.core.retries import retry_delay, wait_for_retry
+from wippen.providers.retries import transport_retry
 
 
 class RetryTests(unittest.TestCase):
+    def test_default_http_transport_keeps_wrapped_socket_codes(self):
+        errors = (
+            (ConnectionRefusedError(errno.ECONNREFUSED, "ignored"), "ECONNREFUSED"),
+            (socket.gaierror(socket.EAI_NONAME, "ignored"), "EAI_NONAME"),
+        )
+        for os_error, expected in errors:
+            with self.subTest(code=expected):
+                with (
+                    patch("socket.create_connection", side_effect=os_error),
+                    httpx2.Client(trust_env=False) as client,
+                    self.assertRaises(httpx2.ConnectError) as raised,
+                ):
+                    client.get("http://fixture.test")
+                failure = transport_retry(raised.exception, timeout=False)
+                self.assertEqual(failure.transport_cause, {"exception": "ConnectError", "os_error": expected})
+
     def test_seeded_backoff_is_bounded_by_retry_after_and_the_wait_cap(self):
         with patch("wippen.core.retries.uniform", side_effect=Random(275).uniform):
             for attempt, minimum, maximum in ((1, 1, 1.25), (2, 2, 2.5), (3, 4, 5), (4, 8, 9)):

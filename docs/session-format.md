@@ -112,7 +112,7 @@ After three consecutive failures of the same call in one input, an unattended ru
 On a provider transport exception, `model.finished` and any corresponding
 `model.retry` can carry an optional `transport_cause`. Its `exception`
 names the transport exception class, or the SDK class when the transport
-class is unavailable. If the explicit cause chain contains a recognized OS
+class is unavailable. If the wrapped exceptions expose a recognized OS
 or resolver code, `os_error` names it, such as `ECONNREFUSED` or
 `EAI_NONAME`. For example, `{"exception":"ReadTimeout"}` identifies a read
 timeout. The writer uses class names and numeric error codes only. The
