@@ -154,13 +154,17 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
 def _excerpt(items, clean, deadline) -> str | None:
     """Fit redacted text into SOURCE_CHARACTERS.
 
-    `items` holds (section, raw text) in log order. Typed inputs and
-    summaries come first, from the start of the log, then replies from the
-    newest back, until the room is filled. `clean(index)` redacts a whole
-    item and is called only for items that will appear, so redaction always
-    comes before the cut. Returns None once the deadline passes.
+    `items` holds (section, raw text) in log order. The newest compaction
+    summary goes in first, so a long early paste cannot push it out. The
+    earliest typed inputs and older summaries follow, then replies from the
+    newest back, until the room is filled. What is kept appears in log
+    order. `clean(index)` redacts a whole item and is called only for items
+    that will appear, so redaction always comes before the cut. Returns
+    None once the deadline passes.
     """
-    order = ([index for index, (section, _) in enumerate(items) if section != _REPLY]
+    newest = [index for index, (section, _) in enumerate(items) if section == _SUMMARY][-1:]
+    order = (newest
+             + [index for index, (section, _) in enumerate(items) if section != _REPLY and index not in newest]
              + [index for index in reversed(range(len(items))) if items[index][0] == _REPLY])
     # Lines are joined by newlines: each costs its length plus one, and the
     # last needs none.

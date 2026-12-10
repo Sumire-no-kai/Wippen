@@ -106,6 +106,22 @@ class DreamTests(TestCase):
         source, = self.selection()
         self.assertEqual(source.text, "First input\nSecond input\nCompaction summary\nFirst reply\nLatest reply")
 
+    def test_a_long_early_paste_keeps_the_newest_summary(self):
+        with EventLog(self.logs) as log:
+            log.append("session.started", typed="pasted log line\n" * 1_300, **self.fields)
+            for summary in ("Older summary.", "Newest summary: the user prefers pytest -q."):
+                log.append("model.finished", message={"text": "reply"})
+                log.append("context.compacted", window={"checkpoint": None, "messages": [
+                    {"role": "user", "kind": "compaction_resume", "text": summary},
+                ]})
+            log.append("model.finished", message={"text": "Latest reply"})
+        os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
+        source, = self.selection()
+        self.assertEqual(len(source.text), 20_000)
+        self.assertTrue(source.text.startswith("pasted log line\n"))
+        self.assertTrue(source.text.endswith("\nNewest summary: the user prefers pytest -q."))
+        self.assertNotIn("Older summary.", source.text)
+
     def test_source_cap_applies_to_redacted_text_and_keeps_newest_reply_last(self):
         secret = "exact-fixture-secret-" * 25
         self.store = MemoryStore(self.root / "config", (secret,))
