@@ -1,6 +1,5 @@
 """Run a tool batch while the session remains the sole event writer."""
 
-import json
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from contextvars import copy_context
@@ -15,7 +14,9 @@ from .file_checkpoints import FileCheckpoints
 from .file_versions import FileTracking, FileVersion
 from .saved_outputs import OutputStore, SavedOutput
 from .messages import ToolCall, ToolResult, result_record
-from .tool_registry import ExecutionFailure, HookDecision, ToolApproval, ToolBudget, ToolContext, ToolRegistry, ToolInterrupted
+from .tool_registry import (
+    ExecutionFailure, HookDecision, ToolApproval, ToolBudget, ToolContext, ToolRegistry, ToolInterrupted, call_identity,
+)
 
 MAX_READ_WORKERS = 8
 ToolSchedule = tuple[tuple[int, ...], ...]
@@ -34,9 +35,7 @@ class ToolFailureStreak:
     key: tuple[str, str] | None = None
     count: int = 0
 
-    @staticmethod
-    def identity(call: ToolCall) -> tuple[str, str]:
-        return call.name, json.dumps(call.arguments, sort_keys=True, separators=(",", ":"))
+    identity = staticmethod(call_identity)
 
     def observe(self, key: tuple[str, str], failed: bool) -> bool:
         if failed:
@@ -135,6 +134,7 @@ class _Invocation:
     hooks: list[HookDecision] = field(default_factory=list)
     # Time inside this invocation spent waiting for the user's approval.
     approval_ns: int = 0
+    outcome_unknown: bool = False
 
     saved_output: SavedOutput | None = None
 
@@ -165,6 +165,9 @@ class _Invocation:
 
     def report_file_version(self, version: FileVersion) -> None:
         self.file_version = version
+
+    def report_unknown_outcome(self) -> None:
+        self.outcome_unknown = True
 
 
 def execute_tool_batch(
@@ -255,7 +258,9 @@ def execute_tool_batch(
                                   untrusted=log.untrusted, report_untrusted=invocation.report_untrusted,
                                   report_hook=invocation.hooks.append, output_store=log.output_store,
                                   capture_output=capture_output,
-                                  report_output=invocation.report_output, tool_sequence=log.sequence)
+                                  report_output=invocation.report_output, tool_sequence=log.sequence,
+                                  unknown_outcomes=log.unknown_outcomes,
+                                  report_unknown_outcome=invocation.report_unknown_outcome)
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
@@ -562,9 +567,12 @@ def _finished(
                              if key != "operation" or value is not None}} if observed is not None else {}),
         **({"name": invocation.call.name, "failure": failure}
            if status == "completed" and failure else {}),
+        **({"outcome": "unknown"} if invocation.outcome_unknown else {}),
     )
     if observed is not None:
         log.file_versions[observed.path] = observed.sha256
+    if invocation.outcome_unknown:
+        log.unknown_outcomes.add(call_identity(invocation.call))
     return result, interval
 
 

@@ -622,6 +622,8 @@ class Repl:
         restored = restore(self.log.path, self.settings.started, price=self.settings.price)
         if not restored.record_recovery(self.log):
             self.log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
+        # An MCP call cut off here has an unknown outcome, as after a process stop.
+        self.log.unknown_outcomes.update(restored.unknown_outcomes)
         kept_input = restored.conversation != self.conversation
         self.conversation = restored.conversation
         self._pending = list(restored.pending)

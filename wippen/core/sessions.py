@@ -30,7 +30,7 @@ from .messages import (
 )
 from .output_masking import OutputMask, apply_masks
 from .saved_outputs import SavedOutput
-from .tool_registry import MCP_TOOL_PREFIX, ToolDefinition
+from .tool_registry import MCP_TOOL_PREFIX, ToolDefinition, call_identity
 
 # The request prefix is replayed from the log. Only the session identity
 # has to match the command opening it.
@@ -118,6 +118,8 @@ class RestoredSession:
     file_versions: dict[str, str | None] = field(default_factory=dict)
     untrusted: bool = False
     torn_tail: TornLogTail | None = None
+    # Calls whose outcome is unknown, by call_identity. Not part of the window.
+    unknown_outcomes: frozenset[tuple[str, str]] = frozenset()
 
     def record_recovery(self, log: EventLog) -> bool:
         """Commit the same interruption decision for startup and an in-process cancel."""
@@ -312,6 +314,18 @@ def _interrupted_results(
     ) for call in calls if call.id not in results)
 
 
+def _unconfirmed_mcp_calls(
+    calls: tuple[ToolCall, ...], results: dict[str, ToolResult], started_calls: set[str],
+) -> set[tuple[str, str]]:
+    """MCP calls that started and have no logged result, because the process stopped first.
+
+    Their outcome is unknown. Wippen keeps no MCP read-only annotations, so
+    every MCP tool counts.
+    """
+    return {call_identity(call) for call in calls
+            if call.id in started_calls and call.id not in results and call.name.startswith(MCP_TOOL_PREFIX)}
+
+
 def restore_child(directory: Path, parent_id: str, child_id: str, started: dict,
                   *, price: PriceCall | None = None) -> RestoredSession:
     """Verify a durable parent link before reading a finished child's history."""
@@ -441,6 +455,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     calls: tuple[ToolCall, ...] = ()
     results: dict[str, ToolResult] = {}
     started_calls: set[str] = set()
+    unknown_outcomes: set[tuple[str, str]] = set()
     loaded: tuple[ToolDefinition, ...] = ()
     costs = CostLedger(started=first, price=price)
     meter = ContextMeter()
@@ -640,6 +655,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 if data.get("content_blocks"):
                     media_sequences[result.call_id] = record["sequence"]
                 results[result.call_id] = result
+                if data.get("outcome") == "unknown":
+                    unknown_outcomes.update(call_identity(call) for call in calls if call.id == result.call_id)
             elif event == "tool.loaded":
                 loaded = tuple(_definition(item) for item in _field(data, "definitions", list))
             elif event == "tool.batch_recovered":
@@ -652,6 +669,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                         or _field(data, "turn", int) != last_turn
                         or tuple(item.call_id for item in recovered) != missing_ids):
                     raise ResumeError("Invalid interrupted tool batch.")
+                unknown_outcomes.update(_unconfirmed_mcp_calls(calls, results, started_calls))
                 results.update((item.call_id, item) for item in recovered)
                 conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
                 tokens += reply_tokens
@@ -740,6 +758,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     interrupted_batch = None
     retained_tool_turn = None
     if calls and conversation is not None and (open_input or one_shot_open):
+        unknown_outcomes.update(_unconfirmed_mcp_calls(calls, results, started_calls))
         interrupted_batch = _interrupted_results(calls, results, started_calls)
         results.update((item.call_id, item) for item in interrupted_batch)
         conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
@@ -768,7 +787,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter, rules=rules, chat_rules=chat,
         retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
-        torn_tail=TornLogTail(tail[0], observed) if tail else None,
+        torn_tail=TornLogTail(tail[0], observed) if tail else None, unknown_outcomes=frozenset(unknown_outcomes),
     )
 
 

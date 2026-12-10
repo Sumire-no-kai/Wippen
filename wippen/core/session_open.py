@@ -115,7 +115,7 @@ def open_session(
             log = EventLog.reopen(
                 restored.path, restored.session_id, restored.sequence, restored.read_size,
                 listeners, version=restored.version, cost=restored.cost, price=price, file_versions=restored.file_versions,
-                untrusted=restored.untrusted, torn_tail=restored.torn_tail,
+                untrusted=restored.untrusted, torn_tail=restored.torn_tail, unknown_outcomes=restored.unknown_outcomes,
             )
             writer.enter_context(log)
         if prepare_registry is not None:

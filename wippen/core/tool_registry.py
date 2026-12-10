@@ -1,6 +1,7 @@
 """Register capabilities and enforce their execution boundary."""
 
-from collections.abc import Callable, Iterable
+import json
+from collections.abc import Callable, Container, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -64,6 +65,13 @@ class ResourceUnavailable(ToolError):
 # Every MCP tool name starts with this namespace. Resume relies on it to
 # recognize MCP results in logs written before the provenance marker.
 MCP_TOOL_PREFIX = "mcp__"
+UNKNOWN_OUTCOME_REPEAT = ("An earlier identical call's outcome is unknown, and it may already have run. "
+                          "Check the external service with a read-only lookup before repeating it.")
+
+
+def call_identity(call: ToolCall) -> tuple[str, str]:
+    """The tool name and canonical arguments, so key order does not make two calls differ."""
+    return call.name, json.dumps(call.arguments, sort_keys=True, separators=(",", ":"))
 
 
 @dataclass(frozen=True)
@@ -100,6 +108,11 @@ class ToolContext:
     capture_output: bool = False
     report_output: Callable[[SavedOutput], None] | None = None
     tool_sequence: int | None = None
+    # Identities of this session's earlier calls whose outcome is unknown.
+    # An identical call needs a person's approval for that one invocation.
+    unknown_outcomes: Container[tuple[str, str]] = frozenset()
+    # A tool calls this when it cannot tell whether its request took effect.
+    report_unknown_outcome: Callable[[], None] | None = None
 
 
 class ToolBudget:
@@ -315,12 +328,18 @@ class ToolRegistry:
         if binding is not None:
             call = replace(call, arguments={**call.arguments, binding.key: binding.argument})
         marked_outbound = context is not None and context.untrusted and getattr(tool, "external", False)
+        # The service may already have acted on an identical call whose result
+        # was lost. No automatic grant may send it again, not even in
+        # container-trusted mode, where nobody is present to ask.
+        uncertain_repeat = context is not None and call_identity(original) in context.unknown_outcomes
         mandatory = getattr(tool, "mandatory_operation", None)
         match = mandatory(call) if mandatory is not None and not boundary else None
         operation = match.operation if match is not None else None
         explanation = None
         if operation is not None:
             explanation = f"{operation} requires human approval for this invocation."
+        elif uncertain_repeat:
+            explanation = UNKNOWN_OUTCOME_REPEAT
         elif marked_outbound:
             explanation = "Untrusted context requires approval for each outbound invocation."
         # The prompt also quotes the matched segment of a long command. Denial
@@ -339,6 +358,8 @@ class ToolRegistry:
                 if source is None and admission.effect == "human":
                     if operation is not None:
                         source = "destructive_command"
+                    elif uncertain_repeat:
+                        source = "unknown_outcome"
                     elif marked_outbound:
                         source = "untrusted_context"
                 on_approval(replace(decision, admission=admission, resource=path, source=source, operation=operation))
@@ -364,7 +385,7 @@ class ToolRegistry:
                 record(ToolApproval(False, "policy", reason))
                 return ToolResult(call.id, reason, True)
         if admission.effect in ("ask", "human"):
-            automatic = container_approval(admission, self._container_trusted)
+            automatic = None if uncertain_repeat else container_approval(admission, self._container_trusted)
             decision = automatic or ToolApproval(False, "policy", explanation)
             if automatic is None and approve is not None:
                 try:

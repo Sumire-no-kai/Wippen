@@ -371,6 +371,8 @@ def _tool(
                 result = _wait_for_server(running, pump)
             except KeyboardInterrupt:
                 running.cancel()
+                # The request may already be with the server.
+                _report_unknown_outcome(context)
                 raise
             except Exception as exc:
                 reason = _failure(exc)
@@ -388,6 +390,7 @@ def _tool(
                 # then disconnected, or answered with a reply that was lost.
                 if delivery.sent:
                     message += f" {_UNKNOWN_OUTCOME}"
+                    _report_unknown_outcome(context)
                 raise ToolError(message) from exc
         with ExitStack() as resources:
             store = context.output_store if context is not None and context.capture_output else None
@@ -401,6 +404,16 @@ def _tool(
     definition = ToolDefinition(name, redact(spec.description or "MCP tool."), _redact_json(spec.input_schema, redact),
                                 source="mcp", read_only=False)
     return _MCPTool(definition, invoke, external=external)
+
+
+def _report_unknown_outcome(context) -> None:
+    """Let the session require a person before an identical call is sent again.
+
+    Wippen keeps no MCP annotations (see `_tool`), so every MCP tool is
+    treated as one that can change something.
+    """
+    if context is not None and context.report_unknown_outcome is not None:
+        context.report_unknown_outcome()
 
 
 class _MCPTool(Tool):
