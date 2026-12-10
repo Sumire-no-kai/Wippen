@@ -46,6 +46,23 @@ def model_flags(name: str | None, effort: str | None = None) -> tuple[str, ...]:
     return (*flags, "--reasoning-effort", effort)
 
 
+def context_flags(context_window: int | None, compact_at: int | None) -> tuple[str, ...]:
+    """Pass optional context settings through to Wippen's own flags.
+
+    `compact_at` exists for controlled experiments, such as compacting before a
+    provider's long-prompt price tier. Comparison runs leave it unset so that
+    each harness keeps its own compaction policy.
+    """
+    flags: tuple[str, ...] = ()
+    for flag, value in (("--context-window", context_window), ("--compact-at", compact_at)):
+        if value is None:
+            continue
+        if value < 1:
+            raise ValueError(f"Wippen {flag.removeprefix('--').replace('-', '_')} must be positive.")
+        flags += (flag, str(value))
+    return flags
+
+
 def install_requirement(version: str | None, commit: str | None) -> str:
     """Require one reproducible distribution source instead of a moving install target."""
     if version and not commit and re.fullmatch(r"\d+(?:\.\d+)+(?:[A-Za-z0-9.+-]*)", version):

@@ -95,11 +95,13 @@ harbor version show "$TB_DATASET" --tasks --json > dataset-4.1.0.json
 The leaderboard publishes only overall metrics, but each row lists its
 trials on Harbor Hub. Confirm with Harbor's own commands that each trial's
 task and reward can be read. The Hub job and download commands need an
-account (`harbor auth login`). The first comparison is the Claude Code row
-with `claude-haiku-5-5` at `max` effort: 330 trials from job
-`7c0a5496-b45a-56f9-bd0a-b6e13bbd4485` and Claude Code 2.1.311. The second
-is the Codex row with `gpt-6.2-sol` at `max` effort: 330 trials from job
-`599de402-853f-5d2a-ba01-99dd7095987f` and Codex 0.169.0.
+account (`harbor auth login`). The Haiku pilot compares two Software tasks,
+`mvcc-lsm-compaction` and `nextjs-performance`, with the Claude Code row for
+`claude-haiku-5-5` at `max` effort: 330 trials from job
+`7c0a5496-b45a-56f9-bd0a-b6e13bbd4485` and Claude Code 2.1.311. The full
+32-task comparison is with the Codex row for `gpt-6.2-sol` at `max` effort:
+330 trials from job `599de402-853f-5d2a-ba01-99dd7095987f` and Codex 0.169.0
+([decision of 2026-12-08](../../docs/plan.md)).
 [Claude Code submission](https://github.com/harbor-framework/terminal-bench/blob/b0864e7b4f619a2cbb293d5fe05d1c3e459fe796/leaderboard/submissions/2026-11-12-4-1-0-haiku-5-5-max-claude-code-regrade.json) ·
 [Codex submission](https://github.com/harbor-framework/terminal-bench/blob/e96212a4585c24aaf0fad2f4b6018e9864d16fdf/leaderboard/submissions/2026-11-17-4-1-0-gpt-6-2-sol-max-codex.json) ·
 [Leaderboard commands](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/hub_leaderboards.py) ·
@@ -339,7 +341,20 @@ finished trials and runs the rest. It refuses a changed configuration, and
 by default it first removes trials that stopped with `CancelledError`, such
 as those interrupted with Ctrl+C. An interrupted trial starts again from the
 beginning, so its spend so far is lost; stop between jobs where possible.
-For Sol, change the model, effort, key and job names as in section 6.
+The commands above show the Haiku model. The full 32-task run uses Sol:
+change the model, effort, key and job names as in section 6. The Haiku pilot
+runs only its two tasks:
+
+```sh
+harbor run -d "$TB_DATASET" --env docker \
+  -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" \
+  -m anthropic/claude-haiku-5-5 --effort max --ae 'ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}' \
+  -i terminal-bench/mvcc-lsm-compaction -i terminal-bench/nextjs-performance \
+  -k 5 -n "${HARBOR_CONCURRENCY:-1}" --job-name wippen-haiku-pilot
+```
+
+Report the pilot per task against the same tasks' trials in the Claude
+Code row, and only as a two-task pilot.
 [Job resume](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/jobs.py#L2481-L2700) ·
 [Existing trials](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/job.py#L296-L428)
 
@@ -366,3 +381,64 @@ rate of trials with and without a compaction, from `wippen_compactions`.
 This is a diagnostic of Wippen's context management on long tasks, not part
 of the comparison: the leaderboard rows record no such count, and a task that
 runs long enough to compact is also harder.
+
+### Compaction threshold control
+
+Claude Haiku 5.5 charges higher rates for a whole request when its prompt,
+cache reads and writes included, exceeds 100,000 tokens
+([pricing](https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing),
+checked 2026-12-09). Wippen compacts by default at 90% of the context
+window, about 900,000 tokens on this model. None of the ten pilot trials
+compacted, and 208 of the 255 priced requests on `mvcc-lsm-compaction` were
+above the tier (pilot logs, 2026-12-09).
+
+To measure whether compacting below the tier keeps the pass rate and lowers
+the cost, rerun only that task with one change, `--ak compact_at=80000`.
+The compaction request carries the history it summarises, so the margin
+below 100,000 keeps that request under the tier as well. Keep the pilot's
+model, effort and Wippen 0.1.0b5 in the container, which already has
+`--compact-at`; the host checkout needs a commit that includes the adapter's
+`compact_at` option.
+
+```sh
+harbor run -d "$TB_DATASET" --env docker \
+  -a bench.harbor.agent:WippenAgent --ak wippen_version=0.1.0b5 --ak compact_at=80000 \
+  -m anthropic/claude-haiku-5-5 --effort max --ae 'ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}' \
+  -i terminal-bench/mvcc-lsm-compaction \
+  -k 5 -n "${HARBOR_CONCURRENCY:-1}" --job-name wippen-haiku-compact-80k
+```
+
+Compare it with the pilot's five trials on the same task: rewards,
+`cost_usd`, `wippen_compactions`, the number of requests above 100,000
+tokens, and the cost of the compaction requests themselves. This is a
+control on Wippen alone. It changes no comparison row, where each harness
+keeps its own compaction policy.
+
+The control ran on 2026-12-09 on the pilot's host, with the adapter at
+`f1c7bdb`. All five trials passed, as in the pilot. Their `cost_usd` came to
+USD 1.52 against the pilot's USD 3.14, including USD 0.25 for eight
+compaction requests. Requests above 100,000 tokens fell from 208 to 53
+(50 model requests and 3 compaction requests), and their share of the cost
+from 90% to 53%. Each of those 50 model requests came after a compaction,
+while Wippen waited for the window to grow by a tenth of the usable input,
+about 100,000 tokens on this model, before compacting again. In two trials
+the first summary barely shrank the window, because the retained tool batch
+was a turn that had produced 70,000 to 78,000 output tokens, nearly all of
+them thinking.
+
+That wait is now a tenth of the threshold, 8,000 tokens here, so later runs
+of this control install a commit that includes the change. Wippen's runtime
+code has not otherwise changed since 0.1.0b5, and the pilot never compacted,
+so the threshold remains the only difference from the pilot. The next run is
+`nextjs-performance`:
+
+```sh
+harbor run -d "$TB_DATASET" --env docker \
+  -a bench.harbor.agent:WippenAgent --ak "wippen_commit=$WIPPEN_BENCH_COMMIT" --ak compact_at=80000 \
+  -m anthropic/claude-haiku-5-5 --effort max --ae 'ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}' \
+  -i terminal-bench/nextjs-performance \
+  -k 5 -n "${HARBOR_CONCURRENCY:-1}" --job-name wippen-haiku-compact-80k-nextjs
+```
+
+Compare it with the pilot's five `nextjs-performance` trials in the same
+way.
