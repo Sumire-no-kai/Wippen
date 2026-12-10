@@ -27,8 +27,12 @@ from ..tools.recall_past import _open_history, _project
 IDLE_SECONDS = 12 * 60 * 60
 DISCOVERY_SECONDS = 1
 MAX_SOURCES = 4
+# Each log may use this share of the discovery budget. A slower log is
+# skipped, so it cannot use up the time the older logs need.
+SOURCE_SECONDS = DISCOVERY_SECONDS / MAX_SOURCES
 MAX_LOG_BYTES = 8 * 1024**2
 SOURCE_CHARACTERS = 20_000
+_INPUT, _SUMMARY, _REPLY = range(3)
 MAX_PROPOSALS = 8
 # Eight 1,000-character candidates with their JSON fields and IDs come to
 # about 8,700 characters, which fits even at one token per character. The rest
@@ -109,13 +113,13 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
         # Bookkeeping records, such as those of a resume without new input,
         # leave the digest unchanged.
         content = hashlib.sha256()
-        # Retain early user text and summaries before adding recent replies.
-        # Check the complete source for trust, even when both excerpts fill up.
+        # Check the complete source for trust and keep each item's raw text.
+        # Only what the excerpt and the title show is redacted afterwards:
+        # redacting every item of a log of a few MiB took longer than the
+        # whole discovery budget.
         item = record_text(first, tool_output=False)
         _hash_text(content, item)
-        title = redact_memory(item, store.secrets)
-        priority = title[:SOURCE_CHARACTERS]
-        replies = ""
+        items = [(_INPUT, item)]
         for row in rows:
             if monotonic() >= deadline:
                 return None
@@ -124,22 +128,56 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
                 return None
             if item := record_text(row, tool_output=False):
                 _hash_text(content, item)
-                clean = redact_memory(item, store.secrets)
-                if row["event"] == "model.finished":
-                    replies = (replies + "\n" + clean if replies else clean)[-SOURCE_CHARACTERS:]
-                elif len(priority) < SOURCE_CHARACTERS:
-                    priority = (priority + "\n" + clean if priority else clean)[:SOURCE_CHARACTERS]
-                if not title.strip() and row["event"] == "user.message":
-                    title = clean
-        room = SOURCE_CHARACTERS - len(priority) - bool(priority)
-        text = priority
-        if replies and room > 0:
-            text += ("\n" if priority else "") + replies[-room:]
-        if not text.strip() or revision(os.fstat(stream.fileno())) != stamp:
+                items.append(({"model.finished": _REPLY, "context.compacted": _SUMMARY}.get(row["event"], _INPUT), item))
+        if revision(os.fstat(stream.fileno())) != stamp:
             return None
+    # A blank item shows nothing, and the title is the first typed input with text.
+    items = [(section, text) for section, text in items if text.strip()]
+    cleaned = {}
+
+    def clean(index: int) -> str:
+        if index not in cleaned:
+            cleaned[index] = redact_memory(items[index][1], store.secrets)
+        return cleaned[index]
+
+    text = _excerpt(items, clean, deadline)
+    if not text:
+        return None
+    title = next((clean(index) for index, (section, _) in enumerate(items) if section == _INPUT), "")
+    if monotonic() >= deadline:
+        return None
     return DreamSource(path, path.stem, project_key(identity), stamp, text, content.hexdigest(),
                        shorten(title) or "[no typed input]", project_label(identity),
                        info.st_mtime)
+
+
+def _excerpt(items, clean, deadline) -> str | None:
+    """Fit redacted text into SOURCE_CHARACTERS.
+
+    `items` holds (section, raw text) in log order. Typed inputs and
+    summaries come first, from the start of the log, then replies from the
+    newest back, until the room is filled. `clean(index)` redacts a whole
+    item and is called only for items that will appear, so redaction always
+    comes before the cut. Returns None once the deadline passes.
+    """
+    order = ([index for index, (section, _) in enumerate(items) if section != _REPLY]
+             + [index for index in reversed(range(len(items))) if items[index][0] == _REPLY])
+    # Lines are joined by newlines: each costs its length plus one, and the
+    # last needs none.
+    room = SOURCE_CHARACTERS + 1
+    kept = {}
+    for index in order:
+        if room < 2:
+            break
+        if monotonic() >= deadline:
+            return None
+        # Keep the start of an input or a summary and the end of a reply.
+        text = clean(index)[-(room - 1):] if items[index][0] == _REPLY else clean(index)[:room - 1]
+        kept[index] = text
+        room -= len(text) + 1
+    priority = [kept[index] for index in sorted(kept) if items[index][0] != _REPLY]
+    replies = [kept[index] for index in sorted(kept) if items[index][0] == _REPLY]
+    return "\n".join(priority + replies)
 
 
 def age(seconds: float) -> str:
@@ -182,7 +220,8 @@ def select_sources(directory: Path, store: MemoryStore, scope: str, project: str
             break
         try:
             if not is_hidden(path) and not log_in_use(path):
-                source = _read_source(path, store, scope, project, cutoff, consolidated.get(path.stem), deadline)
+                share = min(deadline, monotonic() + SOURCE_SECONDS)
+                source = _read_source(path, store, scope, project, cutoff, consolidated.get(path.stem), share)
                 if source is None:
                     continue
                 if _consolidated(consolidated.get(path.stem), source.content):

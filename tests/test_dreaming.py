@@ -29,6 +29,7 @@ from wippen.core.dreaming import (
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession
 from wippen.core.memory_items import ITEM_LIMIT, PENDING_LIMIT, MemoryStore, project_key
+from wippen.core.memory_privacy import redact_memory
 from wippen.core.messages import AssistantMessage, ModelReply
 from wippen.core.session_visibility import archive_marker
 from wippen.providers.pricing import estimate_request_cost, price_call
@@ -132,6 +133,57 @@ class DreamTests(TestCase):
             large.append("fixture.padding", data="x" * (8 * 1024**2))
         os.utime(large.path, (self.now - IDLE_SECONDS - 1,) * 2)
         self.assertEqual([entry.path for entry in self.selection()], [log.path])
+
+    @contextmanager
+    def clock(self, *, per_reading=0.0, per_character=0.0):
+        """Run discovery on a simulated clock, so timing does not depend on this machine.
+
+        Each reading of the clock advances it by `per_reading` seconds, which
+        stands for reading one record, and each redacted character by
+        `per_character`.
+        """
+        from wippen.core import dreaming
+
+        now = 0.0
+
+        def monotonic():
+            nonlocal now
+            now += per_reading
+            return now
+
+        def redact(text, secrets):
+            nonlocal now
+            now += len(text) * per_character
+            return redact_memory(text, secrets)
+
+        with patch.object(dreaming, "monotonic", monotonic), patch.object(dreaming, "redact_memory", redact):
+            yield
+
+    def test_several_mib_of_conversation_are_read_within_the_budget(self):
+        older = self.add(age=IDLE_SECONDS + 100)
+        with EventLog(self.logs) as log:
+            log.append("session.started", typed="First input.", **self.fields)
+            for number in range(700):
+                log.append("user.message", text=f"Input {number}.")
+                log.append("model.finished", message={"text": f"Reply {number}. " + "detail " * 600})
+        os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
+        self.assertGreater(log.path.stat().st_size, 3 * 1024**2)
+        # Redaction ran at one to two million characters a second in review.
+        with self.clock(per_character=1e-6):
+            sources = self.selection()
+        self.assertEqual([source.path for source in sources], [log.path, older])
+        self.assertTrue(sources[0].text.startswith("First input.\nInput 0."))
+        self.assertTrue(sources[0].text.endswith("Reply 699. " + "detail " * 600))
+
+    def test_a_slow_log_leaves_time_for_older_logs(self):
+        older = self.add(age=IDLE_SECONDS + 100)
+        with EventLog(self.logs) as log:
+            log.append("session.started", typed="A long session.", **self.fields)
+            for _ in range(2_000):
+                log.append("session.resumed")
+        os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
+        with self.clock(per_reading=0.001):
+            self.assertEqual([source.path for source in self.selection()], [older])
 
     def test_budget_and_project_scope(self):
         other = self.root / "other"
