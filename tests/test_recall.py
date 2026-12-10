@@ -419,6 +419,26 @@ class RecallTests(unittest.TestCase):
         self.assertIn(identifier, retried)
         self.assertIn("Refreshed 1 sessions", retried)
 
+    def test_index_leaves_the_search_to_the_scan_when_this_log_reads_slowly(self):
+        from wippen.tools.recall_past import _open_history
+
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        matching = self.older()
+        clock = [0.0]
+
+        def slow_open(path):
+            # Reading this session's first record takes past the deadline.
+            if path.name == self.log.path.name:
+                clock[0] = 10.0
+            return _open_history(path)
+
+        with (patch("wippen.tools.recall_index.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_past.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_index._open_history", slow_open)):
+            result = self.ask(query="keyword", scope="past")
+        self.assertIn(f"Session {matching}, sequence 2", result)
+        self.assertIn("prior cross-project sessions", result)
+
     def test_past_scopes_project_and_propagates_a_late_marker(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="project")
         matching = self.older(marked=True)

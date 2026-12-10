@@ -202,7 +202,12 @@ def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | No
     budget = ScanBudget(monotonic() + 1, BUILD_BYTES)
     try:
         with _open_history(path) as current:
-            first = budget.read_record(current, charge=False, probe_limit=BUILD_BYTES)
+            try:
+                first = budget.read_record(current, charge=False, probe_limit=BUILD_BYTES)
+            except ScanStopped:
+                # Reading this session's first record took the whole second,
+                # so leave the question to the bounded scan.
+                return None
         if first is None or first["event"] != "session.started":
             return None
         with closing(_database(path.parent)) as db:
