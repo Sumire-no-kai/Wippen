@@ -27,8 +27,15 @@ from ..tools.recall_past import _open_history, _project
 IDLE_SECONDS = 12 * 60 * 60
 DISCOVERY_SECONDS = 1
 MAX_SOURCES = 4
+# Each log may use this share of the discovery budget. A slower log is
+# skipped, so it cannot use up the time the older logs need.
+SOURCE_SECONDS = DISCOVERY_SECONDS / MAX_SOURCES
 MAX_LOG_BYTES = 8 * 1024**2
 SOURCE_CHARACTERS = 20_000
+# The labelled sections of an excerpt, in the order they are sent, so the
+# model can tell what the user typed from what the assistant replied.
+_SECTIONS = ("User inputs:", "Compaction summaries:", "Assistant replies:")
+_INPUT, _SUMMARY, _REPLY = range(len(_SECTIONS))
 MAX_PROPOSALS = 8
 # Eight 1,000-character candidates with their JSON fields and IDs come to
 # about 8,700 characters, which fits even at one token per character. The rest
@@ -109,13 +116,13 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
         # Bookkeeping records, such as those of a resume without new input,
         # leave the digest unchanged.
         content = hashlib.sha256()
-        # Retain early user text and summaries before adding recent replies.
-        # Check the complete source for trust, even when both excerpts fill up.
+        # Check the complete source for trust and keep each item's raw text.
+        # Only what the excerpt and the title show is redacted afterwards:
+        # redacting every item of a log of a few MiB took longer than the
+        # whole discovery budget.
         item = record_text(first, tool_output=False)
         _hash_text(content, item)
-        title = redact_memory(item, store.secrets)
-        priority = title[:SOURCE_CHARACTERS]
-        replies = ""
+        items = [(_INPUT, item)]
         for row in rows:
             if monotonic() >= deadline:
                 return None
@@ -124,22 +131,68 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
                 return None
             if item := record_text(row, tool_output=False):
                 _hash_text(content, item)
-                clean = redact_memory(item, store.secrets)
-                if row["event"] == "model.finished":
-                    replies = (replies + "\n" + clean if replies else clean)[-SOURCE_CHARACTERS:]
-                elif len(priority) < SOURCE_CHARACTERS:
-                    priority = (priority + "\n" + clean if priority else clean)[:SOURCE_CHARACTERS]
-                if not title.strip() and row["event"] == "user.message":
-                    title = clean
-        room = SOURCE_CHARACTERS - len(priority) - bool(priority)
-        text = priority
-        if replies and room > 0:
-            text += ("\n" if priority else "") + replies[-room:]
-        if not text.strip() or revision(os.fstat(stream.fileno())) != stamp:
+                items.append(({"model.finished": _REPLY, "context.compacted": _SUMMARY}.get(row["event"], _INPUT), item))
+        if revision(os.fstat(stream.fileno())) != stamp:
             return None
+    # A blank item shows nothing, and the title is the first typed input with text.
+    items = [(section, text) for section, text in items if text.strip()]
+    cleaned = {}
+
+    def clean(index: int) -> str:
+        if index not in cleaned:
+            cleaned[index] = redact_memory(items[index][1], store.secrets)
+        return cleaned[index]
+
+    text = _excerpt(items, clean, deadline)
+    if not text:
+        return None
+    title = next((clean(index) for index, (section, _) in enumerate(items) if section == _INPUT), "")
+    if monotonic() >= deadline:
+        return None
     return DreamSource(path, path.stem, project_key(identity), stamp, text, content.hexdigest(),
                        shorten(title) or "[no typed input]", project_label(identity),
                        info.st_mtime)
+
+
+def _excerpt(items, clean, deadline) -> str | None:
+    """Fit labelled sections of redacted text into SOURCE_CHARACTERS.
+
+    `items` holds (section, raw text) in log order. The newest compaction
+    summary goes in first, so a long early paste cannot push it out. The
+    earliest typed inputs and older summaries follow, then replies from the
+    newest back, until the room is filled. Each section keeps log order,
+    and its label counts toward the cap. `clean(index)` redacts a whole item
+    and is called only for items that will appear, so redaction always
+    comes before the cut. Returns None once the deadline passes.
+    """
+    newest = [index for index, (section, _) in enumerate(items) if section == _SUMMARY][-1:]
+    order = (newest
+             + [index for index, (section, _) in enumerate(items) if section != _REPLY and index not in newest]
+             + [index for index in reversed(range(len(items))) if items[index][0] == _REPLY])
+    # Lines are joined by newlines: each costs its length plus one, and the
+    # last needs none.
+    room = SOURCE_CHARACTERS + 1
+    kept = {}
+    started = set()
+    for index in order:
+        section = items[index][0]
+        # A section's label line is counted with its first item.
+        label = 0 if section in started else len(_SECTIONS[section]) + 1
+        if room - label < 2:
+            break
+        if monotonic() >= deadline:
+            return None
+        room -= label
+        started.add(section)
+        # Keep the start of an input or a summary and the end of a reply.
+        text = clean(index)[-(room - 1):] if section == _REPLY else clean(index)[:room - 1]
+        kept[index] = text
+        room -= len(text) + 1
+    lines = []
+    for section, label in enumerate(_SECTIONS):
+        if texts := [kept[index] for index in sorted(kept) if items[index][0] == section]:
+            lines += [label, *texts]
+    return "\n".join(lines)
 
 
 def age(seconds: float) -> str:
@@ -182,7 +235,8 @@ def select_sources(directory: Path, store: MemoryStore, scope: str, project: str
             break
         try:
             if not is_hidden(path) and not log_in_use(path):
-                source = _read_source(path, store, scope, project, cutoff, consolidated.get(path.stem), deadline)
+                share = min(deadline, monotonic() + SOURCE_SECONDS)
+                source = _read_source(path, store, scope, project, cutoff, consolidated.get(path.stem), share)
                 if source is None:
                     continue
                 if _consolidated(consolidated.get(path.stem), source.content):
@@ -285,8 +339,11 @@ class DreamRun:
         self.started, self.open_model, self.price, self.scope = started, open_model, price, scope
         self.cancelled = Event()
         self._request_lock = Lock()
-        self._in_flight = False
-        self._abandoned = False
+        # Changed under the lock: "pending" until the request is sent,
+        # "requesting" while it is in flight, "committing" once it has ended
+        # and only local writes remain, then "done" after the records are
+        # written. Abandoning turns "requesting" into "abandoned".
+        self._phase = "pending"
         self.log = EventLog(directory, price=price)
         self.worker = Thread(target=self.run, daemon=True, name="wippen-dream")
         self.status = "pending"
@@ -299,24 +356,51 @@ class DreamRun:
         self.cancelled.set()
 
     def cancel_if_idle(self):
-        """Prevent a new request from starting after the exit check."""
+        """Whether an exit need not wait for this run.
+
+        True if no request was sent, and then none will be, or if the run has
+        written its records. False while a request is in flight or its
+        result is being committed.
+        """
         with self._request_lock:
-            if self._in_flight:
+            if self._phase in ("requesting", "committing"):
                 return False
             self.close()
             return True
 
+    @property
+    def committing(self):
+        """Whether the request has ended and only local writes remain.
+
+        An exit then waits for the worker without asking: the reply has been
+        paid for and the commit is local.
+        """
+        return self._phase == "committing"
+
     def abandon(self):
+        """Stop waiting for an in-flight request, leaving its charge unknown.
+
+        Returns False if the request has already ended. Its result is then
+        being committed, and the caller should wait for the worker.
+        """
         with self._request_lock:
-            if self._in_flight:
-                self._abandoned = True
+            if self._phase == "committing":
+                return False
+            if self._phase == "requesting":
+                self._phase = "abandoned"
                 self.status = "abandoned"
+            self.close()
+            return True
 
     def run(self):
         try:
             self._run()
         except (OSError, MemoryItemError, sqlite3.Error):
             self.status = "error"
+        finally:
+            with self._request_lock:
+                if self._phase != "abandoned":
+                    self._phase = "done"
 
     def _run(self):
         with ExitStack() as resources:
@@ -350,6 +434,7 @@ class DreamRun:
             tokens = 0
             candidate_ids = ()
             reason = "error"
+            abandoned = False
             try:
                 model = resources.enter_context(self.open_model(PROMPT, self.plan.output_tokens))
                 prepared = model.prepare_handoff(Conversation.start(UserMessage(task)))
@@ -358,16 +443,20 @@ class DreamRun:
                         self.status = reason = "cancelled"
                         return
                     log.append("model.started", turn=1, attempt=1, max_output_tokens=self.plan.output_tokens)
-                    self._in_flight = True
-                reply = prepared.with_output_limit(self.plan.output_tokens).send(lambda: None, lambda _: None)
-                with self._request_lock:
-                    self._in_flight = False
-                    if self._abandoned:
-                        return
-                    tokens = reply.tokens or 0
-                    log.append("model.finished", turn=1, attempt=1, stop_reason=reply.provider_stop_reason,
-                               normalized_stop_reason=reply.stop_reason, usage=reply.usage, tokens=reply.tokens,
-                               service_tier=reply.service_tier)
+                    self._phase = "requesting"
+                try:
+                    reply = prepared.with_output_limit(self.plan.output_tokens).send(lambda: None, lambda _: None)
+                finally:
+                    with self._request_lock:
+                        abandoned = self._phase == "abandoned"
+                        if not abandoned:
+                            self._phase = "committing"
+                if abandoned:
+                    return
+                tokens = reply.tokens or 0
+                log.append("model.finished", turn=1, attempt=1, stop_reason=reply.provider_stop_reason,
+                           normalized_stop_reason=reply.stop_reason, usage=reply.usage, tokens=reply.tokens,
+                           service_tier=reply.service_tier)
                 if reply.stop_reason == "end_turn" and not reply.message.calls:
                     candidates, self.dropped = proposals_from(reply.message.text, sources, self.scope, self.store._text)
                     candidate_ids = self.store.commit_dream(log.session_id, sources, candidates)
@@ -375,12 +464,10 @@ class DreamRun:
             except (ModelError, OSError, MemoryItemError, sqlite3.Error, ValueError):
                 self.status = "error"
             finally:
-                with self._request_lock:
-                    self._in_flight = False
-                    if self._abandoned:
-                        self.status = reason = "abandoned"
-                    elif self.status == "running":
-                        self.status = "error"
+                if abandoned:
+                    self.status = reason = "abandoned"
+                elif self.status == "running":
+                    self.status = "error"
                 log.append("memory.dreamed", status=reason, sources=list(sources), candidate_ids=list(candidate_ids),
                            dropped_candidates=self.dropped, cost=log.cost.record())
                 log.append("session.finished", answer="", stop_reason=reason, tokens=tokens)

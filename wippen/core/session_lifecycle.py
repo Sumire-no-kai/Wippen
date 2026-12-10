@@ -5,7 +5,7 @@ import re
 import shutil
 import stat
 import sys
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -206,11 +206,19 @@ def delete(path: Path, store: MemoryStore, reviewed: tuple[MemoryItem, ...], del
     from ..tools.recall_index import forget_index
 
     with _lock_path(path.parent / ".session-lifecycle.lock", os.O_RDWR | os.O_CREAT):
-        with ExitStack() as locks:
-            locks.enter_context(_lock_path(path, os.O_RDWR))
+        with _lock_path(path, os.O_RDWR):
             current = deletion_plan(path)
+            # Refuse a related log that has a writer, but release it again,
+            # so a session with many children cannot run out of file
+            # descriptors. None can gain a writer while this session's lock
+            # is held. A child is written by its parent's subagent tool,
+            # inside the process that holds the root session's log, and a
+            # dream log only while its run holds the sources it lists in
+            # `dream_sources`. A writer that reopens a log after its
+            # tombstone stops there.
             for related in current.logs[1:]:
-                locks.enter_context(_lock_path(related, os.O_RDWR))
+                with _lock_path(related, os.O_RDWR):
+                    pass
             if current != deletion_plan(path) or (plan is not None and plan != current):
                 raise LifecycleError("The sessions to delete changed. Review the deletion again.")
             for target in current.logs:
