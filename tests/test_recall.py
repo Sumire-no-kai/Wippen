@@ -377,12 +377,23 @@ class RecallTests(unittest.TestCase):
     def test_index_reports_only_skipped_logs_in_scope(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
         matching = self.older()
-        self.older(child=True, body=4_000)
-        self.older(body=4_000)
+        child = self.older(child=True, body=4_000)
+        large = self.older(body=4_000)
+        delayed = self.older(body=1_800)
+        # Newest first: the match leaves too little of the budget for a log
+        # that a later refresh can index. The large log never fits.
+        for age, identifier in enumerate((matching, delayed, child, large)):
+            moment = 1_700_000_000_000_000_000 - age * 1_000_000_000
+            os.utime(self.log.path.parent / f"{identifier}.jsonl", ns=(moment, moment))
         with patch("wippen.tools.recall_index.BUILD_BYTES", 3_000):
             result = self.ask(query="keyword", scope="past")
+            retried = self.ask(query="keyword", scope="past")
         self.assertIn(f"Session {matching}, sequence 2", result)
-        self.assertIn("Skipped 1 over budget", result)
+        self.assertIn("Skipped 1 over budget, 1 too large to index", result)
+        self.assertIn("not yet indexed", result)
+        self.assertIn(f"Session {delayed}, sequence 2", retried)
+        self.assertIn("Skipped 0 over budget, 1 too large to index", retried)
+        self.assertNotIn("not yet indexed", retried)
 
     def test_index_accepts_a_large_header_at_its_build_budget(self):
         from wippen.tools.recall_index import search_index
@@ -418,6 +429,47 @@ class RecallTests(unittest.TestCase):
             retried = search_index(self.log.path, "keyword", None, scrub=lambda text: text)
         self.assertIn(identifier, retried)
         self.assertIn("Refreshed 1 sessions", retried)
+
+    def test_index_reports_a_log_with_too_much_text_without_scrubbing_it(self):
+        import sqlite3
+        from wippen.tools.recall_index import search_index
+
+        matching, grown = self.older(), self.older()
+        scrubbed = []
+
+        def scrub(text):
+            scrubbed.append(text)
+            return text
+
+        if search_index(self.log.path, "keyword", None, scrub=scrub) is None:
+            self.skipTest("SQLite build has no trigram index.")
+        # One indexed log grows past the limit over several records. Another
+        # has a single record over it, which the deadline could not interrupt.
+        path = self.log.path.parent / f"{grown}.jsonl"
+        last = json.loads(path.read_text().splitlines()[-1])
+        with path.open("a", encoding="utf-8") as stream:
+            for sequence in range(last["sequence"] + 1, last["sequence"] + 5):
+                stream.write(json.dumps(last | {"sequence": sequence, "event": "user.message",
+                                                "data": {"text": "keyword oversized " + "x" * 600}}) + "\n")
+        with EventLog(self.log.path.parent) as huge:
+            huge.append("session.started", task=None, workdir=str(self.root))
+            huge.append("user.message", text="keyword oversized " + "x" * 3_000)
+        scrubbed.clear()
+        with patch("wippen.tools.recall_index.MAX_LOG_TEXT", 2_000):
+            result = search_index(self.log.path, "keyword", None, scrub=scrub)
+            # Logs only grow, so neither is read again until it changes.
+            repeated = search_index(self.log.path, "keyword", None, scrub=scrub)
+        self.assertIn(f"Session {matching}, sequence 2", result)
+        self.assertNotIn(grown, result)
+        self.assertNotIn(huge.session_id, result)
+        self.assertIn("2 too large to index", result)
+        self.assertNotIn("not yet indexed", result)
+        self.assertIn("Refreshed 0 sessions, read 0 bytes", repeated)
+        self.assertIn("2 too large to index", repeated)
+        self.assertEqual([text for text in scrubbed if "oversized" in text], [])
+        with closing(sqlite3.connect(self.log.path.parent / "recall.sqlite3")) as db:
+            # The revision indexed before the log grew is gone as well.
+            self.assertIsNone(db.execute("SELECT 1 FROM sessions WHERE session_id = ?", (grown,)).fetchone())
 
     def test_index_refresh_deletes_nothing_after_its_deadline(self):
         import sqlite3
