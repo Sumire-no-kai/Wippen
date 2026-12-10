@@ -419,6 +419,41 @@ class RecallTests(unittest.TestCase):
         self.assertIn(identifier, retried)
         self.assertIn("Refreshed 1 sessions", retried)
 
+    def test_index_refresh_deletes_nothing_after_its_deadline(self):
+        import sqlite3
+        from wippen.tools.recall_index import search_index
+
+        identifier = self.older()
+        if search_index(self.log.path, "keyword", None, scrub=lambda text: text) is None:
+            self.skipTest("SQLite build has no trigram index.")
+        path = self.log.path.parent / f"{identifier}.jsonl"
+        last = json.loads(path.read_text().splitlines()[-1])
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(last | {"sequence": last["sequence"] + 1, "event": "user.message",
+                                            "data": {"text": "keyword appended"}}) + "\n")
+        index = self.log.path.parent / "recall.sqlite3"
+        stored = "SELECT revision FROM sessions WHERE session_id = ?"
+        with closing(sqlite3.connect(index)) as db:
+            before = db.execute(stored, (identifier,)).fetchone()
+        clock = [0.0]
+
+        def slow_scrub(text):
+            # The project is scrubbed last, after the new revision is read.
+            if text == str(self.root):
+                clock[0] = 10.0
+            return text
+
+        with (patch("wippen.tools.recall_index.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_past.monotonic", lambda: clock[0])):
+            expired = search_index(self.log.path, "keyword appended", None, scrub=slow_scrub)
+        self.assertIn("not yet indexed", expired)
+        # Removing the earlier revision scans the text table, which would
+        # hold the write lock past the deadline.
+        with closing(sqlite3.connect(index)) as db:
+            self.assertEqual(db.execute(stored, (identifier,)).fetchone(), before)
+        retried = search_index(self.log.path, "keyword appended", None, scrub=lambda text: text)
+        self.assertIn(f"Session {identifier}, sequence {last['sequence'] + 1}", retried)
+
     def test_index_leaves_the_search_to_the_scan_when_this_log_reads_slowly(self):
         from wippen.tools.recall_past import _open_history
 
@@ -438,6 +473,35 @@ class RecallTests(unittest.TestCase):
             result = self.ask(query="keyword", scope="past")
         self.assertIn(f"Session {matching}, sequence 2", result)
         self.assertIn("prior cross-project sessions", result)
+
+    def test_scan_budget_stops_on_a_record_that_took_past_the_deadline(self):
+        from io import BytesIO
+        from wippen.tools.recall_past import ScanBudget, ScanStopped
+
+        line = b'{"event": "user.message", "data": {}}\n'
+        loads = json.loads
+        clock = [0.0]
+
+        class SlowStream(BytesIO):
+            def readline(self, size=-1):
+                clock[0] = 10.0
+                return super().readline(size)
+
+        def slow_loads(data):
+            clock[0] = 10.0
+            return loads(data)
+
+        with patch("wippen.tools.recall_past.monotonic", lambda: clock[0]):
+            # A line read after the deadline, which can be 64 MiB, is not parsed.
+            with (patch("wippen.tools.recall_past.json.loads", side_effect=AssertionError("parsed")),
+                  self.assertRaises(ScanStopped)):
+                ScanBudget(1.0, 1_000).read_record(SlowStream(line))
+            clock[0] = 0.0
+            # A record parsed after the deadline is not returned.
+            with patch("wippen.tools.recall_past.json.loads", slow_loads), self.assertRaises(ScanStopped):
+                ScanBudget(1.0, 1_000).read_record(BytesIO(line))
+            clock[0] = 0.0
+            self.assertEqual(ScanBudget(1.0, 1_000).read_record(BytesIO(line))["event"], "user.message")
 
     def test_past_scopes_project_and_propagates_a_late_marker(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="project")
