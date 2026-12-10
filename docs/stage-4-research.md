@@ -12,7 +12,7 @@ Each step depends on the ones above it unless noted.
 2. **Checkpoints and rollback, then `/branch`**, as decided in [checkpoints, rewind and branching](stage-4-checkpoints.md). Can run beside step 1. Both add events to the resume path in `wippen/core/sessions.py` and to [the event table](session-format.md), so their PRs conflict in text but not in design.
 3. **Error recovery for M4.** It changes the loop and the adapters, so it starts after step 1's loop changes have merged.
 4. **Rules as items, then `recall`**, designed in [rules and recall](stage-4-memory.md). Conversation rules use the re-appended block from context layer 2, and `recall` reads the saved outputs from layer 0, so this follows step 1.
-5. **Messaging:** an inbox per session, typing during a run, background children with completion notices, then messages to and from running children.
+5. **Messaging:** an inbox per session, typing during a run, background children with completion notices, then messages to and from running children. See the [messaging design](stage-4-messaging.md).
 6. **Parallel writers**, after step 5 and checkpoints.
 7. **Teams**, after steps 3, 5 and 6.
 8. **M4 acceptance**, written like [M3's](m3-acceptance.md).
