@@ -4,6 +4,7 @@ import os
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Timer
 from unittest.mock import Mock, patch
 
 import anthropic
@@ -24,7 +25,7 @@ from wippen.tools.attachments import read_attachment
 from wippen.tools.extensions import CommandCatalog
 from wippen.core.messages import FINAL_TURN, AssistantMessage, ToolCall, message_record
 from wippen.tools.references import expand_references
-from wippen.repl.session import CurrentLog, Repl, ReplSettings
+from wippen.repl.session import DREAM_JOIN_SECONDS, CurrentLog, Repl, ReplSettings
 from wippen.repl.interaction import Command
 from wippen.repl.features import ReferenceSource, connect_features
 from wippen.core.sessions import restore
@@ -53,6 +54,24 @@ def sse(stop_reason, *, text=None, tool=None):
     ]
     body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
     return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+
+def dream_worker(*, committing=False, alive_for=2, join_error=None, abandons=True):
+    """A dream whose worker stays alive for `alive_for` joins, and the join timeouts it was given."""
+    dream = Mock()
+    dream.cancel_if_idle.return_value = False
+    dream.committing = committing
+    dream.abandon.return_value = abandons
+    joins = []
+
+    def join(timeout=None):
+        joins.append(timeout)
+        if join_error is not None and len(joins) == 1:
+            raise join_error
+
+    dream.worker.join.side_effect = join
+    dream.worker.is_alive.side_effect = lambda: len(joins) < alive_for
+    return dream, joins
 
 
 class FeatureRepl(unittest.TestCase):
@@ -114,21 +133,71 @@ class FeatureRepl(unittest.TestCase):
         for keys, wait, interrupted in (("/quit\r", False, False), ("\x03\x03", True, False),
                                          ("/settings\r", True, True), ("\x04", True, False)):
             with self.subTest(keys=keys):
-                dream = Mock()
-                dream.cancel_if_idle.return_value = False
-                if interrupted:
-                    dream.worker.join.side_effect = KeyboardInterrupt
+                dream, joins = dream_worker(join_error=KeyboardInterrupt if interrupted else None)
 
                 def start(repl):
                     repl.dream_run = dream
                     repl.add_command(Command("settings", "relaunch", lambda session, _: session.quit()))
 
-                with patch("wippen.repl.provider_dialog.confirm", return_value=wait) as dialog:
-                    _, _, _, shown = self.run_repl(keys, on_start=start)
-                dialog.assert_called_once()
-                self.assertEqual(dream.worker.join.called, wait)
+                # The question uses the session's own input, under the output.
+                _, _, _, shown = self.run_repl(keys, on_start=start, approvals=("w" if wait else "a",))
+                self.assertIn("Dreaming is in progress", shown)
+                self.assertEqual(joins, ([DREAM_JOIN_SECONDS] * (1 if interrupted else 2)) if wait else [])
                 self.assertEqual(dream.abandon.called, not wait or interrupted)
                 self.assertEqual("Press Ctrl+C to abandon" in shown, wait)
+
+    def test_waiting_for_dreaming_joins_in_short_slices_and_shows_the_time(self):
+        # A blocking join cannot be interrupted on Windows before Python 3.14.
+        dream, joins = dream_worker(alive_for=12)
+        clock = iter(range(100))
+
+        def start(repl):
+            repl.dream_run = dream
+            repl._clock = lambda: next(clock)
+
+        _, _, _, shown = self.run_repl("/quit\r", on_start=start, approvals=("\r",))
+        self.assertEqual(joins, [DREAM_JOIN_SECONDS] * 12)
+        self.assertIn("still waiting · 5 s", shown)
+        self.assertIn("still waiting · 10 s", shown)
+        dream.abandon.assert_not_called()
+
+    def test_a_reply_that_has_arrived_is_saved_without_asking_even_after_ctrl_c(self):
+        dream, joins = dream_worker(committing=True, alive_for=3, join_error=KeyboardInterrupt, abandons=False)
+        _, _, _, shown = self.run_repl("/quit\r", on_start=lambda repl: setattr(repl, "dream_run", dream))
+        self.assertNotIn("Dreaming is in progress", shown)
+        self.assertIn("Saving the dreaming result.", shown)
+        dream.abandon.assert_called_once_with()
+        self.assertEqual(joins, [DREAM_JOIN_SECONDS] * 3)
+
+    def test_abandoning_after_the_reply_arrived_waits_for_the_commit(self):
+        dream, joins = dream_worker(abandons=False)
+        _, _, _, shown = self.run_repl("/quit\r", on_start=lambda repl: setattr(repl, "dream_run", dream),
+                                       approvals=("a",))
+        dream.abandon.assert_called_once_with()
+        self.assertEqual(joins, [DREAM_JOIN_SECONDS] * 2)
+
+    def test_the_dreaming_question_closes_when_the_request_ends(self):
+        dream = Mock()
+        dream.cancel_if_idle.return_value = False
+        dream.committing = False
+        checks = []
+        # The worker ends while the question is open and nobody has answered.
+        dream.worker.is_alive.side_effect = lambda: checks.append(1) or len(checks) < 3
+        late_answer = []
+
+        def start(repl):
+            repl.dream_run = dream
+            # A question that stayed open would take this stale answer instead of hanging.
+            late_answer.append(Timer(10, repl._input.send_text, ("a",)))
+            late_answer[0].start()
+
+        try:
+            _, _, _, shown = self.run_repl("/quit\r", on_start=start, approvals=("",))
+        finally:
+            late_answer[0].cancel()
+        self.assertIn("The dreaming request has finished.", shown)
+        dream.abandon.assert_not_called()
+        dream.worker.join.assert_not_called()
 
     def test_interactive_repeated_failures_stop_or_continue_and_replay_on_resume(self):
         for continues in (False, True):
