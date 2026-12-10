@@ -22,6 +22,9 @@ ToolSchedule = tuple[tuple[int, ...], ...]
 Planner = Callable[[Sequence[ToolCall], Sequence[bool]], ToolSchedule]
 REPEATED_TOOL_FAILURE = "repeated_tool_failure"
 REPEATED_FAILURE_LIMIT = 3
+# Asked after the limit with the call, its last error result and the count.
+# True continues the input; False, or any exception, stops it.
+ContinueAfterFailure = Callable[[ToolCall, ToolResult, int], bool]
 
 
 @dataclass
@@ -176,7 +179,7 @@ def execute_tool_batch(
     should_cancel: Callable[[], bool] | None = None,
     checkpoints: FileCheckpoints | None = None,
     failure_streak: ToolFailureStreak | None = None,
-    continue_after_failure: Callable[[str, int], bool] | None = None,
+    continue_after_failure: ContinueAfterFailure | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
     eligible = tuple(registry.can_run_concurrently(call.name) for call in calls)
@@ -296,19 +299,27 @@ def execute_tool_batch(
             if not cancelled and failure_streak is not None and failure_streak.observe(keys[index], failed):
                 # The scheduler puts every call that can reach the limit in a group of one.
                 prompt_started = monotonic_ns()
+                prompt_error = None
                 try:
                     continued = continue_after_failure is not None and continue_after_failure(
-                        invocation.call.name, failure_streak.count,
+                        invocation.call, result, failure_streak.count,
                     )
-                except (KeyboardInterrupt, EOFError):
+                except KeyboardInterrupt:
                     continued = False
+                except Exception as exc:
+                    # Like an approval prompt, a prompt that cannot answer
+                    # fails closed. Keep only the exception type.
+                    continued = False
+                    prompt_error = f"The prompt failed ({type(exc).__name__})."
                 failure_prompt_ns += monotonic_ns() - prompt_started
+                # The decision is durable before the skipped results it explains.
+                log.append("tool.repeat_failure", turn=turn, call_id=invocation.call.id, name=invocation.call.name,
+                           failures=failure_streak.count, decision="continue" if continued else "stop",
+                           source="user" if continue_after_failure is not None else "unattended",
+                           **({"error": prompt_error} if prompt_error else {}))
                 if not continued:
                     outcomes.extend(record_skipped(log, turn, calls[index + 1:], f"Tool skipped: {REPEATED_TOOL_FAILURE}."))
                     stopped_after_repetition = True
-                log.append("tool.repeat_failure", turn=turn, call_id=invocation.call.id, name=invocation.call.name,
-                           failures=failure_streak.count, decision="continue" if continued else "stop",
-                           source="user" if continue_after_failure is not None else "unattended")
                 failure_streak.key, failure_streak.count = None, 0
         if cancelled:
             outcomes.extend(record_skipped(log, turn, calls[group[-1] + 1:], "Run cancelled before execution."))

@@ -129,6 +129,34 @@ class ToolBatchTests(unittest.TestCase):
         self.assertEqual([row["data"]["status"] for row in events if row["event"] == "tool.finished"],
                          ["completed"] * 5 + ["skipped", "skipped"])
 
+    def test_repeat_prompt_sees_the_failure_and_a_broken_prompt_stops_with_the_decision_first(self):
+        def fail(arguments):
+            raise ToolError(f"fixture error {arguments['attempt']}\nsecond line")
+
+        calls = [ToolCall(f"r{index}", "read", {"attempt": 1}) for index in range(3)] + [ToolCall("o", "other", {})]
+        prompts = []
+
+        def broken_prompt(call, result, failures):
+            prompts.append((call.id, call.arguments, result.call_id, result.text, failures))
+            raise OSError("terminal unavailable")
+
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            registry = ToolRegistry((tool("read", fail), tool("other", lambda arguments: "ok")))
+            result = execute_tool_batch(calls, registry, log, 1, failure_streak=ToolFailureStreak(),
+                                        continue_after_failure=broken_prompt)
+            events = [json.loads(line) for line in log.path.read_text().splitlines()]
+        self.assertEqual(prompts, [("r2", {"attempt": 1}, "r2", "fixture error 1\nsecond line", 3)])
+        self.assertTrue(result.stopped_after_repetition)
+        self.assertEqual([item.call_id for item in result.results], ["r0", "r1", "r2", "o"])
+        order = [(row["event"], row["data"]["call_id"]) for row in events
+                 if row["event"] in {"tool.finished", "tool.repeat_failure"}]
+        self.assertEqual(order, [("tool.finished", "r0"), ("tool.finished", "r1"), ("tool.finished", "r2"),
+                                 ("tool.repeat_failure", "r2"), ("tool.finished", "o")])
+        decision, = [row["data"] for row in events if row["event"] == "tool.repeat_failure"]
+        self.assertEqual((decision["decision"], decision["source"], decision["error"]),
+                         ("stop", "user", "The prompt failed (OSError)."))
+        self.assertEqual(events[-1]["data"]["status"], "skipped")
+
     def test_unimplemented_planner_falls_back_to_serial_original_order(self):
         def read(arguments):
             self.assertEqual(get_ident(), owner)

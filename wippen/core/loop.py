@@ -21,7 +21,9 @@ from .messages import (
 )
 from .retries import billing_failure, retry_delay, wait_for_retry
 from .file_checkpoints import FileCheckpoints
-from .tool_batches import REPEATED_TOOL_FAILURE, ToolFailureStreak, execute_tool_batch, record_skipped
+from .tool_batches import (
+    REPEATED_TOOL_FAILURE, ContinueAfterFailure, ToolFailureStreak, execute_tool_batch, record_skipped,
+)
 from .tool_registry import ToolApproval, ToolDefinition, ToolRegistry
 
 
@@ -127,7 +129,7 @@ def run(
     context_policy: ContextPolicy = ContextPolicy(),
     registry: ToolRegistry,
     approve_tool: Callable[[ToolCall], ToolApproval] | None = None,
-    continue_after_failure: Callable[[str, int], bool] | None = None,
+    continue_after_failure: ContinueAfterFailure | None = None,
     should_cancel: Callable[[], bool] | None = None,
     on_usage: Callable[[int], None] | None = None,
     final_turn_prompt: str = FINAL_TURN,

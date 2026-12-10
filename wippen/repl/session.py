@@ -46,7 +46,8 @@ from ..core.loop import ModelSession, run
 from ..core.manual_compaction import plan_manual_compaction
 from ..core.media_submission import UnreadyAttachmentInput, validate_user_media
 from ..core.messages import (
-    FINAL_TURN, Conversation, MediaRejected, Message, ModelError, ToolCall, UserMessage, content_fields, message_record,
+    FINAL_TURN, Conversation, MediaRejected, Message, ModelError, ToolCall, ToolResult, UserMessage, content_fields,
+    message_record,
 )
 from ..core.old_images import ImagePosition, old_images
 from ..core.session_open import CurrentLog, open_session
@@ -500,11 +501,21 @@ class Repl:
             self.display.notice(recovery.strip())
         self.display.reply_end(result.stop_reason, result.tokens, self._timing)
 
-    def _continue_after_failure(self, name: str, failures: int) -> bool:
-        from .provider_dialog import confirm
-
-        return confirm("Repeated tool failure", f"The same {name} call failed {failures} times. Continue this message?",
-                       "Continue", "Stop", default_no=True)
+    def _continue_after_failure(self, call: ToolCall, result: ToolResult, failures: int) -> bool:
+        """Ask inline, under the failed results, whether this message may go on. Stop is the default."""
+        width = max(20, self._columns() - 8)
+        error = result.text.strip().splitlines()
+        self.display.approval(ApprovalRequest(
+            call.id, call.name, f"The same call failed {failures} times in a row. Continue this message?",
+            _fit(f"{call.name} {_describe_call(call.arguments)}", width),
+            _fit(f"last error: {error[0] if error else 'no message'}", width),
+        ))
+        choices = [
+            ("", "      "), ("class:bold", "c"), ("", " continue · "),
+            ("class:bold", "s"), ("", ", "), ("class:bold", "enter"), ("", " or "), ("class:bold", "esc"), ("", " stop"),
+        ]
+        return self._read_key(choices, {"c": "continue", "s": "stop", "enter": "stop"}, "stop",
+                              stopped="Stopping this message.") == "continue"
 
     def _image_recovery_hint(self, rejection: MediaRejected | None) -> str:
         """Offer handoff only when it would remove every possible rejected image."""
