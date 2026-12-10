@@ -23,6 +23,7 @@ def retry_delay(error: RetryableModelError, attempt: int) -> float | None:
 def wait_for_retry(
     delay: float, should_cancel: Callable[[], bool] | None, log: EventLog, *,
     turn: int, attempt: int, error_class: str, operation: str | None = None,
+    transport_cause: dict[str, str] | None = None,
 ) -> None:
     """Wait before the next attempt and record the elapsed delay, including an interrupted wait."""
     if should_cancel is not None and should_cancel():
@@ -46,6 +47,8 @@ def wait_for_retry(
         if interrupted:
             fields["interrupted"] = True
         if operation is None:
+            if transport_cause is not None:
+                fields["transport_cause"] = transport_cause
             log.append("model.retry", **fields)
         else:
             log.append("context.retry", operation=operation, **fields)

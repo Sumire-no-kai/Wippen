@@ -1162,7 +1162,7 @@ def _run_provider(
         return 1
     if result.stop_reason == "error":
         reason = result.model_error or "Model call failed"
-        print(f"wippen: {reason}. See {log.path} for details.", file=sys.stderr)
+        print(f"wippen: {reason.rstrip('.')}. See {log.path} for details.", file=sys.stderr)
         return 1
     if result.stop_reason in {"context_limit", "context_count_error", "compaction_error",
                               "usage_unavailable", "repeated_tool_failure"}:

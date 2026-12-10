@@ -154,7 +154,7 @@ class ResponsesSession(SessionMedia):
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"OpenAI token count returned HTTP {exc.status_code}.")).rejected_http() from exc
         except openai.APIConnectionError as exc:
-            raise transport_retry(timeout=isinstance(exc, openai.APITimeoutError)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, openai.APITimeoutError)) from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI token count failed ({type(exc).__name__}).") from exc
 
@@ -216,7 +216,7 @@ class ResponsesSession(SessionMedia):
                 raise ContextWindowError(f"OpenAI compaction exceeded the model's input context window (HTTP {exc.status_code}).").rejected_http() from exc
             raise ModelError(f"OpenAI compaction returned HTTP {exc.status_code}.").rejected_http() from exc
         except openai.APIConnectionError as exc:
-            raise transport_retry(timeout=isinstance(exc, openai.APITimeoutError)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, openai.APITimeoutError)) from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI compaction failed ({type(exc).__name__}).") from exc
         # The canonical window can contain input_text inside retained user
@@ -294,9 +294,9 @@ class ResponsesSession(SessionMedia):
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"OpenAI returned HTTP {exc.status_code}.")).rejected_http() from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
-            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException)) from exc
         except openai.APIConnectionError as exc:
-            raise transport_retry(timeout=isinstance(exc, openai.APITimeoutError)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, openai.APITimeoutError)) from exc
         except openai.APIError as exc:
             raise ModelError(f"OpenAI request failed ({type(exc).__name__}).") from exc
         except ValueError as exc:

@@ -109,6 +109,16 @@ A `scores.csv` session that completes normally has two `model.started`, two `mod
 
 After three consecutive failures of the same call in one input, an unattended run exits with status 1 and `stop_reason: "repeated_tool_failure"`. Its partial answer, usage and paired tool results are retained. An interactive reply records the same reason when the user chooses Stop. Continue starts a fresh count within that input.
 
+On a provider transport exception, `model.finished` and any corresponding
+`model.retry` can carry an optional `transport_cause`. Its `exception`
+names the transport exception class, or the SDK class when the transport
+class is unavailable. If the wrapped exceptions expose a recognized OS
+or resolver code, `os_error` gives the platform's symbolic name, such as
+`ECONNREFUSED` (or `WSAECONNREFUSED` on Windows) or `EAI_NONAME`.
+For example, `{"exception":"ReadTimeout"}` identifies a read
+timeout. The writer uses class names and numeric error codes only. The
+field is audit data. A missing field is valid, and replay ignores it.
+
 `protect_clear_tools` is an optional start and resume field for the existing service-side clearing option. Its presence selects a minimum clearing batch and protects the named tools and media-producing tools that the request declares. Old start records omit the field and keep the original service-side clearing rules.
 
 `configuration` is an optional field added in v1. The API origin keeps only the scheme, host and port. The commands, arguments and full URLs in MCP definitions stay in the local configuration; `eligible` in the log means the configuration passed the launch approval gate. The effective model, budget and request options still use the existing fields.
