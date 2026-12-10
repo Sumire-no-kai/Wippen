@@ -46,8 +46,7 @@ from ..core.loop import ModelSession, run
 from ..core.manual_compaction import plan_manual_compaction
 from ..core.media_submission import UnreadyAttachmentInput, validate_user_media
 from ..core.messages import (
-    FINAL_TURN, Conversation, MediaRejected, Message, ModelError, ToolCall, ToolResult, UserMessage, content_fields,
-    message_record,
+    FINAL_TURN, Conversation, MediaRejected, Message, ModelError, ToolCall, UserMessage, content_fields, message_record,
 )
 from ..core.old_images import ImagePosition, old_images
 from ..core.session_open import CurrentLog, open_session
@@ -57,6 +56,7 @@ from ..core.input_draft import InputDraft, input_draft
 from ..core.file_versions import UNREAD_VERSION, earlier_file_versions
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore, restore_before_input
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
+from ..core.tool_batches import RepeatedFailure
 from ..safety.policy import EDIT_ACTIONS
 from ..tools.attachments import read_attachment, resize_new_images
 from ..tools.workspace import Workspace
@@ -501,14 +501,23 @@ class Repl:
             self.display.notice(recovery.strip())
         self.display.reply_end(result.stop_reason, result.tokens, self._timing)
 
-    def _continue_after_failure(self, call: ToolCall, result: ToolResult, failures: int) -> bool:
-        """Ask inline, under the failed results, whether this message may go on. Stop is the default."""
-        width = max(20, self._columns() - 8)
-        error = result.text.strip().splitlines()
+    def _continue_after_failure(self, failure: RepeatedFailure) -> bool:
+        """Ask inline, under the failed results, whether this message may go on. Stop is the default.
+
+        Automatic refusals count too, so the question also reaches the user
+        when a rule or hook keeps refusing the same call.
+        """
+        call, width = failure.call, max(20, self._columns() - 8)
+        lines = failure.result.text.strip().splitlines()
+        last = lines[0] if lines else "no message"
+        if failure.refused_by is None:
+            title, detail = f"The same call failed {failure.count} times in a row.", f"last error: {last}"
+        else:
+            title = f"The same call was refused {failure.count} times in a row."
+            detail = f"refused {failure.refused_by}: {last}"
         self.display.approval(ApprovalRequest(
-            call.id, call.name, f"The same call failed {failures} times in a row. Continue this message?",
-            _fit(f"{call.name} {_describe_call(call.arguments)}", width),
-            _fit(f"last error: {error[0] if error else 'no message'}", width),
+            call.id, call.name, f"{title} Continue this message?",
+            _fit(f"{call.name} {_describe_call(call.arguments)}", width), _fit(detail, width),
         ))
         choices = [
             ("", "      "), ("class:bold", "c"), ("", " continue · "),

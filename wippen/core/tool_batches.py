@@ -23,9 +23,55 @@ ToolSchedule = tuple[tuple[int, ...], ...]
 Planner = Callable[[Sequence[ToolCall], Sequence[bool]], ToolSchedule]
 REPEATED_TOOL_FAILURE = "repeated_tool_failure"
 REPEATED_FAILURE_LIMIT = 3
-# Asked after the limit with the call, its last error result and the count.
-# True continues the input; False, or any exception, stops it.
-ContinueAfterFailure = Callable[[ToolCall, ToolResult, int], bool]
+
+
+@dataclass(frozen=True)
+class RepeatedFailure:
+    """What the user decides about at the limit."""
+
+    call: ToolCall
+    # The last result: a tool error, or the refusal text.
+    result: ToolResult
+    count: int
+    # For a refused call, who refused it, such as "by a hook".
+    refused_by: str | None = None
+
+
+# Asked at the limit. True continues the input; False, or any exception, stops it.
+ContinueAfterFailure = Callable[[RepeatedFailure], bool]
+
+
+def _counts_as_failure(result: ToolResult, invocation: "_Invocation") -> bool:
+    """Whether a result extends a run of identical failures.
+
+    Tool errors count: an unknown tool, invalid arguments, a missing file,
+    an error the tool raised or an MCP server reported, a command timeout
+    or a command that could not start. So do automatic refusals: a
+    permission rule, a hook, or no one able to approve. A person's own
+    denial does not count; that person is there to decide. A shell command
+    that exits nonzero returns an ordinary result, so polling with a
+    command that fails until something is ready never counts.
+    """
+    if not result.is_error or invocation.result is None:
+        return False
+    decision = invocation.decision
+    return decision is None or decision.approved or decision.by != "user"
+
+
+def _refused_by(decision: ToolApproval | None) -> str | None:
+    """Name who refused an automatically denied call, for the person who must decide."""
+    if decision is None or decision.approved:
+        return None
+    if decision.by == "hook":
+        return "by a hook"
+    if decision.error:
+        return "because the approval prompt failed"
+    admission = decision.admission
+    if admission is not None and admission.effect in ("ask", "human"):
+        return "because no one could approve it"
+    if admission is not None and admission.source == "deny_rule":
+        return "by a permission rule"
+    return "by the permission policy"
 
 
 @dataclass
@@ -298,17 +344,15 @@ def execute_tool_batch(
                 intervals.append(interval)
             child_tokens += invocation.child_tokens or 0
             approval_ns += invocation.approval_ns
-            failed = result.is_error and invocation.result is not None and (
-                invocation.decision is None or invocation.decision.approved
-            )
+            failed = _counts_as_failure(result, invocation)
             if not cancelled and failure_streak is not None and failure_streak.observe(keys[index], failed):
                 # The scheduler puts every call that can reach the limit in a group of one.
                 prompt_started = monotonic_ns()
                 prompt_error = None
                 try:
-                    continued = continue_after_failure is not None and continue_after_failure(
-                        invocation.call, result, failure_streak.count,
-                    )
+                    continued = continue_after_failure is not None and continue_after_failure(RepeatedFailure(
+                        invocation.call, result, failure_streak.count, _refused_by(invocation.decision),
+                    ))
                 except KeyboardInterrupt:
                     continued = False
                 except Exception as exc:
