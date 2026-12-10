@@ -189,16 +189,24 @@ markers, and a reopened writer rechecks after acquiring its lock.
 
 Resume rebuilds an interrupted tool batch from the written results. If a
 call started without a result, replay adds an error that preserves the
-uncertainty. A handled MCP timeout records an equivalent warning. A
-read-only service lookup can then establish an outcome by stable operation
-ID. An offline ticket fixture verifies that continuation can retrieve the
-original ticket while issuing a single create across the restart.
+uncertainty. An MCP call that fails after the transport accepted its
+request, by a timeout, a lost connection or another transport error, records
+an equivalent warning and `outcome: "unknown"`. A read-only service lookup
+can then establish an outcome by stable operation ID. The session keeps the
+tool names and canonical arguments of such calls, rebuilt on resume from
+those results and from interrupted batches. The registry sends an identical
+call through the one-time human approval path, which no automatic grant can
+satisfy, and refuses it when nobody can approve, so Wippen never repeats it
+unattended. Offline ticket fixtures verify a single create across a timeout,
+a disconnect and a process stop.
 
-The tool scheduler tracks consecutive failures for each input. Identical
-neighboring invocations complete in order so a third failure can stop
-further dispatch. Interactive mode asks whether to continue before another
-model request. An unattended run stops with its paired results and usage.
-The decision and any skipped siblings are durable in the log.
+The tool scheduler tracks consecutive failures for each input. Automatic
+refusals count as failures; a person's own denial and a nonzero shell exit
+do not. Identical neighboring invocations complete in order so a third
+failure can stop further dispatch. Interactive mode asks inline whether to
+continue before another model request. One-shot runs and child sessions stop
+with their paired results and usage. The decision is durable in the log
+before any skipped siblings.
 
 Provider retries are separate from tool recovery. Generation, token counting
 and compaction add at most one second or 25% of the base wait, whichever is

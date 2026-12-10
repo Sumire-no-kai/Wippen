@@ -78,16 +78,38 @@ An explicit ID restores its saved directory, provider, preset and model unless y
 
 ### Recover from tool failures
 
-When Wippen stopped before an external tool returned or an MCP request timed
-out, the service may already have committed the action. Use a read-only
-lookup with the original operation ID when the service provides one. If the
-lookup cannot establish the result, treat the outcome as unknown.
+When Wippen stopped before an external tool returned, or an MCP request
+timed out, lost its connection or failed in transport after it was sent, the
+service may already have committed the action. The tool result says the
+outcome is unknown. Use a read-only lookup with the original operation ID
+when the service provides one. If the lookup cannot establish the result,
+treat the outcome as unknown.
+
+Wippen never sends such an MCP call again unattended. In the same session,
+also after resume, a call with the same tool and arguments needs your
+approval for that one call, even with `--yes`, an allow rule or
+container-trusted mode. Where nobody can approve, as in a one-shot run, the
+call is refused with an error that suggests a lookup. Wippen keeps no MCP
+read-only annotations, so this applies to every MCP tool.
 
 After three consecutive failures of the same tool name and arguments within
-one message, the interactive session asks whether to continue. Stop keeps
-the partial reply. Continue starts a fresh count for that message. A one-shot
-run keeps its results and returns `repeated_tool_failure` with exit status 1.
-Resuming uses the recorded tool results and keeps the previous decision in the log.
+one message, Wippen stops or asks. A failure is a tool error: an unknown
+tool, invalid arguments, a missing file, an error the tool raised or an MCP
+server reported, a command timeout or a command that could not start. An
+automatic refusal counts too: by a permission rule, by a hook, or because
+no one could approve the call. Your own denial at a prompt does not count. A
+shell command that exits with a nonzero status returns an ordinary result,
+so polling with `curl` or `test -f` is never stopped. Any result that is not
+a failure ends the count.
+
+The interactive session asks below the results, showing the call with its
+arguments and the last error, or who refused it. Stop is the default: Enter,
+Esc and Ctrl+C stop and keep the partial reply. Continue starts a fresh count
+for that message. A one-shot run keeps its results and exits with
+`repeated_tool_failure` and status 1. A child session never asks, also inside
+an interactive session: it ends with `repeated_tool_failure`, which its
+parent receives as the child's tool error. Resuming uses the recorded tool
+results and keeps the previous decision in the log.
 
 Transient model failures before output can retry with bounded random delays.
 The wait respects the provider's `Retry-After`. The log records the elapsed wait.
@@ -347,9 +369,12 @@ recorded charge. The dream log keeps the excerpts it sent. Set
 `memory.write` to `off` to disable proposals and dreaming.
 
 If you quit or start a new chat through `/settings` while the request is
-in flight, Wippen offers Wait or Abandon. Wait shows when it is waiting,
-and Ctrl+C abandons the request while you wait. Abandon leaves the charge
-unknown because the provider may still finish the request.
+in flight, Wippen asks below the output whether to wait or abandon it. The
+question closes by itself if the request ends meanwhile. Wait shows how long
+it has waited, and Ctrl+C abandons the request while you wait. Abandon
+leaves the charge unknown because the provider may still finish the
+request. A reply that has already arrived is saved without asking, and
+Ctrl+C does not interrupt that local save.
 
 ## Archive or delete a session
 
