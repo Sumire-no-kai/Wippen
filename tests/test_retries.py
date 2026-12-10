@@ -2,6 +2,7 @@ import unittest
 from random import Random
 from unittest.mock import Mock, patch
 
+from wippen.core.compaction import count_with_retries
 from wippen.core.messages import RetryableModelError
 from wippen.core.retries import retry_delay, wait_for_retry
 
@@ -18,6 +19,27 @@ class RetryTests(unittest.TestCase):
             self.assertTrue(119.8 <= retry_delay(near_cap, 1) <= 120.0)
             self.assertIsNone(retry_delay(near_cap, 5))
             self.assertIsNone(retry_delay(RetryableModelError("rate_limit", "fixture", 121), 1))
+
+    def test_largest_spread_is_capped_at_a_second_and_at_the_wait_limit(self):
+        with patch("wippen.core.retries.uniform", side_effect=lambda low, high: high):
+            self.assertEqual(retry_delay(RetryableModelError("server_error", "fixture"), 1), 1.25)
+            self.assertEqual(retry_delay(RetryableModelError("server_error", "fixture"), 4), 9.0)
+            self.assertEqual(retry_delay(RetryableModelError("rate_limit", "fixture", 119.8), 1), 120.0)
+
+    def test_count_retry_records_the_measured_wait_as_a_context_retry(self):
+        log = Mock()
+        failure = RetryableModelError("rate_limit", "HTTP 429")
+        count = Mock(side_effect=[failure, "counted"])
+        clock = iter((10.0, 12.5))
+        with (
+            patch("wippen.core.retries.uniform", return_value=0.0),
+            patch("wippen.core.retries.monotonic", side_effect=lambda: next(clock)),
+            patch("wippen.core.retries.sleep") as sleep,
+        ):
+            self.assertEqual(count_with_retries(count, log, 3, None), "counted")
+        sleep.assert_called_once_with(1.0)
+        log.append.assert_called_once_with("context.retry", operation="token_count", turn=3, attempt=2,
+                                           error_class="rate_limit", delay_seconds=2.5)
 
     def test_interruption_logs_elapsed_wait_and_marks_the_retry_as_interrupted(self):
         log = Mock()
