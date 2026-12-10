@@ -113,8 +113,9 @@ On a provider transport exception, `model.finished` and any corresponding
 `model.retry` can carry an optional `transport_cause`. Its `exception`
 names the transport exception class, or the SDK class when the transport
 class is unavailable. If the wrapped exceptions expose a recognized OS
-or resolver code, `os_error` names it, such as `ECONNREFUSED` or
-`EAI_NONAME`. For example, `{"exception":"ReadTimeout"}` identifies a read
+or resolver code, `os_error` gives the platform's symbolic name, such as
+`ECONNREFUSED` (or `WSAECONNREFUSED` on Windows) or `EAI_NONAME`.
+For example, `{"exception":"ReadTimeout"}` identifies a read
 timeout. The writer uses class names and numeric error codes only. The
 field is audit data. A missing field is valid, and replay ignores it.
 

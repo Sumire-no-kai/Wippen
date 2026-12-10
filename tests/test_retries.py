@@ -14,7 +14,7 @@ from wippen.providers.retries import transport_retry
 class RetryTests(unittest.TestCase):
     def test_default_http_transport_keeps_wrapped_socket_codes(self):
         errors = (
-            (ConnectionRefusedError(errno.ECONNREFUSED, "ignored"), "ECONNREFUSED"),
+            (ConnectionRefusedError(errno.ECONNREFUSED, "ignored"), errno.errorcode[errno.ECONNREFUSED]),
             (socket.gaierror(socket.EAI_NONAME, "ignored"), "EAI_NONAME"),
         )
         for os_error, expected in errors:

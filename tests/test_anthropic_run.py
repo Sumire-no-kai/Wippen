@@ -124,7 +124,7 @@ class AnthropicRunTests(unittest.TestCase):
             code, output, requests, events, stderr = self.run_cli([refused, dns, timed_out, success])
         self.assertEqual((code, output["stop_reason"], len(requests)), (0, "end_turn", 4))
         expected = [
-            {"exception": "ConnectError", "os_error": "ECONNREFUSED"},
+            {"exception": "ConnectError", "os_error": errno.errorcode[errno.ECONNREFUSED]},
             {"exception": "ConnectError", "os_error": "EAI_NONAME"},
             {"exception": "ReadTimeout"},
         ]
