@@ -385,7 +385,11 @@ class RecallTests(unittest.TestCase):
         for age, identifier in enumerate((matching, delayed, child, large)):
             moment = 1_700_000_000_000_000_000 - age * 1_000_000_000
             os.utime(self.log.path.parent / f"{identifier}.jsonl", ns=(moment, moment))
-        with patch("wippen.tools.recall_index.BUILD_BYTES", 3_000):
+        # Log sizes depend on the temporary path they record, so the budget is
+        # the delayed log's own size: it fits alone, but not after the match.
+        size = (self.log.path.parent / f"{delayed}.jsonl").stat().st_size
+        self.assertGreater((self.log.path.parent / f"{large}.jsonl").stat().st_size, size)
+        with patch("wippen.tools.recall_index.BUILD_BYTES", size):
             result = self.ask(query="keyword", scope="past")
             retried = self.ask(query="keyword", scope="past")
         self.assertIn(f"Session {matching}, sequence 2", result)
