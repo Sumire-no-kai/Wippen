@@ -162,6 +162,10 @@ Past recall searches across projects by default and excludes tool output.
 The bounded scan handles project-only and very short queries. The
 rebuildable SQLite trigram index ranks cross-project matches by BM25 and
 validates them against the source record in the revision checked for trust.
+A refresh is bounded by time and bytes. It leaves out a log with more
+searchable text than a fixed cap, since the deadline cannot interrupt the
+credential scrub of one record, and tries a log that ran out of time after
+the others.
 The writer records provenance before committing an untrusted result.
 Recall results follow the ordinary tool-result replay path.
 
