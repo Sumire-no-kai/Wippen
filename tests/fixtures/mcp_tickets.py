@@ -1,4 +1,9 @@
-"""An offline ticket service that can commit a write and withhold its reply."""
+"""An offline ticket service that can commit a write and withhold its reply.
+
+Usage: mcp_tickets.py ROOT LOOKUP [AFTER_CREATE]. LOOKUP is `found`,
+`inconclusive` or `timeout`. AFTER_CREATE is `withhold` (the default), which
+keeps running without replying, or `exit`, which closes the connection.
+"""
 
 import json
 import sys
@@ -43,6 +48,11 @@ def tickets(request, root, lookup):
 
 if __name__ == "__main__":
     root, lookup = Path(sys.argv[1]), sys.argv[2]
+    after_create = sys.argv[3] if len(sys.argv) > 3 else "withhold"
     for line in sys.stdin:
-        if (reply := tickets(json.loads(line), root, lookup)) is not None:
+        request = json.loads(line)
+        if (reply := tickets(request, root, lookup)) is not None:
             print(json.dumps(reply), flush=True)
+        elif after_create == "exit" and request["method"] == "tools/call" and request["params"]["name"] == "create":
+            # The write is committed. Exiting closes the connection before any reply.
+            break

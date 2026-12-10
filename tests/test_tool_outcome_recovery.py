@@ -1,11 +1,10 @@
-"""Restart the CLI after a real stdio MCP service commits without responding."""
+"""Restart the CLI after a real stdio MCP service commits without a usable reply."""
 
 import json
 import os
 import subprocess
 import sys
 import unittest
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -30,7 +29,23 @@ CREATE, LOOKUP = "mcp__tickets__create", "mcp__tickets__lookup"
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "mcp_tickets.py"
 
 
-def run_cli(root, session=None):
+def bounded_calls(stop, evidence):
+    """Give a short deadline only to calls the fixture withholds and the test expects to time out.
+
+    Startup, discovery and answered calls keep Wippen's default deadlines, and
+    a create during which the test kills Wippen gets a long one. A loaded
+    machine then cannot turn an answered call or a pending kill into a timeout.
+    """
+    original = mcp_tools._invoke
+
+    async def invoke(client, name, arguments, timeout, *rest):
+        expected = stop == "timeout" if name == "create" else evidence == "timeout"
+        return await original(client, name, arguments, 2.0 if expected else 60.0, *rest)
+
+    return invoke
+
+
+def run_cli(root, stop, evidence, session=None):
     """One process with scripted model replies and the actual CLI, journal and MCP transport."""
     turn = 0
 
@@ -96,17 +111,21 @@ def run_cli(root, session=None):
             patch.object(cli, "load_dotenv"),
             patch("wippen.repl.session.Repl", FixtureRepl),
             patch("anthropic.Anthropic", return_value=client),
-            patch.object(mcp_tools, "open_mcp_tools", partial(mcp_tools.open_mcp_tools, timeout=2.0)),
+            patch.object(mcp_tools, "_invoke", bounded_calls(stop, evidence)),
         ):
             return cli_main(options)
 
 
 class TicketRecoveryTests(unittest.TestCase):
-    def test_lookup_after_process_stop_or_recorded_timeout(self):
-        for stop in ("process", "timeout"):
-            for evidence in ("found", "inconclusive", "timeout"):
-                with self.subTest(stop=stop, evidence=evidence), TemporaryDirectory() as directory:
-                    self.check_recovery(Path(directory), stop, evidence)
+    def test_lookup_after_process_stop_recorded_timeout_or_disconnect(self):
+        cases = [(stop, evidence) for stop in ("process", "timeout")
+                 for evidence in ("found", "inconclusive", "timeout")]
+        # The lookup does not depend on how the first run ended, so one
+        # evidence case covers a service that disconnects after committing.
+        cases.append(("disconnect", "found"))
+        for stop, evidence in cases:
+            with self.subTest(stop=stop, evidence=evidence), TemporaryDirectory() as directory:
+                self.check_recovery(Path(directory), stop, evidence)
 
     def check_recovery(self, root, stop, evidence):
         config = root / "config" / "wippen" / "config.json"
@@ -114,16 +133,18 @@ class TicketRecoveryTests(unittest.TestCase):
         config.write_text(json.dumps({"shell_sandbox": False, "memory": {"read": "off", "write": "off"},
                                      "mcp_servers": {"tickets": {
                                          "transport": "stdio", "command": sys.executable,
-                                         "args": [str(FIXTURE), str(root), evidence],
+                                         "args": [str(FIXTURE), str(root), evidence,
+                                                  "exit" if stop == "disconnect" else "withhold"],
                                      }}}), encoding="utf-8")
-        command = [sys.executable, str(Path(__file__).resolve()), str(root)]
+        command = [sys.executable, str(Path(__file__).resolve()), str(root), stop, evidence]
         environment = os.environ | {"PYTHONPATH": str(FIXTURE.parents[2])}
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                               env=environment) as first:
             try:
                 if stop == "process":
                     # Kill only the Wippen child, after the service's atomic commit.
-                    deadline = monotonic() + 10
+                    # Committing takes several seconds even on an idle machine.
+                    deadline = monotonic() + 60
                     while not (root / "tickets.json").exists() and first.poll() is None and monotonic() < deadline:
                         sleep(0.01)
                     if not (root / "tickets.json").exists():
@@ -132,12 +153,12 @@ class TicketRecoveryTests(unittest.TestCase):
                         stdout, stderr = first.communicate()
                         self.fail("service did not commit\n" + stdout + stderr)
                     first.kill()
-                stdout, stderr = first.communicate(timeout=15)
+                stdout, stderr = first.communicate(timeout=60)
             finally:
                 if first.poll() is None:
                     first.kill()
                     first.communicate()
-            if stop == "timeout":
+            if stop != "process":
                 self.assertEqual(first.returncode, 0, stdout + stderr)
 
         log, = (root / "logs").glob("*.jsonl")
@@ -153,9 +174,10 @@ class TicketRecoveryTests(unittest.TestCase):
         else:
             result, = finished
             self.assertTrue(result["is_error"])
-            self.assertIn("timed out", result["text"])
+            self.assertIn({"timeout": "timed out.", "disconnect": "disconnected."}[stop], result["text"])
+            self.assertIn("The outcome is unknown.", result["text"])
 
-        resumed = subprocess.run([*command, log.stem], capture_output=True, text=True, timeout=15, env=environment)
+        resumed = subprocess.run([*command, log.stem], capture_output=True, text=True, timeout=60, env=environment)
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
         self.assertEqual(list((root / "logs").glob("*.jsonl")), [log])
         after = records()
@@ -168,4 +190,4 @@ class TicketRecoveryTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    sys.exit(run_cli(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) == 3 else None))
+    sys.exit(run_cli(Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) == 5 else None))
