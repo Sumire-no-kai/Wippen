@@ -65,10 +65,11 @@ def _database(directory: Path) -> sqlite3.Connection:
                    "session_id TEXT, project TEXT, untrusted INTEGER)")
         db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS searchable USING fts5("
                    f"text, name UNINDEXED, position UNINDEXED, sequence UNINDEXED, tokenize='{TOKENIZER}')")
-        # Logs the last refresh found too large to index, at the revision it
-        # found. Logs only grow, so one stays too large until it changes.
-        # Older versions ignore this table, and forget_index does not depend
-        # on it.
+        # Logs the last refresh could not index, in the order it gave up on
+        # them. too_large_at holds the revision found too large, which stays
+        # so until the log changes, and is NULL for a log that ran out of
+        # time. Older versions ignore this table, and forget_index does not
+        # depend on it.
         db.execute("CREATE TABLE IF NOT EXISTS unindexed (name TEXT PRIMARY KEY, too_large_at TEXT)")
     except sqlite3.Error:
         db.close()
@@ -164,7 +165,10 @@ def _read_source(stream, row, project, budget, scrub):
 def _refresh(db, path, scrub):
     budget = ScanBudget(monotonic() + BUILD_SECONDS, BUILD_BYTES)
     snapshots = dict(db.execute("SELECT name, revision FROM sessions"))
-    unindexed = dict(db.execute("SELECT name, too_large_at FROM unindexed"))
+    # SQLite gives a new row a larger rowid than any in the table
+    # (https://www.sqlite.org/autoinc.html), so this is the order in which
+    # the refreshes gave up on these logs.
+    unindexed = dict(db.execute("SELECT name, too_large_at FROM unindexed ORDER BY rowid"))
     refreshed = unreadable = skipped = too_large = 0
     stopped = False
     with db:
@@ -179,6 +183,11 @@ def _refresh(db, path, scrub):
                     _forget(db, name)
             for name in unindexed.keys() - present - {path.name}:
                 db.execute("DELETE FROM unindexed WHERE name = ?", (name,))
+            # A log that ran out of time, or grew while too large, waits until
+            # the others have had their turn, so it cannot keep the older logs
+            # out of the index forever. One given up on again goes to the back.
+            rank = {name: index for index, name in enumerate(unindexed)}
+            paths.sort(key=lambda source: rank.get(source.name, -1))
             for source in paths:
                 budget.check()
                 try:
@@ -227,6 +236,9 @@ def _refresh(db, path, scrub):
                                    ((text, source.name, offset, seq) for text, offset, seq in rows))
                     db.execute("DELETE FROM unindexed WHERE name = ?", (source.name,))
                     refreshed += 1
+                except ScanStopped:
+                    db.execute("INSERT OR REPLACE INTO unindexed VALUES (?, NULL)", (source.name,))
+                    raise
                 except BAD_HISTORY:
                     unreadable += 1
         except ScanStopped:

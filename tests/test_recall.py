@@ -471,6 +471,43 @@ class RecallTests(unittest.TestCase):
             # The revision indexed before the log grew is gone as well.
             self.assertIsNone(db.execute("SELECT 1 FROM sessions WHERE session_id = ?", (grown,)).fetchone())
 
+    def test_index_tries_a_log_that_ran_out_of_time_after_the_others(self):
+        import sqlite3
+        from wippen.tools.recall_index import search_index
+
+        oldest, slow, newest = self.older(), self.older(), self.older()
+        for age, identifier in enumerate((newest, slow, oldest)):
+            moment = 1_700_000_000_000_000_000 - age * 1_000_000_000
+            os.utime(self.log.path.parent / f"{identifier}.jsonl", ns=(moment, moment))
+        clock = [0.0]
+
+        def scrub(text):
+            # Every refresh runs out of time on this log, as one with a few
+            # MiB of text can on a slow or busy machine.
+            if slow in text:
+                clock[0] += 10.0
+            return text
+
+        with (patch("wippen.tools.recall_index.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_past.monotonic", lambda: clock[0])):
+            first = search_index(self.log.path, "keyword", None, scrub=scrub)
+            if first is None:
+                self.skipTest("SQLite build has no trigram index.")
+            second = search_index(self.log.path, "keyword", None, scrub=scrub)
+        self.assertIn(newest, first)
+        self.assertNotIn(oldest, first)
+        self.assertIn("not yet indexed", first)
+        self.assertIn(oldest, second)
+        self.assertNotIn(slow, second)
+        self.assertIn("not yet indexed", second)
+        unindexed = "SELECT name, too_large_at FROM unindexed"
+        with closing(sqlite3.connect(self.log.path.parent / "recall.sqlite3")) as db:
+            self.assertEqual(db.execute(unindexed).fetchall(), [(f"{slow}.jsonl", None)])
+        (self.log.path.parent / f"{slow}.jsonl").unlink()
+        search_index(self.log.path, "keyword", None, scrub=scrub)
+        with closing(sqlite3.connect(self.log.path.parent / "recall.sqlite3")) as db:
+            self.assertEqual(db.execute(unindexed).fetchall(), [])
+
     def test_index_refresh_deletes_nothing_after_its_deadline(self):
         import sqlite3
         from wippen.tools.recall_index import search_index
