@@ -328,10 +328,13 @@ since it was last consolidated. Resuming a session without adding input
 does not make it eligible again. Temporary sessions, child sessions,
 sessions influenced by untrusted content and logs over 8 MiB are
 excluded. A run takes up to four sessions. It removes recognizable
-credentials before taking up to 20,000 characters per source. Typed
-inputs and compaction summaries take priority, then assistant replies
-appear oldest to newest. Dreaming is unavailable while the approval
-list is nearly full. Before any request, Wippen lists each session it
+credentials before taking up to 20,000 characters per source, in
+sections labelled "User inputs:", "Compaction summaries:" and
+"Assistant replies:". The earliest typed inputs and compaction summaries
+come first, and the newest summary is always included. The remaining
+room holds the most recent assistant replies, oldest first. Dreaming is
+unavailable while the approval list is nearly full. Before any request,
+Wippen lists each session it
 would send, with its first input, project and age, and an upper-bound
 token and USD estimate. After you decline, it asks again only once the eligible sessions
 change, and a connection change through `/settings` does not ask again. If you confirm, one bounded request runs in the background at

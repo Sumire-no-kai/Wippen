@@ -32,7 +32,10 @@ MAX_SOURCES = 4
 SOURCE_SECONDS = DISCOVERY_SECONDS / MAX_SOURCES
 MAX_LOG_BYTES = 8 * 1024**2
 SOURCE_CHARACTERS = 20_000
-_INPUT, _SUMMARY, _REPLY = range(3)
+# The labelled sections of an excerpt, in the order they are sent, so the
+# model can tell what the user typed from what the assistant replied.
+_SECTIONS = ("User inputs:", "Compaction summaries:", "Assistant replies:")
+_INPUT, _SUMMARY, _REPLY = range(len(_SECTIONS))
 MAX_PROPOSALS = 8
 # Eight 1,000-character candidates with their JSON fields and IDs come to
 # about 8,700 characters, which fits even at one token per character. The rest
@@ -152,15 +155,15 @@ def _read_source(path: Path, store: MemoryStore, scope, project, cutoff, previou
 
 
 def _excerpt(items, clean, deadline) -> str | None:
-    """Fit redacted text into SOURCE_CHARACTERS.
+    """Fit labelled sections of redacted text into SOURCE_CHARACTERS.
 
     `items` holds (section, raw text) in log order. The newest compaction
     summary goes in first, so a long early paste cannot push it out. The
     earliest typed inputs and older summaries follow, then replies from the
-    newest back, until the room is filled. What is kept appears in log
-    order. `clean(index)` redacts a whole item and is called only for items
-    that will appear, so redaction always comes before the cut. Returns
-    None once the deadline passes.
+    newest back, until the room is filled. Each section keeps log order,
+    and its label counts toward the cap. `clean(index)` redacts a whole item
+    and is called only for items that will appear, so redaction always
+    comes before the cut. Returns None once the deadline passes.
     """
     newest = [index for index, (section, _) in enumerate(items) if section == _SUMMARY][-1:]
     order = (newest
@@ -170,18 +173,26 @@ def _excerpt(items, clean, deadline) -> str | None:
     # last needs none.
     room = SOURCE_CHARACTERS + 1
     kept = {}
+    started = set()
     for index in order:
-        if room < 2:
+        section = items[index][0]
+        # A section's label line is counted with its first item.
+        label = 0 if section in started else len(_SECTIONS[section]) + 1
+        if room - label < 2:
             break
         if monotonic() >= deadline:
             return None
+        room -= label
+        started.add(section)
         # Keep the start of an input or a summary and the end of a reply.
-        text = clean(index)[-(room - 1):] if items[index][0] == _REPLY else clean(index)[:room - 1]
+        text = clean(index)[-(room - 1):] if section == _REPLY else clean(index)[:room - 1]
         kept[index] = text
         room -= len(text) + 1
-    priority = [kept[index] for index in sorted(kept) if items[index][0] != _REPLY]
-    replies = [kept[index] for index in sorted(kept) if items[index][0] == _REPLY]
-    return "\n".join(priority + replies)
+    lines = []
+    for section, label in enumerate(_SECTIONS):
+        if texts := [kept[index] for index in sorted(kept) if items[index][0] == section]:
+            lines += [label, *texts]
+    return "\n".join(lines)
 
 
 def age(seconds: float) -> str:

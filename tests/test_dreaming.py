@@ -93,7 +93,7 @@ class DreamTests(TestCase):
         self.assertEqual([item.path for item in sources], [source])
         self.assertNotIn("unterminated", sources[0].text)
 
-    def test_source_prefers_early_typed_inputs_and_summaries_to_replies(self):
+    def test_source_labels_early_typed_inputs_and_summaries_before_replies(self):
         with EventLog(self.logs) as log:
             log.append("session.started", task="Expanded first input", typed="First input", **self.fields)
             log.append("model.finished", message={"text": "First reply"})
@@ -104,7 +104,9 @@ class DreamTests(TestCase):
             log.append("model.finished", message={"text": "Latest reply"})
         os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
         source, = self.selection()
-        self.assertEqual(source.text, "First input\nSecond input\nCompaction summary\nFirst reply\nLatest reply")
+        self.assertEqual(source.text, "User inputs:\nFirst input\nSecond input\n"
+                                      "Compaction summaries:\nCompaction summary\n"
+                                      "Assistant replies:\nFirst reply\nLatest reply")
 
     def test_a_long_early_paste_keeps_the_newest_summary(self):
         with EventLog(self.logs) as log:
@@ -118,21 +120,21 @@ class DreamTests(TestCase):
         os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
         source, = self.selection()
         self.assertEqual(len(source.text), 20_000)
-        self.assertTrue(source.text.startswith("pasted log line\n"))
-        self.assertTrue(source.text.endswith("\nNewest summary: the user prefers pytest -q."))
+        self.assertTrue(source.text.startswith("User inputs:\npasted log line\n"))
+        self.assertTrue(source.text.endswith("\nCompaction summaries:\nNewest summary: the user prefers pytest -q."))
         self.assertNotIn("Older summary.", source.text)
 
     def test_source_cap_applies_to_redacted_text_and_keeps_newest_reply_last(self):
         secret = "exact-fixture-secret-" * 25
         self.store = MemoryStore(self.root / "config", (secret,))
         with EventLog(self.logs) as log:
-            log.append("session.started", typed=secret + " " + "α" * 19_960, **self.fields)
+            log.append("session.started", typed=secret + " " + "α" * 19_900, **self.fields)
             log.append("model.finished", message={"text": "old reply " * 40})
             log.append("model.finished", message={"text": "newest reply"})
         os.utime(log.path, (self.now - IDLE_SECONDS - 1,) * 2)
         source, = self.selection()
         self.assertEqual(len(source.text), 20_000)
-        self.assertTrue(source.text.startswith("[credential removed] α"))
+        self.assertTrue(source.text.startswith("User inputs:\n[credential removed] α"))
         self.assertTrue(source.text.endswith("newest reply"))
         plan = plan_dream((source,), lambda inputs, outputs: Decimal(inputs + outputs))
         self.assertGreater(plan.input_tokens, len((PROMPT + plan.task).encode("utf-8")))
@@ -188,7 +190,7 @@ class DreamTests(TestCase):
         with self.clock(per_character=1e-6):
             sources = self.selection()
         self.assertEqual([source.path for source in sources], [log.path, older])
-        self.assertTrue(sources[0].text.startswith("First input.\nInput 0."))
+        self.assertTrue(sources[0].text.startswith("User inputs:\nFirst input.\nInput 0."))
         self.assertTrue(sources[0].text.endswith("Reply 699. " + "detail " * 600))
 
     def test_a_slow_log_leaves_time_for_older_logs(self):

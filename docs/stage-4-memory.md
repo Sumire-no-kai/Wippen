@@ -114,8 +114,14 @@ An interactive start can offer a quoted dreaming run if it finds eligible idle
 sessions and can estimate cost. The run needs fresh consent. It makes one
 background request without tools over up to four trusted sessions, each idle
 for at least 12 hours. Logs up to 8 MiB qualify. Each source contributes up to
-20,000 characters after credential redaction. Typed inputs and compaction
-summaries take priority, followed by assistant replies in chronological order.
+20,000 characters after credential redaction, in sections labelled "User
+inputs:", "Compaction summaries:" and "Assistant replies:"; the labels count
+toward the cap. The newest compaction summary is kept first, cut to the cap if
+it is longer, then the earliest typed inputs and older summaries. The remaining
+room holds the most recent assistant replies, oldest first. Only items that
+appear are redacted, each as a whole, and each log may use a quarter of the
+one-second discovery budget, so a slow log is skipped while older logs are
+still read.
 The worker revalidates the sources before queueing deduplicated candidates.
 When an interactive exit or settings relaunch finds a request in flight,
 Wippen offers to wait or abandon it. An abandoned request has an unknown
