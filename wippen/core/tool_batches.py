@@ -14,11 +14,82 @@ from .file_checkpoints import FileCheckpoints
 from .file_versions import FileTracking, FileVersion
 from .saved_outputs import OutputStore, SavedOutput
 from .messages import ToolCall, ToolResult, result_record
-from .tool_registry import ExecutionFailure, HookDecision, ToolApproval, ToolBudget, ToolContext, ToolRegistry, ToolInterrupted
+from .tool_registry import (
+    ExecutionFailure, HookDecision, ToolApproval, ToolBudget, ToolContext, ToolRegistry, ToolInterrupted, call_identity,
+)
 
 MAX_READ_WORKERS = 8
 ToolSchedule = tuple[tuple[int, ...], ...]
 Planner = Callable[[Sequence[ToolCall], Sequence[bool]], ToolSchedule]
+REPEATED_TOOL_FAILURE = "repeated_tool_failure"
+REPEATED_FAILURE_LIMIT = 3
+
+
+@dataclass(frozen=True)
+class RepeatedFailure:
+    """What the user decides about at the limit."""
+
+    call: ToolCall
+    # The last result: a tool error, or the refusal text.
+    result: ToolResult
+    count: int
+    # For a refused call, who refused it, such as "by a hook".
+    refused_by: str | None = None
+
+
+# Asked at the limit. True continues the input; False, or any exception, stops it.
+ContinueAfterFailure = Callable[[RepeatedFailure], bool]
+
+
+def _counts_as_failure(result: ToolResult, invocation: "_Invocation") -> bool:
+    """Whether a result extends a run of identical failures.
+
+    Tool errors count: an unknown tool, invalid arguments, a missing file,
+    an error the tool raised or an MCP server reported, a command timeout
+    or a command that could not start. So do automatic refusals: a
+    permission rule, a hook, or no one able to approve. A person's own
+    denial does not count; that person is there to decide. A shell command
+    that exits nonzero returns an ordinary result, so polling with a
+    command that fails until something is ready never counts.
+    """
+    if not result.is_error or invocation.result is None:
+        return False
+    decision = invocation.decision
+    return decision is None or decision.approved or decision.by != "user"
+
+
+def _refused_by(decision: ToolApproval | None) -> str | None:
+    """Name who refused an automatically denied call, for the person who must decide."""
+    if decision is None or decision.approved:
+        return None
+    if decision.by == "hook":
+        return "by a hook"
+    if decision.error:
+        return "because the approval prompt failed"
+    admission = decision.admission
+    if admission is not None and admission.effect in ("ask", "human"):
+        return "because no one could approve it"
+    if admission is not None and admission.source == "deny_rule":
+        return "by a permission rule"
+    return "by the permission policy"
+
+
+@dataclass
+class ToolFailureStreak:
+    """Carry one consecutive failure count across tool batches in this input."""
+
+    key: tuple[str, str] | None = None
+    count: int = 0
+
+    identity = staticmethod(call_identity)
+
+    def observe(self, key: tuple[str, str], failed: bool) -> bool:
+        if failed:
+            self.count = self.count + 1 if self.key == key else 1
+            self.key = key
+        else:
+            self.key, self.count = None, 0
+        return self.count == REPEATED_FAILURE_LIMIT
 
 
 def plan_tool_groups(calls: Sequence[ToolCall], read_only: Sequence[bool]) -> ToolSchedule:
@@ -87,6 +158,7 @@ class ToolBatchResult:
     child_tokens: int = 0
     approval_ns: int = 0
     media_sequences: dict[str, int] = field(default_factory=dict)
+    stopped_after_repetition: bool = False
 
 
 @dataclass
@@ -108,6 +180,7 @@ class _Invocation:
     hooks: list[HookDecision] = field(default_factory=list)
     # Time inside this invocation spent waiting for the user's approval.
     approval_ns: int = 0
+    outcome_unknown: bool = False
 
     saved_output: SavedOutput | None = None
 
@@ -139,6 +212,9 @@ class _Invocation:
     def report_file_version(self, version: FileVersion) -> None:
         self.file_version = version
 
+    def report_unknown_outcome(self) -> None:
+        self.outcome_unknown = True
+
 
 def execute_tool_batch(
     calls: Sequence[ToolCall], registry: ToolRegistry, log: EventLog, turn: int, *,
@@ -151,9 +227,18 @@ def execute_tool_batch(
     cost_stop: Callable[[], str | None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     checkpoints: FileCheckpoints | None = None,
+    failure_streak: ToolFailureStreak | None = None,
+    continue_after_failure: ContinueAfterFailure | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
     eligible = tuple(registry.can_run_concurrently(call.name) for call in calls)
+    if failure_streak is not None:
+        keys = tuple(failure_streak.identity(call) for call in calls)
+        previous = (failure_streak.key, *keys[:-1])
+        # Repeated neighbours must complete serially so the threshold can
+        # stop dispatch before a fourth invocation. Independent reads still overlap.
+        eligible = tuple(can_overlap and key != before
+                         for can_overlap, key, before in zip(eligible, keys, previous))
     try:
         groups = planner(calls, eligible)
     except NotImplementedError:
@@ -170,6 +255,8 @@ def execute_tool_batch(
     intervals = []
     child_tokens = 0
     approval_ns = 0
+    failure_prompt_ns = 0
+    stopped_after_repetition = False
     budget = ToolBudget(available_tokens) if available_tokens is not None else None
     child_calls = max(1, sum(registry.is_child_call(call.name) for call in calls))
     capture_output = bool(registry.is_read_only("read_saved_output") and registry.output_directory_allowed
@@ -179,7 +266,7 @@ def execute_tool_batch(
         if cancelled_by_parent():
             outcomes.extend(record_skipped(log, turn, calls[group[0]:], "Run cancelled before execution."))
             return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns,
-                                   True, child_tokens, approval_ns, media_sequences)
+                                   True, child_tokens, approval_ns + failure_prompt_ns, media_sequences)
         # The preceding group has published its child charges. Apply them
         # before dispatching another group whose results need a model turn.
         limit = cost_stop() if cost_stop is not None else None
@@ -217,7 +304,9 @@ def execute_tool_batch(
                                   untrusted=log.untrusted, report_untrusted=invocation.report_untrusted,
                                   report_hook=invocation.hooks.append, output_store=log.output_store,
                                   capture_output=capture_output,
-                                  report_output=invocation.report_output, tool_sequence=log.sequence)
+                                  report_output=invocation.report_output, tool_sequence=log.sequence,
+                                  unknown_outcomes=log.unknown_outcomes,
+                                  report_unknown_outcome=invocation.report_unknown_outcome)
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
@@ -246,7 +335,7 @@ def execute_tool_batch(
                     if invocation.decision is not None:
                         _record_approval(log, turn, invocation.call, invocation.decision)
 
-        for invocation in invocations:
+        for index, invocation in zip(group, invocations):
             result, interval = _finished(log, turn, invocation, outcomes, normalize_result)
             if result.content_blocks:
                 media_sequences[result.call_id] = log.sequence
@@ -255,12 +344,42 @@ def execute_tool_batch(
                 intervals.append(interval)
             child_tokens += invocation.child_tokens or 0
             approval_ns += invocation.approval_ns
+            failed = _counts_as_failure(result, invocation)
+            if not cancelled and failure_streak is not None and failure_streak.observe(keys[index], failed):
+                # The scheduler puts every call that can reach the limit in a group of one.
+                prompt_started = monotonic_ns()
+                prompt_error = None
+                try:
+                    continued = continue_after_failure is not None and continue_after_failure(RepeatedFailure(
+                        invocation.call, result, failure_streak.count, _refused_by(invocation.decision),
+                    ))
+                except KeyboardInterrupt:
+                    continued = False
+                except Exception as exc:
+                    # Like an approval prompt, a prompt that cannot answer
+                    # fails closed. Keep only the exception type.
+                    continued = False
+                    prompt_error = f"The prompt failed ({type(exc).__name__})."
+                failure_prompt_ns += monotonic_ns() - prompt_started
+                # The decision is durable before the skipped results it explains.
+                log.append("tool.repeat_failure", turn=turn, call_id=invocation.call.id, name=invocation.call.name,
+                           failures=failure_streak.count, decision="continue" if continued else "stop",
+                           source="user" if continue_after_failure is not None else "unattended",
+                           **({"error": prompt_error} if prompt_error else {}))
+                if not continued:
+                    outcomes.extend(record_skipped(log, turn, calls[index + 1:], f"Tool skipped: {REPEATED_TOOL_FAILURE}."))
+                    stopped_after_repetition = True
+                failure_streak.key, failure_streak.count = None, 0
         if cancelled:
             outcomes.extend(record_skipped(log, turn, calls[group[-1] + 1:], "Run cancelled before execution."))
             return ToolBatchResult(
-                tuple(outcomes), _interval_union_ns(intervals) - approval_ns, True, child_tokens, approval_ns, media_sequences,
+                tuple(outcomes), _interval_union_ns(intervals) - approval_ns, True, child_tokens,
+                approval_ns + failure_prompt_ns, media_sequences,
             )
-    return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns, False, child_tokens, approval_ns, media_sequences)
+        if stopped_after_repetition:
+            break
+    return ToolBatchResult(tuple(outcomes), _interval_union_ns(intervals) - approval_ns, False, child_tokens,
+                           approval_ns + failure_prompt_ns, media_sequences, stopped_after_repetition)
 
 
 def _run_read_group(
@@ -492,9 +611,12 @@ def _finished(
                              if key != "operation" or value is not None}} if observed is not None else {}),
         **({"name": invocation.call.name, "failure": failure}
            if status == "completed" and failure else {}),
+        **({"outcome": "unknown"} if invocation.outcome_unknown else {}),
     )
     if observed is not None:
         log.file_versions[observed.path] = observed.sha256
+    if invocation.outcome_unknown:
+        log.unknown_outcomes.add(call_identity(invocation.call))
     return result, interval
 
 

@@ -40,6 +40,7 @@ from wippen.core.messages import (
 )
 from wippen.core.session_open import CurrentLog
 from wippen.repl.session import Repl, ReplSettings, SlashCommands
+from wippen.core.tool_batches import RepeatedFailure
 from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
 from wippen.tools.file_tools import read_file_tool
 
@@ -296,6 +297,29 @@ class ApprovalTests(unittest.TestCase):
 
         (denied,), _ = self.answer("nNot in this repository.\r", self.REQUEST)
         self.assertEqual(denied, Approval(ApprovalChoice.DENY, "Not in this repository."))
+
+    def test_the_limit_prompt_says_which_calls_were_refused_and_by_what(self):
+        call = ToolCall("w3", "write_file", {"path": "notes.txt", "text": "x"})
+        cases = (
+            (RepeatedFailure(call, ToolResult("w3", "Cannot write here.\nDetails.", True), 3), "c", True,
+             "The same call failed 3 times in a row. Continue this message?", "last error: Cannot write here."),
+            (RepeatedFailure(call, ToolResult("w3", "A permission rule denies this action.", True), 3,
+                             "by a permission rule"), "\r", False,
+             "The same call was refused 3 times in a row. Continue this message?",
+             "refused by a permission rule: A permission rule denies this action."),
+        )
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        for failure, keys, continues, title, detail in cases:
+            with self.subTest(keys=keys):
+                shown = io.StringIO()
+                with create_pipe_input() as keyboard, approval_keys(keyboard.send_text, keys):
+                    repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput(),
+                                display_output=PlainTextOutput(shown))
+                    self.assertEqual(repl._continue_after_failure(failure), continues)
+                self.assertIn(f"? {title}", shown.getvalue())
+                self.assertIn('write_file {"path": "notes.txt", "text": "x"}', shown.getvalue())
+                self.assertIn(detail, shown.getvalue())
 
     def test_ctrl_c_stops_approval(self):
         directory, root = workspace()

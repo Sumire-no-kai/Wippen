@@ -11,11 +11,13 @@ from ..core.context import ContextLimits
 from ..core.cost import PriceCall, SessionCost
 from ..core.events import LogUnavailable
 from ..core.loop import ModelSession, run
+from ..core.memory_items import saved_memory_context
 from ..core.messages import FINAL_TURN, Conversation, ToolCall, UserMessage
 from ..core.rule_items import chat_instructions, chat_items
 from ..core.session_open import open_session
 from ..core.saved_outputs import begin_capture, complete_capture
-from ..core.sessions import ResumeError, restore_child
+from ..core.session_visibility import SESSION_ID
+from ..core.sessions import ResumeError, restore_child, session_start
 from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry
 from .child_limits import ChildTree
 
@@ -205,6 +207,16 @@ class SubagentTool:
                 tools = self._resume_registry(tools, restored)
             if self._resume_factory is not None:
                 open_model = lambda definitions: self._resume_factory(definitions, restored)
+            fields.update(saved_memory_context(restored.started))
+            fields["system"] = restored.started.get("system", fields["system"])
+        elif self._rule_snapshot is not None and SESSION_ID.fullmatch(parent.session_id):
+            try:
+                inherited = saved_memory_context(session_start(self._log_dir / f"{parent.session_id}.jsonl"))
+            except (OSError, ResumeError):
+                inherited = {}
+            if inherited:
+                fields.update(inherited)
+                fields["system"] += inherited["memory_context"]
 
         prior = restored.cost if restored is not None else SessionCost()
 

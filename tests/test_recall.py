@@ -171,7 +171,8 @@ class RecallTests(unittest.TestCase):
         directory.mkdir()
         (directory / "config.json").write_text('{"memory":{"recall_past_sessions":true}}')
         with patch("wippen.config._user_directory", return_value=directory):
-            self.assertEqual(load_config(self.root, {}).memory.read, "project")
+            settings = load_config(self.root, {}).memory
+            self.assertEqual((settings.read, settings.write), ("all", "all"))
             project = self.root / ".wippen"
             project.mkdir()
             (project / "config.json").write_text('{"memory":{"recall_past_sessions":true}}')
@@ -187,12 +188,17 @@ class RecallTests(unittest.TestCase):
         with patch("wippen.config._user_directory", return_value=directory):
             settings = load_config(self.root, {}).memory
             self.assertEqual((settings.read, settings.write), ("all", "all"))
-            config.write_text('{"memory":{"recall_past_sessions":false,"write":"project"}}')
-            settings = load_config(self.root, {}).memory
-            self.assertEqual((settings.read, settings.write), ("off", "project"))
-            config.write_text('{"memory":{"read":"project","write":"off"}}')
-            settings = load_config(self.root, {}).memory
-            self.assertEqual((settings.read, settings.write), ("project", "off"))
+            for value, expected in (
+                ({"recall_past_sessions": False}, ("off", "off")),
+                ({"recall_past_sessions": False, "write": "project"}, ("off", "project")),
+                ({"recall_past_sessions": False, "read": "project"}, ("project", "off")),
+                ({"recall_past_sessions": True, "read": "off", "write": "project"}, ("off", "project")),
+                ({"read": "project", "write": "off"}, ("project", "off")),
+            ):
+                with self.subTest(memory=value):
+                    config.write_text(json.dumps({"memory": value}), encoding="utf-8")
+                    settings = load_config(self.root, {}).memory
+                    self.assertEqual((settings.read, settings.write), expected)
 
     def test_all_projects_bm25_checks_the_original_record_and_latest_trust(self):
         import sqlite3
@@ -371,12 +377,224 @@ class RecallTests(unittest.TestCase):
     def test_index_reports_only_skipped_logs_in_scope(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
         matching = self.older()
-        self.older(child=True, body=4_000)
-        self.older(body=4_000)
-        with patch("wippen.tools.recall_index.PAST_BYTES", 3_000):
+        child = self.older(child=True, body=4_000)
+        large = self.older(body=4_000)
+        delayed = self.older(body=1_800)
+        # Newest first: the match leaves too little of the budget for a log
+        # that a later refresh can index. The large log never fits.
+        for age, identifier in enumerate((matching, delayed, child, large)):
+            moment = 1_700_000_000_000_000_000 - age * 1_000_000_000
+            os.utime(self.log.path.parent / f"{identifier}.jsonl", ns=(moment, moment))
+        # Log sizes depend on the temporary path they record, so the budget is
+        # the delayed log's own size: it fits alone, but not after the match.
+        size = (self.log.path.parent / f"{delayed}.jsonl").stat().st_size
+        self.assertGreater((self.log.path.parent / f"{large}.jsonl").stat().st_size, size)
+        with patch("wippen.tools.recall_index.BUILD_BYTES", size):
+            result = self.ask(query="keyword", scope="past")
+            retried = self.ask(query="keyword", scope="past")
+        self.assertIn(f"Session {matching}, sequence 2", result)
+        self.assertIn("Skipped 1 over budget, 1 too large to index", result)
+        self.assertIn("not yet indexed", result)
+        self.assertIn(f"Session {delayed}, sequence 2", retried)
+        self.assertIn("Skipped 0 over budget, 1 too large to index", retried)
+        self.assertNotIn("not yet indexed", retried)
+
+    def test_index_accepts_a_large_header_at_its_build_budget(self):
+        from wippen.tools.recall_index import search_index
+
+        identifier = self.older(header=9 * 1024**2)
+        size = (self.log.path.parent / f"{identifier}.jsonl").stat().st_size
+        with patch("wippen.tools.recall_index.BUILD_BYTES", size):
+            result = search_index(self.log.path, "keyword", None, scrub=lambda text: text)
+        if result is None:
+            self.skipTest("SQLite build has no trigram index.")
+        self.assertIn(f"Session {identifier}, sequence 2", result)
+        self.assertIn("Refreshed 1 sessions", result)
+
+    def test_index_retries_a_revision_whose_projection_expires(self):
+        from wippen.tools.recall_index import search_index
+
+        identifier = self.older()
+        clock = [0.0]
+
+        def slow_scrub(text):
+            if text == str(self.root):
+                clock[0] = 10.0
+            return text
+
+        with (patch("wippen.tools.recall_index.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_past.monotonic", lambda: clock[0])):
+            expired = search_index(self.log.path, "keyword", None, scrub=slow_scrub)
+            if expired is None:
+                self.skipTest("SQLite build has no trigram index.")
+            self.assertNotIn(identifier, expired)
+            self.assertIn("not yet indexed", expired)
+            self.assertIn("Refreshed 0 sessions", expired)
+            retried = search_index(self.log.path, "keyword", None, scrub=lambda text: text)
+        self.assertIn(identifier, retried)
+        self.assertIn("Refreshed 1 sessions", retried)
+
+    def test_index_reports_a_log_with_too_much_text_without_scrubbing_it(self):
+        import sqlite3
+        from wippen.tools.recall_index import search_index
+
+        matching, grown = self.older(), self.older()
+        scrubbed = []
+
+        def scrub(text):
+            scrubbed.append(text)
+            return text
+
+        if search_index(self.log.path, "keyword", None, scrub=scrub) is None:
+            self.skipTest("SQLite build has no trigram index.")
+        # One indexed log grows past the limit over several records. Another
+        # has a single record over it, which the deadline could not interrupt.
+        path = self.log.path.parent / f"{grown}.jsonl"
+        last = json.loads(path.read_text().splitlines()[-1])
+        with path.open("a", encoding="utf-8") as stream:
+            for sequence in range(last["sequence"] + 1, last["sequence"] + 5):
+                stream.write(json.dumps(last | {"sequence": sequence, "event": "user.message",
+                                                "data": {"text": "keyword oversized " + "x" * 600}}) + "\n")
+        with EventLog(self.log.path.parent) as huge:
+            huge.append("session.started", task=None, workdir=str(self.root))
+            huge.append("user.message", text="keyword oversized " + "x" * 3_000)
+        scrubbed.clear()
+        with patch("wippen.tools.recall_index.MAX_LOG_TEXT", 2_000):
+            result = search_index(self.log.path, "keyword", None, scrub=scrub)
+            # Logs only grow, so neither is read again until it changes.
+            repeated = search_index(self.log.path, "keyword", None, scrub=scrub)
+        self.assertIn(f"Session {matching}, sequence 2", result)
+        self.assertNotIn(grown, result)
+        self.assertNotIn(huge.session_id, result)
+        self.assertIn("2 too large to index", result)
+        self.assertNotIn("not yet indexed", result)
+        self.assertIn("Refreshed 0 sessions, read 0 bytes", repeated)
+        self.assertIn("2 too large to index", repeated)
+        self.assertEqual([text for text in scrubbed if "oversized" in text], [])
+        with closing(sqlite3.connect(self.log.path.parent / "recall.sqlite3")) as db:
+            # The revision indexed before the log grew is gone as well.
+            self.assertIsNone(db.execute("SELECT 1 FROM sessions WHERE session_id = ?", (grown,)).fetchone())
+
+    def test_index_tries_a_log_that_ran_out_of_time_after_the_others(self):
+        import sqlite3
+        from wippen.tools.recall_index import search_index
+
+        oldest, slow, newest = self.older(), self.older(), self.older()
+        for age, identifier in enumerate((newest, slow, oldest)):
+            moment = 1_700_000_000_000_000_000 - age * 1_000_000_000
+            os.utime(self.log.path.parent / f"{identifier}.jsonl", ns=(moment, moment))
+        clock = [0.0]
+
+        def scrub(text):
+            # Every refresh runs out of time on this log, as one with a few
+            # MiB of text can on a slow or busy machine.
+            if slow in text:
+                clock[0] += 10.0
+            return text
+
+        with (patch("wippen.tools.recall_index.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_past.monotonic", lambda: clock[0])):
+            first = search_index(self.log.path, "keyword", None, scrub=scrub)
+            if first is None:
+                self.skipTest("SQLite build has no trigram index.")
+            second = search_index(self.log.path, "keyword", None, scrub=scrub)
+        self.assertIn(newest, first)
+        self.assertNotIn(oldest, first)
+        self.assertIn("not yet indexed", first)
+        self.assertIn(oldest, second)
+        self.assertNotIn(slow, second)
+        self.assertIn("not yet indexed", second)
+        unindexed = "SELECT name, too_large_at FROM unindexed"
+        with closing(sqlite3.connect(self.log.path.parent / "recall.sqlite3")) as db:
+            self.assertEqual(db.execute(unindexed).fetchall(), [(f"{slow}.jsonl", None)])
+        (self.log.path.parent / f"{slow}.jsonl").unlink()
+        search_index(self.log.path, "keyword", None, scrub=scrub)
+        with closing(sqlite3.connect(self.log.path.parent / "recall.sqlite3")) as db:
+            self.assertEqual(db.execute(unindexed).fetchall(), [])
+
+    def test_index_refresh_deletes_nothing_after_its_deadline(self):
+        import sqlite3
+        from wippen.tools.recall_index import search_index
+
+        identifier = self.older()
+        if search_index(self.log.path, "keyword", None, scrub=lambda text: text) is None:
+            self.skipTest("SQLite build has no trigram index.")
+        path = self.log.path.parent / f"{identifier}.jsonl"
+        last = json.loads(path.read_text().splitlines()[-1])
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(last | {"sequence": last["sequence"] + 1, "event": "user.message",
+                                            "data": {"text": "keyword appended"}}) + "\n")
+        index = self.log.path.parent / "recall.sqlite3"
+        stored = "SELECT revision FROM sessions WHERE session_id = ?"
+        with closing(sqlite3.connect(index)) as db:
+            before = db.execute(stored, (identifier,)).fetchone()
+        clock = [0.0]
+
+        def slow_scrub(text):
+            # The project is scrubbed last, after the new revision is read.
+            if text == str(self.root):
+                clock[0] = 10.0
+            return text
+
+        with (patch("wippen.tools.recall_index.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_past.monotonic", lambda: clock[0])):
+            expired = search_index(self.log.path, "keyword appended", None, scrub=slow_scrub)
+        self.assertIn("not yet indexed", expired)
+        # Removing the earlier revision scans the text table, which would
+        # hold the write lock past the deadline.
+        with closing(sqlite3.connect(index)) as db:
+            self.assertEqual(db.execute(stored, (identifier,)).fetchone(), before)
+        retried = search_index(self.log.path, "keyword appended", None, scrub=lambda text: text)
+        self.assertIn(f"Session {identifier}, sequence {last['sequence'] + 1}", retried)
+
+    def test_index_leaves_the_search_to_the_scan_when_this_log_reads_slowly(self):
+        from wippen.tools.recall_past import _open_history
+
+        self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
+        matching = self.older()
+        clock = [0.0]
+
+        def slow_open(path):
+            # Reading this session's first record takes past the deadline.
+            if path.name == self.log.path.name:
+                clock[0] = 10.0
+            return _open_history(path)
+
+        with (patch("wippen.tools.recall_index.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_past.monotonic", lambda: clock[0]),
+              patch("wippen.tools.recall_index._open_history", slow_open)):
             result = self.ask(query="keyword", scope="past")
         self.assertIn(f"Session {matching}, sequence 2", result)
-        self.assertIn("Skipped 1 over budget", result)
+        self.assertIn("prior cross-project sessions", result)
+
+    def test_scan_budget_stops_on_a_record_that_took_past_the_deadline(self):
+        from io import BytesIO
+        from wippen.tools.recall_past import ScanBudget, ScanStopped
+
+        line = b'{"event": "user.message", "data": {}}\n'
+        loads = json.loads
+        clock = [0.0]
+
+        class SlowStream(BytesIO):
+            def readline(self, size=-1):
+                clock[0] = 10.0
+                return super().readline(size)
+
+        def slow_loads(data):
+            clock[0] = 10.0
+            return loads(data)
+
+        with patch("wippen.tools.recall_past.monotonic", lambda: clock[0]):
+            # A line read after the deadline, which can be 64 MiB, is not parsed.
+            with (patch("wippen.tools.recall_past.json.loads", side_effect=AssertionError("parsed")),
+                  self.assertRaises(ScanStopped)):
+                ScanBudget(1.0, 1_000).read_record(SlowStream(line))
+            clock[0] = 0.0
+            # A record parsed after the deadline is not returned.
+            with patch("wippen.tools.recall_past.json.loads", slow_loads), self.assertRaises(ScanStopped):
+                ScanBudget(1.0, 1_000).read_record(BytesIO(line))
+            clock[0] = 0.0
+            self.assertEqual(ScanBudget(1.0, 1_000).read_record(BytesIO(line))["event"], "user.message")
 
     def test_past_scopes_project_and_propagates_a_late_marker(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="project")

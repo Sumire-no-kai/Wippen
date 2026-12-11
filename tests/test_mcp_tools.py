@@ -541,6 +541,17 @@ class MCPToolsTests(unittest.TestCase):
         self.assertEqual([event["status"] for event in events], ["starting", "ready", "exit_failed"])
         self.assertEqual(events[-1]["reason"], "connection_closed")
 
+    def test_a_call_after_the_server_exited_is_known_not_to_have_run(self):
+        # The SDK refuses to write once it has seen the peer's EOF, so the
+        # request provably never reached the server and its outcome is known.
+        eof = Event()
+        with patch("wippen.tools.mcp_tools.Event", return_value=eof):
+            with open_mcp_tools([stdio("idle", "crash-idle")], Path.cwd(), lambda _: None) as tools:
+                self.assertTrue(eof.wait(2), "transport did not observe the peer's exit")
+                result = ToolRegistry(tools).execute(ToolCall("late", "mcp__idle__echo", {"text": "x"}),
+                                                     approve=approve)
+        self.assertEqual((result.text, result.is_error), ("MCP server idle disconnected.", True))
+
     def test_crash_and_timeout_return_errors_while_good_server_keeps_working(self):
         events = []
         servers = [stdio("crash", "crash"), stdio("slow", "timeout"), stdio()]
@@ -551,6 +562,8 @@ class MCPToolsTests(unittest.TestCase):
                     result = registry.execute(ToolCall(name, f"mcp__{name}__echo", {"text": name}), approve=approve)
                     self.assertEqual((result.call_id, result.is_error), (name, True))
                     self.assertIn(reason, result.text)
+                    # Each server received the request before it failed.
+                    self.assertIn("The outcome is unknown.", result.text)
             result = registry.execute(ToolCall("good", "mcp__local__echo", {"text": "ok"}), approve=approve)
             self.assertEqual((result.text, result.is_error), ("ok", False))
         failures = [event for event in events if event["status"] == "request_failed"]

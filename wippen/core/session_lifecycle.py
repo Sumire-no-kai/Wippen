@@ -86,6 +86,48 @@ def artifact_paths(path: Path) -> tuple[Path, ...]:
     return tuple(path.with_suffix(store.suffix) for store in (AttachmentStore, OutputStore, FileCopyStore))
 
 
+@dataclass(frozen=True)
+class DeletionPlan:
+    sessions: tuple[Path, ...]
+    dreams: tuple[Path, ...]
+
+    @property
+    def logs(self) -> tuple[Path, ...]:
+        return self.sessions + self.dreams
+
+
+def deletion_plan(path: Path) -> DeletionPlan:
+    """Find descendants and dreams from canonical logs without reading their bodies."""
+    children: dict[str, list[Path]] = {}
+    dreams: list[tuple[Path, list]] = []
+    for candidate in sorted(path.parent.glob("*.jsonl")):
+        if (candidate == path or not SESSION_ID.fullmatch(candidate.stem)
+                or candidate.is_symlink() or candidate.is_junction() or not candidate.is_file()):
+            continue
+        try:
+            with candidate.open("rb") as stream:
+                first = next(_records(_complete_lines(stream, 1)), None)
+        except (OSError, ResumeError):
+            continue
+        if not first or first["event"] != "session.started" or first["session_id"] != candidate.stem:
+            continue
+        data = first["data"]
+        if data.get("memory_dream") is True and isinstance(sources := data.get("dream_sources"), list):
+            dreams.append((candidate, sources))
+        elif isinstance(parent := data.get("parent_session_id"), str) and "forked_from_session_id" not in data:
+            children.setdefault(parent, []).append(candidate)
+    sessions, seen = [path], {path.stem}
+    # Preserve parents until their descendants have been removed, so a retry
+    # can still find anything left on disk after an interruption.
+    for parent in sessions:
+        for child in children.get(parent.stem, ()):
+            if child.stem not in seen:
+                sessions.append(child)
+                seen.add(child.stem)
+    return DeletionPlan(tuple(sessions), tuple(dream for dream, sources in dreams
+                                               if any(isinstance(source, str) and source in seen for source in sources)))
+
+
 def _sync_directory(path: Path) -> None:
     """Make a created or removed entry durable. Windows cannot open a directory here."""
     if sys.platform == "win32":
@@ -159,36 +201,56 @@ def archive(path: Path, *, restore=False) -> None:
             forget_index(path)
 
 
-def delete(path: Path, store: MemoryStore, reviewed: tuple[MemoryItem, ...], delete_ids: frozenset[str]) -> None:
+def delete(path: Path, store: MemoryStore, reviewed: tuple[MemoryItem, ...], delete_ids: frozenset[str],
+           *, plan: DeletionPlan | None = None) -> None:
     from ..tools.recall_index import forget_index
 
-    marker = deletion_marker(path)
     with _lock_path(path.parent / ".session-lifecycle.lock", os.O_RDWR | os.O_CREAT):
         with _lock_path(path, os.O_RDWR):
-            # Publish a tombstone while resume's writer is excluded. Windows
-            # needs that writer descriptor closed before unlinking the log.
-            _check_marker(archive_marker(path))
-            _check_marker(marker)
-            newly_marked = not os.path.lexists(marker)
-            _marker(marker)
+            current = deletion_plan(path)
+            # Refuse a related log that has a writer, but release it again,
+            # so a session with many children cannot run out of file
+            # descriptors. None can gain a writer while this session's lock
+            # is held. A child is written by its parent's subagent tool,
+            # inside the process that holds the root session's log, and a
+            # dream log only while its run holds the sources it lists in
+            # `dream_sources`. A writer that reopens a log after its
+            # tombstone stops there.
+            for related in current.logs[1:]:
+                with _lock_path(related, os.O_RDWR):
+                    pass
+            if current != deletion_plan(path) or (plan is not None and plan != current):
+                raise LifecycleError("The sessions to delete changed. Review the deletion again.")
+            for target in current.logs:
+                _check_marker(archive_marker(target))
+                _check_marker(deletion_marker(target))
+            # Publish tombstones while writers are excluded. Windows needs
+            # those descriptors closed before unlinking the logs.
+            newly_marked = []
             try:
+                for target in current.logs:
+                    marker = deletion_marker(target)
+                    if not os.path.lexists(marker):
+                        newly_marked.append(marker)
+                    _marker(marker)
                 store.remove_source(path.stem, reviewed, delete_ids)
             except BaseException:
                 # The memory transaction rolls back, also on Ctrl-C. A kept
                 # tombstone would hide an intact session that restore refuses.
-                if newly_marked:
-                    marker.unlink()
+                for marker in newly_marked:
+                    marker.unlink(missing_ok=True)
                 raise
         # Keep the tombstone if cleanup fails. Another explicit delete can
         # finish it without letting a partially removed session reopen.
-        forget_index(path, erase=True)
-        for artifact in artifact_paths(path):
-            if artifact.is_symlink():
-                artifact.unlink()
-            elif artifact.is_junction():
-                artifact.rmdir()
-            elif artifact.exists():
-                shutil.rmtree(artifact)
-        path.unlink()
-        archive_marker(path).unlink(missing_ok=True)
+        for target in reversed(current.logs):
+            forget_index(target, erase=True)
+            for artifact in artifact_paths(target):
+                if artifact.is_symlink():
+                    artifact.unlink()
+                elif artifact.is_junction():
+                    artifact.rmdir()
+                elif artifact.exists():
+                    shutil.rmtree(artifact)
+            target.unlink()
+            archive_marker(target).unlink(missing_ok=True)
         # Preserve the ID tombstone so another local copy cannot reintroduce it.

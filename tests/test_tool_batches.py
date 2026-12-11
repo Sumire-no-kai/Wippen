@@ -10,8 +10,13 @@ from wippen.core.context import ContextLimits, InputCount, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession, run
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall
-from wippen.core.tool_batches import _interval_union_ns, execute_tool_batch, plan_tool_groups
-from wippen.core.tool_registry import ToolInterrupted, Tool, ToolApproval, ToolDefinition, ToolRegistry
+from wippen.core.tool_batches import ToolFailureStreak, _interval_union_ns, execute_tool_batch, plan_tool_groups
+from wippen.core.tool_registry import (
+    ToolError, ToolInterrupted, Tool, ToolApproval, ToolDefinition, ToolRegistry, call_identity,
+)
+from wippen.safety.policy import PermissionPolicy, Rule
+from wippen.tools.builtins import builtin_registry
+from wippen.tools.workspace import Workspace
 
 
 def tool(name, handler, *, read_only=True, parallel_safe=True):
@@ -106,6 +111,117 @@ class ToolBatchTests(unittest.TestCase):
             result = execute_tool_batch(calls, ToolRegistry(definitions), log, 1, **options)
             events = [json.loads(line) for line in log.path.read_text().splitlines()]
         return result, events
+
+    def test_repeat_guard_stops_before_dispatching_more_reads_and_pairs_skipped_calls(self):
+        calls_run = []
+
+        def fail(arguments):
+            calls_run.append(arguments)
+            raise ToolError("fixture error")
+
+        specs = [{"a": 1, "b": 2}, {"a": 2}, {"b": 2, "a": 1}, {"a": 1, "b": 2},
+                 {"b": 2, "a": 1}, {"a": 1, "b": 2}, {"a": 3}]
+        calls = [ToolCall(str(index), "read", args) for index, args in enumerate(specs)]
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            registry = ToolRegistry((tool("read", fail),))
+            streak = ToolFailureStreak()
+            execute_tool_batch(calls[:4], registry, log, 1, failure_streak=streak)
+            result = execute_tool_batch(calls[4:], registry, log, 2, failure_streak=streak)
+            events = [json.loads(line) for line in log.path.read_text().splitlines()]
+        self.assertTrue(result.stopped_after_repetition)
+        self.assertEqual(len(calls_run), 5)
+        self.assertEqual([item.call_id for item in result.results], ["4", "5", "6"])
+        self.assertEqual([row["data"]["status"] for row in events if row["event"] == "tool.finished"],
+                         ["completed"] * 5 + ["skipped", "skipped"])
+
+    def test_repeat_prompt_sees_the_failure_and_a_broken_prompt_stops_with_the_decision_first(self):
+        def fail(arguments):
+            raise ToolError(f"fixture error {arguments['attempt']}\nsecond line")
+
+        calls = [ToolCall(f"r{index}", "read", {"attempt": 1}) for index in range(3)] + [ToolCall("o", "other", {})]
+        prompts = []
+
+        def broken_prompt(failure):
+            prompts.append((failure.call.id, failure.call.arguments, failure.result.call_id, failure.result.text,
+                            failure.count, failure.refused_by))
+            raise OSError("terminal unavailable")
+
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            registry = ToolRegistry((tool("read", fail), tool("other", lambda arguments: "ok")))
+            result = execute_tool_batch(calls, registry, log, 1, failure_streak=ToolFailureStreak(),
+                                        continue_after_failure=broken_prompt)
+            events = [json.loads(line) for line in log.path.read_text().splitlines()]
+        self.assertEqual(prompts, [("r2", {"attempt": 1}, "r2", "fixture error 1\nsecond line", 3, None)])
+        self.assertTrue(result.stopped_after_repetition)
+        self.assertEqual([item.call_id for item in result.results], ["r0", "r1", "r2", "o"])
+        order = [(row["event"], row["data"]["call_id"]) for row in events
+                 if row["event"] in {"tool.finished", "tool.repeat_failure"}]
+        self.assertEqual(order, [("tool.finished", "r0"), ("tool.finished", "r1"), ("tool.finished", "r2"),
+                                 ("tool.repeat_failure", "r2"), ("tool.finished", "o")])
+        decision, = [row["data"] for row in events if row["event"] == "tool.repeat_failure"]
+        self.assertEqual((decision["decision"], decision["source"], decision["error"]),
+                         ("stop", "user", "The prompt failed (OSError)."))
+        self.assertEqual(events[-1]["data"]["status"], "skipped")
+
+    def refuse_three_times(self, registry, approve, *, unknown=False):
+        """Send the same call in three batches, as three model turns would, without anyone to ask at the limit."""
+        prompted, stopped = [], []
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            if unknown:
+                log.unknown_outcomes.add(call_identity(ToolCall("seed", "write", {"x": 1})))
+            for prompt in (None, lambda failure: prompted.append(failure.refused_by) or False):
+                streak = ToolFailureStreak()
+                stopped.append([execute_tool_batch([ToolCall(f"w{turn}", "write", {"x": 1})], registry, log, turn,
+                                                   approve=approve, failure_streak=streak,
+                                                   continue_after_failure=prompt).stopped_after_repetition
+                                for turn in (1, 2, 3)])
+            events = [json.loads(line) for line in log.path.read_text().splitlines()]
+        return stopped, prompted, events
+
+    def test_automatic_refusals_count_toward_the_limit_and_say_who_refused(self):
+        ran = []
+        write = tool("write", lambda arguments: ran.append(arguments) or "written", read_only=False)
+        approve_all = lambda _: ToolApproval(True, "--yes")
+        cases = {
+            "by a permission rule": (ToolRegistry((write,), policy=PermissionPolicy(rules=(Rule("write", "deny"),))),
+                                     approve_all, False),
+            "by a hook": (ToolRegistry((write,), pre_tool=lambda *_: "Blocked by the fixture hook."), approve_all, False),
+            # One-shot without --yes: an ordinary approval with nobody to ask.
+            "because no one could approve it": (ToolRegistry((write,)), None, False),
+        }
+        for refused_by, (registry, approve, unknown) in cases.items():
+            with self.subTest(refused_by=refused_by):
+                stopped, prompted, events = self.refuse_three_times(registry, approve, unknown=unknown)
+                self.assertEqual(stopped, [[False, False, True]] * 2)
+                self.assertEqual(prompted, [refused_by])
+                unattended, = [row["data"] for row in events
+                               if row["event"] == "tool.repeat_failure" and row["data"]["source"] == "unattended"]
+                self.assertEqual((unattended["failures"], unattended["decision"]), (3, "stop"))
+        # --yes cannot send again a call whose earlier outcome is unknown.
+        stopped, prompted, events = self.refuse_three_times(ToolRegistry((write,)), approve_all, unknown=True)
+        self.assertEqual((stopped, prompted), ([[False, False, True]] * 2, ["because no one could approve it"]))
+        self.assertEqual({row["data"]["source"] for row in events if row["event"] == "tool.approval"}, {"unknown_outcome"})
+        self.assertEqual(ran, [])
+
+    def test_a_persons_own_denial_does_not_count(self):
+        write = tool("write", lambda arguments: "written", read_only=False)
+        stopped, prompted, events = self.refuse_three_times(
+            ToolRegistry((write,)), lambda _: ToolApproval(False, "user", "Not now."))
+        self.assertEqual((stopped, prompted), ([[False, False, False]] * 2, []))
+        self.assertNotIn("tool.repeat_failure", [row["event"] for row in events])
+
+    def test_nonzero_shell_exits_are_ordinary_results_and_never_stop_a_run(self):
+        # Polling until something is ready, as with `test -f`, exits nonzero many times.
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp) / "logs") as log:
+            registry, _ = builtin_registry(Workspace(Path(tmp)), log)
+            streak = ToolFailureStreak()
+            for turn in range(1, 5):
+                result = execute_tool_batch([ToolCall(f"poll{turn}", "run_command", {"command": "exit 3"})], registry,
+                                            log, turn, approve=lambda _: ToolApproval(True, "--yes"),
+                                            failure_streak=streak)
+                self.assertFalse(result.stopped_after_repetition)
+                self.assertEqual((result.results[0].is_error, result.results[0].text.split("\n", 1)[0]),
+                                 (False, "Exit code: 3"))
 
     def test_unimplemented_planner_falls_back_to_serial_original_order(self):
         def read(arguments):

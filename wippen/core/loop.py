@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal
 from itertools import count
 from pathlib import Path
-from time import monotonic_ns, sleep
+from time import monotonic_ns
 from typing import Protocol
 
 from .context import CompactedTurn, ContextLimits, ContextMeter, ContextPolicy, InputCount, PreparedTurn
@@ -21,7 +21,9 @@ from .messages import (
 )
 from .retries import billing_failure, retry_delay, wait_for_retry
 from .file_checkpoints import FileCheckpoints
-from .tool_batches import execute_tool_batch, record_skipped
+from .tool_batches import (
+    REPEATED_TOOL_FAILURE, ContinueAfterFailure, ToolFailureStreak, execute_tool_batch, record_skipped,
+)
 from .tool_registry import ToolApproval, ToolDefinition, ToolRegistry
 
 
@@ -127,6 +129,7 @@ def run(
     context_policy: ContextPolicy = ContextPolicy(),
     registry: ToolRegistry,
     approve_tool: Callable[[ToolCall], ToolApproval] | None = None,
+    continue_after_failure: ContinueAfterFailure | None = None,
     should_cancel: Callable[[], bool] | None = None,
     on_usage: Callable[[int], None] | None = None,
     final_turn_prompt: str = FINAL_TURN,
@@ -164,6 +167,7 @@ def run(
     # Attempts that failed before any output and were retried. Their charge is
     # recorded as unknown, but they do not stop a cost-limited message.
     retried_unpriced = 0
+    failure_streak = ToolFailureStreak()
 
     def over_budget() -> bool:
         return token_budget is not None and tokens >= token_budget
@@ -328,6 +332,7 @@ def run(
                         "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason="error",
                         message=None, partial_text="", usage=None, tokens=None, error=str(exc), billing=billing_failure(exc),
                         elapsed_ns=monotonic_ns() - attempt_started, first_output_ns=None, first_text_ns=None,
+                        **({"transport_cause": exc.transport_cause} if exc.transport_cause is not None else {}),
                     )
                     attempt_open = False
                     if should_cancel is not None and should_cancel():
@@ -338,11 +343,8 @@ def run(
                         retried_unpriced += 1
                     if cost_stop():
                         raise ModelError(model_error or "The cost limit was reached.") from exc
-                    log.append("model.retry", turn=turn, attempt=attempt + 1, error_class=exc.kind, delay_seconds=delay)
-                    if should_cancel is None:
-                        sleep(delay)
-                    else:
-                        wait_for_retry(delay, should_cancel)
+                    wait_for_retry(delay, should_cancel, log, turn=turn, attempt=attempt + 1,
+                                   error_class=exc.kind, transport_cause=exc.transport_cause)
                     attempt += 1
         except (KeyboardInterrupt, ModelError) as exc:
             model_ns = monotonic_ns() - model_started - display_ns
@@ -354,6 +356,7 @@ def run(
                 stop = "error"
                 model_error = str(exc)
             if attempt_open:
+                cause = exc.transport_cause if isinstance(exc, RetryableModelError) else None
                 log.append(
                     "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason=stop,
                     message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
@@ -361,6 +364,7 @@ def run(
                     elapsed_ns=monotonic_ns() - attempt_started - display_ns,
                     first_output_ns=first_output_ns - (attempt_started - model_started) if first_output_ns is not None else None,
                     first_text_ns=first_text_ns - (attempt_started - model_started) if first_text_ns is not None else None,
+                    **({"transport_cause": cause} if cause is not None else {}),
                 )
             if isinstance(exc, MediaRejected) and first_output_ns is None:
                 stop, conversation = recover_rejected_media(
@@ -463,7 +467,8 @@ def run(
                     normalize_result=normalize,
                     available_tokens=None if token_budget is None else token_budget - tokens,
                     cost_allowance=allowance, cost_stop=cost_stop if max_cost is not None else None,
-                    should_cancel=should_cancel, checkpoints=checkpoints,
+                    should_cancel=should_cancel, checkpoints=checkpoints, failure_streak=failure_streak,
+                    continue_after_failure=continue_after_failure,
                 )
                 new_results = batch.media_sequences
                 tool_ns = batch.elapsed_ns
@@ -473,6 +478,8 @@ def run(
                     on_usage(tokens)
                 if batch.cancelled:
                     stop = "cancelled"
+                elif batch.stopped_after_repetition:
+                    stop = REPEATED_TOOL_FAILURE
                 else:
                     stop = cost_stop() or ("token_budget" if over_budget() else stop)
                 # Results include interrupted and skipped calls even when a

@@ -76,6 +76,45 @@ wippen --provider anthropic --workdir ~/code/my-project --resume 3f2a
 
 An explicit ID restores its saved directory, provider, preset and model unless you supply an explicit route or model that differs, which produces an error. A matching prefix in the current directory wins if it identifies one session there. Resume restores the recorded system prompt and tool definitions. Use the original endpoint and log directory. At startup a refused resume opens a new session. A session that another Wippen process has open is not listed.
 
+### Recover from tool failures
+
+When Wippen stopped before an external tool returned, or an MCP request
+timed out, lost its connection or failed in transport after it was sent, the
+service may already have committed the action. The tool result says the
+outcome is unknown. Use a read-only lookup with the original operation ID
+when the service provides one. If the lookup cannot establish the result,
+treat the outcome as unknown.
+
+Wippen never sends such an MCP call again unattended. In the same session,
+also after resume, a call with the same tool and arguments needs your
+approval for that one call, even with `--yes`, an allow rule or
+container-trusted mode. Where nobody can approve, as in a one-shot run, the
+call is refused with an error that suggests a lookup. Wippen keeps no MCP
+read-only annotations, so this applies to every MCP tool.
+
+After three consecutive failures of the same tool name and arguments within
+one message, Wippen stops or asks. A failure is a tool error: an unknown
+tool, invalid arguments, a missing file, an error the tool raised or an MCP
+server reported, a command timeout or a command that could not start. An
+automatic refusal counts too: by a permission rule, by a hook, or because
+no one could approve the call. Your own denial at a prompt does not count. A
+shell command that exits with a nonzero status returns an ordinary result,
+so polling with `curl` or `test -f` is never stopped. Any result that is not
+a failure ends the count.
+
+The interactive session asks below the results, showing the call with its
+arguments and the last error, or who refused it. Stop is the default: Enter,
+Esc and Ctrl+C stop and keep the partial reply. Continue starts a fresh count
+for that message. A one-shot run keeps its results and exits with
+`repeated_tool_failure` and status 1. A child session never asks, also inside
+an interactive session: it ends with `repeated_tool_failure`, which its
+parent receives as the child's tool error. Resuming uses the recorded tool
+results and keeps the previous decision in the log.
+
+Transient model failures before output can retry with bounded random delays.
+The wait respects the provider's `Retry-After`. The log records the elapsed wait.
+[Session format](session-format.md#v1-events)
+
 ## What the model can do, and what asks first
 
 | Tool | What it does | Asks first |
@@ -267,13 +306,18 @@ are available.
 }
 ```
 
-An existing `memory.recall_past_sessions` setting keeps its behavior:
-`true` reads the current project and `false` turns past reads off. Replace
-that key when moving to `memory.read`.
+For the legacy `memory.recall_past_sessions` key, `true` sets reading and writing
+to `all`, and `false` sets both to `off`. Each explicit `memory.read` or
+`memory.write` setting overrides the legacy value for that setting.
 
 Ask Wippen to use `recall` with `scope: "past"`. It searches user and
 assistant text and summaries. Cross-project queries use a local FTS5
-index and verify hits against the original log. Short queries and
+index and verify hits against the original log. A refresh of the index
+has a budget of three seconds and 64 MiB of log reads, and one log can
+use all of it. A log over 64 MiB, or with more than 8,388,608 characters
+of searchable text, is reported as too large to index. Logs the refresh
+did not reach or finish are reported as not yet indexed, and a log that
+ran out of time is tried after the others next time. Short queries and
 installations without trigram support use the bounded substring scan.
 Matching excerpts become tool results in the current model request. A result
 from a marked session carries the untrusted marker into the current session.
@@ -293,7 +337,9 @@ allow, a warning here and at the start of each new session says how many
 did not load. The project is named from the source session's log
 while that log is in the session directory. Approval and edits affect
 future sessions. A resumed session keeps the system prompt that was
-originally sent.
+originally sent. With `memory.read: "project"`, global items and items
+scoped to the current project apply. Children reuse the memory snapshot
+their parent loaded. Memory proposals remain a primary-session tool.
 
 At interactive startup, Wippen announces pending candidates without
 opening a confirmation prompt. One-shot runs can load approved items and
@@ -305,11 +351,15 @@ At interactive startup, dreaming can consolidate closed sessions that
 have been idle for at least 12 hours and whose conversation has changed
 since it was last consolidated. Resuming a session without adding input
 does not make it eligible again. Temporary sessions, child sessions,
-sessions influenced by untrusted content and logs over 2 MiB are
-excluded. A run takes up to four sessions and sends the last 6,000
-characters of each one's typed input, replies and summaries, after
-removing recognizable credentials. It is not offered while the approval
-list is nearly full. Before any request, Wippen lists each session it
+sessions influenced by untrusted content and logs over 8 MiB are
+excluded. A run takes up to four sessions. It removes recognizable
+credentials before taking up to 20,000 characters per source, in
+sections labelled "User inputs:", "Compaction summaries:" and
+"Assistant replies:". The earliest typed inputs and compaction summaries
+come first, and the newest summary is always included. The remaining
+room holds the most recent assistant replies, oldest first. Dreaming is
+unavailable while the approval list is nearly full. Before any request,
+Wippen lists each session it
 would send, with its first input, project and age, and an upper-bound
 token and USD estimate. After you decline, it asks again only once the eligible sessions
 change, and a connection change through `/settings` does not ask again. If you confirm, one bounded request runs in the background at
@@ -318,9 +368,16 @@ review like other proposals. A candidate that is malformed, names another
 session or exceeds 1,000 characters after credentials are removed is
 dropped on its own, and so is any beyond the first eight. `/usage` shows
 the run, its log and the number dropped, and `/audit dream` shows the
-recorded charge. The run's own log
-keeps the excerpts it sent. Set `memory.write` to `off` to disable both
-proposals and dreaming.
+recorded charge. The dream log keeps the excerpts it sent. Set
+`memory.write` to `off` to disable proposals and dreaming.
+
+If you quit or start a new chat through `/settings` while the request is
+in flight, Wippen asks below the output whether to wait or abandon it. The
+question closes by itself if the request ends meanwhile. Wait shows how long
+it has waited, and Ctrl+C abandons the request while you wait. Abandon
+leaves the charge unknown because the provider may still finish the
+request. A reply that has already arrived is saved without asking, and
+Ctrl+C does not interrupt that local save.
 
 ## Archive or delete a session
 
@@ -332,10 +389,12 @@ Neither command rewrites the log.
 
 `/delete ID` shows the session's first input and date, and asks before
 removing the session log, attachments, saved outputs, file copies and
-pending candidates drawn from that session.
-Child logs, independent branches and the logs of dreaming runs that
-read the session are kept. If the session contributed
-approved memory, choose whether to keep or delete each item. The command
+pending candidates drawn from that session. The confirmation also lists
+its child and descendant logs, their artifacts, and dreaming logs that
+quoted any of these sessions. A shared dream log is removed as derived
+data, even when it quoted other sessions. Independent branches are kept.
+If the session contributed approved memory, choose whether to keep or
+delete each item. The command
 refuses an open session, even in another process. A partially deleted
 session stays hidden and `/delete ID` can finish its cleanup.
 After deletion, an empty ID marker prevents an older local copy from
@@ -488,11 +547,15 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
   roots. Archives keep up to 2 MiB per output and 64 MiB per session. Once a
   limit is reached, only the captured prefix is available for lookup.
 - A `recall` query holds up to 1,000 characters and 20 lines, and a result
-  up to 10,000 bytes. Past-session search covers
-  user text, assistant text and summaries in the project's other sessions. It
-  stops after one second or 8 MiB of this project's log reads, and skips and
-  counts a log larger than the bytes that remain. Linked child logs stay
-  separate. Long child answers can be searched in the parent's saved outputs.
+  up to 10,000 bytes. Past-session search covers user text, assistant text
+  and summaries. The cross-project index refreshes within a budget of three
+  seconds and 64 MiB of log reads, and leaves out logs over 64 MiB or with
+  more than 8,388,608 characters of searchable text. The bounded scan, used
+  when reading is limited to this project, for queries shorter than three
+  characters and without SQLite trigram support, stops after one second or
+  8 MiB of reads from the logs it covers, and skips and counts a log larger
+  than the bytes that remain. Linked child logs stay separate. Long child
+  answers can be searched in the parent's saved outputs.
 - File restoration covers built-in writes with confirmed checkpoints. Shell-only changes, missing older copies, files above 16 MiB, write-only files Wippen could not read and copies omitted by the provisional 64 MiB session cap cannot be restored. A current file that cannot be copied for undo is left in place. The shell drift estimate covers only later observations. It cannot tell whether the shell, a user or another program made the change.
 - Branch creation and file restoration require a private state directory outside the workspace. Branches share the same on-disk checkout unless you restore its files.
 - File edits and overwrites check whether a previously read or written file has changed. Read the file again to continue after a stale-version error. If it was deleted, a read that reports it missing lets a later write recreate it.

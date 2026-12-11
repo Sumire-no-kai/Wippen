@@ -56,6 +56,7 @@ from ..core.input_draft import InputDraft, input_draft
 from ..core.file_versions import UNREAD_VERSION, earlier_file_versions
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore, restore_before_input
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
+from ..core.tool_batches import RepeatedFailure
 from ..safety.policy import EDIT_ACTIONS
 from ..tools.attachments import read_attachment, resize_new_images
 from ..tools.workspace import Workspace
@@ -63,12 +64,17 @@ from .attachments import attachment_paths, clipboard_image, is_request_refusal
 
 
 if TYPE_CHECKING:
+    from ..core.dreaming import DreamRun
     from ..safety.managed_network import NetworkRequest, NetworkSession
 
 # At the prompt, a second ctrl+c within this many seconds quits. The first
 # press only clears the input, so a press meant to stop a turn that has just
 # ended cannot quit by itself. Claude Code documents the same two presses.
 QUIT_PRESS_SECONDS = 1.0
+# Waiting for a dream at exit joins its worker for at most this long at a
+# time, and shows the time waited this often.
+DREAM_JOIN_SECONDS = 0.1
+DREAM_PROGRESS_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -174,6 +180,7 @@ class Repl:
             self.add_command(command)
         self.completion_sources: list[CompletionSource] = [SlashCommands(self.commands)]
         self.todos: TodoSource = lambda: ()
+        self.dream_run: DreamRun | None = None
         # Apply workspace state before discovery. The returned callback still
         # reports it in the normal display order once the session is open.
         self.prepare_session_state: Callable[[RestoredSession | None], Callable[[], None]] | None = None
@@ -320,14 +327,78 @@ class Repl:
                 else:
                     self.send(text)
                 if self._exit_status is not None:
-                    return self._exit_status
+                    break
+            self._finish_dream()
         finally:
             try:
                 if self.settings.close_extensions is not None:
                     self.settings.close_extensions()
             finally:
                 self._close_session()
-        return 0
+        return self._exit_status or 0
+
+    def _finish_dream(self) -> None:
+        """Settle a background dream before the process exits.
+
+        Nothing waits for a run that sent no request or has written its
+        records. A reply that has arrived is paid for and only local writes
+        remain, so the exit waits for them without asking. While the request
+        is in flight, the user chooses between waiting for it and abandoning
+        it, which leaves its charge unknown.
+        """
+        dream = self.dream_run
+        if dream is None or dream.cancel_if_idle():
+            return
+        if not dream.committing:
+            # abandon() refuses once the reply has arrived, so an answer given
+            # just as the request ended still commits the paid result.
+            if self._ask_about_dream(dream) == "abandon" and dream.abandon():
+                return
+        self._wait_for_dream(dream)
+
+    def _ask_about_dream(self, dream: "DreamRun") -> str:
+        """Return "wait", "abandon", or "closed" if the request ended while the question was open."""
+        self.display.line([("", "    "), ("class:accent", "? "), ("class:bold", "Dreaming is in progress")])
+        self.display.notice("  Wait for its request to finish, or abandon it and leave its charge unknown?")
+        choices = [
+            ("", "      "), ("class:bold", "w"), ("", " or "), ("class:bold", "enter"), ("", " wait · "),
+            ("class:bold", "a"), ("", " or "), ("class:bold", "esc"), ("", " abandon"),
+        ]
+        try:
+            choice = self._read_key(choices, {"w": "wait", "enter": "wait", "a": "abandon"}, "abandon",
+                                    stopped="Abandoning dreaming.",
+                                    closed=lambda: dream.committing or not dream.worker.is_alive())
+        except (KeyboardInterrupt, EOFError):
+            return "abandon"
+        if choice == "closed":
+            self.display.notice("The dreaming request has finished.")
+        return choice
+
+    def _wait_for_dream(self, dream: "DreamRun") -> None:
+        """Join the worker in short slices and show how long the wait has lasted.
+
+        Before Python 3.14 a blocking join cannot be interrupted by ctrl+c on
+        Windows, so the join is bounded. Ctrl+C abandons a request still in
+        flight. Once its reply has arrived, the local commit always finishes.
+        """
+        if not dream.worker.is_alive():
+            return
+        if dream.committing:
+            self.display.notice("Saving the dreaming result.")
+        else:
+            self.display.notice("Waiting for dreaming to finish. Press Ctrl+C to abandon it.")
+        started = shown = self._clock()
+        while dream.worker.is_alive():
+            try:
+                dream.worker.join(DREAM_JOIN_SECONDS)
+                now = self._clock()
+                if now - shown >= DREAM_PROGRESS_SECONDS:
+                    shown = now
+                    self.display.hint(f"still waiting · {now - started:.0f} s")
+            except KeyboardInterrupt:
+                if dream.abandon():
+                    return
+                self.display.notice("The reply has arrived. Saving it before exiting.")
 
     def send(self, typed: str, *, expanded: str | None = None) -> None:
         """Add a message to the conversation and run the loop until it stops.
@@ -370,6 +441,7 @@ class Repl:
                 max_turns=self.settings.max_turns, token_budget=self.settings.token_budget,
                 on_text=self.display.text, context_policy=self.settings.policy,
                 registry=self._registry, approve_tool=self._approve_or_ask,
+                continue_after_failure=self._continue_after_failure,
                 final_turn_prompt=self._final_turn_prompt,
                 context_meter=self._context_meter, context_prefix=self._context_prefix,
                 max_cost=self.settings.max_cost,
@@ -428,6 +500,31 @@ class Repl:
         elif recovery:
             self.display.notice(recovery.strip())
         self.display.reply_end(result.stop_reason, result.tokens, self._timing)
+
+    def _continue_after_failure(self, failure: RepeatedFailure) -> bool:
+        """Ask inline, under the failed results, whether this message may go on. Stop is the default.
+
+        Automatic refusals count too, so the question also reaches the user
+        when a rule or hook keeps refusing the same call.
+        """
+        call, width = failure.call, max(20, self._columns() - 8)
+        lines = failure.result.text.strip().splitlines()
+        last = lines[0] if lines else "no message"
+        if failure.refused_by is None:
+            title, detail = f"The same call failed {failure.count} times in a row.", f"last error: {last}"
+        else:
+            title = f"The same call was refused {failure.count} times in a row."
+            detail = f"refused {failure.refused_by}: {last}"
+        self.display.approval(ApprovalRequest(
+            call.id, call.name, f"{title} Continue this message?",
+            _fit(f"{call.name} {_describe_call(call.arguments)}", width), _fit(detail, width),
+        ))
+        choices = [
+            ("", "      "), ("class:bold", "c"), ("", " continue · "),
+            ("class:bold", "s"), ("", ", "), ("class:bold", "enter"), ("", " or "), ("class:bold", "esc"), ("", " stop"),
+        ]
+        return self._read_key(choices, {"c": "continue", "s": "stop", "enter": "stop"}, "stop",
+                              stopped="Stopping this message.") == "continue"
 
     def _image_recovery_hint(self, rejection: MediaRejected | None) -> str:
         """Offer handoff only when it would remove every possible rejected image."""
@@ -534,6 +631,8 @@ class Repl:
         restored = restore(self.log.path, self.settings.started, price=self.settings.price)
         if not restored.record_recovery(self.log):
             self.log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
+        # An MCP call cut off here has an unknown outcome, as after a process stop.
+        self.log.unknown_outcomes.update(restored.unknown_outcomes)
         kept_input = restored.conversation != self.conversation
         self.conversation = restored.conversation
         self._pending = list(restored.pending)
@@ -731,41 +830,62 @@ class Repl:
 
         For a destination, `network` names what allowing it once covers.
         """
-        bindings = KeyBindings()
-        for key in ("y", "n") if human_only else ("y", "s", "n"):
-            bindings.add(key)(lambda event, key=key: event.app.exit(result=key))
-        bindings.add("escape", eager=True)(lambda event: event.app.exit(result="stop"))
-        bindings.add("c-c")(lambda event: event.app.exit(result="stop"))
-        choices = FormattedText([
-            ("class:dim", "      Text typed before this prompt was discarded.\n"),
+        keys = ("y", "n") if human_only else ("y", "s", "n")
+        choices = [
             ("", "      "), ("class:bold", "y"), ("", f" allow for {network} · " if network else " allow once · "),
             *([] if human_only else [("class:bold", "s"),
                                      ("", " remember for this session and scope · " if network else " allow for this session · ")]),
             ("class:bold", "n"), ("", " deny · "),
             ("class:bold", "esc"), ("", " stop the turn"),
-        ])
+        ]
+        return self._read_key(choices, dict(zip(keys, keys)), "stop", stopped="Approval stopped.",
+                              height=None if network else 2)
+
+    def _read_key(
+        self, choices: list[tuple[str, str]], keys: dict[str, str], stop: str, *,
+        stopped: str, height: int | None = 2, closed: Callable[[], bool] | None = None,
+    ) -> str:
+        """Show `choices` under the output and return the result bound to the key pressed.
+
+        Esc and ctrl+c return `stop`. Text typed before the prompt appeared is
+        discarded, so it cannot answer; if that fails, the prompt reports
+        `stopped` and returns `stop`. With `closed`, the prompt also closes by
+        itself once `closed()` is true and returns "closed", so it never asks
+        a question that has stopped mattering.
+        """
+        bindings = KeyBindings()
+        for key, result in keys.items():
+            bindings.add(key)(lambda event, result=result: event.app.exit(result=result))
+        bindings.add("escape", eager=True)(lambda event: event.app.exit(result=stop))
+        bindings.add("c-c")(lambda event: event.app.exit(result=stop))
         first_render = True
 
-        def discard_pending(app: Application) -> None:
+        def after_render(app: Application) -> None:
             nonlocal first_render
-            if not first_render:
-                return
-            first_render = False
-            # This first render runs in raw mode, before the input reader
-            # can run. Clear any bytes queued while the prompt was drawn too.
-            try:
-                # Use the input the application resolved: in a real terminal
-                # `self._input` is None and prompt_toolkit opens the default one.
-                app.input.flush_keys()
-                _discard_approval_input(app.input)
-            except (OSError, ValueError, NotImplementedError):
-                self.display.error("Could not discard pending input. Approval stopped.")
-                app.exit(result="stop")
+            if first_render:
+                first_render = False
+                # This first render runs in raw mode, before the input reader
+                # can run. Clear any bytes queued while the prompt was drawn too.
+                try:
+                    # Use the input the application resolved: in a real terminal
+                    # `self._input` is None and prompt_toolkit opens the default one.
+                    app.input.flush_keys()
+                    _discard_approval_input(app.input)
+                except (OSError, ValueError, NotImplementedError):
+                    self.display.error(f"Could not discard pending input. {stopped}")
+                    app.exit(result=stop)
+                    return
+            # The final render after an answer fires this too.
+            if closed is not None and not app.is_done and closed():
+                app.exit(result="closed")
 
+        text = FormattedText([("class:dim", "      Text typed before this prompt was discarded.\n"), *choices])
         application = Application(
-            layout=Layout(Window(FormattedTextControl(choices), height=None if network else 2)), key_bindings=bindings,
+            layout=Layout(Window(FormattedTextControl(text), height=height)), key_bindings=bindings,
             style=STYLE, include_default_pygments_style=False, input=self._input, output=self._output,
-            erase_when_done=True, after_render=discard_pending,
+            erase_when_done=True, after_render=after_render,
+            # Redraw periodically only to notice that `closed()` became true.
+            refresh_interval=None if closed is None else 0.1,
         )
         # prompt_toolkit 3.0.53 replays its decoded type-ahead queue after
         # pre_run but before the first render, independently of the OS queue.

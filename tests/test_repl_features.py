@@ -4,7 +4,8 @@ import os
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from threading import Timer
+from unittest.mock import Mock, patch
 
 import anthropic
 import httpx2
@@ -24,7 +25,8 @@ from wippen.tools.attachments import read_attachment
 from wippen.tools.extensions import CommandCatalog
 from wippen.core.messages import FINAL_TURN, AssistantMessage, ToolCall, message_record
 from wippen.tools.references import expand_references
-from wippen.repl.session import CurrentLog, Repl, ReplSettings
+from wippen.repl.session import DREAM_JOIN_SECONDS, CurrentLog, Repl, ReplSettings
+from wippen.repl.interaction import Command
 from wippen.repl.features import ReferenceSource, connect_features
 from wippen.core.sessions import restore
 from wippen.tools.workspace import Workspace
@@ -54,6 +56,24 @@ def sse(stop_reason, *, text=None, tool=None):
     return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
 
 
+def dream_worker(*, committing=False, alive_for=2, join_error=None, abandons=True):
+    """A dream whose worker stays alive for `alive_for` joins, and the join timeouts it was given."""
+    dream = Mock()
+    dream.cancel_if_idle.return_value = False
+    dream.committing = committing
+    dream.abandon.return_value = abandons
+    joins = []
+
+    def join(timeout=None):
+        joins.append(timeout)
+        if join_error is not None and len(joins) == 1:
+            raise join_error
+
+    dream.worker.join.side_effect = join
+    dream.worker.is_alive.side_effect = lambda: len(joins) < alive_for
+    return dream, joins
+
+
 class FeatureRepl(unittest.TestCase):
     """Builds the REPL the way the CLI does, with built-in tools and a mocked provider."""
 
@@ -65,7 +85,7 @@ class FeatureRepl(unittest.TestCase):
         (self.root / "extra").mkdir()
         (self.root / "extra" / "notes.md").write_text("Extra notes.", encoding="utf-8")
 
-    def run_repl(self, keys, *responses, resume=None, approvals=()):
+    def run_repl(self, keys, *responses, resume=None, approvals=(), on_start=None):
         requests = []
         queue = iter(responses)
 
@@ -98,7 +118,7 @@ class FeatureRepl(unittest.TestCase):
                     new_session=new_session, log_dir=self.root / "logs", workdir=space.primary, started=started,
                     limits=ContextLimits(1_000_000), max_turns=4, token_budget=100_000, policy=ContextPolicy(),
                     model="claude-haiku-5-5", protocol="anthropic", instructions="none", registry=registry,
-                    current_log=current, prepare_input=lambda text: expand_references(space, text),
+                    current_log=current, prepare_input=lambda text: expand_references(space, text), on_start=on_start,
                 ),
                 input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(shown),
             )
@@ -108,6 +128,106 @@ class FeatureRepl(unittest.TestCase):
 
     def logs(self):
         return sorted((self.root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
+
+    def test_quit_forms_offer_to_wait_for_inflight_dreaming(self):
+        for keys, wait, interrupted in (("/quit\r", False, False), ("\x03\x03", True, False),
+                                         ("/settings\r", True, True), ("\x04", True, False)):
+            with self.subTest(keys=keys):
+                dream, joins = dream_worker(join_error=KeyboardInterrupt if interrupted else None)
+
+                def start(repl):
+                    repl.dream_run = dream
+                    repl.add_command(Command("settings", "relaunch", lambda session, _: session.quit()))
+
+                # The question uses the session's own input, under the output.
+                _, _, _, shown = self.run_repl(keys, on_start=start, approvals=("w" if wait else "a",))
+                self.assertIn("Dreaming is in progress", shown)
+                self.assertEqual(joins, ([DREAM_JOIN_SECONDS] * (1 if interrupted else 2)) if wait else [])
+                self.assertEqual(dream.abandon.called, not wait or interrupted)
+                self.assertEqual("Press Ctrl+C to abandon" in shown, wait)
+
+    def test_waiting_for_dreaming_joins_in_short_slices_and_shows_the_time(self):
+        # A blocking join cannot be interrupted on Windows before Python 3.14.
+        dream, joins = dream_worker(alive_for=12)
+        clock = iter(range(100))
+
+        def start(repl):
+            repl.dream_run = dream
+            repl._clock = lambda: next(clock)
+
+        _, _, _, shown = self.run_repl("/quit\r", on_start=start, approvals=("\r",))
+        self.assertEqual(joins, [DREAM_JOIN_SECONDS] * 12)
+        self.assertIn("still waiting · 5 s", shown)
+        self.assertIn("still waiting · 10 s", shown)
+        dream.abandon.assert_not_called()
+
+    def test_a_reply_that_has_arrived_is_saved_without_asking_even_after_ctrl_c(self):
+        dream, joins = dream_worker(committing=True, alive_for=3, join_error=KeyboardInterrupt, abandons=False)
+        _, _, _, shown = self.run_repl("/quit\r", on_start=lambda repl: setattr(repl, "dream_run", dream))
+        self.assertNotIn("Dreaming is in progress", shown)
+        self.assertIn("Saving the dreaming result.", shown)
+        dream.abandon.assert_called_once_with()
+        self.assertEqual(joins, [DREAM_JOIN_SECONDS] * 3)
+
+    def test_abandoning_after_the_reply_arrived_waits_for_the_commit(self):
+        dream, joins = dream_worker(abandons=False)
+        _, _, _, shown = self.run_repl("/quit\r", on_start=lambda repl: setattr(repl, "dream_run", dream),
+                                       approvals=("a",))
+        dream.abandon.assert_called_once_with()
+        self.assertEqual(joins, [DREAM_JOIN_SECONDS] * 2)
+
+    def test_the_dreaming_question_closes_when_the_request_ends(self):
+        dream = Mock()
+        dream.cancel_if_idle.return_value = False
+        dream.committing = False
+        checks = []
+        # The worker ends while the question is open and nobody has answered.
+        dream.worker.is_alive.side_effect = lambda: checks.append(1) or len(checks) < 3
+        late_answer = []
+
+        def start(repl):
+            repl.dream_run = dream
+            # A question that stayed open would take this stale answer instead of hanging.
+            late_answer.append(Timer(10, repl._input.send_text, ("a",)))
+            late_answer[0].start()
+
+        try:
+            _, _, _, shown = self.run_repl("/quit\r", on_start=start, approvals=("",))
+        finally:
+            late_answer[0].cancel()
+        self.assertIn("The dreaming request has finished.", shown)
+        dream.abandon.assert_not_called()
+        dream.worker.join.assert_not_called()
+
+    def test_interactive_repeated_failures_stop_or_continue_and_replay_on_resume(self):
+        for answer, continues in (("c", True), ("s", False), ("\r", False), ("\x03", False)):
+            with self.subTest(answer=answer):
+                replies = [sse("tool_use", tool=(f"read-{number}", "read_file", {"path": "missing.txt"}))
+                           for number in range(1, 4)]
+                if continues:
+                    replies.append(sse("end_turn", text="Continuing after the error."))
+                # The prompt reads the session's own input, under the errors it asks about.
+                repl, _, requests, shown = self.run_repl("Read a missing file.\r", *replies,
+                                                         approvals=(answer + "/quit\r",))
+                self.assertEqual(shown.count("Continue this message?"), 1)
+                self.assertIn('read_file {"path": "missing.txt"}', shown)
+                error = events_of(self.logs()[-1])
+                error, = {row["data"]["text"] for row in error if row["event"] == "tool.finished"}
+                self.assertIn(f"last error: {error.splitlines()[0]}", shown)
+                self.assertEqual(len(requests), 4 if continues else 3)
+                self.assertEqual("stopped after repeated tool failures" in shown, not continues)
+                path = self.logs()[-1]
+                self.assertEqual(restore(path, repl.settings.started).conversation, repl.conversation)
+                _, _, resumed, shown = self.run_repl("Continue from the recorded results.\r/quit\r",
+                                                     sse("end_turn", text="Resumed."), resume=path.stem)
+                self.assertNotIn("Continue this message?", shown)
+                self.assertEqual(len(resumed), 1)
+                blocks = [block for message in resumed[0]["messages"] for block in message["content"]
+                          if isinstance(block, dict) and block.get("type") == "tool_result"]
+                self.assertEqual([block["tool_use_id"] for block in blocks], ["read-1", "read-2", "read-3"])
+                event, = [row["data"] for row in events_of(path) if row["event"] == "tool.repeat_failure"]
+                self.assertEqual((event["failures"], event["decision"], event["source"]),
+                                 (3, "continue" if continues else "stop", "user"))
 
     def test_audit_reads_a_log_written_before_the_audit_fields_after_resume(self):
         seed, *_ = self.run_repl("/exit\r")

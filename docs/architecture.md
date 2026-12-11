@@ -162,11 +162,17 @@ Past recall searches across projects by default and excludes tool output.
 The bounded scan handles project-only and very short queries. The
 rebuildable SQLite trigram index ranks cross-project matches by BM25 and
 validates them against the source record in the revision checked for trust.
+A refresh is bounded by time and bytes. It leaves out a log with more
+searchable text than a fixed cap, since the deadline cannot interrupt the
+credential scrub of one record, and tries a log that ran out of time after
+the others.
 The writer records provenance before committing an untrusted result.
 Recall results follow the ordinary tool-result replay path.
 
 The CLI loads approved memory once after personal rules and records the
-item IDs alongside the exact system prompt. Pending proposals live in a
+item IDs and rendered memory section alongside the exact system prompt.
+New children inherit the recorded section and save it for their own resume.
+Pending proposals live in a
 private local queue. A serial primary-session capability can queue a
 sanitized candidate, and `/memory` is the approval boundary. A resumed
 session reuses the saved prefix, even after memory edits.
@@ -175,11 +181,43 @@ Interactive startup can offer one background dreaming request after
 estimating spend. It selects unlocked, idle, trusted logs. The worker
 holds source locks, owns its model client and event log, and commits the
 candidates and a digest of each source's conversation in one transaction, so only new
-input, replies or summaries make a session eligible again. It does not add
-messages to the interactive conversation. Archive and deletion markers
+input, replies or summaries make a session eligible again. Each redacted
+excerpt is capped at 20,000 characters. The model call stays in its own
+session. An exit with that call in flight offers a wait or an abandonment
+with unknown usage. Archive and deletion markers
 are outside the logs. The picker and both recall paths check the same
 markers, and a reopened writer rechecks after acquiring its lock.
 [Rules, recall and memory design](stage-4-memory.md)
+
+### Tool recovery and model retries
+
+Resume rebuilds an interrupted tool batch from the written results. If a
+call started without a result, replay adds an error that preserves the
+uncertainty. An MCP call that fails after the transport accepted its
+request, by a timeout, a lost connection or another transport error, records
+an equivalent warning and `outcome: "unknown"`. A read-only service lookup
+can then establish an outcome by stable operation ID. The session keeps the
+tool names and canonical arguments of such calls, rebuilt on resume from
+those results and from interrupted batches. The registry sends an identical
+call through the one-time human approval path, which no automatic grant can
+satisfy, and refuses it when nobody can approve, so Wippen never repeats it
+unattended. Offline ticket fixtures verify a single create across a timeout,
+a disconnect and a process stop.
+
+The tool scheduler tracks consecutive failures for each input. Automatic
+refusals count as failures; a person's own denial and a nonzero shell exit
+do not. Identical neighboring invocations complete in order so a third
+failure can stop further dispatch. Interactive mode asks inline whether to
+continue before another model request. One-shot runs and child sessions stop
+with their paired results and usage. The decision is durable in the log
+before any skipped siblings.
+
+Provider retries are separate from tool recovery. Generation, token counting
+and compaction add at most one second or 25% of the base wait, whichever is
+smaller. The base is the larger of the exponential delay and `Retry-After`.
+Planned waits remain within the 120-second cap. The retry record tracks
+elapsed time and indicates whether the wait was interrupted.
+[Session format](session-format.md#v1-events)
 
 ## How the event log supports replay and evaluation
 
@@ -363,7 +401,7 @@ Automatic compaction defaults to 90% of usable input after a fixed 1,024-token r
 
 Generation asks for the published output ceiling up to 256,000 tokens, with a 32,000-token fallback. The request leaves 1% window headroom, applies 15% safety margin to an estimated input, and respects the explicit output cap. A larger output allowance can increase the amount by which one in-flight request exceeds `--max-cost`. [Output fitting and margins, checked 2026-12-02](https://github.com/anomalyco/opencode/blob/43a85e8/packages/core/src/session/model-request.ts)
 
-Generation, count and compaction retry explicit transient failures at most four times before receiving output. A Retry-After above 120 seconds ends the operation immediately. Actual HTTP rejections before output count as zero. Stream and transport failures with no usage remain unknown. The retry event records the backoff and operation.
+Generation, count and compaction retry explicit transient failures at most four times before receiving output. A Retry-After above 120 seconds ends the operation immediately. Actual HTTP rejections before output count as zero. Stream and transport failures with no usage remain unknown. The retry event records the measured wait, whether the wait was interrupted, and, for counting and compaction, the operation.
 
 For endpoints without native compaction, the same model writes a handoff from a bounded text projection while tool dispatch is disabled. The author's retention rule chooses the recent messages to keep. If the new window, with its summary, would still exceed the usable input, the oldest retained images are replaced with text placeholders, based on the context meter's flat media estimate. The handoff carries the objective, constraints, evidence, decisions and next step. Its structure draws on the upstream handoff templates checked on 2026-12-02. [Codex handoff template](https://github.com/openai/codex/blob/main/codex-rs/prompts/templates/compact/prompt.md) · [OpenCode compaction template](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/session/compaction.ts)
 - *Automatic compaction is on by default* at 90% of the usable input, checked before a new message and between tool steps (task 25). Codex uses 90%, OpenCode about 85%.
