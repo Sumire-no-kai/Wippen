@@ -219,6 +219,16 @@ Planned waits remain within the 120-second cap. The retry record tracks
 elapsed time and indicates whether the wait was interrupted.
 [Session format](session-format.md#v1-events)
 
+## What a correction changes
+
+The [instruction trace](messaging.md#which-instructions-still-apply) ties
+an input revision to a durable journal record. Only delivered user text
+can amend the request. The child runner includes those amendments in new
+delegations. Earlier writers observe a stop at their next cancellation
+boundary. Reads, results and charges keep their original attribution.
+The [design review questions](messaging.md#design-review-questions)
+connect this path to ordering, budgets, permissions and replay.
+
 ## How the event log supports replay and evaluation
 
 The [messaging record](messaging.md) explains why senders stage input separately

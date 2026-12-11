@@ -61,6 +61,18 @@ class LiveInputTests(TestCase):
         self.assertEqual(self.model.seen[-1].messages[-1].text, "next")
         self.assertFalse(self.repl._deliver_waiting())
 
+    def test_status_keeps_revision_and_stop_pauses_automatic_work(self):
+        self.repl.log.append("user.message", text="Check file A.", turn=1)
+        before = self.repl.log.inbox.receipts.revision
+        self.repl.run_command("/tasks")
+        self.assertEqual(self.repl.log.inbox.receipts.revision, before)
+        self.repl.log.inbox.enqueue("queue", "Another task")
+        self.repl._delivery_paused = True
+        self.assertFalse(self.repl._deliver_waiting())
+        self.repl.run_command("/tasks resume")
+        self.assertFalse(self.repl._delivery_paused)
+        self.assertEqual(len(self.repl.log.inbox.pending()), 1)
+
     def test_modal_runs_on_terminal_thread_and_preserves_editor(self):
         terminal = current_thread()
         composer = Composer(self.repl)

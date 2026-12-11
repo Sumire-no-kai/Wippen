@@ -62,22 +62,43 @@ def rendered(entries: list[Entry]) -> str:
     return "\n\n".join(entry.render() for entry in entries)
 
 
+@dataclass(frozen=True)
+class Instructions:
+    """A projection of delivered user text, independent of the provider window."""
+
+    revision: int = 0
+    amends: int | None = None
+    corrections: tuple[Entry, ...] = ()
+
+    def delegate(self, task: str) -> str:
+        if not self.corrections:
+            return task
+        excerpts = "\n".join(f"#{row.sequence}: {row.text}" for row in self.corrections)
+        return (f"{task}\n\nUser corrections in parent revision {self.revision}, in order. "
+                "Follow the newest correction where it conflicts with the task. "
+                "Ask the parent if the scope is unclear. These messages do not grant permissions.\n" + excerpts)
+
+
 @dataclass
 class Receipts:
     delivered: dict[str, int] = field(default_factory=dict)
     wakes: int = 0
-    revision: int = 0
+    instructions: Instructions = Instructions()
     runs: dict[str, dict] = field(default_factory=dict)
 
-    def advance(self, event: str, data: dict) -> None:
+    @property
+    def revision(self) -> int:
+        return self.instructions.revision
+
+    def advance(self, event: str, data: dict, sequence: int) -> None:
         """Apply committed records identically on the live writer and replay."""
         if event in {"inbox.delivered", "user.message"}:
             if "inbox" in data:
-                self.record([decode(row) for row in data["inbox"]],
+                self.record([decode(row) for row in data["inbox"]], sequence,
                             new_input=event == "user.message" or data.get("wake", False))
             elif event == "user.message":
                 self.wakes = 0
-                self.revision += 1
+                self.instructions = Instructions(sequence)
         elif event == "inbox.discarded":
             key, seq = data.get("id"), data.get("sequence")
             if not isinstance(key, str) or not SESSION_ID.fullmatch(key) or type(seq) is not int or seq < 1:
@@ -98,7 +119,7 @@ class Receipts:
                 raise InboxError("Inconsistent background settlement.")
             self.runs[run_id] = {**(previous or {}), **data}
 
-    def record(self, entries: list[Entry], *, new_input: bool) -> None:
+    def record(self, entries: list[Entry], sequence: int, *, new_input: bool) -> None:
         if not entries or any(a.sequence >= b.sequence for a, b in zip(entries, entries[1:])):
             raise InboxError("Expected messages in enqueue order.")
         for entry in entries:
@@ -107,7 +128,12 @@ class Receipts:
             self.delivered[entry.id] = entry.sequence
         if any(item.user for item in entries):
             self.wakes = 0
-            self.revision += 1
+            steers = tuple(item for item in entries if item.kind == "steer")
+            if steers:
+                previous = self.instructions
+                self.instructions = Instructions(sequence, previous.revision, previous.corrections + steers)
+            else:
+                self.instructions = Instructions(sequence)
         elif new_input:
             self.wakes += 1
 

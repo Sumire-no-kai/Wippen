@@ -289,6 +289,6 @@ class EventLog:
         self.version = version
         self._costs = costs
         if event.startswith("inbox.") or event == "user.message" or "background_run_id" in data:
-            self.inbox.receipts.advance(event, data)
+            self.inbox.receipts.advance(event, data, self._sequence)
         for listener in self._listeners:
             listener(event, data)

@@ -195,6 +195,9 @@ class SubagentTool:
                    max_cost: Decimal | None, job: Job | None = None) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
+        request = parent.agents.log.inbox.receipts.instructions if parent.agents else None
+        if request is not None:
+            task = request.delegate(task)
         writable = call.arguments.get("access") == "write" and self._write_tools is not None
         if call.arguments.get("access") == "write" and not writable:
             raise ToolError("This parent cannot grant a child workspace write access. Request read access.")
@@ -227,6 +230,9 @@ class SubagentTool:
             session_timeout_seconds=self._timeout, child_depth=self._depth, child_workspace_write=writable,
             **configuration,
         )
+        if request is not None and request.corrections:
+            fields["parent_input_revision"] = request.revision
+            fields["parent_steers"] = [row.sequence for row in request.corrections]
         if job is not None:
             fields["background_run_id"] = job.id
         restored = None

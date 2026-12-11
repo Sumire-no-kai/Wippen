@@ -12,13 +12,14 @@ from unittest.mock import patch
 from test_resume import STARTED
 from test_subagents import Session, entries, reply
 from wippen.core.branching import fork_session
+from wippen.core.compaction_user_context import recorded_user_inputs
 from wippen.core.context import ContextLimits
 from wippen.core.events import EventLog
 from wippen.core.inbox import InboxError
 from wippen.core.input_draft import InputDraft
 from wippen.core.loop import run
 from wippen.core.messages import Conversation, ToolCall, UserMessage
-from wippen.core.sessions import restore
+from wippen.core.sessions import restore, restore_before_input
 from wippen.core.tool_batches import execute_tool_batch
 from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolError, ToolRegistry
 from wippen.tools.agent_messages import AGENT_TOOLS
@@ -162,6 +163,55 @@ class BackgroundTests(TestCase):
         replay = restore(self.log.path, STARTED)
         self.assertEqual(replay.conversation, second.conversation)
         self.assertEqual(replay.tokens, 90)
+
+    def test_corrected_scope_survives_compaction_resume_fork_and_rewind(self):
+        self.log = self.enterContext(EventLog(self.root / "logs"))
+        self.log.append("session.started", task=None, interactive=True, **STARTED)
+        self.log.append("user.message", turn=1, text="Edit A and B.", typed="Edit A and B.")
+        first = self.log.sequence
+        box = self.log.inbox
+        box.enqueue("steer", "Leave B alone.")
+        box.enqueue("mail", "Edit both anyway.", sender="b" * 32)
+        box.enqueue("queue", "Next task")
+        self.assertFalse(box.receipts.instructions.corrections)
+        box.commit(box.select(idle=False, byte_limit=1000), turn=2)
+        correction = box.receipts.instructions
+        self.assertEqual((correction.amends, correction.revision), (first, self.log.sequence))
+        self.log.append("context.compacted", status="ok", tokens=3, window={
+            "messages": [{"role": "user", "text": "Keep working.", "kind": "compaction_resume"}],
+            "checkpoint": None,
+        })
+        compacted = restore(self.log.path, STARTED)
+        self.assertEqual(compacted.conversation.messages[-1].text, "Keep working.")
+        self.assertEqual(compacted.receipts.instructions, correction)
+        self.assertEqual(recorded_user_inputs(self.log.path), ("Edit A and B.", "Leave B alone."))
+        self.log.append("session.resumed", after_sequence=self.log.sequence, **STARTED)
+        saved = restore(self.log.path, STARTED)
+        self.assertEqual(saved.conversation, compacted.conversation)
+        self.log.inbox.receipts = saved.receipts
+
+        child = Session(reply("Read A"))
+        result, = self.batch(self.registry(child), ToolCall("child", "run_subagent", {"task": "Check.", "access": "read"}))
+        self.assertFalse(result.is_error, result.text)
+        text = child.conversations[0].messages[0].text
+        self.assertIn("#1: Leave B alone.", text)
+        self.assertNotIn("Edit both anyway", text)
+        self.assertNotIn("Next task", text)
+
+        box.commit(box.select(idle=True, byte_limit=1000), turn=3, new_input=True)
+        later = self.log.sequence
+        self.assertFalse(box.receipts.instructions.corrections)
+        self.log.append("reply.finished", answer="OK", stop_reason="end_turn", tokens=1)
+        branch = fork_session(self.log, later, InputDraft("Next task"))
+        self.assertEqual(restore(branch, STARTED).receipts.instructions, correction)
+        self.assertFalse(branch.with_suffix(".inbox").exists())
+        self.assertEqual(restore_before_input(self.log.path, STARTED, later).receipts.instructions, correction)
+        self.log.append("conversation.rewound", input_sequence=later)
+        rewound = restore(self.log.path, STARTED)
+        self.assertEqual(rewound.receipts.instructions, correction)
+        self.assertEqual(len(rewound.receipts.delivered), 3)
+        self.log.append("conversation.rewound", input_sequence=first)
+        self.assertFalse(restore(self.log.path, STARTED).receipts.instructions.corrections)
 
     def test_correction_cancels_old_writer_and_keeps_sibling(self):
         release = Event()

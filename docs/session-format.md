@@ -253,6 +253,11 @@ The first `tool.batch_recovered`, `workspace.instructions_updated` or `input.too
 
 The first `inbox.delivered`, `inbox.discarded`, `subagent.background_started`,
 `user.message` containing `inbox` or record containing `background_run_id` promotes to v8.
+A delivered user correction takes its revision from the journal sequence,
+separate from the inbox sequence. Child starts with corrections record
+`parent_input_revision` and the ordered `parent_steers` inbox sequences.
+Rewind restores the instruction view alongside the model window. Delivery
+receipts and settled charges remain outside that view.
 A background `subagent.linked` settles that run exactly once. Its status, notice,
 trust and charge are authoritative for receipt recovery. Forked history conveys
 neither a live route nor authority to re-create the original notices.

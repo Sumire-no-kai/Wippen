@@ -468,6 +468,7 @@ class Repl:
         text = message.text
         # The log keeps what was sent, so a resumed session sends it again.
         draft_fields = {"draft_attachment_count": len(self._attachments)}
+        before_request = self.log.inbox.receipts.instructions
         if entries:
             self.log.inbox.commit(entries, turn=self.turn + 1, new_input=True)
         else:
@@ -537,6 +538,7 @@ class Repl:
             stop_reason = result.stop_reason if attributed else "input_refused"
             self.log.append("reply.finished", answer=None, stop_reason=stop_reason, tokens=result.tokens,
                             input_disposition="withdrawn", input_sequence=input_sequence)
+            self.log.inbox.receipts.instructions = before_request
             self._pending = pending
             self.turn = result.last_turn
             self.tokens += result.tokens
@@ -674,6 +676,7 @@ class Repl:
     def rewind_conversation(self, sequence: int, boundary: RestoredSession) -> None:
         """Commit the rewind and switch to the window the next resume will reconstruct."""
         self.log.append("conversation.rewound", input_sequence=sequence)
+        self.log.inbox.receipts.instructions = boundary.receipts.instructions
         versions = earlier_file_versions(self.log.file_versions, boundary.file_versions)
         self.log.file_versions.clear()
         self.log.file_versions.update(versions)
@@ -1340,6 +1343,10 @@ def _tasks(repl: Repl, args: str) -> None:
         pending = repl.log.inbox.pending()
         repl.display.notice(f"Parent {repl.log.session_id}. Input revision {repl.log.inbox.receipts.revision}. "
                             f"{len(pending)} pending messages.")
+        request = repl.log.inbox.receipts.instructions
+        if request.corrections:
+            sources = ", ".join(f"#{item.sequence}" for item in request.corrections)
+            repl.display.notice(f"Corrections {sources} amend revision {request.amends}.")
         for summary in repl.log.agents.summaries():
             repl.display.notice(summary)
         for row in pending:

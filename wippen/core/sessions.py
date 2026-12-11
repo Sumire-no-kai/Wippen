@@ -22,7 +22,7 @@ from .context import ContextMeter
 from .cost import CostLedger, PriceCall, SessionCost
 from .rule_items import Item, RuleError, chat_items
 from .input_draft import InputDraft, input_draft
-from .inbox import Receipts, decode, rendered
+from .inbox import Instructions, Receipts, decode, rendered
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, TornLogTail, block_locations, event_log_version, log_in_use
 from .session_visibility import is_hidden
 from .file_versions import UNREAD_VERSION, FileVersion, earlier_file_versions
@@ -152,6 +152,7 @@ class InputBoundary:
     chat: tuple[Item, ...]
     draft: InputDraft
     file_versions: dict[str, str | None]
+    request: Instructions = Instructions()
 
 
 def _complete_lines(stream: BinaryIO, through_sequence: int | None = None,
@@ -465,6 +466,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     meter = ContextMeter()
     trust = HistoryTrust()
     receipts = Receipts()
+    before_request = receipts.instructions
+    delivered_input = False
     if task is not None and 1 in targets:
         boundaries[1] = InputBoundary(None, (), (), "", copy(meter), (), (), instructions, rules, chat,
                                      _input_draft(first, task=True), dict(file_versions))
@@ -479,8 +482,10 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 items = [decode(row) for row in _field(data, "inbox", list)]
                 if rendered(items) != data.get("text") or any(row.untrusted for row in items) and not trust.untrusted:
                     raise ResumeError("Invalid delivery text or provenance.")
+            if event == "user.message":
+                before_request = receipts.instructions
             if record["sequence"] > fork_prefix or event in {"user.message", "inbox.delivered"}:
-                receipts.advance(event, data)
+                receipts.advance(event, data, record["sequence"])
             if event == "subagent.linked" and data.get("recovered") and not (open_input or one_shot_open):
                 tokens += _field(data, "tokens", int)
             if event in {"model.finished", "subagent.linked", "context.compacted"} and data.get("trigger") != "user":
@@ -495,6 +500,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 draft = _input_draft(input_data, task=event == "session.finished")
                 conversation, pending = before
                 tokens += _field(data, "tokens", int)
+                receipts.instructions = before_request
                 exchanges.pop()
                 withdrawable, open_input, one_shot_open = None, False, False
                 recovery = legacy_recovery = None
@@ -504,6 +510,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 boundary = boundaries.get(target)
                 if boundary is None or target >= record["sequence"] or open_input or calls:
                     raise ResumeError("Invalid conversation rewind boundary.")
+                receipts.instructions = boundary.request
                 conversation, pending = boundary.conversation, list(boundary.pending)
                 exchanges = [list(exchange) for exchange in boundary.exchanges]
                 todos, roots = list(boundary.todos), list(boundary.roots)
@@ -531,6 +538,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 if legacy_recovery is not None:
                     conversation = legacy_recovery
                 else:
+                    receipts.instructions = before_request
                     conversation, pending = before
                     exchanges.pop()
                 open_input, recovery, withdrawable = False, None, None
@@ -542,7 +550,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     boundaries[sequence] = InputBoundary(
                         conversation, tuple(pending), tuple((user, reply) for user, reply in exchanges),
                         answer, copy(meter), tuple(todos), tuple(roots), instructions, rules, chat, _input_draft(data),
-                        dict(file_versions),
+                        dict(file_versions), before_request,
                     )
                 draft = None
                 input_data = data
@@ -560,12 +568,14 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     conversation = conversation.append(user)
                 exchanges.append([_field(data, "typed", str, default=text), ""])
                 open_input = True
-                if "inbox" in data:
+                delivered_input = "inbox" in data
+                if delivered_input:
                     recovery = legacy_recovery = conversation
             elif event == "inbox.delivered":
                 if calls or conversation is None or not (open_input or one_shot_open):
                     raise ResumeError("Delivery outside an active request boundary.")
                 conversation = conversation.append(UserMessage(data["text"]))
+                delivered_input = True
                 recovery = legacy_recovery = conversation
             elif event in {"workspace.directory_added", "workspace.instructions_updated", "rules.changed"}:
                 if event == "workspace.directory_added":
@@ -629,6 +639,10 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 meter.compacted(conversation, _field(data, "input_tokens_after", int, NoneType, default=None))
                 if recovery is not None:
                     recovery = conversation
+                # A journaled input survives a resume without an extra recovery
+                # marker. Legacy media replacements still follow their old boundary.
+                if delivered_input and legacy_recovery is not None:
+                    legacy_recovery = conversation
             elif event == "model.finished":
                 saved_message = _field(data, "message", dict, NoneType)
                 if saved_message is None:
@@ -751,6 +765,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     # The REPL kept the conversation from before an interrupted message.
                     tokens += reply_tokens
                     if legacy_recovery is None:
+                        receipts.instructions = before_request
                         conversation, pending = before
                         exchanges.pop()
                     else:
@@ -791,6 +806,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             if recovery is not legacy_recovery:
                 retained_tool_turn = completed_tool_turn
         else:
+            receipts.instructions = before_request
             conversation, pending = before
             exchanges.pop()
     elif legacy_recovery is not None and one_shot_open:

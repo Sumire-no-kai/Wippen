@@ -1,7 +1,7 @@
 # Session messaging
 
 [Tracking issue #371](https://github.com/Sumire-no-kai/Wippen/issues/371) implements the
-[design reviewed in #368](https://github.com/Sumire-no-kai/Wippen/blob/8a579369cdcb911d3c1163b69b5bab9c840fe89e/docs/stage-4-messaging.md).
+[design proposed in #368](https://github.com/Sumire-no-kai/Wippen/blob/8a579369cdcb911d3c1163b69b5bab9c840fe89e/docs/stage-4-messaging.md).
 This engineering record follows the implementation. Use it alongside the
 [architecture](architecture.md) and [on-disk format](session-format.md#log-versions-and-resume).
 
@@ -68,7 +68,8 @@ Ctrl+C signals cooperative cancellation. A blocked synchronous transport can
 still wait until its next callback or timeout. EOF requests cancellation and
 the terminal drains pending display calls before closing the log.
 
-Each delivered user input or batch containing a steer advances an input revision.
+Each delivered user input or batch containing a steer takes its input revision
+from the journal sequence. Revision zero denotes the initial one-shot task.
 A steer amends the current request in order. The original wording remains
 available for recall, and the newest correction participates in compaction.
 The host does not infer intent by classifying natural language. Use `/tasks`
@@ -153,3 +154,85 @@ handoff, crash recovery, live routing, user priority with six completions,
 approval ownership, revision changes, usage and interruption. The fixtures
 use synchronized events and scripted replies. They do not establish a
 particular provider's latency or a throughput gain.
+
+## Which instructions still apply?
+
+Suppose a user requests edits to A and B, then presses Enter with "Leave B
+alone." A child is already running. Here is the trace through the system.
+
+| Boundary | Evidence and decision |
+|---|---|
+| The user is still typing | The editor owns a draft. Nothing has changed in either conversation. |
+| The UI acknowledges inbox item 7 | The private spool can survive a process exit. The current model request and child scope are unchanged. |
+| The recipient commits item 7 at journal record 42 | Input revision 42 amends the prior revision. The earlier request remains intact. A co-delivered sibling opinion is attributed separately and cannot enter the correction list. |
+| The earlier writer reaches its next cancellation check | Stop that writer. A completed edit remains on disk. A read-only worker may finish and its result keeps the launch revision and charge. A later completion under old instructions carries a warning. |
+| Another child is admitted | Append the exact corrections and their source numbers to the delegated task. Its own access check, policy and workspace lease still apply. The host cannot infer a file permission policy from "Leave B alone." |
+| Compaction or resume | Rebuild the correction list from delivered entries. Keep the latest committed window. A compacted summary cannot manufacture another user revision. |
+| Rewind or branch | Select the instruction view of the retained prefix. Preserve local deduplication on rewind. A new branch has its own empty spool. |
+
+[Instructions and receipts](../wippen/core/inbox.py) keep different identifiers
+for different jobs. A random message ID deduplicates one logical enqueue,
+the inbox sequence orders pending items, and the journal sequence identifies
+the active instruction revision. Using a count of visible messages would
+reuse an old revision after a rewind. A new ordinary input or queued task
+starts another request. The next delegated task carries the steers of the
+current request. Previous requests remain available to the parent through
+its conversation and recall.
+
+Enter while running is an explicit correction channel. A user who just wants
+progress can use `/tasks` without invalidating a writer. A plain-language
+question sent as a steer still counts as a correction. This design avoids
+guessing whether a sentence changed the objective. It can stop a writer
+unnecessarily. The host cannot resolve ambiguous natural-language conflicts
+or verify that an answer satisfies a goal. Team review and acceptance require
+a separate decision.
+
+### A replay bug worth keeping as a test
+
+A replacement for refused tool media already had a historical recovery rule.
+Advancing that recovery point unconditionally after compaction made an older
+writer appear to have kept a window it actually discarded. The v2 fixture
+in [test_resume.py](../tests/test_resume.py) caught this. The replay path
+now advances that point after compaction for a delivered input. The legacy
+fixture retains the original paired result. The corrected-scope fixture in
+[test_background.py](../tests/test_background.py) reconstructs the new
+window across a second resume and verifies what a child actually receives.
+
+## Design review questions
+
+These are useful starting points for the technical manual. For each claim,
+trace the implementation, identify the counterexample and reproduce the
+relevant test before making a stronger claim.
+
+| Question | Reasoning and evidence |
+|---|---|
+| Can a model process a message twice? | Commit and replay deduplicate local delivery by ID. A timed-out request can have reached the provider. Reusing its context or retrying a request is a separate operation. A receipt cannot determine whether an external service acted. Trace [retry handling](../wippen/core/retries.py) and the unknown-outcome check in [tool admission](../wippen/core/tool_registry.py). |
+| Why use a file lock and a mutex? | Producers share one object while the session writer owns the journal. Replacing a locked data file changes which file later openers would lock. A stable lock file preserves the critical section across replacement. Holding the mutex through UI callbacks could deadlock if the editor were simultaneously submitting text. The listener regression runs a real concurrent enqueue. |
+| Could the renderer pair an answer with the wrong request? | Rendering observes events. The owner completes all tool results, then commits the new message. The four encoding fixtures compare the complete earlier request prefix with the appended request. They cannot prove live cache hits or acceptance by a remote service. |
+| Why preserve both a spool and a compacted window? | A compacted window serves the next request. The journal preserves evidence. The spool holds undelivered work. Reading the spool to reconstruct history could introduce an instruction before it was accepted. See [user pins](../wippen/core/compaction_user_context.py) and [recall](../wippen/tools/recall.py). |
+| Why can an unrelated child still finish after a cancellation? | A stop signal belongs to the selected job. Descendants observe ancestor cancellation through their own callbacks. The shared [tree](../wippen/tools/child_limits.py) continues to enforce capacity and the single writer lease for everyone. Already performed writes require explicit inspection or rewind. |
+| How do six completions become one wake? | Six child run IDs produce six durable terminal records. Select a prefix that fits after user input and deliver it with one model-visible message. A wake is counted per automatic input. Two consecutive automatic inputs pause the chain. Explicit user input resets it. Grouping display output does not merge accounting. |
+| How does a crash affect cost? | Costs advance on model, compaction and child charge records. Session and reply summaries do not independently bill those calls. A terminal child without a parent charge is reconciled once. A missing journal leaves uncertainty explicit. See [the ledger](../wippen/core/cost.py). |
+| When would the storage design need to change? | Bounded rewrites scale with pending bytes. Rebuilding receipts and task history scales with journal length. Measure resume latency, contention, durable write time and retained memory before considering an index or transactional database. No distributed delivery or failover guarantee is implied. |
+
+### Reproduce the evidence
+
+From a checkout with the test dependencies installed, run the focused checks
+and the complete offline suite.
+
+```sh
+python -m unittest discover -s tests -p 'test_inbox.py'
+python -m unittest discover -s tests -p 'test_messaging_ui.py'
+python -m unittest discover -s tests -p 'test_background.py'
+python -m unittest discover -s tests -p 'test_resume.py'
+python -m unittest discover -s tests
+```
+
+The fixtures use a scripted provider, local journals, threads, a pipe-backed
+editor and synchronized handoffs. They exercise selected interruption
+boundaries. Physical console input, real model behavior, power-loss durability
+on each filesystem and long-running resource use need separate qualification.
+The stack tracks [inbox delivery](https://github.com/Sumire-no-kai/Wippen/pull/372),
+[composition](https://github.com/Sumire-no-kai/Wippen/pull/373) and
+[background work](https://github.com/Sumire-no-kai/Wippen/pull/374)
+under [issue #371](https://github.com/Sumire-no-kai/Wippen/issues/371).
