@@ -526,6 +526,23 @@ A log holds the system prompt with `AGENTS.md` and personal instructions, every 
 
 Use `--child-depth` and `--child-concurrency`, or `child_depth` and `child_concurrency` in user configuration, to adjust the defaults of depth two and six active descendants across the tree. A child can only receive access its parent has. `run_subagent` returns the child session ID. A parent can pass that ID with another task to continue a finished child it started, including after resuming the parent. The primary agent and all children share one workspace writer. A busy lease returns a paired tool error, so the model can continue with reads or retry after the writer finishes.
 
+Set `--child-timeout 120` for a two-minute deadline before requesting
+`run_subagent` with `background: true`. Without a finite deadline the launch
+returns an error and foreground delegation stays available. A child gets
+its own session ID. Use `send_message` with an exact ID for a live parent,
+sibling or child. A receipt means queued. Use `wait_agents` to poll with
+zero seconds or wait up to 60 seconds, and `interrupt_agent` to stop a
+direct background child and its descendants. Continue a finished child in
+the foreground with its ID. One-shot output waits for children to close
+and includes their usage. It keeps the parent's answer.
+
+During a running reply use `/tasks` for IDs, revisions, progress and
+pending deliveries. `/tasks stop CHILD_ID` requests a cooperative stop.
+Ctrl+C stops the whole run. At the idle prompt `/tasks resume` re-enables
+automatic delivery after a stop. Two consecutive mail-driven replies
+exhaust the automatic allowance until another user input. See
+[session messaging](messaging.md) for recovery and cost limits.
+
 The [slot measurement script](../scripts/measure_child_slots.py) prints its proposed commands by default. Use one fixed read-heavy prompt, workspace, provider and budget for both settings. An approved `--execute` run alternates two and six slots, with three runs per setting by default. `--runs` changes that count, and the provider and `--max-cost` options after `--` apply to each run. It saves each run and medians for elapsed time, peak process memory, tokens, recorded cost, peak logged descendants and rate-limit retries. Peak logged descendants are computed from each child's start and finish records. The [first comparison](stage-3-child-slots.md) records the prompt, settings and results.
 
 The status line and `/usage` show the estimated session cost in USD, including native compaction and child sessions. The one-shot JSON includes `cost.total_usd`. When a rate or usage is missing, this is `null`, and `cost.known_usd` gives the priced subtotal. The status line shows “cost unknown” or a subtotal followed by “+ unknown”.

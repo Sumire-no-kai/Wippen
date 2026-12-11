@@ -123,6 +123,7 @@ class RestoredSession:
     unknown_outcomes: frozenset[tuple[str, str]] = frozenset()
 
     receipts: Receipts = field(default_factory=Receipts)
+    finished_reason: str | None = None
 
     def record_recovery(self, log: EventLog) -> bool:
         """Commit the same interruption decision for startup and an in-process cancel."""
@@ -478,10 +479,10 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 items = [decode(row) for row in _field(data, "inbox", list)]
                 if rendered(items) != data.get("text") or any(row.untrusted for row in items) and not trust.untrusted:
                     raise ResumeError("Invalid delivery text or provenance.")
-                receipts.record(items, new_input=event == "user.message")
-            elif event == "user.message":
-                receipts.wakes = 0
-                receipts.revision += 1
+            if record["sequence"] > fork_prefix or event in {"user.message", "inbox.delivered"}:
+                receipts.advance(event, data)
+            if event == "subagent.linked" and data.get("recovered") and not (open_input or one_shot_open):
+                tokens += _field(data, "tokens", int)
             if event in {"model.finished", "subagent.linked", "context.compacted"} and data.get("trigger") != "user":
                 reply_tokens += _field(data, "tokens", int, NoneType, default=None) or 0
             if event in {"reply.finished", "session.finished"} and "input_disposition" in data:
@@ -805,6 +806,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], draft=draft,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter, rules=rules, chat_rules=chat,
+        finished_reason=record["data"].get("stop_reason") if record["event"] == "session.finished" else None,
         receipts=receipts, retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
         torn_tail=TornLogTail(tail[0], observed) if tail else None, unknown_outcomes=frozenset(unknown_outcomes),
     )

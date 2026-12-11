@@ -32,7 +32,7 @@ class Composer:
             text = buf.text.strip()
             if not text:
                 return
-            if text == "/tasks":
+            if text == "/tasks" or text.startswith("/tasks stop "):
                 self._show(lambda: repl.run_command(text))
             elif text.startswith("/"):
                 self._show(lambda: repl.display.hint("Use commands at the idle prompt. Ctrl+C stops this run."))

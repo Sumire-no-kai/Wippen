@@ -4,7 +4,7 @@ import json
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
@@ -67,6 +67,36 @@ class Receipts:
     delivered: dict[str, int] = field(default_factory=dict)
     wakes: int = 0
     revision: int = 0
+    runs: dict[str, dict] = field(default_factory=dict)
+
+    def advance(self, event: str, data: dict) -> None:
+        """Apply committed records identically on the live writer and replay."""
+        if event in {"inbox.delivered", "user.message"}:
+            if "inbox" in data:
+                self.record([decode(row) for row in data["inbox"]],
+                            new_input=event == "user.message" or data.get("wake", False))
+            elif event == "user.message":
+                self.wakes = 0
+                self.revision += 1
+        elif event == "inbox.discarded":
+            key, seq = data.get("id"), data.get("sequence")
+            if not isinstance(key, str) or not SESSION_ID.fullmatch(key) or type(seq) is not int or seq < 1:
+                raise InboxError("Invalid discarded completion.")
+            self.delivered[key] = seq
+        elif event in {"subagent.background_started", "subagent.linked"} and "background_run_id" in data:
+            run_id = data["background_run_id"]
+            child_id = data.get("child_session_id")
+            if not all(isinstance(key, str) and SESSION_ID.fullmatch(key) for key in (run_id, child_id)):
+                raise InboxError("Invalid background run or child ID.")
+            previous = self.runs.get(run_id)
+            if event == "subagent.background_started":
+                if previous or type(data.get("revision")) is not int or "status" in data:
+                    raise InboxError("Invalid background launch.")
+            elif (not previous or "status" in previous or child_id != previous["child_session_id"]
+                  or not isinstance(data.get("notice"), str) or not isinstance(data.get("status"), str)
+                  or type(data.get("untrusted")) is not bool):
+                raise InboxError("Inconsistent background settlement.")
+            self.runs[run_id] = {**(previous or {}), **data}
 
     def record(self, entries: list[Entry], *, new_input: bool) -> None:
         if not entries or any(a.sequence >= b.sequence for a, b in zip(entries, entries[1:])):
@@ -173,10 +203,15 @@ class Inbox:
         with self._locked():
             return self._read()[1]
 
-    def select(self, *, idle: bool, byte_limit: int, allow_wake: bool = True) -> list[Entry]:
+    def select(self, *, idle: bool, byte_limit: int, allow_wake: bool = True,
+               first_request: bool = False) -> list[Entry]:
         """Select an eligible prefix. A queued input always gets its own run."""
         rows = self.pending()
-        if idle:
+        if first_request:
+            # The composer already admitted the user. Late steering still
+            # belongs to the next complete tool boundary.
+            rows = [row for row in rows if not row.user]
+        elif idle:
             explicit = next((row for row in rows if row.user), None)
             if explicit is not None:
                 rows = [explicit]
@@ -185,26 +220,37 @@ class Inbox:
         else:
             rows = [row for row in rows if row.kind != "queue"]
         batch = []
+        used = 0
         for row in rows:
-            if len(rendered([*batch, row]).encode()) > byte_limit:
-                if not batch:
+            used += len(row.render().encode()) + (2 if batch else 0)
+            if used > byte_limit:
+                if not batch and not first_request:
                     raise InboxError(f"Message {row.sequence} cannot fit. Shorten or discard it with /tasks discard {row.sequence}.")
                 break
             batch.append(row)
-        return batch
+        return [replace(row, untrusted=True) if not row.user and self.log.agents.marked(row.sender)
+                else row for row in batch]
 
     def discard(self, sequence: int) -> None:
         with self._locked():
             seq, rows = self._read()
-            if not any(row.sequence == sequence for row in rows):
+            match = next((row for row in rows if row.sequence == sequence), None)
+            if match is None:
                 raise InboxError("No pending message with that sequence.")
+            if match.kind == "completion":
+                # Otherwise reconciliation could recreate a dismissed notice.
+                self.log.append("inbox.discarded", id=match.id, sequence=sequence)
             self._publish(seq, [row for row in rows if row.sequence != sequence])
 
-    def commit(self, rows: list[Entry], *, turn: int, new_input: bool = False) -> None:
-        """The journal append is the commit point, including for queued inputs."""
+    def commit(self, rows: list[Entry], *, turn: int, new_input: bool = False, wake: bool = False) -> None:
+        """Only the owner can remove entries. Never hold the producer lock across a UI callback."""
         current = {entry.id: entry for entry in self.pending()}
-        if not rows or any(current.get(item.id) != item for item in rows):
-            raise InboxError("Pending messages changed. Select them again.")
+        for row in rows:
+            old = current.get(row.id)
+            if old is None or replace(old, untrusted=old.untrusted or row.untrusted) != row:
+                raise InboxError("Pending messages changed. Select them again.")
+        if not rows:
+            raise InboxError("No messages selected.")
         if any(item.untrusted for item in rows):
             self.log.mark_untrusted(rows[0].id, "child")
         text = rendered(rows)
@@ -212,7 +258,4 @@ class Inbox:
         if new_input:
             self.log.append("user.message", **data, typed=text if rows[0].user else "")
         else:
-            self.log.append("inbox.delivered", **data)
-        self.receipts.record(rows, new_input=new_input)
-        # Cleanup is lazy. The next enqueue rewrites just pending rows.
-        # A failure to clean up must never turn into a second delivery.
+            self.log.append("inbox.delivered", **data, wake=wake)

@@ -57,7 +57,7 @@ from ..core.branching import fork_session
 from ..core.input_draft import InputDraft, input_draft
 from ..core.file_versions import UNREAD_VERSION, earlier_file_versions
 from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore, restore_before_input
-from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolRegistry
+from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolError, ToolRegistry
 from ..core.tool_batches import RepeatedFailure
 from ..safety.policy import EDIT_ACTIONS
 from ..tools.attachments import read_attachment, resize_new_images
@@ -194,6 +194,8 @@ class Repl:
         self._attachments: list[MediaBlock] = []
         self._typed_command: str | None = None
         self._refused_turn: int | None = None
+        self._completion_notices: list[str] = []
+        self._delivery_paused = False
         bindings = KeyBindings()
 
         @bindings.add("escape", "enter")
@@ -303,6 +305,7 @@ class Repl:
             if restored is not None:
                 self.display.recap(restored.session_id, restored.exchanges)
             self._session_notices()
+            self._show_completions()
             if self.settings.on_start is not None:
                 self.settings.on_start(self)
             while self._exit_status is None:
@@ -415,7 +418,7 @@ class Repl:
                 self.display.notice("The reply has arrived. Saving it before exiting.")
 
     def _deliver_waiting(self) -> bool:
-        if not self.live_input:
+        if not self.live_input or self._delivery_paused:
             return False
         try:
             limits = self.settings.limits
@@ -474,6 +477,7 @@ class Repl:
         self._attachments.clear()
         self._draft = None
         self._refused_turn = None
+        self._delivery_paused = False
         self._pending = []
         self._timing = ReplyTiming()
         self.display.begin_reply()
@@ -507,6 +511,7 @@ class Repl:
             # Outside the loop's normal cancellation path, the log determines
             # which calls and billed usage already survived the interruption.
             self.turn = self._logged_turn
+            self._delivery_paused = True
             self._pending = pending
             self.display.after_interrupt()
             try:
@@ -546,6 +551,9 @@ class Repl:
         self.conversation = result.conversation
         self.turn = result.last_turn
         self.tokens += result.tokens
+        if result.stop_reason == "cancelled":
+            self._delivery_paused = True
+            self.display.hint("Automatic delivery paused. Use /tasks resume or send a new input.")
         self.answer = result.answer or self.answer
         self.last_timing = self._timing
         self._log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
@@ -693,6 +701,7 @@ class Repl:
         kept_input = restored.conversation != self.conversation
         self.conversation = restored.conversation
         self._pending = list(restored.pending)
+        self.log.inbox.receipts = restored.receipts
         self.tokens = restored.tokens
         return kept_input
 
@@ -981,15 +990,17 @@ class Repl:
                     prepare_registry=prepare_registry,
                 ))
                 opening.start(fields, interactive=True)
+                recovered_tokens = opening.log.agents.reconcile() if restored else 0
             self._session_resources = resources.pop_all()
         self._log = opening.log
+        self._delivery_paused = False
         self._allowed.clear()
         if self.settings.network is not None:
             self.settings.network.new_session()
         self._attachments.clear()
         self.conversation: Conversation | None = restored.conversation if restored else None
         self.turn = restored.last_turn if restored else 0
-        self.tokens = restored.tokens if restored else 0
+        self.tokens = restored.tokens + recovered_tokens if restored else 0
         self.answer = restored.answer if restored else ""
         self.last_timing: ReplyTiming | None = None
         self.context: tuple[int, int] | None = None
@@ -1118,9 +1129,19 @@ class Repl:
             self.settings.network.close_connections()
         if is_request_refusal(name, data):
             self._refused_turn = data["turn"]
+        if name == "subagent.linked" and "background_run_id" in data:
+            self._completion_notices.append(f"{data['child_session_id'][:8]} {data['status']}")
+        if self._completion_notices and name in {"turn.started", "reply.finished", "session.finished"}:
+            self._show_completions()
         if name == "inbox.delivered":
             self.terminal(lambda: self.display.notice(f"Delivered {len(data['inbox'])} message(s) before request {data['turn']}."))
         self.terminal(lambda: self.display.event(name, data))
+
+    def _show_completions(self):
+        if self._completion_notices:
+            text = ", ".join(self._completion_notices)
+            self._completion_notices.clear()
+            self.terminal(lambda: self.display.notice(f"Background tasks: {text}. See /tasks."))
 
     def _banner(self) -> BannerInfo:
         try:
@@ -1303,16 +1324,27 @@ def _tasks(repl: Repl, args: str) -> None:
     try:
         if args:
             command, _, value = args.partition(" ")
+            if args == "resume" and repl._composer is None:
+                repl._delivery_paused = False
+                repl.display.notice("Automatic delivery resumed.")
+                return
+            if command == "stop":
+                repl.log.agents.interrupt(value)
+                repl.display.notice(f"Stop requested for child {value} and its descendants.")
+                return
             if command != "discard" or not value.isdecimal() or len(value) > 18 or repl._composer is not None:
-                repl.display.error("Use /tasks or, while idle, /tasks discard SEQUENCE.")
+                repl.display.error("Use /tasks, /tasks stop CHILD_ID or, while idle, /tasks resume or /tasks discard SEQUENCE.")
                 return
             repl.log.inbox.discard(int(value))
             repl.display.notice(f"Discarded pending message #{value}.")
         pending = repl.log.inbox.pending()
-        repl.display.notice(f"Input revision {repl.log.inbox.receipts.revision}. {len(pending)} pending messages.")
+        repl.display.notice(f"Parent {repl.log.session_id}. Input revision {repl.log.inbox.receipts.revision}. "
+                            f"{len(pending)} pending messages.")
+        for summary in repl.log.agents.summaries():
+            repl.display.notice(summary)
         for row in pending:
             repl.display.notice(f"#{row.sequence} {row.kind} from {row.sender} ({len(row.text.encode())} bytes)")
-    except InboxError as exc:
+    except (InboxError, ToolError) as exc:
         repl.display.error(str(exc))
 
 

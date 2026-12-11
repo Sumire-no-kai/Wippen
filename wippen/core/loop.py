@@ -3,6 +3,7 @@
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from decimal import Decimal
+from functools import wraps
 from itertools import count
 from pathlib import Path
 from time import monotonic_ns
@@ -114,6 +115,19 @@ class RunResult:
     rejected_media: MediaRejected | None = None
 
 
+def _stop_children_on_error(operation):
+    @wraps(operation)
+    def guarded(session, log, workdir, **options):
+        try:
+            return operation(session, log, workdir, **options)
+        except BaseException:
+            # A terminal can recover from an interrupt and reuse this same writer.
+            log.agents.collect(drain=True, cancel=True)
+            raise
+    return guarded
+
+
+@_stop_children_on_error
 def run(
     session: ModelSession,
     log: EventLog,
@@ -223,24 +237,37 @@ def run(
     # A metadata-attributed rejection did not produce a model decision. Give its
     # corrected continuation a distinct audit turn, with the same tool/limit policy.
     logical_turn = 1
+    waking_child = False
     for next_turn in count(first_turn):
+        child_usage = log.agents.collect(drain=token_budget is not None or max_cost is not None,
+                                         cancelled=should_cancel)
+        tokens += child_usage
+        if child_usage and on_usage:
+            on_usage(tokens)
+        if over_budget():
+            stop_reason = "token_budget"
+            break
         if (limit := cost_stop()) is not None:
             stop_reason = limit
             break
-        if token_budget == 0 or (max_turns is not None and logical_turn > max_turns):
+        if max_turns is not None and logical_turn > max_turns:
             break
         if should_cancel is not None and should_cancel():
             stop_reason = "cancelled"
             break
         # No steering between a call and its result, or inside a retry.
-        if logical_turn > 1 and isinstance(conversation.messages[-1], ToolMessage):
+        first_request = (logical_turn == 1 and overflow_turn is None and new_user is not None
+                         and not new_user.content_blocks and log.inbox.receipts.wakes == 0)
+        eligible = first_request or waking_child or (logical_turn > 1 and isinstance(conversation.messages[-1], ToolMessage))
+        if eligible and log.inbox.path.exists():
             try:
                 limit = context_limits.allowed_input(context_limits.reserve(context_limits.max_output_tokens or 1024))
-                entries = log.inbox.select(idle=False, byte_limit=max(0, limit - 32) * 3)
+                available = limit - 32 - meter.estimate(conversation, tuple(session.tools), context_prefix)
+                entries = log.inbox.select(idle=False, byte_limit=max(0, available) * 3, first_request=first_request)
                 if entries:
                     protected_input = UserMessage(rendered(entries))
                     session.validate_input(protected_input)
-                    log.inbox.commit(entries, turn=next_turn)
+                    log.inbox.commit(entries, turn=next_turn, wake=waking_child)
                     conversation = conversation.append(protected_input)
                     if any(row.user for row in entries):
                         active_input = "\n".join(row.text for row in entries if row.user)
@@ -248,6 +275,7 @@ def run(
             except (InboxError, ModelError) as exc:
                 stop_reason, model_error = "error", str(exc)
                 break
+        waking_child = False
         turn = next_turn
         turn_started = monotonic_ns()
         last_turn = max_turns is not None and logical_turn == max_turns
@@ -526,8 +554,19 @@ def run(
         if stop_reason == "tool_use":
             logical_turn += 1
         elif stop_reason != "retry_tool_media":
+            if log.agents.parent is not None:
+                waking_child = log.agents.wake_child(allowed=stop_reason == "end_turn" and not last_turn)
+                if waking_child:
+                    logical_turn += 1
+                    continue
             break
 
+    child_usage = log.agents.collect(drain=True, cancel=stop_reason == "cancelled", cancelled=should_cancel)
+    tokens += child_usage
+    if child_usage and on_usage:
+        on_usage(tokens)
+    if stop_reason == "end_turn" and should_cancel is not None and should_cancel():
+        stop_reason = "cancelled"
     withdrawn = stop_reason == "input_refused" or (stop_reason == "context_limit" and new_user is not None)
     if withdrawn and stop_reason == "context_limit":
         input_error = input_error or model_error or "This input does not fit in the model's context window after checking for compaction."

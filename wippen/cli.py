@@ -41,6 +41,7 @@ from .providers.presets import CHAT_BASE_URL_ENV, CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.attachments import read_attachment, resize_new_images
 from .tools.child_limits import ChildTree
+from .tools.agent_messages import AGENT_TOOLS
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
 from .safety.container_trusted import container_requested, detect_container
@@ -699,7 +700,7 @@ def _run_provider(
         def child_registry(write: bool):
             child_workspace = parent_workspace.snapshot()
             snapshot = inherited or (active_policy(), inherited_rules())
-            nested = child_capabilities(child_workspace, depth + 1, write, snapshot) if depth < tree.max_depth else ()
+            nested = child_capabilities(child_workspace, depth + 1, write, snapshot) if depth < tree.max_depth else AGENT_TOOLS
             registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
                                            policy=snapshot[0], offline_shell=not container_trusted, tree=tree,
                                            container_trusted=container_trusted,
@@ -729,8 +730,8 @@ def _run_provider(
                                resume_factory=child_session, **common)
         if depth == 1:
             # Historical parent logs can still dispatch their recorded tool.
-            return current, SubagentTool(child_session, lambda: child_registry(False), **common)
-        return (current,)
+            return current, SubagentTool(child_session, lambda: child_registry(False), **common), *AGENT_TOOLS
+        return current, *AGENT_TOOLS
 
     def fresh_registry(registry):
         return registry.restrict({definition.name for definition in registry.definitions

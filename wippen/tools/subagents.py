@@ -4,9 +4,11 @@ from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import replace
 from decimal import Decimal
+from math import isfinite
 from pathlib import Path
 from time import monotonic
 
+from ..core.background import Job
 from ..core.context import ContextLimits
 from ..core.cost import PriceCall, SessionCost
 from ..core.events import LogUnavailable
@@ -19,6 +21,7 @@ from ..core.saved_outputs import begin_capture, complete_capture
 from ..core.session_visibility import SESSION_ID
 from ..core.sessions import ResumeError, restore_child, session_start
 from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry
+from .agent_messages import AGENT_NAMES
 from .child_limits import ChildTree
 
 CHILD_TOOL = ToolDefinition(
@@ -41,6 +44,7 @@ CHILD_EXECUTION = ToolDefinition(
         "properties": {
             "task": CHILD_TOOL.parameters["properties"]["task"],
             "access": {"type": "string", "enum": ["read", "write"]},
+            "background": {"type": "boolean", "description": "Start a fresh task asynchronously. Requires a configured child deadline."},
             "session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$",
                            "description": "Continue a finished child started in this parent session."},
         },
@@ -119,10 +123,40 @@ class SubagentTool:
             raise ToolError("A child session requires a parent session context.")
         if context.cancelled():
             raise KeyboardInterrupt
+        if self.definition is CHILD_EXECUTION and call.arguments.get("background"):
+            return self._launch(call, context)
         with self._tree.child(self._depth):
             return self._run_reserved(call, context)
 
-    def _run_reserved(self, call: ToolCall, context: ToolContext) -> str:
+    def _launch(self, call: ToolCall, context: ToolContext) -> str:
+        agents = context.agents
+        if agents is None or self._timeout is None or not isfinite(self._timeout) or self._timeout <= 0:
+            raise ToolError("Background tasks require a finite --child-timeout. Use a foreground child instead.")
+        if call.arguments.get("session_id"):
+            raise ToolError("Continue an existing child in the foreground.")
+        receipts = agents.log.inbox.receipts
+        job = Job(monotonic() + self._timeout, receipts.revision, call.arguments["access"] == "write")
+
+        def cancelled():
+            if context.cancelled() or (job.writable and receipts.revision != job.revision):
+                job.stop.set()
+            return job.stop.is_set()
+
+        def work():
+            # Never keep reporting into the tool invocation after its paired result.
+            callback = context.background_approval
+            parent = replace(
+                context, cancelled=cancelled, report_child=job.usage, report_child_cost=job.charge,
+                report_untrusted=job.mark, capture_output=False, report_output=None,
+                approve_child=(lambda proposed: agents.approve(job, callback, proposed)) if callback else None,
+            )
+            with self._tree.child(self._depth):
+                return self._run_reserved(call, parent, job)
+
+        return agents.start(job, work, limit=self._tree.max_concurrent, turn=context.turn,
+                            call_id=call.id, cancelled=context.cancelled)
+
+    def _run_reserved(self, call: ToolCall, context: ToolContext, job: Job | None = None) -> str:
         budget = context.budget
         slots = min(self._tree.max_concurrent, context.child_calls)
         reserved = budget.reserve(self._token_budget, slots) if budget is not None else self._token_budget
@@ -149,7 +183,7 @@ class SubagentTool:
             if reserved_cost == 0:
                 raise ToolError("No USD budget is available for a child session.")
             return self._run_child(
-                call, replace(context, report_child=report_child, report_child_cost=report_cost), reserved, reserved_cost,
+                call, replace(context, report_child=report_child, report_child_cost=report_cost), reserved, reserved_cost, job,
             )
         finally:
             if budget is not None and reserved is not None:
@@ -157,7 +191,8 @@ class SubagentTool:
             if cost_allowance is not None and reserved_cost is not None:
                 cost_allowance.settle(reserved_cost, cost)
 
-    def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int | None, max_cost: Decimal | None) -> str:
+    def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int | None,
+                   max_cost: Decimal | None, job: Job | None = None) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
         writable = call.arguments.get("access") == "write" and self._write_tools is not None
@@ -171,13 +206,15 @@ class SubagentTool:
             item.name for item in registry.definitions
             if (item.source == "builtin" and ((item.read_only and item.name in CHILD_TOOL_NAMES)
                                                or (writable and item.name in self._write_names)))
+            or (self.definition is CHILD_EXECUTION and item.source == "builtin" and item.name in AGENT_NAMES
+                and (item.name == "send_message" or self._depth < self._tree.max_depth))
             or (self.definition is CHILD_EXECUTION and self._depth < self._tree.max_depth
                 and item.source == "subagent" and item.name in SPAWN_TOOL_NAMES)
         }
         tools = registry.restrict(names)
         if not (names & CHILD_TOOL_NAMES):
             raise ToolError("No read-only file tools are available to the child.")
-        deadline = monotonic() + self._timeout if self._timeout is not None else None
+        deadline = job.deadline if job else monotonic() + self._timeout if self._timeout is not None else None
         configuration = self._log_configuration().copy()
         if not writable and "workspace_roots" in configuration:
             configuration["workspace_roots"] = [
@@ -190,6 +227,8 @@ class SubagentTool:
             session_timeout_seconds=self._timeout, child_depth=self._depth, child_workspace_write=writable,
             **configuration,
         )
+        if job is not None:
+            fields["background_run_id"] = job.id
         restored = None
         open_model = self._session_factory
         if self._rule_snapshot is not None:
@@ -218,6 +257,8 @@ class SubagentTool:
                 fields.update(inherited)
                 fields["system"] += inherited["memory_context"]
 
+        if restored is None and self._rule_snapshot is not None and "send_message" in names:
+            fields["system"] += f"\n\nParent session ID for send_message: {parent.session_id}"
         prior = restored.cost if restored is not None else SessionCost()
 
         def cancelled() -> bool:
@@ -237,6 +278,8 @@ class SubagentTool:
 
         with ExitStack() as resources:
             deadline = resources.enter_context(self._request_scope(deadline))
+            if job is not None:
+                job.deadline = deadline
             try:
                 opening = resources.enter_context(open_session(
                     self._log_dir, tools, open_model, listeners=(report_cost,), price=self._price, restored=restored,
@@ -272,6 +315,10 @@ class SubagentTool:
                                message=updated_rules.text)
                 log.append("user.message", turn=turn, text=task)
             input_sequence = log.sequence
+            if parent.agents is not None:
+                resources.enter_context(parent.agents.child(log.agents))
+            if job is not None:
+                job.started(log.session_id)
             if parent.untrusted:
                 log.mark_untrusted(call.id, "parent")
             conversation = (restored.conversation.append(message) if restored is not None and restored.conversation is not None
@@ -292,6 +339,10 @@ class SubagentTool:
             if restored is not None:
                 log.append("reply.finished", **reply)
                 reply["tokens"] += restored.tokens
+            if job is not None:
+                job.untrusted = log.untrusted
+                reply["background_run_id"] = job.id
+                job.tokens = result.tokens
             log.append("session.finished", **reply)
             if log.untrusted and parent.report_untrusted is not None:
                 parent.report_untrusted("child")

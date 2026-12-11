@@ -80,3 +80,76 @@ modal handoff, stop and four offline request encoders. Live composition is
 enabled for interactive macOS and Linux input. Redirected input and native
 Windows keep their existing synchronous editor pending physical console
 checks of IME input, paste, focus, redraw and interruption.
+
+## Who owns a delegated run?
+
+A task ID is a child session ID. A background run has a second random ID.
+The session may later accept a foreground follow-up, but a retry of the
+same completion must not acquire a second identity.
+
+1. The parent serializes launches in [tool scheduling](../wippen/core/tool_batches.py).
+   The [child runner](../wippen/tools/subagents.py) reserves an ordinary tree
+   slot and batch allowance. Provisioning consumes the deadline. No pool
+   waits for another descendant to free its own slot.
+2. A worker opens the child journal under the inherited request deadline.
+   It syncs the child start, publishes its ID locally and blocks. The
+   parent syncs `subagent.background_started` before opening that gate.
+   A crash before the second write can leave an unused child log but no
+   child model request. An admitted run reserves a completion slot until
+   delivery or explicit dismissal, independent of the ordinary inbox cap.
+3. Only the child writes its own tool outcomes. Approvals travel through
+   the owner. A wait can return early for an approval. Cancellation and
+   deadlines do not extend while a request is waiting. The owner polls at
+   yield points and during drain. A long synchronous parent call can
+   delay a child's question, and an open human dialog needs a response.
+4. The owner joins the worker, then appends one `subagent.linked` containing
+   both the terminal status and charge. This reuses the existing ledger,
+   audit links and file history. A separate billing event would create an
+   additional crash window. Only then does the owner enqueue the notice
+   under its run ID. The preview is bounded and the child log holds the
+   complete result. A foreground follow-up requires fresh admission.
+
+[The live router](../wippen/core/background.py) uses direct references scoped
+to this session tree. A target string never becomes a lookup across the
+log directory. The host sets sender identity and checks provenance both
+when sending and when selecting a live sender's mail. Child sealing and
+sending serialize on the recipient. A delivered message never grants
+permission. A capped or interrupted child may still have pending mail.
+An explicit follow-up can continue a finished child.
+
+### Where does concurrency stop?
+
+A bounded wait observes direct children without dispatching work. A
+selective stop signals only the named subtree. Each child inherits its
+ancestor's deadline and cancellation. A child that finishes while the main
+model is busy is collected at the next owner boundary. Pending user work
+precedes an idle wake. One request can consume multiple attributed results
+while receipts and charges remain separate. At the final answer both CLI
+modes drain active work. The running editor remains available during drain.
+One-shot JSON preserves the answer. An interactive session can wake again
+when the composer has no draft and the automatic allowance remains.
+
+Budgeted runs trade throughput for accounting simplicity. Children in the
+same batch share reservations. A parent with a token or USD ceiling joins
+outstanding children before issuing another model request. This prevents
+two overlapping requests from each treating the same remainder as available.
+Unpriced calls keep their unknown status. As with foreground calls, a
+provider can report more usage than expected on the last admitted call.
+There is no independent process watchdog for a client that ignores its timeout.
+
+### What if the process stops?
+
+| Last durable record | Next action on resume |
+|---|---|
+| Child start only | No authorized run to start. Leave the orphan log alone. |
+| Parent start, incomplete child | Validate both IDs, preserve partial usage, flag uncertainty and report interruption. Do not replay an external operation. |
+| Child finish, missing parent charge | Recover the terminal status, charge once and reference the log. Do not copy an unredacted answer. |
+| Parent charge, notice missing | Rebuild the same notice with the same run ID, with no charge. |
+| Receipt or explicit dismissal | Never recreate that notice, including after a rewind. |
+| Fork with retained historical charges | Keep the prefix for audit. Do not inherit routes, reservations or pending rows. |
+
+[Lifecycle tests](../tests/test_background.py) exercise the two-journal
+handoff, crash recovery, live routing, user priority with six completions,
+approval ownership, revision changes, usage and interruption. The fixtures
+use synchronized events and scripted replies. They do not establish a
+particular provider's latency or a throughput gain.

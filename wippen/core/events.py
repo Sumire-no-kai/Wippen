@@ -30,7 +30,8 @@ REPLAY_EVENTS_V3 = frozenset({"input.tool_progress_retained", "tool.batch_recove
 
 def event_log_version(version: int, event: str, has_media: bool, data: dict | None = None) -> int:
     """Promote at the first record an older reader cannot safely replay."""
-    if event == "inbox.delivered" or event == "user.message" and data and "inbox" in data:
+    if event in {"inbox.delivered", "inbox.discarded", "subagent.background_started"} or (
+            data and ("inbox" in data or "background_run_id" in data)):
         return max(version, 8)
     rules = data.get("rules") if event == "session.started" and data else None
     has_items = isinstance(rules, dict) and any(isinstance(scope, dict) and scope.get("ids") for scope in rules.values())
@@ -164,6 +165,11 @@ class EventLog:
         return log
 
     @cached_property
+    def agents(self):
+        from .background import Agents
+        return Agents(self)
+
+    @cached_property
     def inbox(self):
         from .inbox import Inbox
         return Inbox(self)
@@ -225,6 +231,8 @@ class EventLog:
 
     def __exit__(self, *_exc: object) -> None:
         """Close the log on completion or error without suppressing exceptions."""
+        if "agents" in self.__dict__:
+            self.agents.shutdown()
         if self._file is not None:
             self._file.close()
             self._file = None
@@ -274,13 +282,13 @@ class EventLog:
             self._torn_tail = None
         self._file.write(line)
         self._file.flush()
-        if "inbox" in data or event in {"file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}:
+        if ("inbox" in data or "background_run_id" in data or event in {
+                "inbox.discarded", "file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}):
             os.fsync(self._file.fileno())
         self._sequence += 1
         self.version = version
         self._costs = costs
-        if event == "user.message" and "inbox" not in data:
-            self.inbox.receipts.wakes = 0
-            self.inbox.receipts.revision += 1
+        if event.startswith("inbox.") or event == "user.message" or "background_run_id" in data:
+            self.inbox.receipts.advance(event, data)
         for listener in self._listeners:
             listener(event, data)
