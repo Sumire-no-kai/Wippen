@@ -22,6 +22,7 @@ from .context import ContextMeter
 from .cost import CostLedger, PriceCall, SessionCost
 from .rule_items import Item, RuleError, chat_items
 from .input_draft import InputDraft, input_draft
+from .inbox import Receipts, decode, rendered
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, TornLogTail, block_locations, event_log_version, log_in_use
 from .session_visibility import is_hidden
 from .file_versions import UNREAD_VERSION, FileVersion, earlier_file_versions
@@ -120,6 +121,8 @@ class RestoredSession:
     torn_tail: TornLogTail | None = None
     # Calls whose outcome is unknown, by call_identity. Not part of the window.
     unknown_outcomes: frozenset[tuple[str, str]] = frozenset()
+
+    receipts: Receipts = field(default_factory=Receipts)
 
     def record_recovery(self, log: EventLog) -> bool:
         """Commit the same interruption decision for startup and an in-process cancel."""
@@ -460,6 +463,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     costs = CostLedger(started=first, price=price)
     meter = ContextMeter()
     trust = HistoryTrust()
+    receipts = Receipts()
     if task is not None and 1 in targets:
         boundaries[1] = InputBoundary(None, (), (), "", copy(meter), (), (), instructions, rules, chat,
                                      _input_draft(first, task=True), dict(file_versions))
@@ -470,6 +474,14 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 draft = forked_draft
             costs, _ = costs.advance(event, data, record["time"])
             trust.advance(event, data)
+            if event == "inbox.delivered" or event == "user.message" and "inbox" in data:
+                items = [decode(row) for row in _field(data, "inbox", list)]
+                if rendered(items) != data.get("text") or any(row.untrusted for row in items) and not trust.untrusted:
+                    raise ResumeError("Invalid delivery text or provenance.")
+                receipts.record(items, new_input=event == "user.message")
+            elif event == "user.message":
+                receipts.wakes = 0
+                receipts.revision += 1
             if event in {"model.finished", "subagent.linked", "context.compacted"} and data.get("trigger") != "user":
                 reply_tokens += _field(data, "tokens", int, NoneType, default=None) or 0
             if event in {"reply.finished", "session.finished"} and "input_disposition" in data:
@@ -547,6 +559,13 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     conversation = conversation.append(user)
                 exchanges.append([_field(data, "typed", str, default=text), ""])
                 open_input = True
+                if "inbox" in data:
+                    recovery = legacy_recovery = conversation
+            elif event == "inbox.delivered":
+                if calls or conversation is None or not (open_input or one_shot_open):
+                    raise ResumeError("Delivery outside an active request boundary.")
+                conversation = conversation.append(UserMessage(data["text"]))
+                recovery = legacy_recovery = conversation
             elif event in {"workspace.directory_added", "workspace.instructions_updated", "rules.changed"}:
                 if event == "workspace.directory_added":
                     roots.append(_workspace_root(_field(data, "root", dict)))
@@ -786,7 +805,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], draft=draft,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter, rules=rules, chat_rules=chat,
-        retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
+        receipts=receipts, retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
         torn_tail=TornLogTail(tail[0], observed) if tail else None, unknown_outcomes=frozenset(unknown_outcomes),
     )
 

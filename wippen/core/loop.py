@@ -12,6 +12,7 @@ from .context import CompactedTurn, ContextLimits, ContextMeter, ContextPolicy, 
 from .compaction import compact_context, count_with_retries
 from .cost import SharedCostAllowance
 from .events import EventLog
+from .inbox import InboxError, rendered
 from .manual_compaction import ManualCompaction, check_plan
 from .output_masking import mask_context
 from .media_submission import omit_unhandled_tool_media, recover_rejected_media
@@ -231,6 +232,22 @@ def run(
         if should_cancel is not None and should_cancel():
             stop_reason = "cancelled"
             break
+        # No steering between a call and its result, or inside a retry.
+        if logical_turn > 1 and isinstance(conversation.messages[-1], ToolMessage):
+            try:
+                limit = context_limits.allowed_input(context_limits.reserve(context_limits.max_output_tokens or 1024))
+                entries = log.inbox.select(idle=False, byte_limit=max(0, limit - 32) * 3)
+                if entries:
+                    protected_input = UserMessage(rendered(entries))
+                    session.validate_input(protected_input)
+                    log.inbox.commit(entries, turn=next_turn)
+                    conversation = conversation.append(protected_input)
+                    if any(row.user for row in entries):
+                        active_input = "\n".join(row.text for row in entries if row.user)
+                    new_user = None
+            except (InboxError, ModelError) as exc:
+                stop_reason, model_error = "error", str(exc)
+                break
         turn = next_turn
         turn_started = monotonic_ns()
         last_turn = max_turns is not None and logical_turn == max_turns

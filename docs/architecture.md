@@ -221,6 +221,10 @@ elapsed time and indicates whether the wait was interrupted.
 
 ## How the event log supports replay and evaluation
 
+The [messaging record](messaging.md) explains why senders stage input separately
+from the recipient's journal. The request boundary follows a complete tool batch.
+A delivery commits text and receipt together before the model sees either.
+
 Stage 2 logs start at `version: 1` and advance to v2 or v3 at the first event that requires the newer reader, and messages are written to disk together with the protocol continuation data. Stage 1 `version: 0` logs are kept as historical records. For fields and samples, see [Messages and event log](session-format.md#v1-events). The format must meet these requirements:
 - Each record identifies which session it belongs to, its position in the log, what happened and when. When it relates to a turn or a tool call, it can be matched to that turn and that call ID.
 - The format will change later, so old logs must be able to identify their own version.

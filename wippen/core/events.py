@@ -30,6 +30,8 @@ REPLAY_EVENTS_V3 = frozenset({"input.tool_progress_retained", "tool.batch_recove
 
 def event_log_version(version: int, event: str, has_media: bool, data: dict | None = None) -> int:
     """Promote at the first record an older reader cannot safely replay."""
+    if event == "inbox.delivered" or event == "user.message" and data and "inbox" in data:
+        return max(version, 8)
     rules = data.get("rules") if event == "session.started" and data else None
     has_items = isinstance(rules, dict) and any(isinstance(scope, dict) and scope.get("ids") for scope in rules.values())
     if event == "conversation.rewound" or event == "session.started" and data and "forked_from_session_id" in data:
@@ -161,6 +163,11 @@ class EventLog:
         log.unknown_outcomes.update(unknown_outcomes)
         return log
 
+    @cached_property
+    def inbox(self):
+        from .inbox import Inbox
+        return Inbox(self)
+
     @property
     def attachments(self) -> AttachmentStore:
         return AttachmentStore(self.path)
@@ -267,10 +274,13 @@ class EventLog:
             self._torn_tail = None
         self._file.write(line)
         self._file.flush()
-        if event in {"file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}:
+        if "inbox" in data or event in {"file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}:
             os.fsync(self._file.fileno())
         self._sequence += 1
         self.version = version
         self._costs = costs
+        if event == "user.message" and "inbox" not in data:
+            self.inbox.receipts.wakes = 0
+            self.inbox.receipts.revision += 1
         for listener in self._listeners:
             listener(event, data)

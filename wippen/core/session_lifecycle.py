@@ -83,7 +83,8 @@ def archived_sessions(directory: Path) -> list[Path]:
 
 
 def artifact_paths(path: Path) -> tuple[Path, ...]:
-    return tuple(path.with_suffix(store.suffix) for store in (AttachmentStore, OutputStore, FileCopyStore))
+    return (path.with_suffix(".inbox"), *(path.with_suffix(store.suffix)
+                                          for store in (AttachmentStore, OutputStore, FileCopyStore)))
 
 
 @dataclass(frozen=True)

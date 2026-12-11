@@ -1,0 +1,106 @@
+"""Exercise durable queue state without a live provider."""
+
+from concurrent.futures import ThreadPoolExecutor
+from unittest import TestCase
+from unittest.mock import patch
+
+from test_repl import ScriptedSession, calling, events_of, workspace
+from test_resume import STARTED
+from wippen.core.context import ContextLimits
+from wippen.core.events import EventLog
+from wippen.core.inbox import InboxError, Inbox, MAX_PENDING
+from wippen.core.loop import run
+from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolMessage, UserMessage
+from wippen.core.sessions import restore
+from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
+
+
+class InboxTests(TestCase):
+    def setUp(self):
+        directory, self.root = workspace()
+        self.addCleanup(directory.cleanup)
+        self.log = self.enterContext(EventLog(self.root / "logs"))
+        self.log.append("session.started", task=None, interactive=True, **STARTED)
+        self.box = self.log.inbox
+
+    def test_concurrent_producers_caps_duplicate_and_failed_replace(self):
+        def enqueue(i):
+            return self.box.enqueue("queue", str(i))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sorted(pool.map(enqueue, range(8))), list(range(1, 9)))
+        first = self.box.pending()[0]
+        self.assertEqual(self.box.enqueue("queue", first.text, identifier=first.id), 1)
+        with patch("wippen.core.inbox.os.replace", side_effect=OSError("full")), self.assertRaises(InboxError):
+            enqueue(9)
+        self.assertEqual(len(self.box.pending()), 8)
+        self.box.discard(1)
+        self.assertEqual(enqueue(10), 9)
+        with self.assertRaises(InboxError):
+            self.box.enqueue("queue", "£" * 4097)
+        with patch("wippen.core.inbox.MAX_PENDING", 8), self.assertRaises(InboxError):
+            enqueue(11)
+        self.assertEqual(MAX_PENDING, 64)
+        self.box.enqueue("completion", "done", sender="a" * 32)
+
+    def test_corrupt_active_file_is_preserved(self):
+        self.box.enqueue("queue", "keep")
+        with self.box.path.open("ab") as file:
+            file.write(b"broken\n")
+        with self.assertRaises(InboxError):
+            self.box.enqueue("steer", "second")
+        self.assertTrue(self.box.path.read_bytes().endswith(b"broken\n"))
+
+    def test_interrupted_delivery_and_replay_after_commit_before_cleanup(self):
+        self.box.enqueue("queue", "next")
+        self.box.enqueue("steer", "correction")
+        queued, steer = self.box.pending()
+        self.assertEqual(self.box.select(idle=False, byte_limit=90), [steer])
+        self.assertEqual(self.box.select(idle=True, byte_limit=90), [queued])
+        with self.assertRaises(InboxError):
+            self.box.select(idle=False, byte_limit=1)
+        self.assertEqual(Inbox(self.log).pending(), [queued, steer])
+        self.box.commit([queued], turn=1, new_input=True)
+        saved = restore(self.log.path, STARTED)
+        self.assertEqual(saved.conversation.messages, (UserMessage("next"),))
+        reopened = Inbox(self.log, saved.receipts)
+        self.assertEqual(reopened.pending(), [steer])
+        self.assertEqual(reopened.enqueue("queue", "next", identifier=queued.id), 1)
+        self.assertEqual(reopened.enqueue("queue", "another"), 3)
+        self.assertEqual(saved.version, 8)
+
+    def test_steering_after_paired_results_with_untrusted_mail(self):
+        def read(args):
+            self.box.enqueue("queue", "after this answer")
+            self.box.enqueue("steer", "only report findings")
+            self.box.enqueue("mail", "child data", sender="a" * 32, untrusted=True)
+            return "result"
+
+        model = ScriptedSession(calling("a"), ModelReply(AssistantMessage("done"), "end_turn", "end_turn", {}, 1))
+        self.log.append("user.message", turn=1, text="start")
+        result = run(model, self.log, self.root, conversation=Conversation.start("start"), input_sequence=2,
+                     context_limits=ContextLimits(10000), max_turns=4, token_budget=None, on_text=lambda _: None,
+                     registry=ToolRegistry((Tool(ToolDefinition("read_file", "read", {"type": "object"}), read),)))
+        self.assertIsInstance(model.seen[1].messages[-2], ToolMessage)
+        self.assertIn("only report findings", model.seen[1].messages[-1].text)
+        self.assertIn("child data", model.seen[1].messages[-1].text)
+        self.assertEqual([item.kind for item in self.box.pending()], ["queue"])
+        records = events_of(self.log.path)
+        seq = next(r["sequence"] for r in records if r["event"] == "inbox.delivered")
+        interrupted = restore(self.log.path, STARTED, through_sequence=seq)
+        self.assertTrue(interrupted.untrusted)
+        self.assertEqual(interrupted.conversation, model.seen[1])
+        self.log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+        self.assertEqual(restore(self.log.path, STARTED).conversation, result.conversation)
+
+    def test_auto_wake_cap_survives_restart_and_user_resets_it(self):
+        for i in range(2):
+            self.box.enqueue("completion", "done", sender="b" * 32)
+            self.box.commit(self.box.pending(), new_input=True, turn=i + 1)
+            self.log.append("reply.finished", tokens=0, stop_reason="end_turn", answer="ok")
+        self.box.enqueue("mail", "waiting", sender="a" * 32)
+        saved = restore(self.log.path, STARTED)
+        self.assertEqual(Inbox(self.log, saved.receipts).select(idle=True, byte_limit=1000), [])
+        self.box.enqueue("queue", "user first")
+        self.box.commit(self.box.select(idle=True, byte_limit=1000), turn=3, new_input=True)
+        self.assertEqual(self.box.receipts.wakes, 0)

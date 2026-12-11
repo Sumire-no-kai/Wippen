@@ -43,6 +43,9 @@ def record_text(record: dict, *, tool_output: bool = True) -> str:
     name, data = record["event"], record["data"]
     if name == "session.started":
         return data.get("typed", data.get("task")) or ""
+    if name in ("inbox.delivered", "user.message") and "inbox" in data:
+        return "\n".join(f'{item["sequence"]} {item["kind"]} from {item["sender"]}: {item["text"]}'
+                         for item in data["inbox"])
     if name == "user.message":
         return data.get("typed", data["text"])
     if name == "model.finished":
