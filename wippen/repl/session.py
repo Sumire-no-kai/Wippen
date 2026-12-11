@@ -289,6 +289,8 @@ class Repl:
         `resume` is None for a new session, "latest" for the newest earlier
         session here, "pick" to choose from a list, or the start of a session ID.
         """
+        self._exit_status = None
+        self._quit_armed_until = None
         restored = self._restore_at_start(resume) if resume is not None else None
         try:
             self._open_session(restored)

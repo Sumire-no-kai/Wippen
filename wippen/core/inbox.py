@@ -202,18 +202,17 @@ class Inbox:
 
     def commit(self, rows: list[Entry], *, turn: int, new_input: bool = False) -> None:
         """The journal append is the commit point, including for queued inputs."""
-        with self._mutex:
-            current = {entry.id: entry for entry in self.pending()}
-            if not rows or any(current.get(item.id) != item for item in rows):
-                raise InboxError("Pending messages changed. Select them again.")
-            if any(item.untrusted for item in rows):
-                self.log.mark_untrusted(rows[0].id, "child")
-            text = rendered(rows)
-            data = dict(turn=turn, text=text, inbox=[asdict(item) for item in rows])
-            if new_input:
-                self.log.append("user.message", **data, typed=text if rows[0].user else "")
-            else:
-                self.log.append("inbox.delivered", **data)
-            self.receipts.record(rows, new_input=new_input)
-            # Cleanup is lazy. The next enqueue rewrites just pending rows.
-            # A failure to clean up must never turn into a second delivery.
+        current = {entry.id: entry for entry in self.pending()}
+        if not rows or any(current.get(item.id) != item for item in rows):
+            raise InboxError("Pending messages changed. Select them again.")
+        if any(item.untrusted for item in rows):
+            self.log.mark_untrusted(rows[0].id, "child")
+        text = rendered(rows)
+        data = dict(turn=turn, text=text, inbox=[asdict(item) for item in rows])
+        if new_input:
+            self.log.append("user.message", **data, typed=text if rows[0].user else "")
+        else:
+            self.log.append("inbox.delivered", **data)
+        self.receipts.record(rows, new_input=new_input)
+        # Cleanup is lazy. The next enqueue rewrites just pending rows.
+        # A failure to clean up must never turn into a second delivery.
