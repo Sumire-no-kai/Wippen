@@ -853,7 +853,7 @@ def _run_provider(
         started["configuration"]["network_allow"] = sorted(str(item) for item in destinations)
         if interactive or destinations:
             network = NetworkSession(
-                choose=(lambda request: repl.approve_network(request)) if interactive else None,
+                choose=(lambda request: repl.terminal(lambda: repl.approve_network(request), modal=True)) if interactive else None,
                 record=record_network, preapproved=destinations, require_human=context_marked,
             )
 
@@ -1062,7 +1062,7 @@ def _run_provider(
                     on_start=offer_dream,
                     close_session_extensions=scoped_remote.close if scoped_remote is not None else None,
                 ))
-                shell_notice = repl.display.notice
+                shell_notice = lambda message: repl.terminal(lambda: repl.display.notice(message))
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
                                          connection_settings))
                 connect_rules(repl, rules)

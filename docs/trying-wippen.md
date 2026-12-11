@@ -197,6 +197,9 @@ Wippen still applies explicit deny rules, hook vetoes and its built-in file, con
 | `/compact` | Summarize the conversation so far to free context |
 | `/add-dir PATH` | Add a read-only directory to the session |
 | `/todo` | Show the model's task list |
+| `/tasks` | Show the input revision and pending messages. At the idle prompt, `/tasks discard N` drops pending message N. |
+| Enter while running | On an interactive macOS or Linux terminal, steer before the next model request. If the answer is already complete, start a new input. |
+| Tab while running | Send the text as a separate input after this answer. While idle, Tab still completes. |
 | `/rules` | List active personal rules and their remaining instruction space |
 | `/usage` | Session tokens, context use, the last reply's timings and the log path |
 | `/<name> text` | Run a custom command |

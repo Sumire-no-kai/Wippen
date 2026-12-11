@@ -38,6 +38,8 @@ from ..core.compaction import compact_context, without_trailing_reminder
 from ..core.cost import PriceCall
 from ..core.context import ContextLimits, ContextMeter, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
+from .composer import Composer
+from ..core.inbox import Entry, InboxError, rendered
 from ..core.events import EventLog, LogUnavailable
 from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
@@ -158,6 +160,8 @@ class Repl:
     ):
         """Use the real terminal unless a test passes its own input and outputs."""
         self.settings = settings
+        self.live_input = input is None and sys.platform != "win32" and bool(sys.stdin and sys.stdin.isatty())
+        self._composer: Composer | None = None
         if sys.platform == "win32":
             if output is None and sys.stdout is not None and not sys.stdout.isatty():
                 # prompt_toolkit's Windows output requires a console screen buffer.
@@ -249,10 +253,16 @@ class Repl:
         registries = (self.settings.registry, *((self._registry,) if self._log is not None else ()))
         return frozenset(definition.name for registry in registries for definition in registry.definitions)
 
+    def terminal(self, operation, *, modal=False):
+        composer = self._composer
+        if composer is not None:
+            return composer.call(operation, modal=modal)
+        return operation()
+
     def ask_questions(self, questions: list[dict]) -> list[dict]:
         from .questions import question_dialog
 
-        return question_dialog(self.display, self._input, self._output, questions)
+        return self.terminal(lambda: question_dialog(self.display, self._input, self._output, questions), modal=True)
 
     def add_message(self, message: Message) -> None:
         """Add a message from a command to the conversation, or before the first input."""
@@ -293,7 +303,9 @@ class Repl:
             self._session_notices()
             if self.settings.on_start is not None:
                 self.settings.on_start(self)
-            while True:
+            while self._exit_status is None:
+                if self._draft is None and not self._attachments and self._deliver_waiting():
+                    continue
                 try:
                     draft = self._draft
                     text = self._prompt.prompt(
@@ -400,7 +412,29 @@ class Repl:
                     return
                 self.display.notice("The reply has arrived. Saving it before exiting.")
 
-    def send(self, typed: str, *, expanded: str | None = None) -> None:
+    def _deliver_waiting(self) -> bool:
+        if not self.live_input:
+            return False
+        try:
+            limits = self.settings.limits
+            limit = limits.allowed_input(limits.reserve(limits.max_output_tokens or 1024))
+            items = self.log.inbox.select(idle=True, byte_limit=max(0, limit - 32) * 3)
+            if not items:
+                if self.log.inbox.pending():
+                    self.display.hint("Automatic replies paused. /tasks shows pending messages.")
+                return False
+            if items[0].kind == "steer":
+                self.display.notice("The answer was already sealed. Starting the late steer as a new input.")
+            else:
+                self.display.notice(f"Delivering {len(items)} queued message(s).")
+            before = self.log.sequence
+            self.send(rendered(items), entries=items)
+            return self.log.sequence > before
+        except InboxError as exc:
+            self.display.error(str(exc))
+            return False
+
+    def send(self, typed: str, *, expanded: str | None = None, entries: list[Entry] | None = None) -> None:
         """Add a message to the conversation and run the loop until it stops.
 
         `expanded` replaces what was typed, for example a custom command's
@@ -409,7 +443,11 @@ class Repl:
         source = typed.strip() if expanded is None else expanded
         if expanded is not None and self._typed_command is not None:
             typed = self._typed_command
-        prepared = source if self.settings.prepare_input is None else self.settings.prepare_input(source)
+        # Delivered text is literal. Neither a command nor an @ reference
+        # arriving in the inbox can cause a second operation at dispatch.
+        prepared = typed if entries else source
+        if not entries and self.settings.prepare_input is not None:
+            prepared = self.settings.prepare_input(source)
         message = prepared if isinstance(prepared, UserMessage) else UserMessage(prepared)
         previous, pending = self.conversation, list(self._pending)
         try:
@@ -425,8 +463,11 @@ class Repl:
         text = message.text
         # The log keeps what was sent, so a resumed session sends it again.
         draft_fields = {"draft_attachment_count": len(self._attachments)}
-        self.log.append("user.message", turn=self.turn + 1, text=text, typed=typed, **draft_fields,
-                        **content_fields(message, self.log.attachments))
+        if entries:
+            self.log.inbox.commit(entries, turn=self.turn + 1, new_input=True)
+        else:
+            self.log.append("user.message", turn=self.turn + 1, text=text, typed=typed, **draft_fields,
+                            **content_fields(message, self.log.attachments))
         input_sequence = self.log.sequence
         self._attachments.clear()
         self._draft = None
@@ -434,18 +475,32 @@ class Repl:
         self._pending = []
         self._timing = ReplyTiming()
         self.display.begin_reply()
-        try:
-            result = run(
+
+        def execute():
+            return run(
                 self._model, self._log, self.settings.workdir, conversation=conversation,
                 first_turn=self.turn + 1, input_sequence=input_sequence, context_limits=self.settings.limits,
                 max_turns=self.settings.max_turns, token_budget=self.settings.token_budget,
-                on_text=self.display.text, context_policy=self.settings.policy,
-                registry=self._registry, approve_tool=self._approve_or_ask,
-                continue_after_failure=self._continue_after_failure,
+                on_text=lambda text: self.terminal(lambda: self.display.text(text)), context_policy=self.settings.policy,
+                registry=self._registry, approve_tool=lambda call: self.terminal(lambda: self._approve_or_ask(call), modal=True),
+                continue_after_failure=lambda error: self.terminal(lambda: self._continue_after_failure(error), modal=True),
+                should_cancel=self._composer.cancelled.is_set if self._composer else None,
                 final_turn_prompt=self._final_turn_prompt,
                 context_meter=self._context_meter, context_prefix=self._context_prefix,
                 max_cost=self.settings.max_cost,
             )
+
+        try:
+            if self.live_input:
+                composer = self._composer = Composer(self)
+                try:
+                    result = composer.run(execute)
+                finally:
+                    self._composer = None
+                    if composer.draft:
+                        self._draft = InputDraft(composer.draft)
+            else:
+                result = execute()
         except KeyboardInterrupt:
             # Outside the loop's normal cancellation path, the log determines
             # which calls and billed usage already survived the interruption.
@@ -471,7 +526,7 @@ class Repl:
             and result.stop_reason in {"error", "context_count_error"}
             and result.last_turn == self.turn + 1 == self._refused_turn
         )
-        if attributed or (ambiguous and self._confirm_attachment_retry()):
+        if (attributed and not entries) or (ambiguous and self._confirm_attachment_retry()):
             stop_reason = result.stop_reason if attributed else "input_refused"
             self.log.append("reply.finished", answer=None, stop_reason=stop_reason, tokens=result.tokens,
                             input_disposition="withdrawn", input_sequence=input_sequence)
@@ -1061,7 +1116,9 @@ class Repl:
             self.settings.network.close_connections()
         if is_request_refusal(name, data):
             self._refused_turn = data["turn"]
-        self.display.event(name, data)
+        if name == "inbox.delivered":
+            self.terminal(lambda: self.display.notice(f"Delivered {len(data['inbox'])} message(s) before request {data['turn']}."))
+        self.terminal(lambda: self.display.event(name, data))
 
     def _banner(self) -> BannerInfo:
         try:
@@ -1240,7 +1297,25 @@ def _todo(repl: Repl, args: str) -> None:
     repl.display.line()
 
 
+def _tasks(repl: Repl, args: str) -> None:
+    try:
+        if args:
+            command, _, value = args.partition(" ")
+            if command != "discard" or not value.isdecimal() or len(value) > 18 or repl._composer is not None:
+                repl.display.error("Use /tasks or, while idle, /tasks discard SEQUENCE.")
+                return
+            repl.log.inbox.discard(int(value))
+            repl.display.notice(f"Discarded pending message #{value}.")
+        pending = repl.log.inbox.pending()
+        repl.display.notice(f"Input revision {repl.log.inbox.receipts.revision}. {len(pending)} pending messages.")
+        for row in pending:
+            repl.display.notice(f"#{row.sequence} {row.kind} from {row.sender} ({len(row.text.encode())} bytes)")
+    except InboxError as exc:
+        repl.display.error(str(exc))
+
+
 BUILTIN_COMMANDS = (
+    Command("tasks", "show pending messages and background work", _tasks),
     Command("compact", "summarize the conversation so far to free context", _compact),
     Command("exit", "quit Wippen", _exit, aliases=("quit", "q")),
     Command("help", "list commands and keys", _help),
