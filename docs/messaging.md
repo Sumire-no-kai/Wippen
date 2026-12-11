@@ -35,6 +35,11 @@ and name the inbox. The normal limit is 64 pending messages of up to 8 KiB
 each. Completions use separate capacity. The receipt index grows with
 delivered messages and rebuilds during ordinary replay.
 
+Release the producer lock before journal callbacks run. A display listener
+can wait for the terminal while the terminal is submitting another message.
+The [concurrent enqueue test](../tests/test_background.py) checks that the
+receipt is visible and the new enqueue can finish during that callback.
+
 ## What can a receipt prove?
 
 | Interruption | Recovery |
@@ -198,24 +203,7 @@ fixture retains the original paired result. The corrected-scope fixture in
 [test_background.py](../tests/test_background.py) reconstructs the new
 window across a second resume and verifies what a child actually receives.
 
-## Design review questions
-
-These are useful starting points for the technical manual. For each claim,
-trace the implementation, identify the counterexample and reproduce the
-relevant test before making a stronger claim.
-
-| Question | Reasoning and evidence |
-|---|---|
-| Can a model process a message twice? | Commit and replay deduplicate local delivery by ID. A timed-out request can have reached the provider. Reusing its context or retrying a request is a separate operation. A receipt cannot determine whether an external service acted. Trace [retry handling](../wippen/core/retries.py) and the unknown-outcome check in [tool admission](../wippen/core/tool_registry.py). |
-| Why use a file lock and a mutex? | Producers share one object while the session writer owns the journal. Replacing a locked data file changes which file later openers would lock. A stable lock file preserves the critical section across replacement. Holding the mutex through UI callbacks could deadlock if the editor were simultaneously submitting text. The listener regression runs a real concurrent enqueue. |
-| Could the renderer pair an answer with the wrong request? | Rendering observes events. The owner completes all tool results, then commits the new message. The four encoding fixtures compare the complete earlier request prefix with the appended request. They cannot prove live cache hits or acceptance by a remote service. |
-| Why preserve both a spool and a compacted window? | A compacted window serves the next request. The journal preserves evidence. The spool holds undelivered work. Reading the spool to reconstruct history could introduce an instruction before it was accepted. See [user pins](../wippen/core/compaction_user_context.py) and [recall](../wippen/tools/recall.py). |
-| Why can an unrelated child still finish after a cancellation? | A stop signal belongs to the selected job. Descendants observe ancestor cancellation through their own callbacks. The shared [tree](../wippen/tools/child_limits.py) continues to enforce capacity and the single writer lease for everyone. Already performed writes require explicit inspection or rewind. |
-| How do six completions become one wake? | Six child run IDs produce six durable terminal records. Select a prefix that fits after user input and deliver it with one model-visible message. A wake is counted per automatic input. Two consecutive automatic inputs pause the chain. Explicit user input resets it. Grouping display output does not merge accounting. |
-| How does a crash affect cost? | Costs advance on model, compaction and child charge records. Session and reply summaries do not independently bill those calls. A terminal child without a parent charge is reconciled once. A missing journal leaves uncertainty explicit. See [the ledger](../wippen/core/cost.py). |
-| When would the storage design need to change? | Bounded rewrites scale with pending bytes. Rebuilding receipts and task history scales with journal length. Measure resume latency, contention, durable write time and retained memory before considering an index or transactional database. No distributed delivery or failover guarantee is implied. |
-
-### Reproduce the evidence
+## Verification
 
 From a checkout with the test dependencies installed, run the focused checks
 and the complete offline suite.

@@ -226,8 +226,8 @@ an input revision to a durable journal record. Only delivered user text
 can amend the request. The child runner includes those amendments in new
 delegations. Earlier writers observe a stop at their next cancellation
 boundary. Reads, results and charges keep their original attribution.
-The [design review questions](messaging.md#design-review-questions)
-connect this path to ordering, budgets, permissions and replay.
+See [background recovery](messaging.md#what-if-the-process-stops) and
+the [offline checks](messaging.md#verification) for replay and accounting.
 
 ## How the event log supports replay and evaluation
 
