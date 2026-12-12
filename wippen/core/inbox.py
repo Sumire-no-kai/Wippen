@@ -13,6 +13,9 @@ from .events import EventLog, _lock_writer
 from .session_visibility import SESSION_ID, is_hidden
 
 MAX_BYTES = 8192
+# Per class: user input (steer and queue) and agent mail each have their own
+# limit, so chatty agents can never block the user. Completions are bounded
+# by admitted background runs instead.
 MAX_PENDING = 64
 MAX_WAKES = 2
 
@@ -255,7 +258,8 @@ class Inbox:
                 if old.id == entry.id:
                     self._sync_directory()
                     return old.sequence
-            if kind != "completion" and sum(row.kind != "completion" for row in rows) >= MAX_PENDING:
+            if kind != "completion" and sum(row.kind != "completion" and row.user == entry.user
+                                            for row in rows) >= MAX_PENDING:
                 raise InboxError("Inbox full. Wait for delivery or discard a pending message.")
             self._publish(seq + 1, [*rows, entry], submitted=entry)
             return seq

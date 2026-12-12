@@ -34,8 +34,10 @@ sidecar lock survives replacement of the data file. Close the staged file
 before replacing it on Windows. A bounded rewrite costs O(pending bytes)
 per enqueue but a torn temporary file leaves the previous generation readable.
 Never guess how to repair a corrupt published snapshot. Reject the operation
-and name the inbox. The normal limit is 64 pending messages of up to 8 KiB
-each. Completions use separate capacity. The receipt index grows with
+and name the inbox. Each message holds up to 8 KiB. User input (Enter and
+Tab) and agent mail each have their own limit of 64 pending messages, so
+agent mail can never block the user. Completions use separate capacity,
+bounded by admitted background runs. The receipt index grows with
 delivered messages and rebuilds during ordinary replay.
 
 Release the producer lock before journal callbacks run. A display listener

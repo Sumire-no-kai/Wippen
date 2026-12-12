@@ -68,6 +68,20 @@ class InboxTests(TestCase):
         self.assertEqual(MAX_PENDING, 64)
         self.box.enqueue("completion", "done", sender="a" * 32)
 
+    def test_agent_mail_and_user_input_have_separate_capacity(self):
+        self.log.append("user.message", turn=1, text="work")
+        with patch("wippen.core.inbox.MAX_PENDING", 2):
+            for i in range(2):
+                self.box.enqueue("mail", f"chatter {i}", sender="c" * 32)
+            with self.assertRaisesRegex(InboxError, "full"):
+                self.box.enqueue("mail", "one more", sender="c" * 32)
+            self.box.enqueue("steer", "stop editing B")
+            self.box.enqueue("queue", "next task")
+            with self.assertRaisesRegex(InboxError, "full"):
+                self.box.enqueue("queue", "one more")
+            self.box.enqueue("completion", "done", sender="a" * 32)
+        self.assertEqual([row.kind for row in self.box.pending()], ["mail", "mail", "steer", "queue", "completion"])
+
     def test_corrupt_active_file_is_preserved(self):
         self.box.enqueue("queue", "keep")
         with self.box.path.open("ab") as file:
