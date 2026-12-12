@@ -160,6 +160,24 @@ Rates are USD per million tokens. The selected context tier is the largest adver
 
 Known usage from an interrupted input is counted even when replay rolls back its messages. When a model completion carries `input_tokens`, the restored context meter can estimate continued growth from that input.
 
+## Proposed messaging events
+
+These events belong to the [Stage 4 messaging design](stage-4-messaging.md).
+They are a proposed extension of the journal. The shipped reader and writer
+still use the [current event table](#v1-events).
+
+| Event | Proposal | Replay effect |
+| --- | --- | --- |
+| `inbox.delivered` | The recipient records the delivery boundary, trigger, and ordered entries with stable IDs, enqueue sequences, sender provenance and exact provider-neutral messages. Each entry identifies a new input or continuation of the open input. Any trust change is part of the delivery. | At the recorded boundary, restore a new input or append the exact messages after the paired tool batch. Preserve the sticky trust mark, deduplicate by receipt, and restore the count of consecutive mail-driven turns. A later provider failure leaves the delivered text in the journal. |
+| `subagent.background_started` | The parent records its call ID, child session ID, stable child-run ID, deadline and budget attribution after writing the child start. | Link the child and remember that this run was admitted. Replay creates no worker. |
+| `subagent.background_finished` | The parent records the child-run ID, terminal status, exact notice reference and incremental tokens and cost when available. | Settle that run once and make its terminal state available to the parent. A missing terminal record can be reconciled against the child log on reopen. No notice or charge is applied twice. |
+
+Allocate the next journal version for replay-affecting deliveries before
+shipping. An older reader would otherwise omit model-visible input or its
+trust mark. Pending spool rows are neither conversation messages nor log
+events until committed by the recipient. Resume rebuilds the window and
+ownership from journal records before it consults pending mail.
+
 ## How an interactive session continues
 
 A child records tool decisions in its own log, including decisions answered in the primary session. For an interactive grant, `tool.approval.scope` identifies how the call was authorized. A fresh prompt records `once` for this call or `session` for this tool in the current workspace scope: the canonical path for `edit_file` and `write_file`, and the canonical arguments for other tools. Reusing a session grant records `remembered_session`. Older v1 records have no scope. Denials, policy decisions, `--yes`, and container-trusted grants omit this field.
