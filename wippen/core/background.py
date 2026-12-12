@@ -327,7 +327,14 @@ class Agents:
                 job.thread.join()
                 del self._jobs[key]
                 tokens += job.tokens
-                self._settle(job)
+                record = self._settle(job)
+                try:
+                    self._publish(record)
+                except InboxError as exc:
+                    # The settlement and its charge are durable. reconcile()
+                    # rebuilds this notice on resume, and a closing child
+                    # passes it to its parent, so keep this run going.
+                    self.report(f"The result of background child {job.child_id} was not queued: {exc}")
         return tokens
 
     def shutdown(self) -> None:
@@ -338,7 +345,8 @@ class Agents:
         for job in self._jobs.values():
             job.thread.join()
 
-    def _settle(self, job: Job, *, recovered: bool = False) -> None:
+    def _settle(self, job: Job, *, recovered: bool = False) -> dict:
+        """Durably link the child with its status and charge, then return the run record to announce."""
         receipts = self.log.inbox.receipts
         start = receipts.runs[job.id]
         unknown = job.tokens_unknown or job.requesting
@@ -357,7 +365,7 @@ class Agents:
             # The launch call's real outcome. A cancelled child decided
             # nothing, as for a foreground call that was interrupted.
             job.report_settlement(ToolResult(start["call_id"], notice, job.status != "completed"))
-        self._publish(receipts.runs[job.id])
+        return receipts.runs[job.id]
 
     def _publish(self, record: dict) -> None:
         self.log.inbox.enqueue("completion", record["notice"], identifier=record["background_run_id"],
@@ -416,6 +424,6 @@ class Agents:
                 self._publish(record)
                 continue
             job = self._recover_job(key, record)
-            self._settle(job, recovered=True)
+            self._publish(self._settle(job, recovered=True))
             tokens += job.tokens
         return tokens

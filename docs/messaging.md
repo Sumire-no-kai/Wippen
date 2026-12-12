@@ -133,8 +133,10 @@ same completion must not acquire a second identity.
    both the terminal status and charge. This reuses the existing ledger,
    audit links and file history. A separate billing event would create an
    additional crash window. Only then does the owner enqueue the notice
-   under its run ID. The preview is bounded and the child log holds the
-   complete result. A foreground follow-up requires fresh admission.
+   under its run ID. If that fails, the run reports it and continues:
+   resume rebuilds the notice, and a closing child passes it to its
+   parent. The preview is bounded and the child log holds the complete
+   result. A foreground follow-up requires fresh admission.
 
 [The live router](../wippen/core/background.py) uses direct references scoped
 to this session tree. A target string never becomes a lookup across the

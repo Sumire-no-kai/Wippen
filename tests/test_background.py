@@ -887,6 +887,21 @@ class BackgroundTests(TestCase):
         self.assertEqual(self.log.inbox.pending()[0].id, key)
         self.assertEqual(sum(row["event"] == "subagent.linked" for row in entries(self.log.path)), 1)
 
+    def test_unqueued_notice_is_reported_and_rebuilt_on_resume(self):
+        # A budgeted parent settles the child at the boundary before its next request.
+        parent = Session(reply(calls=(launch(),)), reply("Parent answer"))
+        registry = self.registry(Session(reply("Child result", tokens=7)))
+        with patch.object(self.log.inbox, "enqueue", side_effect=InboxError("Inbox unavailable")):
+            result = self.run_parent(parent, registry, token_budget=1000)
+        self.assertEqual((result.stop_reason, result.answer, result.tokens), ("end_turn", "Parent answer", 27))
+        self.assertIn("was not queued: Inbox unavailable", result.model_error)
+        self.assertFalse(self.log.inbox.pending())
+        self.log.inbox.receipts = restore(self.log.path, STARTED).receipts
+        self.assertEqual(self.log.agents.reconcile(), 0)
+        notice, = self.log.inbox.pending()
+        self.assertIn("Child result", notice.text)
+        self.assertEqual(sum(row["event"] == "subagent.linked" for row in entries(self.log.path)), 1)
+
     def test_interrupted_child_is_not_relaunched_or_inherited_by_branch(self):
         with EventLog(self.root / "logs") as child:
             key = "c" * 32
