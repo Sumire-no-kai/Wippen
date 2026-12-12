@@ -22,6 +22,7 @@ from wippen.providers import anthropic_messages, chat_completions, openai_respon
 from wippen.providers.gemini_interactions import GeminiSession
 from wippen.core.sessions import restore
 from wippen.providers.media import WireMedia
+from wippen.repl import session as session_module
 from wippen.repl.composer import Composer
 from wippen.repl.session import Repl
 
@@ -95,6 +96,29 @@ class LiveInputTests(TestCase):
 
         self.assertEqual(composer.run(work), "ok")
         self.assertEqual(composer.draft, "draft")
+
+    def test_real_approval_through_the_editor_keeps_keys_after_the_answer(self):
+        composer = Composer(self.repl)
+        typed = Event()
+        composer.prompt.default_buffer.on_text_changed += (
+            lambda buf: typed.set() if buf.text == "unsent draft" else None)
+        discard = session_module._discard_approval_input
+
+        def discard_then_answer(terminal):
+            discard(terminal)
+            self.keyboard.send_text("y\r")  # The answer and a habitual Enter arrive in one read.
+
+        def work():
+            self.keyboard.send_text("unsent draft")
+            self.assertTrue(typed.wait(3))
+            choice = composer.call(self.repl._choose, modal=True)
+            composer.call(lambda: None)  # The editor is back and has read its type-ahead.
+            return choice
+
+        with patch.object(session_module, "_discard_approval_input", discard_then_answer):
+            self.assertEqual(composer.run(work), "y")
+        self.assertEqual(composer.draft, "unsent draft")
+        self.assertFalse(self.repl.log.inbox.pending())
 
     def test_stop_reaches_worker(self):
         composer = Composer(self.repl)

@@ -69,7 +69,9 @@ Compare the next model window before and after replay, including tool result ord
 thread. A worker owns the run. It posts display and modal requests and receives
 the original return value or exception through a future. The terminal stops the
 running editor before opening a question or approval and restores unsent text
-afterwards. A second stdin reader could consume an approval as a user message.
+afterwards. Keys read together with the answer are dropped, so a habitual
+Enter after `y` cannot send that text as a correction. A second stdin reader
+could consume an approval as a user message.
 The callbacks wake the application loop and recheck the queue on re-entry,
 including the gap while a modal owns the terminal.
 

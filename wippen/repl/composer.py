@@ -8,6 +8,7 @@ from queue import Empty, SimpleQueue
 from threading import Event, Thread, current_thread, main_thread
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 
@@ -151,6 +152,9 @@ class Composer:
                 if request is not None:
                     future, modal = request
                     self._complete(future, modal)
+                    # Keys read together with the modal's answer were kept as
+                    # type-ahead. A trailing Enter would send the unsent text.
+                    clear_typeahead(self.prompt.app.input)
         finally:
             # An EOF or renderer exception must not leave a worker blocked
             # waiting for an acknowledgement from a vanished terminal.
