@@ -76,6 +76,9 @@ class Agents:
         self._jobs: dict[str, Job] = {}
         self._prompts = SimpleQueue()
         self._sealed = False
+        # Problems that left work durable but unannounced. They travel up with
+        # each closing child, and the top-level run reports them when it ends.
+        self._problems: list[str] = []
 
     @contextmanager
     def child(self, child: "Agents"):
@@ -88,8 +91,47 @@ class Agents:
         finally:
             with child._lock:
                 child._sealed = True
-            with self._lock:
-                del self._children[key]
+            try:
+                child._hand_up()
+                for problem in child.take_problems():
+                    self.report(problem)
+            finally:
+                with self._lock:
+                    del self._children[key]
+
+    def report(self, problem: str) -> None:
+        with self._lock:
+            self._problems.append(problem)
+
+    def take_problems(self) -> list[str]:
+        with self._lock:
+            problems, self._problems = self._problems, []
+        return problems
+
+    def _hand_up(self) -> None:
+        """Pass every background result this closing child never read to its parent.
+
+        A child closes after its own children have settled, so nothing can
+        arrive later. A result it could not read, because it stopped or used
+        its wakes, is already charged and would otherwise reach no model. The
+        forwarded row keeps its run ID, sender and trust: delivery stays
+        idempotent and a marked result stays marked.
+        """
+        receipts = self.log.inbox.receipts
+        unread = {key: (record["notice"], record["child_session_id"], record["untrusted"])
+                  for key, record in receipts.runs.items() if "status" in record and key not in receipts.delivered}
+        try:
+            # Results that this child's own children forwarded have no run here.
+            for row in self.log.inbox.pending():
+                if row.kind == "completion":
+                    unread.setdefault(row.id, (row.text, row.sender, row.untrusted))
+            for key, (notice, sender, untrusted) in unread.items():
+                self.parent.log.inbox.enqueue(
+                    "completion", f"Child {self.log.session_id} closed before reading this result. {notice}",
+                    identifier=key, sender=sender, untrusted=untrusted,
+                )
+        except InboxError as exc:
+            self.parent.report(f"Unread background results of child {self.log.session_id} were not passed on: {exc}")
 
     def _peer(self, target: str):
         if target == self.log.session_id:

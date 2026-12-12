@@ -142,6 +142,9 @@ log directory. The host sets sender identity and checks provenance both
 when sending and when selecting a live sender's mail. Child sealing and
 sending serialize on the recipient. A delivered message never grants
 permission. A capped or interrupted child may still have pending mail.
+A child settles its own background children before it decides whether to
+wake or close, so a late result can wake it. A completion it can no longer
+read passes to its parent with the same run ID, sender and trust.
 An explicit follow-up can continue a finished child.
 
 ### Where does concurrency stop?

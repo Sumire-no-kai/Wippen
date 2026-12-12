@@ -53,20 +53,29 @@ class BackgroundTests(TestCase):
         self.log.append("session.started", task="Parent", **STARTED)
         self.tree = ChildTree(max_depth=2, max_concurrent=2)
 
-    def registry(self, *models, timeout=5, write=None):
+    def subagent(self, *models, timeout=5, write=None, depth=1, read_tools=None, **options):
         models = iter(models)
 
         @contextmanager
         def factory(_definitions):
             yield next(models)
 
-        subagent = SubagentTool(
-            factory, lambda: (read_file_tool(self.root), *AGENT_TOOLS), workdir=self.root,
+        return SubagentTool(
+            factory, read_tools or (lambda: (read_file_tool(self.root), *AGENT_TOOLS)), workdir=self.root,
             log_dir=self.root / "logs", model="fixture", provider="fixture", system="Fixture",
             context_limits=ContextLimits(10000), price=price, timeout=timeout, tree=self.tree,
-            select_access=True, write_tools=write,
+            select_access=True, write_tools=write, depth=depth, **options,
         )
-        return ToolRegistry((subagent, *AGENT_TOOLS))
+
+    def registry(self, *models, timeout=5, write=None):
+        return ToolRegistry((self.subagent(*models, timeout=timeout, write=write), *AGENT_TOOLS))
+
+    def nested(self, middle, leaf, **options):
+        """A child that can start its own background child."""
+        self.tree = ChildTree(max_depth=2, max_concurrent=6)
+        grandchild = self.subagent(leaf, depth=2)
+        tool = self.subagent(middle, read_tools=lambda: (read_file_tool(self.root), grandchild, *AGENT_TOOLS), **options)
+        return ToolRegistry((tool, *AGENT_TOOLS))
 
     def batch(self, registry, *calls, **options):
         return execute_tool_batch(calls, registry, self.log, 1, **options).results
@@ -548,6 +557,59 @@ class BackgroundTests(TestCase):
         with self.assertRaises(ToolError):
             agents.send(b, "Late")
         self.assertEqual([item.kind for item in self.log.inbox.pending()], ["mail", "completion", "completion"])
+
+    def check_late_nested_result(self, call, **options):
+        """The middle child answers before its own background child finishes."""
+        release = Event()
+
+        def leaf(*_):
+            self.assertTrue(release.wait(3))
+            return reply("Leaf result", tokens=7)
+
+        def answer(*_):
+            release.set()
+            return reply("Launched the leaf")
+
+        middle = Session(reply(calls=(launch("leaf"),)), answer, reply("Middle read the leaf"))
+        parent = Session(reply(calls=(call,)), reply("Parent answer"))
+        result = self.run_parent(parent, self.nested(middle, Session(leaf), **options))
+        return parent, middle, result
+
+    def test_late_nested_result_wakes_a_background_middle_child(self):
+        _, middle, result = self.check_late_nested_result(launch("middle"))
+        self.assertIn("Leaf result", middle.conversations[2].messages[-1].text)
+        self.assertEqual(result.tokens, 57)
+        notice, = self.log.inbox.pending()
+        self.assertIn("Middle read the leaf", notice.text)
+
+    def test_late_nested_result_wakes_a_foreground_middle_child(self):
+        parent, middle, result = self.check_late_nested_result(
+            ToolCall("middle", "run_subagent", {"task": "Check.", "access": "read"}))
+        self.assertIn("Leaf result", middle.conversations[2].messages[-1].text)
+        self.assertEqual(result.tokens, 57)
+        self.assertIn("Middle read the leaf", parent.conversations[1].messages[-1].results[0].text)
+        self.assertFalse(self.log.inbox.pending())
+
+    def test_child_that_cannot_wake_passes_its_unread_result_to_the_parent(self):
+        # On its last turn the middle child cannot wake for the leaf's result.
+        parent, middle, result = self.check_late_nested_result(
+            ToolCall("middle", "run_subagent", {"task": "Check.", "access": "read"}), max_turns=2)
+        self.assertEqual(len(middle.conversations), 2)
+        delivered = parent.conversations[1].messages[-1].text
+        self.assertIn("closed before reading this result", delivered)
+        self.assertIn("Leaf result", delivered)
+        self.assertEqual((result.answer, result.tokens), ("Parent answer", 47))
+        self.assertFalse(self.log.inbox.pending())
+
+    def test_failed_hand_up_keeps_the_child_answer_and_is_reported(self):
+        with patch.object(self.log.inbox, "enqueue", side_effect=InboxError("Inbox unavailable")):
+            parent, _, result = self.check_late_nested_result(
+                ToolCall("middle", "run_subagent", {"task": "Check.", "access": "read"}), max_turns=2)
+        tool_result = parent.conversations[1].messages[-1].results[0]
+        self.assertFalse(tool_result.is_error, tool_result.text)
+        self.assertIn("Launched the leaf", tool_result.text)
+        self.assertEqual(result.answer, "Parent answer")
+        self.assertIn("were not passed on: Inbox unavailable", result.model_error)
 
     def test_delivery_rechecks_trust_without_locking_the_terminal(self):
         child = self.enterContext(EventLog(self.root / "logs"))
