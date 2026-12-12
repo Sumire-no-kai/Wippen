@@ -89,8 +89,13 @@ Ctrl+C signals cooperative cancellation. A blocked synchronous transport can
 still wait until its next callback or timeout. EOF requests cancellation and
 the terminal drains pending display calls before closing the log.
 Sync a cancelled reply, or an explicit pause if interruption bypasses normal
-completion. Restore that hold before checking the inbox. Only a direct input
-or `/tasks resume` releases it. The pause is independent of the wake counter.
+completion. A cancelled reply holds delivery only at v8, so the writer adds an
+explicit pause when the only message so far is still in the spool. Reopening
+after a hard stop during a run, such as a closed terminal, kill or power loss,
+records the same pause. A session that never used messaging records none, so
+an older log keeps its version. Restore that hold before checking the inbox.
+Only a direct input or `/tasks resume` releases it. The pause is independent
+of the wake counter.
 
 If a refusal arrives while the user is typing, leave the live draft in the
 editor. Offer the rejected input with its original staged attachments when the

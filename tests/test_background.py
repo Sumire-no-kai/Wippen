@@ -203,6 +203,42 @@ class BackgroundTests(TestCase):
                         self.assertIn("Held", model.conversations[-1].messages[-1].text)
                         self.assertFalse(repl.log.inbox.pending())
 
+    def crash_and_reopen(self, repl):
+        path = repl.log.path
+        repl._exit_status = 1  # A killed process writes no session.finished.
+        repl._close_session()
+        repl._exit_status = None
+        repl._open_session(repl._restore(path))
+
+    def test_hard_stop_during_a_run_holds_queued_work_and_recovered_wakes(self):
+        for case in ("queue", "completion"):
+            with self.subTest(case=case):
+                model = Session(reply("Next done"))
+                with self.interactive(model) as repl:
+                    repl.log.append("user.message", turn=1, text="Work")
+                    if case == "queue":
+                        repl.log.inbox.enqueue("queue", "Next")
+                    else:
+                        key = "a" * 32
+                        with EventLog(repl.log.path.parent, price=price) as child:
+                            child.append("session.started", **{**STARTED, "workdir": str(self.root)}, task="Child",
+                                         background_run_id=key, parent_session_id=repl.log.session_id)
+                            repl.log.append("subagent.background_started", background_run_id=key,
+                                            child_session_id=child.session_id, turn=1, call_id="a",
+                                            revision=repl.log.inbox.receipts.revision)
+                            child.append("session.finished", answer="Recovered", tokens=7, stop_reason="end_turn",
+                                         background_run_id=key)
+                    for _ in range(2):
+                        self.crash_and_reopen(repl)
+                        self.assertTrue(repl.log.inbox.receipts.paused)
+                        self.assertFalse(repl._deliver_waiting())
+                        self.assertEqual(len(repl.log.inbox.pending()), 1)
+                        self.assertEqual(model.conversations, [])
+                    self.assertEqual(sum(row["event"] == "inbox.paused" for row in entries(repl.log.path)), 1)
+                    repl.run_command("/tasks resume")
+                    self.assertTrue(repl._deliver_waiting())
+                    self.assertFalse(repl.log.inbox.pending())
+
     def test_budget_accounts_for_a_child_reconciled_at_startup_once(self):
         model = Session(reply("First"), reply("Would exceed the budget"))
         with self.interactive(model, tokens=17) as repl:

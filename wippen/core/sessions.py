@@ -126,9 +126,15 @@ class RestoredSession:
     receipts: Receipts = field(default_factory=Receipts)
     finished_reason: str | None = None
     task_baseline: TaskBaseline = TaskBaseline()
+    # An input was still open at the end of the log: the process stopped during a run.
+    interrupted: bool = False
 
     def record_recovery(self, log: EventLog) -> bool:
         """Commit the same interruption decision for startup and an in-process cancel."""
+        if self.interrupted and not self.receipts.paused and log.inbox.used:
+            # A hard stop writes no pause, so hold automatic delivery as Ctrl+C
+            # does. Pause first: a stop during the repair still keeps the hold.
+            log.append("inbox.paused")
         if self.interrupted_batch is not None:
             log.append("tool.batch_recovered", turn=self.last_turn, results=[asdict(item) for item in self.interrupted_batch])
         elif self.retained_tool_turn is not None:
@@ -810,6 +816,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         raise ResumeError("The child session has not finished.")
     interrupted_batch = None
     retained_tool_turn = None
+    interrupted = open_input or one_shot_open
     if calls and conversation is not None and (open_input or one_shot_open):
         unknown_outcomes.update(_unconfirmed_mcp_calls(calls, results, started_calls))
         interrupted_batch = _interrupted_results(calls, results, started_calls)
@@ -844,6 +851,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         receipts=receipts, retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
         task_baseline=replace(task_baseline, tokens=None) if track_task_budget and costs.began else task_baseline,
         torn_tail=TornLogTail(tail[0], observed) if tail else None, unknown_outcomes=frozenset(unknown_outcomes),
+        interrupted=interrupted,
     )
 
 

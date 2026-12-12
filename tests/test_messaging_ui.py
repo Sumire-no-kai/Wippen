@@ -130,7 +130,8 @@ class LiveInputTests(TestCase):
             self.assertEqual(self.repl.conversation.messages, (UserMessage("Once"),))
         records = events_of(writer.path)
         self.assertEqual([row["sequence"] for row in records], list(range(1, len(records) + 1)))
-        self.assertEqual(records[2]["event"], "session.resumed")
+        # The retired writer stopped mid-run, so reopening holds automatic delivery.
+        self.assertEqual([row["event"] for row in records[2:4]], ["inbox.paused", "session.resumed"])
         self.assertEqual(sum(row["event"] == "user.message" for row in records), 1)
 
     def test_directory_sync_retry_survives_resume_and_keeps_intentional_duplicates(self):
