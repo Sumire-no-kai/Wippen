@@ -19,11 +19,11 @@ from typing import BinaryIO
 
 from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
 from .context import ContextMeter
-from .cost import CostLedger, PriceCall, SessionCost
+from .cost import CostLedger, PriceCall, SessionCost, TaskBaseline
 from .rule_items import Item, RuleError, chat_items
 from .input_draft import InputDraft, input_draft
 from .media_submission import pending_tool_batch, replace_batch_result
-from .inbox import Instructions, Receipts, decode, rendered
+from .inbox import Instructions, Receipts, decode, rendered, starts_task
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, TornLogTail, block_locations, event_log_version, log_in_use
 from .session_visibility import is_hidden
 from .file_versions import UNREAD_VERSION, FileVersion, earlier_file_versions
@@ -125,6 +125,7 @@ class RestoredSession:
 
     receipts: Receipts = field(default_factory=Receipts)
     finished_reason: str | None = None
+    task_baseline: TaskBaseline = TaskBaseline()
 
     def record_recovery(self, log: EventLog) -> bool:
         """Commit the same interruption decision for startup and an in-process cancel."""
@@ -358,20 +359,21 @@ def restore_child(directory: Path, parent_id: str, child_id: str, started: dict,
 
 
 def restore(path: Path, started: dict, *, price: PriceCall | None = None,
-            require_finished: bool = False, through_sequence: int | None = None) -> RestoredSession:
-    """Replay a session or inspect its state at a fixed, inclusive event boundary."""
+            require_finished: bool = False, through_sequence: int | None = None,
+            track_task_budget: bool = False) -> RestoredSession:
+    """Replay through an inclusive boundary. Bounded interactive callers also request the task baseline."""
     if through_sequence is not None and (type(through_sequence) is not int or through_sequence < 1):
         raise ValueError("through_sequence must be a positive sequence number.")
     with path.open("rb") as stream:
         result = _restore(path, stream, started, price=price, require_finished=require_finished,
-                          through_sequence=through_sequence)
+                          through_sequence=through_sequence, track_task_budget=track_task_budget)
     if through_sequence is not None and result.sequence != through_sequence:
         raise ResumeError(f"The log ends before record {through_sequence}.")
     return result
 
 
 def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | None,
-             require_finished: bool, through_sequence: int | None = None) -> RestoredSession:
+             require_finished: bool, track_task_budget: bool, through_sequence: int | None = None) -> RestoredSession:
     # Replay in order so only data still needed by the conversation stays live.
     observed = os.fstat(stream.fileno())
     targets = _rewind_targets(stream, through_sequence)
@@ -466,6 +468,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     unknown_outcomes: set[tuple[str, str]] = set()
     loaded: tuple[ToolDefinition, ...] = ()
     costs = CostLedger(started=first, price=price)
+    task_baseline = TaskBaseline()
     meter = ContextMeter()
     trust = HistoryTrust()
     receipts = Receipts()
@@ -480,7 +483,11 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         try:
             if record["sequence"] == fork_prefix + 1:
                 draft = forked_draft
-            costs, _ = costs.advance(event, data, record["time"])
+            if track_task_budget and event == "session.resumed" and costs.began is not None:
+                task_baseline = replace(task_baseline, tokens=None)
+            costs, charge = costs.advance(event, data, record["time"])
+            if track_task_budget and charge is not None and event != "session.finished":
+                task_baseline = task_baseline.after_charge(event, data, charge)
             trust.advance(event, data)
             if event == "inbox.delivered" or event == "user.message" and "inbox" in data:
                 items = [decode(row) for row in _field(data, "inbox", list)]
@@ -488,6 +495,10 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     raise ResumeError("Invalid delivery text or provenance.")
             if event == "user.message":
                 before_request = receipts.instructions
+                # Automatic replies have their own user.message too. Only an
+                # explicit task resets the baseline, even across repeated resumes.
+                if track_task_budget and starts_task(items if "inbox" in data else None):
+                    task_baseline = TaskBaseline(tokens, costs.cost)
             if record["sequence"] > fork_prefix or event in {"user.message", "inbox.delivered"}:
                 receipts.advance(event, data, record["sequence"])
             if event == "subagent.linked" and data.get("recovered") and not (open_input or one_shot_open):
@@ -831,6 +842,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         context_meter=meter, rules=rules, chat_rules=chat,
         finished_reason=record["data"].get("stop_reason") if record["event"] == "session.finished" else None,
         receipts=receipts, retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
+        task_baseline=replace(task_baseline, tokens=None) if track_task_budget and costs.began else task_baseline,
         torn_tail=TornLogTail(tail[0], observed) if tail else None, unknown_outcomes=frozenset(unknown_outcomes),
     )
 

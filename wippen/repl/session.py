@@ -35,11 +35,11 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from ..core.attachments import MediaBlock, TextBlock
 from ..core.compaction import compact_context, without_trailing_reminder
-from ..core.cost import PriceCall
+from ..core.cost import PriceCall, TaskBaseline
 from ..core.context import ContextLimits, ContextMeter, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
 from .composer import Composer
-from ..core.inbox import Entry, InboxError, rendered
+from ..core.inbox import Entry, InboxError, rendered, starts_task
 from ..core.events import EventLog, LogUnavailable
 from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
@@ -114,6 +114,10 @@ class ReplSettings:
     rules: SessionRules | None = None
     on_session_open: Callable[["Repl"], None] | None = None
     on_start: Callable[["Repl"], None] | None = None
+
+    @property
+    def has_task_budget(self) -> bool:
+        return self.token_budget is not None or self.max_cost is not None
 
 
 class SlashCommands:
@@ -196,6 +200,7 @@ class Repl:
         self._refused_turn: int | None = None
         self._completion_notices: list[str] = []
         self._delivery_paused = False
+        self._task_baseline: TaskBaseline | None = None
         bindings = KeyBindings()
 
         @bindings.add("escape", "enter")
@@ -432,10 +437,6 @@ class Repl:
                 if self.log.inbox.pending():
                     self.display.hint("Automatic replies paused. /tasks shows pending messages.")
                 return False
-            if items[0].kind == "steer":
-                self.display.notice("The answer was already sealed. Starting the late steer as a new input.")
-            else:
-                self.display.notice(f"Delivering {len(items)} queued message(s).")
             before = self.log.sequence
             self.send(rendered(items), entries=items)
             return self.log.sequence > before
@@ -443,12 +444,39 @@ class Repl:
             self.display.error(str(exc))
             return False
 
+    def _remaining_budget(self, baseline: TaskBaseline) -> tuple[int | None, Decimal | None]:
+        """Use the existing session totals, including child settlements on resume."""
+        tokens, usd = self.settings.token_budget, self.settings.max_cost
+        if tokens is not None:
+            if baseline.tokens is None:
+                raise InboxError("Task token usage unknown. Message kept pending. See /tasks or send a new input.")
+            tokens -= self.tokens - baseline.tokens
+            if tokens <= 0:
+                raise InboxError("Task token budget reached. Message kept pending. See /tasks or send a new input.")
+        if usd is not None:
+            cost = self.log.cost
+            if cost.unpriced_calls > baseline.cost.unpriced_calls:
+                raise InboxError("Task cost unknown. Message kept pending. See /tasks or send a new input.")
+            usd -= cost.known_usd - baseline.cost.known_usd
+            if usd <= 0:
+                raise InboxError("Task cost limit reached. Message kept pending. See /tasks or send a new input.")
+        return tokens, usd
+
     def send(self, typed: str, *, expanded: str | None = None, entries: list[Entry] | None = None) -> None:
         """Add a message to the conversation and run the loop until it stops.
 
         `expanded` replaces what was typed, for example a custom command's
         template; the log keeps both.
         """
+        token_budget, max_cost = self.settings.token_budget, self.settings.max_cost
+        if entries:
+            # Reject before committing a receipt or spending a wake slot.
+            if self._task_baseline is not None and not starts_task(entries):
+                token_budget, max_cost = self._remaining_budget(self._task_baseline)
+            if entries[0].kind == "steer":
+                self.display.notice("The answer was already sealed. Starting the late steer as a new input.")
+            else:
+                self.display.notice(f"Delivering {len(entries)} queued message(s).")
         source = typed.strip() if expanded is None else expanded
         if expanded is not None and self._typed_command is not None:
             typed = self._typed_command
@@ -479,6 +507,8 @@ class Repl:
             self.log.append("user.message", turn=self.turn + 1, text=text, typed=typed, **draft_fields,
                             **content_fields(message, self.log.attachments))
         input_sequence = self.log.sequence
+        if self._task_baseline is not None and starts_task(entries):
+            self._task_baseline = TaskBaseline(self.tokens, self.log.cost)
         self._attachments.clear()
         self._draft = None
         self._refused_turn = None
@@ -491,14 +521,14 @@ class Repl:
             return run(
                 self._model, self._log, self.settings.workdir, conversation=conversation,
                 first_turn=self.turn + 1, input_sequence=input_sequence, context_limits=self.settings.limits,
-                max_turns=self.settings.max_turns, token_budget=self.settings.token_budget,
+                max_turns=self.settings.max_turns, token_budget=token_budget,
                 on_text=lambda text: self.terminal(lambda: self.display.text(text)), context_policy=self.settings.policy,
                 registry=self._registry, approve_tool=lambda call: self.terminal(lambda: self._approve_or_ask(call), modal=True),
                 continue_after_failure=lambda error: self.terminal(lambda: self._continue_after_failure(error), modal=True),
                 should_cancel=self._composer.cancelled.is_set if self._composer else None,
                 final_turn_prompt=self._final_turn_prompt,
                 context_meter=self._context_meter, context_prefix=self._context_prefix,
-                max_cost=self.settings.max_cost,
+                max_cost=max_cost,
             )
 
         try:
@@ -706,7 +736,8 @@ class Repl:
         self.display.notice("Conversation restored. Review the draft before sending.")
 
     def _restore_interrupted_input(self) -> bool:
-        restored = restore(self.log.path, self.settings.started, price=self.settings.price)
+        restored = restore(self.log.path, self.settings.started, price=self.settings.price,
+                           track_task_budget=self.settings.has_task_budget)
         if not restored.record_recovery(self.log):
             self.log.append("reply.finished", answer=None, stop_reason="cancelled", tokens=None)
         # An MCP call cut off here has an unknown outcome, as after a process stop.
@@ -716,6 +747,8 @@ class Repl:
         self._pending = list(restored.pending)
         self.log.inbox.receipts = restored.receipts
         self.tokens = restored.tokens
+        if self._task_baseline is not None:
+            self._task_baseline = restored.task_baseline
         return kept_input
 
     def run_command(self, text: str) -> None:
@@ -1002,6 +1035,10 @@ class Repl:
                     listeners=(self._on_event,), restored=restored, price=self.settings.price,
                     prepare_registry=prepare_registry,
                 ))
+                if self.settings.has_task_budget:
+                    self._task_baseline = restored.task_baseline if restored else TaskBaseline()
+                else:
+                    self._task_baseline = None
                 opening.start(fields, interactive=True)
                 recovered_tokens = opening.log.agents.reconcile() if restored else 0
             self._session_resources = resources.pop_all()
@@ -1069,7 +1106,8 @@ class Repl:
 
     def _restore(self, path: Path) -> RestoredSession:
         """Rebuild a chosen session and check its conversation rules before the current one closes."""
-        restored = restore(path, self.settings.started, price=self.settings.price)
+        restored = restore(path, self.settings.started, price=self.settings.price,
+                           track_task_budget=self.settings.has_task_budget)
         self._check_chat_rules(restored)
         return restored
 
@@ -1131,6 +1169,10 @@ class Repl:
 
     def _on_event(self, name: str, data: dict) -> None:
         """Keep what the status line shows, then let the display render the event."""
+        if self._task_baseline is not None and "cost" in data and name in {
+            "model.finished", "context.compacted", "subagent.linked",
+        }:
+            self._task_baseline = self._task_baseline.after_charge(name, data)
         if name == "turn.started":
             self._logged_turn = data["turn"]
         elif name == "turn.finished":

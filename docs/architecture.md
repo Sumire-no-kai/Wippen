@@ -229,6 +229,12 @@ boundary. Reads, results and charges keep their original attribution.
 See [background recovery](messaging.md#what-if-the-process-stops) and
 the [offline checks](messaging.md#verification) for replay and accounting.
 
+With a token or USD limit, the REPL distinguishes a [user task](messaging.md#when-does-a-task-get-a-new-budget)
+from an individual loop run. The next automatic run receives the task's
+remaining allowance before the inbox commits delivery. A session with
+neither limit bypasses this calculation. The existing loop still owns
+admission within a run, including child reservations.
+
 ## How the event log supports replay and evaluation
 
 The [messaging record](messaging.md) explains why senders stage input separately

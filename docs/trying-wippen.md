@@ -549,7 +549,18 @@ The status line and `/usage` show the estimated session cost in USD, including n
 
 Wippen reads [models.dev](https://models.dev/) prices for official Anthropic, OpenAI, Gemini, DeepSeek and Kimi endpoints. With no cache, it reports the bundled snapshot date. A cache older than 24 hours is refreshed in the background for the next invocation. Set `"model_catalog_refresh": false` in your configuration to use the cache or bundled data offline. If a refresh fails, the next start says why. To update the bundled snapshot itself, run `python -m wippen.providers.catalog YYYY-MM-DD` with that day's date.
 
-Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen checks the recorded charge before further generation, compaction, or dispatching another group of tools. A single in-flight request can cross the limit because its exact usage arrives at completion. A larger generation allowance raises the possible overshoot on that call. An unsupported model or origin cannot start with a USD limit. If submitted usage cannot be priced, the message stops before making another provider call. A request that fails before any output and is retried has no usage to price: the total shows it as unknown, but it does not stop the message. A finished answer keeps its own stop reason even when its cost crosses the limit. The limit applies to messages, so `/compact` between messages is not counted against one. The output allowance also bounds how far one request can overshoot.
+Use `--max-cost USD` or `max_cost` to set a [cost limit per task](messaging.md#when-does-a-task-get-a-new-budget).
+Wippen checks recorded charges before further generation, compaction or
+dispatching another group of tools. A single in-flight request can cross
+the limit because its exact usage arrives at completion. A larger output
+allowance raises the possible overshoot. A USD limit requires a supported
+model and origin. A finished answer keeps its own stop reason even if it
+crosses the limit. Manual `/compact` between messages is accounted separately.
+
+Unpriced usage stops a bounded run before another provider call. The
+existing retry policy can retry a failed attempt before output within
+that run. An unknown charge in the task prevents a later automatic wake
+under a USD limit. The notification stays available in `/tasks`.
 
 ## Known limits
 

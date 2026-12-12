@@ -162,7 +162,19 @@ Known usage from an interrupted input is counted even when replay rolls back its
 
 A child records tool decisions in its own log, including decisions answered in the primary session. For an interactive grant, `tool.approval.scope` identifies how the call was authorized. A fresh prompt records `once` for this call or `session` for this tool in the current workspace scope: the canonical path for `edit_file` and `write_file`, and the canonical arguments for other tools. Reusing a session grant records `remembered_session`. Older v1 records have no scope. Denials, policy decisions, `--yes`, and container-trusted grants omit this field.
 
-In an interactive session, each message starts a run on the same `Conversation`, and turn numbers continue from the previous run, so `turn` never repeats within one log. `max_turns` and `token_budget` apply per message. Both are optional and unset by default, in which case `session.started` records them as `null` and a run continues until the model stops, the user interrupts, or the context window is exhausted.
+In an interactive session, each message starts a run on the same `Conversation`.
+Turn numbers continue across runs. `max_turns` applies to each run.
+`token_budget` and `max_cost` apply across a [user task](messaging.md#when-does-a-task-get-a-new-budget).
+All three limits default to `null`.
+
+For a bounded interactive resume, capture session tokens and cost just before
+the latest direct `user.message` or one with a `queue` entry. A `steer`, mail,
+completion, `inbox.delivered` or `session.resumed` preserves this baseline.
+Add usage from `context.compacted` with `trigger: "user"` to the baseline
+to exclude manual compaction. Leave child settlements in the task delta,
+including settlements recovered on startup. A missing usage report or an
+unfinished call can leave the corresponding balance unknown. Reuse the
+existing records and the limits selected for the current invocation.
 
 The next request must start with exactly the previous request plus its response, so before it continues, the conversation must meet two conditions:
 

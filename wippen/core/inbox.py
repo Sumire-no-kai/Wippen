@@ -62,6 +62,11 @@ def rendered(entries: list[Entry]) -> str:
     return "\n\n".join(entry.render() for entry in entries)
 
 
+def starts_task(entries: list[Entry] | None) -> bool:
+    """Idle input is direct, a single deferred task or a continuation."""
+    return not entries or entries[0].kind == "queue"
+
+
 @dataclass(frozen=True)
 class Instructions:
     """A projection of delivered user text, independent of the provider window."""

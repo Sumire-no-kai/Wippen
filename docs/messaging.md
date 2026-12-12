@@ -71,8 +71,8 @@ afterwards. A second stdin reader could consume an approval as a user message.
 The callbacks wake the application loop and recheck the queue on re-entry,
 including the gap while a modal owns the terminal.
 
-Enter steers at a complete batch boundary. Tab defers a separate input with
-fresh limits. A late steer becomes a new input with a notice. Running input
+Enter steers at a complete batch boundary. Tab defers a separate task.
+A late steer starts another run on the same budget. Running input
 is literal text. Stage attachments and expand references at the idle prompt.
 Ctrl+C signals cooperative cancellation. A blocked synchronous transport can
 still wait until its next callback or timeout. EOF requests cancellation and
@@ -154,6 +154,33 @@ two overlapping requests from each treating the same remainder as available.
 Unpriced calls keep their unknown status. As with foreground calls, a
 provider can report more usage than expected on the last admitted call.
 There is no independent process watchdog for a client that ignores its timeout.
+
+### When does a task get a new budget?
+
+Both `--token-budget` and `--max-cost` are optional. With neither set, the
+interactive session skips task budget tracking and admission checks. Normal
+usage reporting and the independent two-wake limit still apply.
+
+| Input | Effect when a limit is set |
+|---|---|
+| Submit at the idle prompt, including an explicit request to continue | Start a fresh allowance. |
+| Press Tab while the model is running | Start a fresh allowance when the queued task is admitted. |
+| Press Enter while the model is running | Use the current remainder, even if the correction arrives after the answer. |
+| Receive agent mail or a background completion | Use the current remainder. Grouped notices can share one request. |
+| Resume the session or use `/tasks resume` | Keep prior usage. Neither action grants another allowance. |
+
+At a new task, take a snapshot of the session totals. For a later automatic
+run subtract the usage since that snapshot from each configured limit. Pass
+the remainder into the usual loop so tool dispatch and child reservations
+see the same balance. This reuses the existing ledger and avoids charging
+the child a second time when its completion arrives. Automatic compaction
+counts toward the task. A user-initiated `/compact` has separate accounting.
+
+If a configured limit is exhausted or its usage is unknown, keep the
+message pending before writing a receipt or spending a wake. Inspect pending
+items with `/tasks`. A missing price only blocks a USD limit. A missing token
+report only blocks a token limit. A final call can cross the limit because
+usage becomes known after the response.
 
 ### What if the process stops?
 

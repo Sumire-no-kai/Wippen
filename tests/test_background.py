@@ -2,13 +2,19 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, get_ident
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+
+from test_repl import settings
 from test_resume import STARTED
 from test_subagents import Session, entries, reply
 from wippen.core.branching import fork_session
@@ -22,6 +28,7 @@ from wippen.core.messages import Conversation, ToolCall, UserMessage
 from wippen.core.sessions import restore, restore_before_input
 from wippen.core.tool_batches import execute_tool_batch
 from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolError, ToolRegistry
+from wippen.repl.session import Repl
 from wippen.tools.agent_messages import AGENT_TOOLS
 from wippen.tools.child_limits import ChildTree
 from wippen.tools.file_tools import read_file_tool
@@ -108,6 +115,198 @@ class BackgroundTests(TestCase):
         self.assertIn(result.stop_reason, {"token_budget", "cost_limit"})
         self.assertEqual((result.tokens, self.log.cost.known_usd), (17, Decimal("0.02")))
         self.assertEqual(len(parent.conversations), 1)
+
+    @contextmanager
+    def interactive(self, model, *, tokens=None, usd=None, registry=None, pricing=price):
+        config = settings(SimpleNamespace(session=lambda: model), self.root)
+        config = replace(config, registry=registry or config.registry, token_budget=tokens, price=pricing,
+                         max_cost=Decimal(usd) if usd is not None else None)
+        with create_pipe_input() as keyboard:
+            repl = Repl(config, input=keyboard, output=DummyOutput())
+            repl.live_input = True
+            repl._open_session()
+            try:
+                yield repl
+            finally:
+                repl._close_session()
+
+    def reopen(self, repl):
+        path = repl.log.path
+        repl._close_session()
+        repl._open_session(repl._restore(path))
+
+    def test_completed_child_cannot_refresh_a_spent_or_unknown_task_budget(self):
+        for mode in ("tokens", "usd", "unpriced"):
+            with self.subTest(mode=mode):
+                parent = Session(reply(calls=(launch(),)), reply("Next user request"), reply("Next update", tokens=7))
+                child = Session(reply("Child result", tokens=7))
+                with patch(__name__ + ".price", None if mode == "unpriced" else price):
+                    registry = self.registry(child)
+                with self.interactive(parent, tokens=17 if mode == "tokens" else None,
+                                      usd=None if mode == "tokens" else "0.02", registry=registry) as repl:
+                    repl.send("Work")
+                    self.assertEqual(repl.tokens, 17)
+                    notice, = repl.log.inbox.pending()
+                    self.assertEqual(notice.kind, "completion")
+                    for _ in range(2):
+                        before = repl.log.sequence
+                        self.assertFalse(repl._deliver_waiting())
+                        self.assertEqual(repl.log.sequence, before)
+                        self.assertEqual(repl.log.inbox.pending(), [notice])
+                        self.assertEqual(repl.log.inbox.receipts.wakes, 0)
+                        self.assertEqual(len(parent.conversations), 1)
+                        self.reopen(repl)
+                    repl.run_command("/tasks resume")
+                    self.assertFalse(repl._deliver_waiting())
+                    repl.send("Continue explicitly")
+                    self.assertEqual(len(parent.conversations), 2)
+                    self.assertEqual(repl.tokens, 27)
+                    self.assertFalse(repl.log.inbox.pending())
+                    repl.log.inbox.enqueue("mail", "New task update")
+                    self.reopen(repl)
+                    self.assertTrue(repl._deliver_waiting())
+                    self.assertEqual(repl.answer, "Next update")
+
+    def test_automatic_replies_and_late_steers_only_spend_the_remainder(self):
+        for kind in ("mail", "steer"):
+            for limits in (dict(tokens=15), dict(usd="0.02"), dict(tokens=40, usd="0.02")):
+                with self.subTest(kind=kind, limits=limits):
+                    model = Session(reply("First"), reply(calls=(launch(),), tokens=5), reply("Next"),
+                                    reply("Next update", tokens=5))
+                    with self.interactive(model, registry=self.registry(), **limits) as repl:
+                        repl.send("Work")
+                        repl.log.inbox.enqueue(kind, "Update")
+                        self.reopen(repl)
+                        self.assertTrue(repl._deliver_waiting())
+                        self.assertEqual(len(model.conversations), 2)
+                        self.assertFalse(repl.log.inbox.receipts.runs)
+                        self.assertEqual(repl.tokens, 15)
+                        self.assertEqual(repl.log.cost.known_usd, Decimal("0.02"))
+                        repl.log.inbox.enqueue("mail", "Held")
+                        self.reopen(repl)
+                        self.assertFalse(repl._deliver_waiting())
+                        repl.log.inbox.enqueue("queue", "Independent task")
+                        self.assertTrue(repl._deliver_waiting())
+                        self.assertEqual(repl.answer, "Next")
+                        self.assertEqual(repl.tokens, 25)
+                        self.assertFalse(repl.log.inbox.pending())
+                        self.reopen(repl)
+                        repl.log.inbox.enqueue("mail", "Another update")
+                        self.assertTrue(repl._deliver_waiting())
+                        self.assertEqual(repl.answer, "Next update")
+
+    def test_budget_accounts_for_a_child_reconciled_at_startup_once(self):
+        model = Session(reply("First"), reply("Would exceed the budget"))
+        with self.interactive(model, tokens=17) as repl:
+            repl.send("Work")
+            key = "a" * 32
+            with EventLog(repl.log.path.parent, price=price) as child:
+                child.append("session.started", **{**STARTED, "workdir": str(self.root)}, task="Child",
+                             background_run_id=key, parent_session_id=repl.log.session_id)
+                repl.log.append("subagent.background_started", background_run_id=key, child_session_id=child.session_id,
+                                turn=1, call_id="a", revision=repl.log.inbox.receipts.revision)
+                child.append("session.finished", answer="Recovered", tokens=7, stop_reason="end_turn",
+                             background_run_id=key)
+            for _ in range(2):
+                self.reopen(repl)
+                self.assertEqual(repl.tokens, 17)
+                self.assertFalse(repl._deliver_waiting())
+                self.assertEqual([row.id for row in repl.log.inbox.pending()], [key])
+                self.assertEqual(len(model.conversations), 1)
+
+    def test_budget_does_not_refresh_on_a_second_automatic_reply(self):
+        model = Session(reply("First"), reply("Second"), reply("Would exceed the budget"))
+        with self.interactive(model, tokens=20) as repl:
+            repl.send("Work")
+            repl.log.inbox.enqueue("mail", "First update")
+            self.assertTrue(repl._deliver_waiting())
+            self.reopen(repl)
+            repl.log.inbox.enqueue("mail", "Second update")
+            self.assertFalse(repl._deliver_waiting())
+            self.assertEqual(repl.log.inbox.receipts.wakes, 1)
+            self.assertEqual(len(model.conversations), 2)
+
+    def test_missing_usage_only_pauses_wakes_for_the_affected_limit(self):
+        for limits, allowed in (({}, True), (dict(usd="0.02"), True), (dict(tokens=20), False)):
+            with self.subTest(limits=limits):
+                model = Session(reply("Unmetered", tokens=None), reply("Update"))
+                with self.interactive(model, **limits) as repl:
+                    repl.send("Work")
+                    repl.log.inbox.enqueue("mail", "Follow-up")
+                    self.reopen(repl)
+                    self.assertEqual(repl._deliver_waiting(), allowed)
+                    self.assertEqual(len(model.conversations), 2 if allowed else 1)
+
+    def test_unlimited_or_token_only_wakes_do_not_require_a_price(self):
+        for tokens in (None, 30):
+            with self.subTest(tokens=tokens):
+                model = Session(reply("First"), reply("Wake one"), reply("Wake two"))
+                with self.interactive(model, tokens=tokens, pricing=None) as repl:
+                    repl.send("Work")
+                    for n in (1, 2):
+                        repl.log.inbox.enqueue("mail", "Update")
+                        self.assertTrue(repl._deliver_waiting())
+                        self.assertEqual(repl.log.inbox.receipts.wakes, n)
+                    self.assertEqual(repl.tokens, 30)
+                    repl.log.inbox.enqueue("mail", "Queued")
+                    self.assertFalse(repl._deliver_waiting())
+
+    def test_budget_skips_tracking_without_either_limit_even_on_resume(self):
+        model = Session(reply("First"), reply("Second"))
+        with self.interactive(model, pricing=None) as repl, patch(
+            "wippen.core.cost.TaskBaseline.after_charge", side_effect=AssertionError("unexpected budget tracking"),
+        ):
+            repl.send("Work")
+            repl.log.inbox.enqueue("mail", "Update")
+            self.assertEqual(restore(repl.log.path, repl.settings.started).tokens, 10)
+            self.reopen(repl)
+            self.assertTrue(repl._deliver_waiting())
+            self.assertEqual(repl.answer, "Second")
+
+    def test_budget_uses_current_limits_when_resuming_an_unbounded_session(self):
+        model = Session(reply("First"), reply("Second"), reply("Update"))
+        with self.interactive(model) as original:
+            original.send("Earlier task")
+            original.send("Current task")
+            original.log.inbox.enqueue("mail", "Pending")
+            path = original.log.path
+        for tokens, usd, expected in ((10, None, False), (None, "0.01", False), (None, None, True)):
+            with self.subTest(tokens=tokens, usd=usd):
+                with self.interactive(model, tokens=tokens, usd=usd) as repl:
+                    self.assertTrue(repl._switch_session(repl._restore(path)))
+                    self.assertEqual(repl._deliver_waiting(), expected)
+                    self.assertEqual(len(repl.log.inbox.pending()), 0 if expected else 1)
+        self.assertEqual(len(model.conversations), 3)
+
+    def test_budget_keeps_manual_compaction_separate_without_resetting_task_usage(self):
+        for reopen in (False, True):
+            with self.subTest(reopen=reopen):
+                model = Session(reply("First"), reply("Second", tokens=5))
+                with self.interactive(model, tokens=15, usd="0.02") as repl:
+                    repl.send("Work")
+                    # Even a failed /compact can be billed independently between inputs.
+                    repl.log.append("context.compacted", trigger="user", status="compaction_error", tokens=9)
+                    repl.tokens += 9
+                    if reopen:
+                        self.reopen(repl)
+                    repl.log.inbox.enqueue("mail", "Update")
+                    self.assertTrue(repl._deliver_waiting())
+                    self.assertEqual(repl.tokens, 24)
+                    self.assertEqual(repl.log.cost.known_usd, Decimal("0.03"))
+                    repl.log.inbox.enqueue("mail", "Held")
+                    self.assertFalse(repl._deliver_waiting())
+
+    def test_budget_zero_and_overshoot_leave_late_steers_pending(self):
+        for limits in (dict(tokens=0), dict(usd="0"), dict(tokens=1), dict(usd="0.001")):
+            with self.subTest(limits=limits):
+                model = Session(reply("First"), reply("Extra"))
+                with self.interactive(model, **limits) as repl:
+                    repl.send("Work")
+                    attempts = len(model.conversations)
+                    repl.log.inbox.enqueue("steer", "Correction")
+                    self.assertFalse(repl._deliver_waiting())
+                    self.assertEqual([row.text for row in repl.log.inbox.pending()], ["Correction"])
+                    self.assertEqual(len(model.conversations), attempts)
 
     def test_deadline_required_and_failure_before_start_releases_slot(self):
         result, = self.batch(self.registry(timeout=None), launch())

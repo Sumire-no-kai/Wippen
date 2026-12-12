@@ -185,8 +185,9 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
                         help="Grant tool approvals in a detected Linux benchmark container")
     parser.add_argument("--max-turns", type=int, help="Stop each message after this many turns (default: no limit)")
     parser.add_argument("--token-budget", type=int,
-                        help="Stop each message before another call after this many tokens (default: no limit)")
-    parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD", help="Set a billed cost limit per message in USD")
+                        help="Share this token limit across a task and its automatic replies (default: no limit)")
+    parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD",
+                        help="Share this USD limit across a task and its automatic replies (default: no limit)")
     parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for child sessions")
     parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a child session")
     parser.add_argument("--child-timeout", type=int, help="Set a child session deadline in seconds")
