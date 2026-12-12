@@ -82,8 +82,8 @@ class BackgroundTests(TestCase):
 
     def run_parent(self, model, registry, **options):
         result = run(model, self.log, self.root, conversation=Conversation.start("Parent"),
-                     context_limits=ContextLimits(10000), max_turns=6, on_text=lambda _: None,
-                     registry=registry, **{"token_budget": None, **options})
+                     context_limits=ContextLimits(10000), on_text=lambda _: None,
+                     registry=registry, **{"token_budget": None, "max_turns": 6, **options})
         self.log.append("session.finished", tokens=result.tokens, stop_reason=result.stop_reason, answer=result.answer)
         return result
 
@@ -674,6 +674,28 @@ class BackgroundTests(TestCase):
                 with patch.object(self.log, "_listeners", (listener,)):
                     self.log.inbox.commit(rows, turn=2, new_input=True)
         self.assertTrue(self.log.untrusted)
+
+    def test_identical_failed_background_children_stop_the_run_after_three(self):
+        # An empty answer fails the child, as a foreground child would fail.
+        # The second child completes, which resets the count.
+        answers = ("", "Done", "", "", "", "")
+        registry = self.registry(*(Session(reply(answer)) for answer in answers))
+        steps = []
+        for n in range(len(answers)):
+            def wait(*_, n=n):
+                run = list(self.log.inbox.receipts.runs.values())[-1]
+                return reply(calls=(ToolCall(f"w{n}", "wait_agents", {"targets": [run["child_session_id"]], "timeout": 5}),))
+            steps += [reply(calls=(launch(f"l{n}"),)), wait]
+        model = Session(*steps, reply("Gave up"))
+        asked = []
+        result = self.run_parent(model, registry, max_turns=None,
+                                 continue_after_failure=lambda failure: asked.append(failure) or False)
+        self.assertEqual((result.stop_reason, len(model.conversations)), ("repeated_tool_failure", 11))
+        self.assertEqual([run["status"] for run in self.log.inbox.receipts.runs.values()],
+                         ["failed", "completed", "failed", "failed", "failed"])
+        failure, = asked
+        self.assertEqual((failure.call.id, failure.count, failure.result.is_error), ("l4", 3, True))
+        self.assertIn(" failed (input revision 0", failure.result.text)
 
     def test_parent_interrupt_does_not_restart_child(self):
         release = Event()

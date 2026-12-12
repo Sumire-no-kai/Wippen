@@ -135,7 +135,8 @@ class SubagentTool:
         if call.arguments.get("session_id"):
             raise ToolError("Continue an existing child in the foreground.")
         receipts = agents.log.inbox.receipts
-        job = Job(monotonic() + self._timeout, receipts.revision, call.arguments["access"] == "write")
+        job = Job(monotonic() + self._timeout, receipts.revision, call.arguments["access"] == "write",
+                  report_settlement=context.report_settlement)
 
         def cancelled():
             if context.cancelled() or (job.writable and receipts.revision != job.revision):

@@ -14,6 +14,7 @@ from uuid import uuid4
 from .cost import SessionCost, tokens_unknown
 from .events import EventLog, log_in_use
 from .inbox import InboxError, MAX_WAKES
+from .messages import ToolResult
 from .tool_registry import ToolError
 
 
@@ -44,6 +45,7 @@ class Job:
     untrusted: bool = False
     result: str = ""
     error: BaseException | None = None
+    report_settlement: Callable[[ToolResult], None] | None = None
     thread: Thread = field(init=False, repr=False)
 
     def started(self, child_id: str) -> None:
@@ -351,6 +353,10 @@ class Agents:
                         **({"tokens_unknown": True} if unknown else {}), cost=job.cost.record(),
                         status=job.status, notice=notice, untrusted=job.untrusted,
                         recovered=recovered, finished=_timestamp())
+        if job.report_settlement is not None and job.status in ("completed", "failed", "timed out"):
+            # The launch call's real outcome. A cancelled child decided
+            # nothing, as for a foreground call that was interrupted.
+            job.report_settlement(ToolResult(start["call_id"], notice, job.status != "completed"))
         self._publish(receipts.runs[job.id])
 
     def _publish(self, record: dict) -> None:

@@ -206,9 +206,11 @@ a disconnect and a process stop.
 
 The tool scheduler tracks consecutive failures for each input. Automatic
 refusals count as failures; a person's own denial and a nonzero shell exit
-do not. Identical neighboring invocations complete in order so a third
-failure can stop further dispatch. Interactive mode asks inline whether to
-continue before another model request. One-shot runs and child sessions stop
+do not. A background child counts when it settles, as the outcome of its
+launch call, before the next batch dispatches anything. Identical
+neighboring invocations complete in order so a third failure can stop
+further dispatch. Interactive mode asks inline whether to continue before
+another model request. One-shot runs and child sessions stop
 with their paired results and usage. The decision is durable in the log
 before any skipped siblings.
 
