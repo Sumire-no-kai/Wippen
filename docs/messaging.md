@@ -18,6 +18,9 @@ delivery distinct without adding a database.
    recipient sequence, publish the item and only then acknowledge it.
 2. At an eligible boundary, take the oldest eligible prefix. The recipient
    finishes its tool batch first. Queued inputs wait for a separate run.
+   A new input's first request carries only that input, so a refusal can
+   still withdraw it and compaction keeps it whole. Pending mail waits for
+   the first paired tool boundary or the next idle wake.
 3. Commit the exact text and receipts together. Sync this record before
    making the next request. Any inherited trust restriction is recorded first.
 4. On reads, subtract journaled IDs. The next enqueue or discard physically
@@ -31,14 +34,18 @@ sidecar lock survives replacement of the data file. Close the staged file
 before replacing it on Windows. A bounded rewrite costs O(pending bytes)
 per enqueue but a torn temporary file leaves the previous generation readable.
 Never guess how to repair a corrupt published snapshot. Reject the operation
-and name the inbox. The normal limit is 64 pending messages of up to 8 KiB
-each. Completions use separate capacity. The receipt index grows with
+and name the inbox. Each message holds up to 8 KiB. User input (Enter and
+Tab) and agent mail each have their own limit of 64 pending messages, so
+agent mail can never block the user. Completions use separate capacity,
+bounded by admitted background runs. The receipt index grows with
 delivered messages and rebuilds during ordinary replay.
 
-Release the producer lock before journal callbacks run. A display listener
-can wait for the terminal while the terminal is submitting another message.
-The [concurrent enqueue test](../tests/test_background.py) checks that the
-receipt is visible and the new enqueue can finish during that callback.
+Release the producer lock before journal callbacks run, including when a
+discarded completion is journaled. A display listener can wait for the
+terminal while the terminal is submitting another message. The concurrent
+enqueue tests for [delivery](../tests/test_background.py) and
+[discard](../tests/test_inbox.py) check that the receipt is visible and the
+new enqueue can finish during that callback.
 
 ## What can a receipt prove?
 
@@ -93,11 +100,15 @@ and says so. The closed editor keeps serving display calls until the worker
 returns and ignores Ctrl+C meanwhile, so recovery never reads a log that the
 worker is still writing.
 Sync a cancelled reply, or an explicit pause if interruption bypasses normal
-completion. Ctrl+C that clears unsent text at the idle prompt also records a
-pause when work is waiting behind that text, and nothing starts between the
-two presses that quit. Restore that hold before checking the inbox. Only a
-direct input or `/tasks resume` releases it. The pause is independent of the
-wake counter.
+completion. A cancelled reply holds delivery only at v8, so the writer adds an
+explicit pause when the only message so far is still in the spool. Reopening
+after a hard stop during a run, such as a closed terminal, kill or power loss,
+records the same pause. A session that never used messaging records none, so
+an older log keeps its version. Ctrl+C that clears unsent text at the idle
+prompt also records a pause when work is waiting behind that text, and nothing
+starts between the two presses that quit. Restore that hold before checking
+the inbox. Only a direct input or `/tasks resume` releases it. The pause is
+independent of the wake counter.
 
 If a refusal arrives while the user is typing, leave the live draft in the
 editor. Offer the rejected input with its original staged attachments when the

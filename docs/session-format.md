@@ -84,10 +84,10 @@ The outer fields are `version: 1`, `session_id`, `sequence`, `event`, UTC `time`
 | `memory.proposed` | Optional candidate ID, proposed scope, source `tool.started` sequence, and `queued` or `duplicate` status. Candidate text lives in the private approval queue. | Audit only. Replay does not queue the proposal again. |
 | `memory.dreamed` | The dreaming `status`, source session IDs, candidate IDs, `dropped_candidates` (the reply's invalid or surplus items, which were left out one by one) and the recorded cost. The status is `completed` (the reply was read and its candidates queued), `cancelled` (Wippen exited before the request was sent, so none was), `abandoned` (the user quit without waiting for the request, so its charge is unknown) or `error` (the request failed, the reply was not a final answer holding a JSON list, or a local write failed). The dream log starts with `memory_dream: true`, the quoted cost in `dream_quote`, and `dream_sources`. | Audit only. Dream logs record usage and do not open as conversations or enter recall. |
 | `inbox.discarded` (v8) | Completion ID and sequence dismissed by the user. | Prevent reconciliation from recreating this notice. |
-| `inbox.paused` (v8) | The interactive run was interrupted outside normal reply completion, or Ctrl+C cleared unsent text at the idle prompt while messages were waiting. | Hold automatic delivery across resume, just as for a cancelled `reply.finished`. |
+| `inbox.paused` (v8) | The interactive run was interrupted outside normal reply completion, or Ctrl+C cleared unsent text at the idle prompt while messages were waiting. Also written before a cancelled `reply.finished` in a log below v8 whose spool exists, and on reopening a log whose input was left open, such as after a closed terminal or a kill, when the session has used messaging. | Hold automatic delivery across resume, just as for a cancelled `reply.finished` at v8. A cancelled reply below v8, from a writer without an inbox, holds nothing. |
 | `inbox.resumed` (v8) | The user requested `/tasks resume`. | Release the hold without resetting the wake count or usage. A direct user input also releases it. |
 | `subagent.background_started` (v8) | Parent call, turn, child session, input revision, remaining deadline, write scope and unique background run ID. | Reserve a completion until delivery or dismissal. Recover unresolved runs from child journals without restarting tools. |
-| `inbox.delivered` (v8) | Recipient turn, ordered `inbox` entries and rendered text. Each entry carries a host ID, recipient sequence, sender, kind, text and trust flag. | Verify receipts, order and attribution, append the exact text after the paired batch and retain this boundary across an interruption. |
+| `inbox.delivered` (v8) | Recipient turn, ordered `inbox` entries, rendered text and `wake`. `wake` is true when a child that had finished its reply resumes for this mail. Each entry carries a host ID, recipient sequence, sender, kind, text and trust flag. A steer also carries `target`, the journal sequence of the task it corrects (zero for a one-shot task). | Verify receipts, order and attribution, append the exact text after the paired batch and retain this boundary across an interruption. A `wake` delivery of agent notices consumes an automatic wake. |
 | `conversation.rewound` (v7) | `input_sequence` points to an earlier user input. Append it after the user chooses to rewind the conversation, with or without file restoration. | Use the conversation, pending messages, last answer, context meter, draft, workspace instructions, rules, roots, todos and file read records at the selected input boundary. A path first read or written after it becomes unread, so the file tools require a fresh read before changing it. Retain cumulative usage, the turn sequence and the sticky untrusted marker. |
 | `files.rewind_started` | `input_sequence` identifies the restoration target. The event's own sequence serves as the input sequence for the inverse copies and post-write digests. | No change to the model window. An undo uses the writes in this operation, even if the process stops partway through it. |
 | `file.before_write` | `input_sequence`, canonical `path`, and `state`: `absent`, `copied` (with `sha256` and `size_bytes`), `too_large`, `unreadable` (a write-only file that `write_file` replaces without a copy), `session_limit`, or `archive_unavailable`. The event reaches disk before the first built-in write to the path for this input. An unsuccessful attempt can leave a copy without a matching write. | Index the pre-write state for file restoration. No change to the model window. |
@@ -282,8 +282,10 @@ neither a live route nor authority to re-create the original notices.
 A `user.message` containing `inbox` atomically starts a new input with its receipts. A trust marker
 precedes delivery of marked text. Keep receipts independent of rewind. A
 branch copies the retained text and starts with its own empty spool.
-Only a new input made entirely of agent notices consumes an automatic wake.
-An explicit input or steer resets the count.
+A new input made entirely of agent notices, or a child's `wake` delivery
+made entirely of them, consumes an automatic wake. A direct input, or any
+delivery that includes user input, resets the count. Other deliveries after
+a paired batch leave it unchanged.
 
 Before reopening the log or sending a model request, validate **every recorded attachment reference**, including those in interrupted inputs and history covered by compaction. Each must resolve to a regular file in the session's attachment store with the recorded byte length and SHA-256 digest. For an unknown block type, invalid path, missing file, or size or digest mismatch, raise `ResumeError` with the source event's sequence number. Once validation succeeds, rebuild the in-memory blocks from those bytes and apply the existing rules for unfinished inputs and compaction windows.
 
@@ -364,6 +366,11 @@ also be withdrawn on an initial context refusal. Restore the prior instruction
 revision and conversation, keep the incurred usage and leave the delivery ID
 consumed. An `inbox.delivered` event inside an open exchange retains that
 exchange on interruption. The session picker follows these same boundaries.
+
+Writers deliver nothing with a new input's first request, so a refusal there
+withdraws only that input and pending messages stay in the spool. Replay still
+accepts an `inbox.delivered` directly after `user.message` from the first v8
+writer.
 
 An `inbox.delivered` message may immediately follow the pending tool batch.
 Live recovery and replay can replace a refused part in that batch while keeping
