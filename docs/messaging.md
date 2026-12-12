@@ -18,6 +18,9 @@ delivery distinct without adding a database.
    recipient sequence, publish the item and only then acknowledge it.
 2. At an eligible boundary, take the oldest eligible prefix. The recipient
    finishes its tool batch first. Queued inputs wait for a separate run.
+   A new input's first request carries only that input, so a refusal can
+   still withdraw it and compaction keeps it whole. Pending mail waits for
+   the first paired tool boundary or the next idle wake.
 3. Commit the exact text and receipts together. Sync this record before
    making the next request. Any inherited trust restriction is recorded first.
 4. On reads, subtract journaled IDs. The next enqueue or discard physically

@@ -23,7 +23,7 @@ from wippen.core.background import Job
 from wippen.core.compaction_user_context import recorded_user_inputs
 from wippen.core.context import ContextLimits
 from wippen.core.events import EventLog
-from wippen.core.inbox import InboxError
+from wippen.core.inbox import InboxError, rendered
 from wippen.core.input_draft import InputDraft
 from wippen.core.loop import run
 from wippen.core.messages import Conversation, ToolCall, UserMessage
@@ -163,12 +163,15 @@ class BackgroundTests(TestCase):
                     self.assertFalse(repl._deliver_waiting())
                     repl.send("Continue explicitly")
                     self.assertEqual(len(parent.conversations), 2)
+                    self.assertEqual(parent.conversations[1].messages[-1].text, "Continue explicitly")
                     self.assertEqual(repl.tokens, 27)
-                    self.assertFalse(repl.log.inbox.pending())
+                    # The new input's first request carries only that input.
+                    self.assertEqual(repl.log.inbox.pending(), [notice])
                     repl.log.inbox.enqueue("mail", "New task update")
                     self.reopen(repl)
                     self.assertTrue(repl._deliver_waiting())
                     self.assertEqual(repl.answer, "Next update")
+                    self.assertFalse(repl.log.inbox.pending())
 
     def test_automatic_replies_and_late_steers_only_spend_the_remainder(self):
         for kind in ("mail", "steer"):
@@ -192,11 +195,13 @@ class BackgroundTests(TestCase):
                         self.assertTrue(repl._deliver_waiting())
                         self.assertEqual(repl.answer, "Next")
                         self.assertEqual(repl.tokens, 25)
-                        self.assertFalse(repl.log.inbox.pending())
+                        self.assertEqual([row.text for row in repl.log.inbox.pending()], ["Held"])
                         self.reopen(repl)
                         repl.log.inbox.enqueue("mail", "Another update")
                         self.assertTrue(repl._deliver_waiting())
                         self.assertEqual(repl.answer, "Next update")
+                        self.assertIn("Held", model.conversations[-1].messages[-1].text)
+                        self.assertFalse(repl.log.inbox.pending())
 
     def test_budget_accounts_for_a_child_reconciled_at_startup_once(self):
         model = Session(reply("First"), reply("Would exceed the budget"))
@@ -367,20 +372,30 @@ class BackgroundTests(TestCase):
         user, = self.log.inbox.select(idle=True, byte_limit=5000)
         self.assertEqual(user.text, "User first")
         self.log.inbox.commit([user], turn=3, new_input=True)
-        model = Session(reply("Done"))
+        model = Session(reply("Done"), reply("Read them"))
         second = run(model, self.log, self.root, conversation=first.conversation.append(UserMessage(user.text)),
                      first_turn=3, input_sequence=self.log.sequence, context_limits=ContextLimits(10000),
                      max_turns=2, token_budget=None, registry=registry, on_text=lambda _: None)
         self.log.append("reply.finished", answer=second.answer, tokens=second.tokens, stop_reason=second.stop_reason)
-        self.assertEqual(model.conversations[0].messages[-2].text, "User first")
-        self.assertEqual(model.conversations[0].messages[-1].text.count("Agent completion"), 6)
+        # The queued input runs alone. The results wait for the next idle wake.
+        self.assertEqual(model.conversations[0].messages[-1].text, "User first")
+        self.assertEqual(len(self.log.inbox.pending()), 6)
+        notices = self.log.inbox.select(idle=True, byte_limit=5000)
+        self.assertEqual(len(notices), 6)
+        self.log.inbox.commit(notices, turn=second.last_turn + 1, new_input=True)
+        wake = second.conversation.append(UserMessage(rendered(notices)))
+        third = run(model, self.log, self.root, conversation=wake, first_turn=second.last_turn + 1,
+                    input_sequence=self.log.sequence, context_limits=ContextLimits(10000),
+                    max_turns=2, token_budget=None, registry=registry, on_text=lambda _: None)
+        self.log.append("reply.finished", answer=third.answer, tokens=third.tokens, stop_reason=third.stop_reason)
+        self.assertEqual(model.conversations[1].messages[-1].text.count("Agent completion"), 6)
         self.assertFalse(self.log.inbox.pending())
         self.assertEqual(len(saved.receipts.runs), 6)
         self.assertEqual(len(saved.receipts.delivered), 7)
-        self.assertEqual(saved.receipts.wakes, 0)
+        self.assertEqual(saved.receipts.wakes, 1)
         replay = restore(self.log.path, STARTED)
-        self.assertEqual(replay.conversation, second.conversation)
-        self.assertEqual(replay.tokens, 90)
+        self.assertEqual(replay.conversation, third.conversation)
+        self.assertEqual(replay.tokens, 100)
 
     def test_corrected_scope_survives_compaction_resume_fork_and_rewind(self):
         self.log = self.enterContext(EventLog(self.root / "logs"))

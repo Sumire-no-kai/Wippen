@@ -266,7 +266,7 @@ class Inbox:
         with self._locked():
             return self._read()[1]
 
-    def select(self, *, idle: bool, byte_limit: int, allow_wake: bool = True, first_request: bool = False,
+    def select(self, *, idle: bool, byte_limit: int, allow_wake: bool = True,
                steers_only: bool = False, queued_only: bool = False) -> list[Entry]:
         """Select an eligible prefix. A queued input always gets its own run."""
         task = self.receipts.instructions.task
@@ -275,10 +275,6 @@ class Inbox:
         rows = [row for row in self.pending() if row.kind != "steer" or row.target == task]
         if steers_only:
             rows = [row for row in rows if row.kind == "steer"]
-        elif first_request:
-            # The composer already admitted the user. Late steering still
-            # belongs to the next complete tool boundary.
-            rows = [row for row in rows if not row.user]
         elif idle:
             if self.receipts.paused:
                 return []
@@ -298,7 +294,7 @@ class Inbox:
         for row in rows:
             used += len(row.render().encode()) + (2 if batch else 0)
             if used > byte_limit:
-                if not batch and not first_request:
+                if not batch:
                     raise InboxError(f"Message {row.sequence} cannot fit. Shorten or discard it with /tasks discard {row.sequence}.")
                 break
             batch.append(row)

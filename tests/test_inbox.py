@@ -7,13 +7,37 @@ from unittest.mock import patch
 
 from test_repl import ScriptedSession, calling, events_of, workspace
 from test_resume import STARTED
-from wippen.core.context import ContextLimits
+from wippen.core.context import ContextLimits, ContextPolicy, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.inbox import InboxError, Inbox, MAX_PENDING
-from wippen.core.loop import run
-from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolMessage, UserMessage
+from wippen.core.loop import ModelSession, run
+from wippen.core.messages import (
+    AssistantMessage, ContextWindowError, Conversation, ModelReply, ToolMessage, UserMessage, message_record,
+)
 from wippen.core.sessions import list_sessions, restore
 from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
+
+
+def answer(text="done"):
+    return ModelReply(AssistantMessage(text), "end_turn", "end_turn", {}, 3)
+
+
+class Replies(ModelSession):
+    """Answer each request from its window, so compaction requests need no script."""
+
+    def __init__(self, reply):
+        self.reply = reply
+        self.seen = []
+
+    def prepare(self, conversation, *, allow_tools):
+        self.seen.append(conversation)
+        outcome = self.reply(conversation)
+
+        def send(*_):
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        return PreparedTurn(100, None, send)
 
 
 class InboxTests(TestCase):
@@ -160,3 +184,49 @@ class InboxTests(TestCase):
         self.box.enqueue("queue", "user first")
         self.box.commit(self.box.select(idle=True, byte_limit=1000), turn=3, new_input=True)
         self.assertEqual(self.box.receipts.wakes, 0)
+
+    def run_input(self, model, text, **options):
+        self.log.append("user.message", turn=1, text=text)
+        return run(model, self.log, self.root, conversation=Conversation.start(text), input_sequence=self.log.sequence,
+                   context_limits=ContextLimits(100_000), max_turns=3, token_budget=None, on_text=lambda _: None,
+                   **{"registry": ToolRegistry(()), **options})
+
+    def test_mail_pending_at_submission_leaves_a_refused_input_withdrawable(self):
+        self.box.enqueue("completion", "child finished", sender="b" * 32)
+        result = self.run_input(Replies(lambda _: ContextWindowError("prompt is too long")), "big paste")
+        self.assertEqual((result.stop_reason, result.input_withdrawn), ("context_limit", True))
+        self.assertEqual([row.kind for row in self.box.pending()], ["completion"])
+        self.assertNotIn("inbox.delivered", [row["event"] for row in events_of(self.log.path)])
+
+    def test_compaction_keeps_the_new_input_protected_while_mail_waits(self):
+        request = "Rename every widget to gadget. " + "x" * 200
+        self.log.append("user.message", turn=1, text="old " * 100)
+        self.log.append("turn.started", turn=1, allow_tools=True)
+        self.log.append("model.finished", turn=1, attempt=1, message=message_record(AssistantMessage("a " * 100)),
+                        tokens=1, stop_reason="end_turn", normalized_stop_reason="end_turn", usage={})
+        self.log.append("reply.finished", answer="a " * 100, stop_reason="end_turn", tokens=1)
+        conversation = restore(self.log.path, STARTED).conversation.append(UserMessage(request))
+        self.box.enqueue("completion", "child finished", sender="b" * 32)
+        self.log.append("user.message", turn=2, text=request)
+        model = Replies(lambda _: answer("summary or answer"))
+        result = run(model, self.log, self.root, conversation=conversation, first_turn=2, input_sequence=self.log.sequence,
+                     context_limits=ContextLimits(100_000), max_turns=3, token_budget=None, on_text=lambda _: None,
+                     context_policy=ContextPolicy(compact_at=50), registry=ToolRegistry(()))
+        self.assertIn("context.compacted", [row["event"] for row in events_of(self.log.path)])
+        self.assertEqual(model.seen[-1].messages[-1], UserMessage(request))
+        self.assertFalse(any("child finished" in getattr(item, "text", "") for item in model.seen[-1].messages))
+        self.assertEqual([row.kind for row in self.box.pending()], ["completion"])
+        self.log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+        self.assertEqual(restore(self.log.path, STARTED).conversation, result.conversation)
+
+    def test_mail_pending_at_submission_follows_the_first_paired_tool_batch(self):
+        self.box.enqueue("mail", "child data", sender="b" * 32)
+        model = ScriptedSession(calling("a"), answer())
+        tool = Tool(ToolDefinition("read_file", "read", {"type": "object"}), lambda _: "result")
+        result = self.run_input(model, "start", registry=ToolRegistry((tool,)))
+        self.assertEqual(model.seen[0].messages, (UserMessage("start"),))
+        self.assertIsInstance(model.seen[1].messages[-2], ToolMessage)
+        self.assertIn("child data", model.seen[1].messages[-1].text)
+        self.assertFalse(self.box.pending())
+        self.log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+        self.assertEqual(restore(self.log.path, STARTED).conversation, result.conversation)

@@ -365,6 +365,11 @@ revision and conversation, keep the incurred usage and leave the delivery ID
 consumed. An `inbox.delivered` event inside an open exchange retains that
 exchange on interruption. The session picker follows these same boundaries.
 
+Writers deliver nothing with a new input's first request, so a refusal there
+withdraws only that input and pending messages stay in the spool. Replay still
+accepts an `inbox.delivered` directly after `user.message` from the first v8
+writer.
+
 An `inbox.delivered` message may immediately follow the pending tool batch.
 Live recovery and replay can replace a refused part in that batch while keeping
 the delivery in place. The refusal must identify the exact message, call and
