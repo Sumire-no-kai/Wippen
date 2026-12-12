@@ -203,6 +203,11 @@ class Agents:
             if future.set_running_or_notify_cancel():
                 try:
                     future.set_result(callback(call))
+                except KeyboardInterrupt as exc:
+                    # Esc or Ctrl+C at an approval prompt stops the turn, as
+                    # for a foreground child: the child's batch and this run.
+                    future.set_exception(exc)
+                    raise
                 except BaseException as exc:
                     future.set_exception(exc)
 

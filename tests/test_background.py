@@ -665,6 +665,35 @@ class BackgroundTests(TestCase):
         self.assertEqual(approvals, [get_ident()])
         self.assertEqual(writes, [True])
 
+    def test_stopping_at_a_background_child_prompt_stops_the_parent(self):
+        for limits in ({}, dict(token_budget=1000)):
+            with self.subTest(limits=limits):
+                self.log = self.enterContext(EventLog(self.root / str(len(limits)), price=price))
+                self.log.append("session.started", task="Parent", **STARTED)
+                writes, prompts = [], []
+                tool = Tool(ToolDefinition("write_file", "write", {"type": "object"}, read_only=False),
+                            lambda _: writes.append(True) or "ok")
+                child = Session(reply(calls=(ToolCall("write", "write_file", {}),)), reply("Child done"))
+                registry = self.registry(child, write=lambda: ToolRegistry((read_file_tool(self.root), tool)))
+
+                def approve(call):
+                    prompts.append(call.name)
+                    raise KeyboardInterrupt
+
+                def prompt_queued(event, data):
+                    # Without a limit the owner services prompts at its next boundary.
+                    if event == "turn.finished":
+                        end = monotonic() + 3
+                        while self.log.agents._prompts.empty() and monotonic() < end:
+                            Event().wait(0.01)
+
+                parent = Session(reply(calls=(launch(access="write"),)), reply("Kept going"))
+                with patch.object(self.log, "_listeners", (prompt_queued,)), self.assertRaises(KeyboardInterrupt):
+                    self.run_parent(parent, registry, approve_tool=approve, **limits)
+                self.assertEqual((prompts, writes, len(parent.conversations)), (["write_file"], [], 1))
+                run, = self.log.inbox.receipts.runs.values()
+                self.assertEqual(run["status"], "cancelled")
+
     def test_uncertain_background_start_or_link_requires_replay(self):
         for boundary in ("start", "link"):
             with self.subTest(boundary=boundary):
