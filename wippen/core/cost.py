@@ -57,6 +57,16 @@ class SessionCost:
         return amount + (" + unknown" if self.unpriced_calls else "")
 
 
+def tokens_unknown(data: dict) -> bool:
+    """Whether a charge leaves token usage unknown.
+
+    A call without a token report does, unless the provider rejected it
+    before billing. A child settlement can also report a known part in
+    `tokens` and say that the rest is unknown.
+    """
+    return (data.get("tokens") is None and data.get("billing") != "http_rejected") or data.get("tokens_unknown") is True
+
+
 @dataclass(frozen=True)
 class TaskBaseline:
     """Session totals excluded from the current task. A missing token report invalidates the delta."""
@@ -70,7 +80,7 @@ class TaskBaseline:
             # remains part of the task, as do all child settlements.
             tokens = self.tokens + (data.get("tokens") or 0) if self.tokens is not None else None
             return TaskBaseline(tokens, self.cost.plus(charge or SessionCost.from_record(data.get("cost"))))
-        if data.get("tokens") is None and data.get("billing") != "http_rejected":
+        if tokens_unknown(data):
             return replace(self, tokens=None)
         return self
 

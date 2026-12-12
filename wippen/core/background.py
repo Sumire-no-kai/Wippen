@@ -11,7 +11,7 @@ from threading import Event, RLock, Thread
 from time import monotonic
 from uuid import uuid4
 
-from .cost import SessionCost
+from .cost import SessionCost, tokens_unknown
 from .events import EventLog, log_in_use
 from .inbox import InboxError, MAX_WAKES
 from .tool_registry import ToolError
@@ -36,6 +36,10 @@ class Job:
     child_id: str = ""
     status: str = "starting"
     tokens: int = 0
+    # The known part is in `tokens`. A missing report or an open request
+    # leaves the rest unknown, which a token limit must not ignore.
+    tokens_unknown: bool = False
+    requesting: bool = False
     cost: SessionCost = SessionCost()
     untrusted: bool = False
     result: str = ""
@@ -60,6 +64,15 @@ class Job:
 
     def charge(self, cost: SessionCost) -> None:
         self.cost = cost
+
+    def follow(self, event: str, data: dict) -> None:
+        """Watch the child's own events, as the cost ledger does for charges."""
+        if event in ("model.started", "context.compaction_started"):
+            self.requesting = True
+        elif event in ("model.finished", "context.compacted"):
+            self.requesting = False
+        if event in ("model.finished", "context.compacted", "subagent.linked") and "cost" in data:
+            self.tokens_unknown |= tokens_unknown(data)
 
     def mark(self, _source: str) -> None:
         self.untrusted = True
@@ -326,14 +339,17 @@ class Agents:
     def _settle(self, job: Job, *, recovered: bool = False) -> None:
         receipts = self.log.inbox.receipts
         start = receipts.runs[job.id]
-        label = f"Child {job.child_id} {job.status} (input revision {job.revision}, {job.tokens} tokens, {job.cost.display()})."
+        unknown = job.tokens_unknown or job.requesting
+        usage = f"{job.tokens} tokens" + (" + unknown" if unknown else "")
+        label = f"Child {job.child_id} {job.status} (input revision {job.revision}, {usage}, {job.cost.display()})."
         if job.revision != receipts.revision:
             label += " Earlier instructions. Check the latest user correction before using this result."
         snippet = job.result.split("\n\nChild session ID: ")[0][:1200]
         notice = label + (" " + snippet if snippet else " See the child log for details.")
         self.log.append("subagent.linked", turn=start["turn"], call_id=start["call_id"],
                         background_run_id=job.id, child_session_id=job.child_id, tokens=job.tokens,
-                        cost=job.cost.record(), status=job.status, notice=notice, untrusted=job.untrusted,
+                        **({"tokens_unknown": True} if unknown else {}), cost=job.cost.record(),
+                        status=job.status, notice=notice, untrusted=job.untrusted,
                         recovered=recovered, finished=_timestamp())
         self._publish(receipts.runs[job.id])
 
@@ -356,6 +372,7 @@ class Agents:
             path = self.log.path.parent / f"{child_id}.jsonl"
             if not path.exists():
                 job.cost = job.cost.plus(SessionCost.from_record(None))
+                job.tokens_unknown = True
                 job.untrusted = True
                 continue
             if log_in_use(path):
@@ -363,7 +380,7 @@ class Agents:
             metadata = session_start(path)
             if metadata.get("parent_session_id") != parent or metadata.get("background_run_id") != run_id:
                 raise ResumeError("Background child linkage does not match.")
-            child = restore(path, metadata)
+            child = restore(path, metadata, track_task_budget=True)
             if child.session_id != child_id:
                 raise ResumeError("Background child linkage does not match.")
             job.tokens += child.tokens
@@ -374,6 +391,9 @@ class Agents:
                               else child.finished_reason)
             if not child.finished_reason and not child.cost.unpriced_calls:
                 job.cost = job.cost.plus(SessionCost.from_record(None))
+            # A child that never finished may have had a request in flight.
+            # The baseline also catches reports missing in its own records.
+            job.tokens_unknown |= not child.finished_reason or child.task_baseline.tokens is None
             for nested_id, nested in child.receipts.runs.items():
                 if "status" not in nested:
                     pending.append((child_id, nested_id, nested["child_session_id"]))

@@ -270,7 +270,9 @@ class SubagentTool:
         def cancelled() -> bool:
             return parent.cancelled() or (deadline is not None and monotonic() >= deadline)
 
-        def report_cost(event: str, _data: dict) -> None:
+        def report_cost(event: str, data: dict) -> None:
+            if job is not None:
+                job.follow(event, data)
             if parent.report_child_cost is None:
                 return
             current = log.cost

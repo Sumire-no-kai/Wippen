@@ -249,6 +249,53 @@ class BackgroundTests(TestCase):
                     self.assertEqual(repl._deliver_waiting(), allowed)
                     self.assertEqual(len(model.conversations), 2 if allowed else 1)
 
+    def test_unknown_background_child_usage_holds_a_wake_under_a_token_limit(self):
+        def broken(*_):
+            # An unexpected failure leaves the request open in the child's log.
+            raise RuntimeError("adapter bug")
+
+        for name, step in (("no report", reply("Unmetered child", tokens=None)), ("open request", broken)):
+            with self.subTest(name):
+                model = Session(reply(calls=(launch(),)), reply("First"), reply("Woke"))
+                with self.interactive(model, tokens=100, registry=self.registry(Session(step))) as repl:
+                    repl.send("Work")
+                    run, = repl.log.inbox.receipts.runs.values()
+                    self.assertIs(run["tokens_unknown"], True)
+                    self.assertIn("0 tokens + unknown", run["notice"])
+                    repl.log.inbox.enqueue("mail", "Update")
+                    self.assertFalse(repl._deliver_waiting())
+                    self.reopen(repl)
+                    self.assertFalse(repl._deliver_waiting())
+                    self.assertEqual(len(model.conversations), 2)
+
+    def test_recovered_child_with_unknown_usage_holds_a_wake_under_a_token_limit(self):
+        # An open request, and a finished child whose last call had no report.
+        endings = (
+            [("model.started", dict(turn=1))],
+            [("model.finished", dict(message=None, tokens=None, usage=None, billing="unknown")),
+             ("session.finished", dict(answer="Done", tokens=0, stop_reason="end_turn"))],
+        )
+        for ending in endings:
+            with self.subTest(ending=ending[0][0]):
+                model = Session(reply("First"), reply("Woke"))
+                with self.interactive(model, tokens=100) as repl:
+                    repl.send("Work")
+                    key = "a" * 32
+                    with EventLog(repl.log.path.parent, price=price) as child:
+                        child.append("session.started", **self.child_started, task="Child",
+                                     background_run_id=key, parent_session_id=repl.log.session_id)
+                        repl.log.append("subagent.background_started", background_run_id=key,
+                                        child_session_id=child.session_id, turn=1, call_id="a",
+                                        revision=repl.log.inbox.receipts.revision)
+                        for event, data in ending:
+                            child.append(event, **data)
+                    repl.log.inbox.enqueue("mail", "Update")
+                    for _ in range(2):
+                        self.reopen(repl)
+                        self.assertIs(repl.log.inbox.receipts.runs[key]["tokens_unknown"], True)
+                        self.assertFalse(repl._deliver_waiting())
+                    self.assertEqual(len(model.conversations), 1)
+
     def test_unlimited_or_token_only_wakes_do_not_require_a_price(self):
         for tokens in (None, 30):
             with self.subTest(tokens=tokens):
