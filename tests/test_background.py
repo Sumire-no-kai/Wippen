@@ -7,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, get_ident
+from time import monotonic
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -18,6 +19,7 @@ from test_repl import settings
 from test_resume import STARTED
 from test_subagents import Session, entries, reply
 from wippen.core.branching import fork_session
+from wippen.core.background import Job
 from wippen.core.compaction_user_context import recorded_user_inputs
 from wippen.core.context import ContextLimits
 from wippen.core.events import EventLog
@@ -25,7 +27,7 @@ from wippen.core.inbox import InboxError
 from wippen.core.input_draft import InputDraft
 from wippen.core.loop import run
 from wippen.core.messages import Conversation, ToolCall, UserMessage
-from wippen.core.sessions import restore, restore_before_input
+from wippen.core.sessions import ResumeError, restore, restore_before_input
 from wippen.core.tool_batches import execute_tool_batch
 from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolError, ToolRegistry
 from wippen.repl.session import Repl
@@ -308,6 +310,22 @@ class BackgroundTests(TestCase):
                     self.assertEqual([row.text for row in repl.log.inbox.pending()], ["Correction"])
                     self.assertEqual(len(model.conversations), attempts)
 
+    def test_exhausted_correction_cannot_block_or_amend_queued_work(self):
+        for limits in (dict(tokens=10), dict(usd="0.01")):
+            with self.subTest(limits=limits):
+                model = Session(reply("First"), reply("Second"))
+                with self.interactive(model, **limits) as repl:
+                    repl.send("A")
+                    repl.log.inbox.enqueue("queue", "B")
+                    repl.log.inbox.enqueue("steer", "Only for A")
+                    self.reopen(repl)
+                    self.assertTrue(repl._deliver_waiting())
+                    self.assertEqual(model.conversations[-1].messages[-1].text, "B")
+                    self.reopen(repl)
+                    self.assertFalse(repl._deliver_waiting())
+                    self.assertEqual([row.text for row in repl.log.inbox.pending()], ["Only for A"])
+                    self.assertEqual(repl.log.inbox.receipts.instructions.delegate("B"), "B")
+
     def test_deadline_required_and_failure_before_start_releases_slot(self):
         result, = self.batch(self.registry(timeout=None), launch())
         self.assertTrue(result.is_error)
@@ -435,6 +453,63 @@ class BackgroundTests(TestCase):
         self.assertIn("Earlier instructions", b["notice"])
         self.assertIn("Sibling finished", b["notice"])
 
+    def check_correction_while_draining(self, *, during_wait, **limits):
+        started, delivered = Event(), Event()
+        writes = []
+
+        def generate(*_):
+            if not during_wait:
+                self.log.inbox.enqueue("steer", "Review only.")
+            return reply(calls=(launch(access="write"),))
+
+        def child(*_):
+            started.set()
+            if not delivered.wait(4):
+                return reply("Missed the correction")
+            return reply(calls=(ToolCall("write", "write_file", {}),))
+
+        def on_event(event, data):
+            if event == "turn.finished" and data["turn"] == 1:
+                self.assertTrue(started.wait(4))
+            if event == "inbox.delivered":
+                delivered.set()
+
+        original = self.log.agents._approve_waiting
+        submitted = False
+
+        def during_drain():
+            nonlocal submitted
+            if during_wait and not submitted and started.is_set():
+                submitted = True
+                self.log.inbox.enqueue("steer", "Review only.")
+            original()
+
+        tool = Tool(ToolDefinition("write_file", "write", {"type": "object"}, read_only=False),
+                    lambda _: writes.append(True) or "ok")
+        registry = self.registry(Session(child), write=lambda: ToolRegistry((read_file_tool(self.root), tool)))
+        parent = Session(generate, reply("Reviewed"))
+        with patch.object(self.log, "_listeners", (on_event,)), patch.object(
+            self.log.agents, "_approve_waiting", side_effect=during_drain,
+        ):
+            result = self.run_parent(parent, registry, approve_tool=lambda _: ToolApproval(True, "user"), **limits)
+        self.assertEqual(writes, [])
+        self.assertEqual(result.answer, "Reviewed")
+        self.assertEqual(result.tokens, 30)
+        self.assertEqual(parent.conversations[1].messages[-1].text, "Review only.")
+        records = entries(self.log.path)
+        events = [r["event"] for r in records]
+        self.assertLess(events.index("turn.finished"), events.index("inbox.delivered"))
+        self.assertLess(events.index("inbox.delivered"), events.index("subagent.linked"))
+        self.assertLess(events.index("subagent.linked"), events.index("model.started", events.index("turn.finished")))
+        self.assertEqual(records[events.index("subagent.linked")]["data"]["status"], "cancelled")
+        self.assertEqual(restore(self.log.path, STARTED).conversation, result.conversation)
+
+    def test_pending_steer_before_token_drain(self):
+        self.check_correction_while_draining(during_wait=False, token_budget=1000)
+
+    def test_new_steer_during_cost_drain(self):
+        self.check_correction_while_draining(during_wait=True, max_cost=Decimal("1"))
+
     def test_exact_addresses_sibling_mail_and_terminal_child_wake(self):
         release = Event()
 
@@ -526,6 +601,112 @@ class BackgroundTests(TestCase):
         self.log.agents.collect(drain=True)
         self.assertEqual(approvals, [get_ident()])
         self.assertEqual(writes, [True])
+
+    def test_uncertain_background_start_or_link_requires_replay(self):
+        for boundary in ("start", "link"):
+            with self.subTest(boundary=boundary):
+                ran = Event()
+                with EventLog(self.root / boundary) as parent:
+                    parent.append("session.started", task=None, interactive=True, **STARTED)
+                    job = Job(monotonic() + 5, 0, False)
+
+                    def work():
+                        job.started("a" * 32)
+                        ran.set()
+                        job.tokens = 13
+                        return "done"
+
+                    def start():
+                        parent.agents.start(job, work, limit=1, turn=1, call_id="child", cancelled=lambda: False)
+
+                    if boundary == "link":
+                        start()
+                        self.assertTrue(job.done.wait(3))
+                    with patch("wippen.core.events.os.fsync", side_effect=OSError("sync")):
+                        with self.assertRaisesRegex(OSError, "sync"):
+                            if boundary == "start":
+                                start()
+                            else:
+                                parent.agents.collect(drain=True)
+                    self.assertFalse(job.thread.is_alive())
+                    self.assertEqual(ran.is_set(), boundary == "link")
+                    with self.assertRaisesRegex(OSError, "resume"):
+                        parent.append("session.finished", answer="", tokens=0)
+                saved = restore(parent.path, STARTED)
+                self.assertEqual(saved.sequence, 2 if boundary == "start" else 3)
+                with EventLog.reopen(saved.path, saved.session_id, saved.sequence, saved.read_size,
+                                     version=saved.version, cost=saved.cost) as reopened:
+                    reopened.inbox.receipts = saved.receipts
+                    reopened.append("session.resumed", after_sequence=saved.sequence)
+                    self.assertEqual(reopened.agents.reconcile(), 0)
+                    self.assertEqual(reopened.agents.reconcile(), 0)
+                    self.assertEqual(len(reopened.inbox.pending()), 1)
+                self.assertEqual(sum(r["event"] == "subagent.linked" for r in entries(parent.path)), 1)
+                restore(parent.path, STARTED)
+
+    def test_recover_unsettled_descendant_once_and_preserve_known_cost_and_trust(self):
+        first, second = "a" * 32, "b" * 32
+        with EventLog(self.log.path.parent, price=price) as middle:
+            middle.append("session.started", task="Middle", **STARTED, parent_session_id=self.log.session_id,
+                          background_run_id=first)
+            self.log.append("subagent.background_started", background_run_id=first, child_session_id=middle.session_id,
+                            turn=1, revision=0, call_id="middle")
+            middle.append("model.finished", message=None, tokens=11, usage={})
+            with EventLog(self.log.path.parent, price=price) as leaf:
+                leaf.append("session.started", task="Leaf", **STARTED, parent_session_id=middle.session_id,
+                            background_run_id=second)
+                middle.append("subagent.background_started", background_run_id=second, child_session_id=leaf.session_id,
+                              turn=1, revision=0, call_id="leaf")
+                leaf.mark_untrusted("x", "child")
+                leaf.append("model.finished", message=None, tokens=37, usage={})
+                leaf.append("session.finished", answer="Done", tokens=37, stop_reason="end_turn")
+            # The middle process stopped before linking the finished leaf.
+        self.log.append("model.finished", message=None, tokens=5, usage={})
+        self.log.append("session.resumed", after_sequence=self.log.sequence, **STARTED)
+        before = [p.read_bytes() for p in (middle.path, leaf.path)]
+        self.assertEqual(self.log.agents.reconcile(), 48)
+        for _ in range(2):
+            saved = restore(self.log.path, STARTED)
+            self.assertEqual(saved.tokens, 53)
+            self.assertEqual(saved.cost.known_usd, Decimal("0.03"))
+            self.assertEqual(saved.cost.unpriced_calls, 1)
+            self.assertTrue(saved.receipts.runs[first]["untrusted"])
+            self.log.inbox.receipts = saved.receipts
+            self.assertEqual(self.log.agents.reconcile(), 0)
+        self.assertEqual(len(self.log.inbox.pending()), 1)
+        self.assertEqual([p.read_bytes() for p in (middle.path, leaf.path)], before)
+
+    def test_settled_descendant_does_not_need_its_own_log_again(self):
+        first, second = "a" * 32, "b" * 32
+        with EventLog(self.log.path.parent, price=price) as middle:
+            middle.append("session.started", task="Middle", **STARTED, parent_session_id=self.log.session_id,
+                          background_run_id=first)
+            self.log.append("subagent.background_started", background_run_id=first, child_session_id=middle.session_id,
+                            turn=1, revision=0, call_id="middle")
+            middle.append("subagent.background_started", background_run_id=second, child_session_id="d" * 32,
+                          turn=1, revision=0, call_id="leaf")
+            middle.append("subagent.linked", background_run_id=second, child_session_id="d" * 32, tokens=37,
+                          status="completed", notice="Done", untrusted=False,
+                          cost={"currency": "USD", "known_usd": "0.01", "priced_calls": 1, "unpriced_calls": 0})
+            middle.append("session.finished", answer="Done", tokens=37, stop_reason="end_turn")
+        self.assertEqual(self.log.agents.reconcile(), 37)
+        self.assertEqual(self.log.cost.known_usd, Decimal("0.01"))
+        self.assertEqual(self.log.cost.unpriced_calls, 0)
+
+    def test_mismatched_nested_run_cannot_settle_an_ancestor(self):
+        with EventLog(self.log.path.parent) as middle, EventLog(self.log.path.parent) as leaf:
+            middle.append("session.started", task="Middle", **STARTED, parent_session_id=self.log.session_id,
+                          background_run_id="a" * 32)
+            self.log.append("subagent.background_started", background_run_id="a" * 32,
+                            child_session_id=middle.session_id, turn=1, revision=0)
+            middle.append("subagent.background_started", background_run_id="b" * 32,
+                          child_session_id=leaf.session_id, turn=1, revision=0)
+            leaf.append("session.started", task="Leaf", **STARTED, parent_session_id=middle.session_id,
+                        background_run_id="c" * 32)
+        with self.assertRaisesRegex(ResumeError, "linkage"):
+            self.log.agents.reconcile()
+        self.assertFalse(self.log.inbox.pending())
+        self.assertNotIn("status", self.log.inbox.receipts.runs["a" * 32])
 
     def test_crash_before_settlement_after_child_finish_and_before_publish(self):
         with EventLog(self.root / "logs", price=price) as child:

@@ -122,7 +122,10 @@ def _stop_children_on_error(operation):
             return operation(session, log, workdir, **options)
         except BaseException:
             # A terminal can recover from an interrupt and reuse this same writer.
-            log.agents.collect(drain=True, cancel=True)
+            if log.write_failed:
+                log.agents.shutdown()
+            else:
+                log.agents.collect(drain=True, cancel=True)
             raise
     return guarded
 
@@ -234,16 +237,50 @@ def run(
         model_error = compacted.error or model_error
         return compacted.status == "ok" and not over_budget() and cost_stop() is None
 
+    def deliver(*, first_request: bool = False, steers_only: bool = False) -> None:
+        nonlocal conversation, protected_input, active_input, new_user
+        if not log.inbox.path.exists():
+            return
+        limit = context_limits.allowed_input(context_limits.reserve(context_limits.max_output_tokens or 1024))
+        available = limit - 32 - meter.estimate(conversation, tuple(session.tools), context_prefix)
+        entries = log.inbox.select(idle=False, byte_limit=max(0, available) * 3,
+                                   first_request=first_request, steers_only=steers_only)
+        if entries:
+            message = UserMessage(rendered(entries))
+            session.validate_input(message)
+            log.inbox.commit(entries, turn=next_turn, wake=waking_child)
+            conversation = conversation.append(message)
+            protected_input, new_user = message, None
+            if any(row.user for row in entries):
+                active_input = "\n".join(row.text for row in entries if row.user)
+
+    def steer_before_wait() -> bool:
+        nonlocal delivery_error
+        # During a budget drain, keep servicing corrections at the completed
+        # batch boundary. Mail alone should never consume this opportunity.
+        try:
+            deliver(steers_only=True)
+        except (InboxError, ModelError) as exc:
+            delivery_error = str(exc)
+            return False
+        return True
+
     # A metadata-attributed rejection did not produce a model decision. Give its
     # corrected continuation a distinct audit turn, with the same tool/limit policy.
     logical_turn = 1
     waking_child = False
+    bounded = token_budget is not None or max_cost is not None
+    delivery_error = None
     for next_turn in count(first_turn):
-        child_usage = log.agents.collect(drain=token_budget is not None or max_cost is not None,
-                                         cancelled=should_cancel)
+        after_tools = logical_turn > 1 and isinstance(conversation.messages[-1], ToolMessage)
+        child_usage = log.agents.collect(drain=bounded, cancelled=should_cancel,
+                                         before_wait=steer_before_wait if bounded and after_tools else None)
         tokens += child_usage
         if child_usage and on_usage:
             on_usage(tokens)
+        if delivery_error is not None:
+            stop_reason, model_error = "error", delivery_error
+            break
         if over_budget():
             stop_reason = "token_budget"
             break
@@ -259,19 +296,9 @@ def run(
         first_request = (logical_turn == 1 and overflow_turn is None and new_user is not None
                          and not new_user.content_blocks and log.inbox.receipts.wakes == 0)
         eligible = first_request or waking_child or (logical_turn > 1 and isinstance(conversation.messages[-1], ToolMessage))
-        if eligible and log.inbox.path.exists():
+        if eligible:
             try:
-                limit = context_limits.allowed_input(context_limits.reserve(context_limits.max_output_tokens or 1024))
-                available = limit - 32 - meter.estimate(conversation, tuple(session.tools), context_prefix)
-                entries = log.inbox.select(idle=False, byte_limit=max(0, available) * 3, first_request=first_request)
-                if entries:
-                    protected_input = UserMessage(rendered(entries))
-                    session.validate_input(protected_input)
-                    log.inbox.commit(entries, turn=next_turn, wake=waking_child)
-                    conversation = conversation.append(protected_input)
-                    if any(row.user for row in entries):
-                        active_input = "\n".join(row.text for row in entries if row.user)
-                    new_user = None
+                deliver(first_request=first_request)
             except (InboxError, ModelError) as exc:
                 stop_reason, model_error = "error", str(exc)
                 break

@@ -237,7 +237,8 @@ class Agents:
             yield (f"{key} • {status} • input revision {record['revision']} • "
                    f"queued {record.get('queued', 'unknown')} • last update {progress}")
 
-    def collect(self, *, drain: bool, cancel: bool = False, cancelled=None) -> int:
+    def collect(self, *, drain: bool, cancel: bool = False, cancelled=None,
+                before_wait: Callable[[], bool] | None = None) -> int:
         """Charge only on the owner. A capped parent drains before spending again."""
         tokens = 0
         for job in self._jobs.values():
@@ -247,6 +248,15 @@ class Agents:
             while not job.done.is_set():
                 if cancelled and cancelled():
                     job.stop.set()
+                elif before_wait is not None and any(
+                    item.writable and not item.stop.is_set() and not item.done.is_set() for item in self._jobs.values()
+                ):
+                    admitted = before_wait()
+                    # Check all siblings before servicing any queued approval,
+                    # including writers behind the child we are joining.
+                    for sibling in self._jobs.values():
+                        if sibling.writable and (not admitted or sibling.revision != self.log.inbox.receipts.revision):
+                            sibling.stop.set()
                 self._approve_waiting()
                 if not drain:
                     break
@@ -284,10 +294,46 @@ class Agents:
         self.log.inbox.enqueue("completion", record["notice"], identifier=record["background_run_id"],
                                sender=record["child_session_id"], untrusted=record["untrusted"])
 
-    def reconcile(self) -> int:
-        """Finish a broken handoff from recorded evidence. Never rerun the child."""
+    def _recover_job(self, key: str, record: dict) -> Job:
+        """Fold only unsettled edges. Linked subtrees are already in their parent's totals."""
         from .sessions import ResumeError, restore, session_start
 
+        job = Job(0, record["revision"], False, id=key, child_id=record["child_session_id"], status="interrupted")
+        pending = [(self.log.session_id, key, job.child_id)]
+        seen = {self.log.session_id}
+        while pending:
+            parent, run_id, child_id = pending.pop()
+            if child_id in seen:
+                raise ResumeError("Duplicate or cyclic background child linkage.")
+            seen.add(child_id)
+            path = self.log.path.parent / f"{child_id}.jsonl"
+            if not path.exists():
+                job.cost = job.cost.plus(SessionCost.from_record(None))
+                job.untrusted = True
+                continue
+            if log_in_use(path):
+                raise ResumeError("A linked background child is still running.")
+            metadata = session_start(path)
+            if metadata.get("parent_session_id") != parent or metadata.get("background_run_id") != run_id:
+                raise ResumeError("Background child linkage does not match.")
+            child = restore(path, metadata)
+            if child.session_id != child_id:
+                raise ResumeError("Background child linkage does not match.")
+            job.tokens += child.tokens
+            job.cost = job.cost.plus(child.cost)
+            job.untrusted |= child.untrusted
+            if child_id == job.child_id and child.finished_reason:
+                job.status = ("completed" if child.finished_reason in {"end_turn", "max_turns"} and child.answer
+                              else child.finished_reason)
+            if not child.finished_reason and not child.cost.unpriced_calls:
+                job.cost = job.cost.plus(SessionCost.from_record(None))
+            for nested_id, nested in child.receipts.runs.items():
+                if "status" not in nested:
+                    pending.append((child_id, nested_id, nested["child_session_id"]))
+        return job
+
+    def reconcile(self) -> int:
+        """Finish a broken handoff from recorded evidence. Never rerun the child."""
         tokens = 0
         receipts = self.log.inbox.receipts
         for key, record in tuple(receipts.runs.items()):
@@ -296,24 +342,7 @@ class Agents:
             if "status" in record:
                 self._publish(record)
                 continue
-            child_id = record["child_session_id"]
-            path = self.log.path.parent / f"{child_id}.jsonl"
-            job = Job(0, record["revision"], False, id=key, child_id=child_id, status="interrupted",
-                      cost=SessionCost.from_record(None), untrusted=True)
-            if path.exists() and log_in_use(path):
-                raise ResumeError("A linked background child is still running.")
-            if path.exists():
-                metadata = session_start(path)
-                child = restore(path, metadata)
-                if (child.session_id != child_id or metadata.get("parent_session_id") != self.log.session_id
-                        or metadata.get("background_run_id") != key):
-                    raise ResumeError("Background child linkage does not match.")
-                job.tokens, job.cost, job.untrusted = child.tokens, child.cost, child.untrusted
-                if child.finished_reason:
-                    job.status = ("completed" if child.finished_reason in {"end_turn", "max_turns"} and child.answer
-                                  else child.finished_reason)
-                elif not job.cost.unpriced_calls:
-                    job.cost = job.cost.plus(SessionCost.from_record(None))
+            job = self._recover_job(key, record)
             self._settle(job, recovered=True)
             tokens += job.tokens
         return tokens

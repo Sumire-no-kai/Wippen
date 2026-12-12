@@ -10,7 +10,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 
-from ..core.inbox import InboxError
+from ..core.inbox import Entry, InboxError, PublicationUnconfirmed
 from .display import STYLE
 
 
@@ -23,6 +23,7 @@ class Composer:
         self.owner = current_thread()
         self._requests = SimpleQueue()
         self._ended = Event()
+        self._unconfirmed: Entry | None = None
         bindings = KeyBindings()
 
         @bindings.add("enter")
@@ -39,11 +40,19 @@ class Composer:
                 return
             else:
                 kind = "queue" if event.key_sequence[-1].key == Keys.ControlI else "steer"
+                retry = self._unconfirmed
                 try:
-                    number = repl.log.inbox.enqueue(kind, text)
+                    if retry and (retry.kind, retry.text) == (kind, text):
+                        number = repl.log.inbox.enqueue(kind, text, identifier=retry.id)
+                    else:
+                        self._unconfirmed = None
+                        number = repl.log.inbox.enqueue(kind, text)
                 except InboxError as exc:
+                    if isinstance(exc, PublicationUnconfirmed):
+                        self._unconfirmed = exc.entry
                     self._show(lambda: repl.display.error(str(exc)))
                     return
+                self._unconfirmed = None
                 when = "after this answer" if kind == "queue" else "before the next request"
                 self._show(lambda: repl.display.notice(f"#{number} queued {when}"))
             buf.reset()
@@ -153,4 +162,7 @@ class Composer:
                 else:
                     self._complete(future, operation)
             worker.join()
+            # Never promote the already published submission to a fresh idle draft.
+            if self._unconfirmed and self.draft.strip() == self._unconfirmed.text:
+                self.draft = ""
         return outcome.result()

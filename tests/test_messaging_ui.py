@@ -5,11 +5,12 @@ from dataclasses import replace
 from threading import Event, current_thread
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
-from test_repl import ScriptedSession, calling, settings, workspace
+from test_repl import ScriptedSession, calling, events_of, settings, workspace
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolMessage, ToolResult, UserMessage
 from wippen.providers import anthropic_messages, chat_completions, openai_responses
 from wippen.providers.gemini_interactions import GeminiSession
@@ -67,10 +68,10 @@ class LiveInputTests(TestCase):
         self.repl.run_command("/tasks")
         self.assertEqual(self.repl.log.inbox.receipts.revision, before)
         self.repl.log.inbox.enqueue("queue", "Another task")
-        self.repl._delivery_paused = True
+        self.repl.log.append("inbox.paused")
         self.assertFalse(self.repl._deliver_waiting())
         self.repl.run_command("/tasks resume")
-        self.assertFalse(self.repl._delivery_paused)
+        self.assertFalse(self.repl.log.inbox.receipts.paused)
         self.assertEqual(len(self.repl.log.inbox.pending()), 1)
 
     def test_modal_runs_on_terminal_thread_and_preserves_editor(self):
@@ -109,6 +110,147 @@ class LiveInputTests(TestCase):
         self.assertTrue(composer.run(work))
         self.assertEqual(len(composer.draft), 8193)
         self.assertFalse(self.repl.log.inbox.pending())
+
+    def reopen(self):
+        path = self.repl.log.path
+        self.repl._close_session()
+        self.repl._open_session(self.repl._restore(path))
+
+    def test_uncertain_journal_write_never_reuses_the_delivery_sequence(self):
+        writer = self.repl.log
+        writer.inbox.enqueue("queue", "Once")
+        with patch("wippen.core.events.os.fsync", side_effect=OSError("uncertain")):
+            with self.assertRaisesRegex(OSError, "uncertain"):
+                self.repl._deliver_waiting()
+        with self.assertRaisesRegex(OSError, "resume"):
+            writer.append("reply.finished", answer=None, tokens=None)
+        for _ in range(2):
+            self.reopen()
+            self.assertFalse(self.repl.log.inbox.pending())
+            self.assertEqual(self.repl.conversation.messages, (UserMessage("Once"),))
+        records = events_of(writer.path)
+        self.assertEqual([row["sequence"] for row in records], list(range(1, len(records) + 1)))
+        self.assertEqual(records[2]["event"], "session.resumed")
+        self.assertEqual(sum(row["event"] == "user.message" for row in records), 1)
+
+    def test_directory_sync_retry_survives_resume_and_keeps_intentional_duplicates(self):
+        composer = Composer(self.repl)
+        box = self.repl.log.inbox
+        failed, confirmed = Event(), Event()
+        self.repl.display.error = lambda text: failed.set()
+        self.repl.display.notice = lambda text: confirmed.set()
+
+        def work():
+            self.keyboard.send_text("same operation\t")
+            self.assertTrue(failed.wait(3))
+            published, = box.pending()
+            self.keyboard.send_text("\t")
+            self.assertTrue(confirmed.wait(3))
+            self.assertEqual(box.pending(), [published])
+            confirmed.clear()
+            self.keyboard.send_text("same operation\t")
+            self.assertTrue(confirmed.wait(3))
+            return published
+
+        with patch.object(box, "_sync_directory", side_effect=[OSError("sync"), None, None]) as sync:
+            first = composer.run(work)
+            self.assertEqual(sync.call_count, 3)
+        self.reopen()
+        rows = self.repl.log.inbox.pending()
+        self.assertEqual(rows[0], first)
+        self.assertEqual([item.text for item in rows], ["same operation"] * 2)
+        self.assertNotEqual(rows[0].id, rows[1].id)
+
+    def test_uncertain_publication_cannot_become_an_idle_resubmission(self):
+        composer = Composer(self.repl)
+        failed = Event()
+        self.repl.display.error = lambda text: failed.set()
+
+        def work():
+            self.keyboard.send_text("only once\t")
+            self.assertTrue(failed.wait(3))
+
+        with patch.object(self.repl.log.inbox, "_sync_directory", side_effect=OSError("sync")):
+            composer.run(work)
+        self.assertFalse(composer.draft)
+        self.assertEqual([row.text for row in self.repl.log.inbox.pending()], ["only once"])
+
+    def test_cancelled_reply_pauses_delivery_until_explicit_resume(self):
+        repl = self.repl
+        repl.log.append("user.message", turn=1, text="First")
+        repl.log.inbox.enqueue("queue", "Next")
+        repl.log.append("reply.finished", answer="", tokens=0, stop_reason="cancelled")
+        for _ in range(2):
+            self.reopen()
+            repl.run_command("/tasks")
+            self.assertFalse(repl._deliver_waiting())
+            self.assertEqual(len(repl.log.inbox.pending()), 1)
+            self.assertEqual(self.model.seen, [])
+        repl.run_command("/tasks resume")
+        self.reopen()
+        self.assertTrue(repl._deliver_waiting())
+        self.assertFalse(repl.log.inbox.pending())
+
+    def test_stop_at_the_budget_boundary_holds_pending_work(self):
+        run = Composer.run
+
+        def stop_at_exit(composer, execute):
+            result = run(composer, execute)
+            composer.cancelled.set()
+            return replace(result, stop_reason="token_budget")
+
+        self.repl.log.inbox.enqueue("queue", "Pending")
+        with patch.object(Composer, "run", stop_at_exit):
+            self.repl.send("Work")
+        self.reopen()
+        self.assertTrue(self.repl.log.inbox.receipts.paused)
+        self.assertFalse(self.repl._deliver_waiting())
+        self.assertEqual([row.text for row in self.repl.log.inbox.pending()], ["Pending"])
+
+    def test_pause_belongs_to_one_session_and_direct_input_releases_it(self):
+        repl = self.repl
+        path = repl.log.path
+        repl.log.inbox.enqueue("queue", "Next")
+        repl.log.append("inbox.paused")
+        repl.new_session()
+        self.assertFalse(repl.log.inbox.receipts.paused)
+        self.assertTrue(repl._switch_session(repl._restore(path)))
+        self.assertFalse(repl._deliver_waiting())
+        repl.send("Continue")
+        self.reopen()
+        self.assertTrue(repl._deliver_waiting())
+
+    def test_late_corrections_precede_queued_work_and_cannot_amend_its_delegation(self):
+        repl = self.repl
+        repl.log.append("user.message", turn=1, text="A")
+        repl.log.append("reply.finished", answer="Done", tokens=0, stop_reason="end_turn")
+        box = repl.log.inbox
+        box.enqueue("queue", "B")
+        box.enqueue("steer", "Only for A")
+        box.enqueue("steer", "Also A")
+        self.reopen()
+        self.assertTrue(repl._deliver_waiting())
+        self.assertEqual(self.model.seen[0].messages[-1].text, "Only for A")
+        self.assertEqual(self.model.seen[1].messages[-1].text, "Also A")
+        self.reopen()
+        instructions = repl.log.inbox.receipts.instructions
+        self.assertEqual([row.text for row in instructions.corrections], ["Only for A", "Also A"])
+        self.assertTrue(repl._deliver_waiting())
+        self.assertEqual(self.model.seen[-1].messages[-1].text, "B")
+        self.reopen()
+        self.assertEqual(repl.log.inbox.receipts.instructions.delegate("B"), "B")
+
+    def test_old_steer_is_held_when_a_direct_prompt_overtakes_it(self):
+        repl = self.repl
+        repl.log.append("user.message", turn=1, text="A")
+        repl.log.append("reply.finished", answer="Done", tokens=0, stop_reason="end_turn")
+        repl.log.inbox.enqueue("steer", "Only for A")
+        self.reopen()
+        repl.send("B")
+        self.assertFalse(repl._deliver_waiting())
+        self.assertEqual([row.text for row in repl.log.inbox.pending()], ["Only for A"])
+        self.assertEqual(repl.log.inbox.receipts.instructions.delegate("B"), "B")
+        self.assertFalse(any(m.text == "Only for A" for m in self.model.seen[-1].messages if isinstance(m, UserMessage)))
 
 
 class EncodingTests(TestCase):

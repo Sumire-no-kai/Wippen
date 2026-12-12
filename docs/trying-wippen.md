@@ -538,8 +538,12 @@ and includes their usage. It keeps the parent's answer.
 
 During a running reply use `/tasks` for IDs, revisions, progress and
 pending deliveries. `/tasks stop CHILD_ID` requests a cooperative stop.
-Ctrl+C stops the whole run. At the idle prompt `/tasks resume` re-enables
-automatic delivery after a stop. Two consecutive mail-driven replies
+Ctrl+C stops the whole run. Automatic delivery stays paused even if you
+reopen the session. At the idle prompt use `/tasks resume` or submit a new
+request to release it. A late Enter correction goes to the running task
+before a queued Tab task. If you have already started another task, check
+`/tasks` for held corrections and use `/tasks discard NUMBER` to remove one.
+Two consecutive mail-driven replies
 exhaust the automatic allowance until another user input. See
 [session messaging](messaging.md) for recovery and cost limits.
 

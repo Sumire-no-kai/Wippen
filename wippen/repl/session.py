@@ -155,6 +155,10 @@ class _Completer(Completer):
                 )
 
 
+class _TaskBudgetError(InboxError):
+    """The current task cannot continue, but an independent queued task can start."""
+
+
 class Repl:
     """One interactive process. `/new` replaces the conversation and starts a new log."""
 
@@ -199,7 +203,6 @@ class Repl:
         self._typed_command: str | None = None
         self._refused_turn: int | None = None
         self._completion_notices: list[str] = []
-        self._delivery_paused = False
         self._task_baseline: TaskBaseline | None = None
         bindings = KeyBindings()
 
@@ -427,18 +430,26 @@ class Repl:
                 self.display.notice("The reply has arrived. Saving it before exiting.")
 
     def _deliver_waiting(self) -> bool:
-        if not self.live_input or self._delivery_paused:
+        if not self.live_input or self.log.inbox.receipts.paused:
             return False
         try:
             limits = self.settings.limits
             limit = limits.allowed_input(limits.reserve(limits.max_output_tokens or 1024))
-            items = self.log.inbox.select(idle=True, byte_limit=max(0, limit - 32) * 3)
+            byte_limit = max(0, limit - 32) * 3
+            items = self.log.inbox.select(idle=True, byte_limit=byte_limit)
             if not items:
                 if self.log.inbox.pending():
                     self.display.hint("Automatic replies paused. /tasks shows pending messages.")
                 return False
             before = self.log.sequence
-            self.send(rendered(items), entries=items)
+            try:
+                self.send(rendered(items), entries=items)
+            except _TaskBudgetError as exc:
+                items = self.log.inbox.select(idle=True, byte_limit=byte_limit, queued_only=True)
+                if not items:
+                    raise
+                self.display.hint(str(exc))
+                self.send(rendered(items), entries=items)
             return self.log.sequence > before
         except InboxError as exc:
             self.display.error(str(exc))
@@ -449,17 +460,17 @@ class Repl:
         tokens, usd = self.settings.token_budget, self.settings.max_cost
         if tokens is not None:
             if baseline.tokens is None:
-                raise InboxError("Task token usage unknown. Message kept pending. See /tasks or send a new input.")
+                raise _TaskBudgetError("Task token usage unknown. Message kept pending. See /tasks or send a new input.")
             tokens -= self.tokens - baseline.tokens
             if tokens <= 0:
-                raise InboxError("Task token budget reached. Message kept pending. See /tasks or send a new input.")
+                raise _TaskBudgetError("Task token budget reached. Message kept pending. See /tasks or send a new input.")
         if usd is not None:
             cost = self.log.cost
             if cost.unpriced_calls > baseline.cost.unpriced_calls:
-                raise InboxError("Task cost unknown. Message kept pending. See /tasks or send a new input.")
+                raise _TaskBudgetError("Task cost unknown. Message kept pending. See /tasks or send a new input.")
             usd -= cost.known_usd - baseline.cost.known_usd
             if usd <= 0:
-                raise InboxError("Task cost limit reached. Message kept pending. See /tasks or send a new input.")
+                raise _TaskBudgetError("Task cost limit reached. Message kept pending. See /tasks or send a new input.")
         return tokens, usd
 
     def send(self, typed: str, *, expanded: str | None = None, entries: list[Entry] | None = None) -> None:
@@ -512,7 +523,6 @@ class Repl:
         self._attachments.clear()
         self._draft = None
         self._refused_turn = None
-        self._delivery_paused = False
         self._pending = []
         self._timing = ReplyTiming()
         self.display.begin_reply()
@@ -536,6 +546,9 @@ class Repl:
                 composer = self._composer = Composer(self)
                 try:
                     result = composer.run(execute)
+                    if composer.cancelled.is_set() and result.stop_reason != "cancelled":
+                        # An explicit stop can coincide with a budget or error result.
+                        self.log.append("inbox.paused")
                 finally:
                     self._composer = None
                     if composer.draft:
@@ -546,7 +559,6 @@ class Repl:
             # Outside the loop's normal cancellation path, the log determines
             # which calls and billed usage already survived the interruption.
             self.turn = self._logged_turn
-            self._delivery_paused = True
             self._pending = pending
             self.display.after_interrupt()
             try:
@@ -593,12 +605,11 @@ class Repl:
         self.conversation = result.conversation
         self.turn = result.last_turn
         self.tokens += result.tokens
-        if result.stop_reason == "cancelled":
-            self._delivery_paused = True
-            self.display.hint("Automatic delivery paused. Use /tasks resume or send a new input.")
         self.answer = result.answer or self.answer
         self.last_timing = self._timing
         self._log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
+        if self.log.inbox.receipts.paused:
+            self.display.hint("Automatic delivery paused. Use /tasks resume or send a new input.")
         recovery = ""
         if result.rejected_media is not None or self._refused_turn == result.last_turn:
             recovery = self._image_recovery_hint(result.rejected_media)
@@ -736,6 +747,8 @@ class Repl:
         self.display.notice("Conversation restored. Review the draft before sending.")
 
     def _restore_interrupted_input(self) -> bool:
+        # A recovered tool batch closes the input without a cancelled reply.
+        self.log.append("inbox.paused")
         restored = restore(self.log.path, self.settings.started, price=self.settings.price,
                            track_task_budget=self.settings.has_task_budget)
         if not restored.record_recovery(self.log):
@@ -862,6 +875,8 @@ class Repl:
 
     def _session_notices(self) -> None:
         """Show non-blocking notices once at each session opening."""
+        if self.log.inbox.receipts.paused:
+            self.display.hint("Automatic delivery paused. Use /tasks resume or send a new input.")
         if self.settings.rules is not None and (warning := self.settings.rules.cap_warning()) is not None:
             self.display.error(warning)
         if self.settings.on_session_open is not None:
@@ -1043,7 +1058,6 @@ class Repl:
                 recovered_tokens = opening.log.agents.reconcile() if restored else 0
             self._session_resources = resources.pop_all()
         self._log = opening.log
-        self._delivery_paused = False
         self._allowed.clear()
         if self.settings.network is not None:
             self.settings.network.new_session()
@@ -1160,7 +1174,7 @@ class Repl:
             if self.settings.close_session_extensions is not None:
                 self.settings.close_session_extensions()
             # A failed recovery leaves the session totals unknown. Keep the last durable event.
-            if self._exit_status != 1:
+            if self._exit_status != 1 and not log.write_failed:
                 log.append("session.finished", answer=self.answer, stop_reason="exit", tokens=self.tokens)
         finally:
             if self.settings.current_log is not None:
@@ -1381,7 +1395,8 @@ def _tasks(repl: Repl, args: str) -> None:
         if args:
             command, _, value = args.partition(" ")
             if args == "resume" and repl._composer is None:
-                repl._delivery_paused = False
+                if repl.log.inbox.receipts.paused:
+                    repl.log.append("inbox.resumed")
                 repl.display.notice("Automatic delivery resumed.")
                 return
             if command == "stop":
@@ -1403,7 +1418,8 @@ def _tasks(repl: Repl, args: str) -> None:
         for summary in repl.log.agents.summaries():
             repl.display.notice(summary)
         for row in pending:
-            repl.display.notice(f"#{row.sequence} {row.kind} from {row.sender} ({len(row.text.encode())} bytes)")
+            held = " (earlier task, held)" if row.kind == "steer" and row.target != request.task else ""
+            repl.display.notice(f"#{row.sequence} {row.kind}{held} from {row.sender} ({len(row.text.encode())} bytes)")
     except (InboxError, ToolError) as exc:
         repl.display.error(str(exc))
 

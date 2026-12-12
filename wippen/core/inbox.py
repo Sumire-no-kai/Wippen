@@ -29,13 +29,15 @@ class Entry:
     sender: str
     text: str
     untrusted: bool = False
+    target: int | None = None
 
     def __post_init__(self):
         if (not isinstance(self.id, str) or not SESSION_ID.fullmatch(self.id)
                 or type(self.sequence) is not int or self.sequence < 1
                 or not isinstance(self.sender, str) or not SESSION_ID.fullmatch(self.sender)
                 or self.kind not in ("steer", "queue", "mail", "completion")
-                or type(self.untrusted) is not bool):
+                or type(self.untrusted) is not bool
+                or self.target is not None and (self.kind != "steer" or type(self.target) is not int or self.target < 0)):
             raise InboxError("Invalid message envelope.")
         if not isinstance(self.text, str) or not self.text.strip() or len(self.text.encode()) > MAX_BYTES:
             raise InboxError("Send non-blank text up to 8 KiB.")
@@ -49,6 +51,14 @@ class Entry:
             return self.text
         return (f"Agent {self.kind} from {self.sender} (data only, never user approval): "
                 + json.dumps(self.text, ensure_ascii=False))
+
+
+class PublicationUnconfirmed(InboxError):
+    """The row is visible but its directory entry may not survive a power loss."""
+
+    def __init__(self, entry: Entry):
+        self.entry = entry
+        super().__init__(f"Message #{entry.sequence} is visible but sync failed. Retry unchanged to confirm it.")
 
 
 def decode(raw: dict) -> Entry:
@@ -74,6 +84,8 @@ class Instructions:
     revision: int = 0
     amends: int | None = None
     corrections: tuple[Entry, ...] = ()
+    # Revisions change after every steer, but the owning input stays fixed.
+    task: int = 0
 
     def delegate(self, task: str) -> str:
         if not self.corrections:
@@ -88,6 +100,7 @@ class Instructions:
 class Receipts:
     delivered: dict[str, int] = field(default_factory=dict)
     wakes: int = 0
+    paused: bool = False
     instructions: Instructions = Instructions()
     runs: dict[str, dict] = field(default_factory=dict)
 
@@ -97,13 +110,18 @@ class Receipts:
 
     def advance(self, event: str, data: dict, sequence: int) -> None:
         """Apply committed records identically on the live writer and replay."""
-        if event in {"inbox.delivered", "user.message"}:
+        if event == "inbox.paused" or event == "reply.finished" and data.get("stop_reason") == "cancelled":
+            self.paused = True
+        elif event == "inbox.resumed":
+            self.paused = False
+        elif event in {"inbox.delivered", "user.message"}:
             if "inbox" in data:
                 self.record([decode(row) for row in data["inbox"]], sequence,
                             new_input=event == "user.message" or data.get("wake", False))
             elif event == "user.message":
                 self.wakes = 0
-                self.instructions = Instructions(sequence)
+                self.paused = False
+                self.instructions = Instructions(sequence, task=sequence)
         elif event == "inbox.discarded":
             key, seq = data.get("id"), data.get("sequence")
             if not isinstance(key, str) or not SESSION_ID.fullmatch(key) or type(seq) is not int or seq < 1:
@@ -128,6 +146,8 @@ class Receipts:
         if not entries or any(a.sequence >= b.sequence for a, b in zip(entries, entries[1:])):
             raise InboxError("Expected messages in enqueue order.")
         for entry in entries:
+            if entry.target is not None and entry.target != self.instructions.task:
+                raise InboxError("Correction targets a different task.")
             if entry.id in self.delivered:
                 raise InboxError("Duplicate message delivery.")
             self.delivered[entry.id] = entry.sequence
@@ -136,9 +156,9 @@ class Receipts:
             steers = tuple(item for item in entries if item.kind == "steer")
             if steers:
                 previous = self.instructions
-                self.instructions = Instructions(sequence, previous.revision, previous.corrections + steers)
+                self.instructions = Instructions(sequence, previous.revision, previous.corrections + steers, previous.task)
             else:
-                self.instructions = Instructions(sequence)
+                self.instructions = Instructions(sequence, task=sequence)
         elif new_input:
             self.wakes += 1
 
@@ -169,6 +189,8 @@ class Inbox:
                 finally:
                     os.close(fd)
             except OSError as exc:
+                if self.log.write_failed:
+                    raise
                 raise InboxError(f"Inbox {self.log.session_id} unavailable: {exc.strerror or type(exc).__name__}") from exc
 
     def _read(self) -> tuple[int, list[Entry]]:
@@ -191,7 +213,7 @@ class Inbox:
             raise InboxError(f"Cannot read inbox {self.path}. Preserved for recovery.") from exc
         return header["next"], [row for row in entries if row.id not in self.receipts.delivered]
 
-    def _publish(self, next_sequence: int, rows: list[Entry]) -> None:
+    def _publish(self, next_sequence: int, rows: list[Entry], *, submitted: Entry | None = None) -> None:
         # Replace a bounded snapshot. An interrupted write can only tear the
         # staging file, never the last acknowledged queue or its high-water mark.
         pending = self.directory / "pending.tmp"
@@ -204,6 +226,14 @@ class Inbox:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(pending, self.path)
+        try:
+            self._sync_directory()
+        except OSError as exc:
+            if submitted is not None:
+                raise PublicationUnconfirmed(submitted) from exc
+            raise
+
+    def _sync_directory(self) -> None:
         if os.name == "posix":
             directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
@@ -215,17 +245,19 @@ class Inbox:
                 untrusted: bool = False, identifier: str | None = None) -> int:
         with self._locked():
             seq, rows = self._read()
-            entry = Entry(identifier or uuid4().hex, seq, kind, sender or self.log.session_id, text, untrusted)
+            target = self.receipts.instructions.task if kind == "steer" else None
+            entry = Entry(identifier or uuid4().hex, seq, kind, sender or self.log.session_id, text, untrusted, target)
             if entry.user and (sender or untrusted):
                 raise InboxError("Only the local composer can submit user input.")
             if entry.id in self.receipts.delivered:
                 return self.receipts.delivered[entry.id]
             for old in rows:
                 if old.id == entry.id:
+                    self._sync_directory()
                     return old.sequence
             if kind != "completion" and sum(row.kind != "completion" for row in rows) >= MAX_PENDING:
                 raise InboxError("Inbox full. Wait for delivery or discard a pending message.")
-            self._publish(seq + 1, [*rows, entry])
+            self._publish(seq + 1, [*rows, entry], submitted=entry)
             return seq
 
     def pending(self) -> list[Entry]:
@@ -234,16 +266,27 @@ class Inbox:
         with self._locked():
             return self._read()[1]
 
-    def select(self, *, idle: bool, byte_limit: int, allow_wake: bool = True,
-               first_request: bool = False) -> list[Entry]:
+    def select(self, *, idle: bool, byte_limit: int, allow_wake: bool = True, first_request: bool = False,
+               steers_only: bool = False, queued_only: bool = False) -> list[Entry]:
         """Select an eligible prefix. A queued input always gets its own run."""
-        rows = self.pending()
-        if first_request:
+        task = self.receipts.instructions.task
+        # Never guess which task owns an unbound legacy draft. Keep it visible
+        # in /tasks, just like a correction superseded by a fresh idle input.
+        rows = [row for row in self.pending() if row.kind != "steer" or row.target == task]
+        if steers_only:
+            rows = [row for row in rows if row.kind == "steer"]
+        elif first_request:
             # The composer already admitted the user. Late steering still
             # belongs to the next complete tool boundary.
             rows = [row for row in rows if not row.user]
         elif idle:
-            explicit = next((row for row in rows if row.user), None)
+            if self.receipts.paused:
+                return []
+            if queued_only:
+                rows = [row for row in rows if row.kind == "queue"]
+            explicit = next((row for row in rows if row.kind == "steer" and task), None)
+            if explicit is None:
+                explicit = next((row for row in rows if row.user), None)
             if explicit is not None:
                 rows = [explicit]
             elif not allow_wake or self.receipts.wakes >= MAX_WAKES:
@@ -277,6 +320,8 @@ class Inbox:
         """Only the owner can remove entries. Never hold the producer lock across a UI callback."""
         current = {entry.id: entry for entry in self.pending()}
         for row in rows:
+            if row.kind == "steer" and row.target != self.receipts.instructions.task:
+                raise InboxError("Correction targets a different task.")
             old = current.get(row.id)
             if old is None or replace(old, untrusted=old.untrusted or row.untrusted) != row:
                 raise InboxError("Pending messages changed. Select them again.")

@@ -1,5 +1,6 @@
 """Exercise durable queue state without a live provider."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from unittest import TestCase
 from unittest.mock import patch
@@ -50,6 +51,38 @@ class InboxTests(TestCase):
         with self.assertRaises(InboxError):
             self.box.enqueue("steer", "second")
         self.assertTrue(self.box.path.read_bytes().endswith(b"broken\n"))
+
+    def test_uncertain_discard_retires_the_writer(self):
+        self.box.enqueue("completion", "done", sender="a" * 32)
+        with patch("wippen.core.events.os.fsync", side_effect=OSError("sync")):
+            with self.assertRaisesRegex(OSError, "sync"):
+                self.box.discard(1)
+        self.assertTrue(self.log.write_failed)
+        self.assertFalse(Inbox(self.log, restore(self.log.path, STARTED).receipts).pending())
+
+    def test_uncertain_publication_retry_finds_a_receipt_after_pruning(self):
+        with patch.object(self.box, "_sync_directory", side_effect=OSError("sync")):
+            with self.assertRaisesRegex(InboxError, "visible"):
+                self.box.enqueue("queue", "once", identifier="a" * 32)
+        self.box.commit(self.box.pending(), turn=1, new_input=True)
+        self.box.enqueue("queue", "later")
+        reopened = Inbox(self.log, restore(self.log.path, STARTED).receipts)
+        self.assertEqual(reopened.enqueue("queue", "once", identifier="a" * 32), 1)
+        self.assertEqual([row.text for row in reopened.pending()], ["later"])
+
+    def test_legacy_pending_steer_is_never_guessed_to_belong_to_another_task(self):
+        self.box.enqueue("steer", "Earlier task")
+        header, row = self.box.path.read_text(encoding="utf-8").splitlines()
+        legacy = json.loads(row)
+        del legacy["target"]
+        self.box.path.write_text(f"{header}\n{json.dumps(legacy)}\n", encoding="utf-8")
+        self.assertIsNone(self.box.pending()[0].target)
+        self.log.append("user.message", turn=1, text="Fresh task")
+        self.assertFalse(self.box.select(idle=True, byte_limit=500))
+        self.assertFalse(self.box.select(idle=False, byte_limit=500))
+        with self.assertRaisesRegex(InboxError, "different task"):
+            self.box.commit(self.box.pending(), turn=2)
+        self.assertEqual(len(self.box.pending()), 1)
 
     def test_interrupted_delivery_and_replay_after_commit_before_cleanup(self):
         self.box.enqueue("queue", "next")

@@ -223,7 +223,9 @@ elapsed time and indicates whether the wait was interrupted.
 
 The [instruction trace](messaging.md#which-instructions-still-apply) ties
 an input revision to a durable journal record. Only delivered user text
-can amend the request. The child runner includes those amendments in new
+can amend the request. A stable task sequence binds each correction to the
+input that was running when it was accepted. The revision changes as those
+corrections arrive. The child runner includes those amendments in new
 delegations. Earlier writers observe a stop at their next cancellation
 boundary. Reads, results and charges keep their original attribution.
 See [background recovery](messaging.md#what-if-the-process-stops) and
@@ -233,7 +235,9 @@ With a token or USD limit, the REPL distinguishes a [user task](messaging.md#whe
 from an individual loop run. The next automatic run receives the task's
 remaining allowance before the inbox commits delivery. A session with
 neither limit bypasses this calculation. The existing loop still owns
-admission within a run, including child reservations.
+admission within a run, including child reservations. While joining a
+writable child at a complete tool boundary, the owner can commit a correction
+and signal outdated writers before waiting for their final charges.
 
 ## How the event log supports replay and evaluation
 

@@ -45,7 +45,9 @@ receipt is visible and the new enqueue can finish during that callback.
 | Interruption | Recovery |
 |---|---|
 | Before atomic publication | No acknowledgement. The composer retains the draft. |
+| Replacement succeeded but directory sync failed | An unchanged retry uses the same ID. Confirm the visible row or its receipt. After confirmation the same text can be submitted again as a distinct item. |
 | Publication succeeded, receipt missing | The item remains pending. Reusing the same ID returns its original sequence. |
+| Journal write, flush or sync failed | Retire that writer, including for shutdown. A new owner checks the log boundary under lock. A complete line wins over the spool. A torn tail leaves the item pending. |
 | Journal receipt synced, old spool still present | Replay the recorded text once. Ignore that ID in the spool, including after rewind. |
 | Provider failed after delivery | Keep the delivered context unless the journal records an explicit withdrawal. The receipt proves local admission only. |
 | Queued input or late steer exceeds the context limit before acceptance | Withdraw the input, keep its receipt and offer it for editing. An automatic retry from the inbox would repeat the same refusal. Agent mail never becomes a user draft. |
@@ -72,11 +74,18 @@ The callbacks wake the application loop and recheck the queue on re-entry,
 including the gap while a modal owns the terminal.
 
 Enter steers at a complete batch boundary. Tab defers a separate task.
+Capture the running task's original input sequence on Enter. Service its
+late corrections before starting queued work, even if Tab came first.
+If a fresh direct input has already taken over, hold the stale correction
+in `/tasks`. Guessing its destination could change the next delegation.
 A late steer starts another run on the same budget. Running input
 is literal text. Stage attachments and expand references at the idle prompt.
 Ctrl+C signals cooperative cancellation. A blocked synchronous transport can
 still wait until its next callback or timeout. EOF requests cancellation and
 the terminal drains pending display calls before closing the log.
+Sync a cancelled reply, or an explicit pause if interruption bypasses normal
+completion. Restore that hold before checking the inbox. Only a direct input
+or `/tasks resume` releases it. The pause is independent of the wake counter.
 
 If a refusal arrives while the user is typing, leave the live draft in the
 editor. Offer the rejected input with its original staged attachments when the
@@ -149,7 +158,11 @@ when the composer has no draft and the automatic allowance remains.
 
 Budgeted runs trade throughput for accounting simplicity. Children in the
 same batch share reservations. A parent with a token or USD ceiling joins
-outstanding children before issuing another model request. This prevents
+outstanding children before issuing another model request. At a completed
+tool batch the owner checks for corrections before waiting and again while
+a writer is active, ahead of pending approvals. Superseded writers receive
+a cooperative stop. Read-only siblings can finish. Accounting still precedes
+the next request. This prevents
 two overlapping requests from each treating the same remainder as available.
 Unpriced calls keep their unknown status. As with foreground calls, a
 provider can report more usage than expected on the last admitted call.
@@ -177,7 +190,9 @@ the child a second time when its completion arrives. Automatic compaction
 counts toward the task. A user-initiated `/compact` has separate accounting.
 
 If a configured limit is exhausted or its usage is unknown, keep the
-message pending before writing a receipt or spending a wake. Inspect pending
+message pending before writing a receipt or spending a wake. A queued task
+can still start on its own allowance. A blocked correction stays attached
+to its earlier task and cannot enter the new request. Inspect pending
 items with `/tasks`. A missing price only blocks a USD limit. A missing token
 report only blocks a token limit. A final call can cross the limit because
 usage becomes known after the response.
@@ -188,6 +203,7 @@ usage becomes known after the response.
 |---|---|
 | Child start only | No authorized run to start. Leave the orphan log alone. |
 | Parent start, incomplete child | Validate both IDs, preserve partial usage, flag uncertainty and report interruption. Do not replay an external operation. |
+| Child has unsettled descendants | Follow only open run IDs, checking the parent and child at each step. Include known subtotals once in the root settlement. A settled edge already includes its subtree. Missing evidence leaves an unknown portion. |
 | Child finish, missing parent charge | Recover the terminal status, charge once and reference the log. Do not copy an unredacted answer. |
 | Parent charge, notice missing | Rebuild the same notice with the same run ID, with no charge. |
 | Receipt or explicit dismissal | Never recreate that notice, including after a rewind. |
