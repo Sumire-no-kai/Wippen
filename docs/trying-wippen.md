@@ -538,7 +538,8 @@ and includes their usage. It keeps the parent's answer.
 
 During a running reply use `/tasks` for IDs, revisions, progress and
 pending deliveries. `/tasks stop CHILD_ID` requests a cooperative stop.
-Ctrl+C stops the whole run. Automatic delivery stays paused even if you
+Ctrl+C stops the whole run. At the idle prompt, Ctrl+C that clears unsent
+text also pauses the work waiting behind it. Automatic delivery stays paused even if you
 reopen the session. At the idle prompt use `/tasks resume` or submit a new
 request to release it. A late Enter correction goes to the running task
 before a queued Tab task. If you have already started another task, check

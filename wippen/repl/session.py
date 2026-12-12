@@ -317,7 +317,9 @@ class Repl:
             if self.settings.on_start is not None:
                 self.settings.on_start(self)
             while self._exit_status is None:
-                if self._draft is None and not self._attachments:
+                # After one ctrl+c the prompt returns unchanged, so a second
+                # press quits instead of stopping a request started in between.
+                if self._quit_armed_until is None and self._draft is None and not self._attachments:
                     if self._withdrawn_drafts:
                         self._set_draft(self._withdrawn_drafts.pop())
                         self.display.notice("Restored the earlier rejected input for editing.")
@@ -330,8 +332,11 @@ class Repl:
                         placeholder=FormattedText([("class:placeholder", "Ask Wippen. / opens commands.")]),
                     )
                 except KeyboardInterrupt:
+                    cleared = draft is not None or bool(self._attachments or self._prompt.default_buffer.text.strip())
                     self._draft = None
                     self._attachments.clear()
+                    if cleared:
+                        self._pause_held_work()
                     now = self._clock()
                     if self._quit_armed_until is not None and now <= self._quit_armed_until:
                         break
@@ -428,6 +433,24 @@ class Repl:
                 if dream.abandon():
                     return
                 self.display.notice("The reply has arrived. Saving it before exiting.")
+
+    def _pause_held_work(self) -> None:
+        """Treat ctrl+c on unsent text as a stop for the work that text was holding back.
+
+        Otherwise clearing the editor would start the next queued task at once.
+        """
+        if not self.live_input or self.log.inbox.receipts.paused:
+            return
+        try:
+            pending = self.log.inbox.pending()
+        except InboxError as exc:
+            self.display.error(str(exc))
+            return
+        task = self.log.inbox.receipts.instructions.task
+        # A correction held for an earlier task never starts by itself.
+        if any(row.kind != "steer" or row.target == task for row in pending):
+            self.log.append("inbox.paused")
+            self.display.hint("Automatic delivery paused. Use /tasks resume or send a new input.")
 
     def _deliver_waiting(self) -> bool:
         if not self.live_input or self.log.inbox.receipts.paused:

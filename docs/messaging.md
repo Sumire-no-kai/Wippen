@@ -86,8 +86,11 @@ and says so. The closed editor keeps serving display calls until the worker
 returns and ignores Ctrl+C meanwhile, so recovery never reads a log that the
 worker is still writing.
 Sync a cancelled reply, or an explicit pause if interruption bypasses normal
-completion. Restore that hold before checking the inbox. Only a direct input
-or `/tasks resume` releases it. The pause is independent of the wake counter.
+completion. Ctrl+C that clears unsent text at the idle prompt also records a
+pause when work is waiting behind that text, and nothing starts between the
+two presses that quit. Restore that hold before checking the inbox. Only a
+direct input or `/tasks resume` releases it. The pause is independent of the
+wake counter.
 
 If a refusal arrives while the user is typing, leave the live draft in the
 editor. Offer the rejected input with its original staged attachments when the

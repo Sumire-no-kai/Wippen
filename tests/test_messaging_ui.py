@@ -1,6 +1,7 @@
 """Drive the production composer and request encoders without a real terminal."""
 
 import _thread
+import io
 import json
 from dataclasses import replace
 from threading import Event, current_thread, enumerate as threads
@@ -10,9 +11,11 @@ from unittest.mock import patch
 
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_repl import ScriptedSession, calling, events_of, settings, workspace
 from wippen.core.context import InputCount, PreparedTurn
+from wippen.core.input_draft import InputDraft
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolMessage, ToolResult, UserMessage
 from wippen.providers import anthropic_messages, chat_completions, openai_responses
 from wippen.providers.gemini_interactions import GeminiSession
@@ -344,6 +347,62 @@ class LiveInputTests(TestCase):
         self.assertEqual([row.text for row in repl.log.inbox.pending()], ["Only for A"])
         self.assertEqual(repl.log.inbox.receipts.instructions.delegate("B"), "B")
         self.assertFalse(any(m.text == "Only for A" for m in self.model.seen[-1].messages if isinstance(m, UserMessage)))
+
+
+class IdlePromptTests(TestCase):
+    """Drive the idle loop with scripted prompt results instead of key timing."""
+
+    def run_repl(self, answers, *, on_start=None):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        self.model = ScriptedSession(*[ModelReply(AssistantMessage("done"), "end_turn", "end_turn", {}, 1) for _ in range(3)])
+        self.shown = io.StringIO()
+        config = replace(settings(SimpleNamespace(session=lambda: self.model), root), on_start=on_start)
+        self.defaults = []
+        answers = iter(answers)
+        with create_pipe_input() as keyboard:
+            repl = Repl(config, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(self.shown))
+            repl.live_input = True
+            repl._clock = iter([0.0, 0.5, 2.0, 2.5]).__next__
+
+            def prompt(*args, default, **kwargs):
+                self.defaults.append(default)
+                answer = next(answers, EOFError)
+                if isinstance(answer, type) and issubclass(answer, BaseException):
+                    raise answer
+                return answer(repl) if callable(answer) else answer
+
+            with patch.object(repl._prompt, "prompt", prompt):
+                self.assertEqual(repl.run(), 0)
+        self.log = sorted((root / "logs").glob("*.jsonl"))[0]
+        repl._open_session(repl._restore(self.log))
+        self.addCleanup(repl._close_session)
+        return repl
+
+    def test_double_ctrl_c_on_a_draft_quits_without_starting_held_work(self):
+        def start(repl):
+            repl.log.inbox.enqueue("queue", "Task B")
+            repl._set_draft(InputDraft("unsent idea"))
+
+        repl = self.run_repl([KeyboardInterrupt, KeyboardInterrupt], on_start=start)
+        self.assertEqual(self.model.seen, [])
+        self.assertEqual(self.defaults, ["unsent idea", ""])
+        self.assertEqual([row.text for row in repl.log.inbox.pending()], ["Task B"])
+        # The cleared draft held the task back. It stays held after a resume.
+        self.assertTrue(repl.log.inbox.receipts.paused)
+        self.assertEqual(self.shown.getvalue().count("Automatic delivery paused"), 1)
+        self.assertEqual(self.shown.getvalue().count("press ctrl+c again to quit"), 1)
+
+    def test_work_arriving_between_two_ctrl_c_presses_does_not_start(self):
+        def arrive_then_interrupt(repl):
+            repl.log.inbox.enqueue("queue", "Arrived")
+            raise KeyboardInterrupt
+
+        repl = self.run_repl([arrive_then_interrupt, KeyboardInterrupt])
+        self.assertEqual(self.model.seen, [])
+        self.assertEqual([row.text for row in repl.log.inbox.pending()], ["Arrived"])
+        # Nothing was cleared, so nothing was paused either.
+        self.assertFalse(repl.log.inbox.receipts.paused)
 
 
 class EncodingTests(TestCase):
