@@ -31,6 +31,7 @@ from wippen.core.sessions import ResumeError, restore, restore_before_input
 from wippen.core.tool_batches import execute_tool_batch
 from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolError, ToolRegistry
 from wippen.repl.session import Repl
+from wippen.safety.policy import PermissionPolicy
 from wippen.tools.agent_messages import AGENT_TOOLS
 from wippen.tools.child_limits import ChildTree
 from wippen.tools.file_tools import read_file_tool
@@ -696,6 +697,164 @@ class BackgroundTests(TestCase):
         failure, = asked
         self.assertEqual((failure.call.id, failure.count, failure.result.is_error), ("l4", 3, True))
         self.assertIn(" failed (input revision 0", failure.result.text)
+
+    def test_marked_child_result_reaches_the_parent_marked(self):
+        class MarkingRead:
+            parallel_safe = True
+            definition = ToolDefinition("read_file", "Read a fixture.", {"type": "object"})
+
+            def invoke(self, call, context):
+                context.report_untrusted("mcp")
+                return "External text."
+
+        child = Session(reply(calls=(ToolCall("read", "read_file", {}),)), reply("Marked result"))
+        registry = ToolRegistry((self.subagent(child, read_tools=lambda: (MarkingRead(), *AGENT_TOOLS)), *AGENT_TOOLS))
+        self.batch(registry, launch())
+        self.log.agents.collect(drain=True)
+        # The child has closed, so only the recorded flag can mark its notice.
+        notice, = self.log.inbox.pending()
+        self.assertTrue(notice.untrusted)
+        self.assertIs(restore(self.log.path, STARTED).receipts.runs[notice.id]["untrusted"], True)
+        self.assertFalse(self.log.untrusted)
+        self.log.inbox.commit([notice], turn=2, new_input=True)
+        self.assertTrue(self.log.untrusted)
+
+    def test_a_running_background_child_holds_a_tree_slot(self):
+        self.tree = ChildTree(max_depth=2, max_concurrent=1)
+        release = Event()
+
+        def slow(*_):
+            self.assertTrue(release.wait(3))
+            return reply("Background")
+
+        registry = self.registry(Session(slow), Session(reply("Foreground")))
+        self.batch(registry, launch())
+        foreground, = self.batch(registry, ToolCall("fg", "run_subagent", {"task": "Check.", "access": "read"}))
+        release.set()
+        self.log.agents.collect(drain=True)
+        self.assertTrue(foreground.is_error)
+        self.assertIn("child-session limit is reached", foreground.text)
+
+    def test_a_child_wakes_for_mail_at_most_twice(self):
+        def answer(text):
+            def step(*_):
+                run, = self.log.inbox.receipts.runs.values()
+                self.log.agents.send(run["child_session_id"], f"After {text}")
+                return reply(text)
+            return step
+
+        child = Session(answer("one"), answer("two"), answer("three"), reply("four"))
+        self.batch(self.registry(child), launch())
+        self.log.agents.collect(drain=True)
+        self.assertEqual(len(child.conversations), 3)
+        self.assertIn("After two", child.conversations[2].messages[-1].text)
+        run, = self.log.inbox.receipts.runs.values()
+        self.assertEqual(run["status"], "completed")
+        self.assertIn("three", run["notice"])
+
+    def test_a_grandchild_cannot_address_its_grandparent(self):
+        with EventLog(self.root / "logs") as middle, EventLog(self.root / "logs") as leaf:
+            middle.append("session.started", task="Middle", **STARTED)
+            leaf.append("session.started", task="Leaf", **STARTED)
+            with self.log.agents.child(middle.agents), middle.agents.child(leaf.agents):
+                with self.assertRaises(ToolError):
+                    leaf.agents.send(self.log.session_id, "Past the middle")
+                self.assertEqual(leaf.agents.send(middle.session_id, "To my parent"), 1)
+        self.assertFalse(self.log.inbox.pending())
+
+    def test_recovery_without_the_child_log_marks_the_result_untrusted(self):
+        key = "f" * 32
+        self.log.append("subagent.background_started", background_run_id=key, child_session_id="d" * 32,
+                        turn=1, call_id="a", revision=0)
+        self.assertEqual(self.log.agents.reconcile(), 0)
+        record = self.log.inbox.receipts.runs[key]
+        self.assertEqual((record["status"], record["untrusted"], record["tokens_unknown"]), ("interrupted", True, True))
+        self.assertEqual(self.log.cost.unpriced_calls, 1)
+        notice, = self.log.inbox.pending()
+        self.assertTrue(notice.untrusted)
+
+    def test_a_sealed_child_refuses_mail_before_it_unregisters(self):
+        with EventLog(self.root / "logs") as child:
+            child.append("session.started", task="Child", **STARTED)
+            with self.log.agents.child(child.agents):
+                self.assertFalse(child.agents.wake_child(allowed=False))
+                with self.assertRaisesRegex(ToolError, "has finished"):
+                    self.log.agents.send(child.session_id, "Late")
+            self.assertFalse(child.inbox.pending())
+
+    def test_background_launches_never_share_a_parallel_group(self):
+        self.tree = ChildTree(max_depth=2, max_concurrent=3)
+        flags = []
+
+        def planner(calls, eligible):
+            flags.append(tuple(eligible))
+            return tuple((index,) for index in range(len(calls)))
+
+        registry = self.registry(Session(reply("A")), Session(reply("B")), Session(reply("C")))
+        foreground = ToolCall("c", "run_subagent", {"task": "Check.", "access": "read"})
+        execute_tool_batch((launch("a"), launch("b"), foreground), registry, self.log, 1, planner=planner)
+        self.log.agents.collect(drain=True)
+        # Only the foreground read child could overlap with other reads.
+        self.assertEqual(flags, [(False, False, True)])
+
+    def test_an_unanswered_child_prompt_ends_at_the_child_deadline(self):
+        job = Job(monotonic() + 0.2, 0, True)
+        asked = []
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(self.log.agents.approve, job, asked.append, ToolCall("w", "write_file", {}))
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    waiting.result(timeout=3)
+            finally:
+                job.stop.set()
+        self.log.agents._approve_waiting()
+        self.assertEqual(asked, [])
+
+    def test_a_correction_withdraws_a_stale_writer_prompt(self):
+        job = Job(monotonic() + 5, self.log.inbox.receipts.revision, True)
+        asked = []
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(self.log.agents.approve, job, lambda call: asked.append(call) or ToolApproval(True, "user"),
+                                  ToolCall("w", "write_file", {}))
+            end = monotonic() + 3
+            while self.log.agents._prompts.empty() and monotonic() < end:
+                Event().wait(0.01)
+            self.log.append("user.message", turn=2, text="Review only.")
+            self.log.agents._approve_waiting()
+            with self.assertRaises(KeyboardInterrupt):
+                waiting.result(timeout=3)
+        self.assertEqual(asked, [])
+        self.assertTrue(job.stop.is_set())
+
+    def test_a_correction_stops_a_writer_that_needs_no_prompt(self):
+        # Under auto-accept-edits, or an allow rule, no prompt can withdraw a stale writer.
+        for owner_checks in (False, True):
+            with self.subTest(owner_checks=owner_checks):
+                self.log = self.enterContext(EventLog(self.root / f"auto-{owner_checks}", price=price))
+                self.log.append("session.started", task="Parent", **STARTED)
+                release, writes = Event(), []
+
+                def pending(*_):
+                    self.assertTrue(release.wait(3))
+                    return reply(calls=(ToolCall("write", "write_file", {}),))
+
+                tool = Tool(ToolDefinition("write_file", "write", {"type": "object"}, read_only=False),
+                            lambda _: writes.append(True) or "ok")
+                registry = self.registry(Session(pending, reply("Done")), write=lambda: ToolRegistry(
+                    (read_file_tool(self.root), tool), policy=PermissionPolicy(mode="auto-accept-edits")))
+                self.batch(registry, launch(access="write"))
+                job, = self.log.agents._jobs.values()
+                self.log.append("user.message", turn=2, text="Review only.")
+                if owner_checks:
+                    # The owner stops the writer at its boundary, before the child looks.
+                    self.log.agents.collect(drain=False)
+                    self.assertTrue(job.stop.is_set())
+                release.set()
+                self.assertTrue(job.done.wait(3))
+                self.log.agents.collect(drain=True)
+                self.assertEqual(writes, [])
+                run, = self.log.inbox.receipts.runs.values()
+                self.assertEqual(run["status"], "cancelled")
 
     def test_parent_interrupt_does_not_restart_child(self):
         release = Event()
