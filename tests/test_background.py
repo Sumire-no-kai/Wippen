@@ -48,6 +48,7 @@ def price(*args, **kwargs):
 class BackgroundTests(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.child_started = {**STARTED, "workdir": str(self.root)}
         self.log = self.enterContext(EventLog(self.root / "logs", price=price))
         self.log.append("session.started", task="Parent", **STARTED)
         self.tree = ChildTree(max_depth=2, max_concurrent=2)
@@ -647,13 +648,13 @@ class BackgroundTests(TestCase):
     def test_recover_unsettled_descendant_once_and_preserve_known_cost_and_trust(self):
         first, second = "a" * 32, "b" * 32
         with EventLog(self.log.path.parent, price=price) as middle:
-            middle.append("session.started", task="Middle", **STARTED, parent_session_id=self.log.session_id,
+            middle.append("session.started", task="Middle", **self.child_started, parent_session_id=self.log.session_id,
                           background_run_id=first)
             self.log.append("subagent.background_started", background_run_id=first, child_session_id=middle.session_id,
                             turn=1, revision=0, call_id="middle")
             middle.append("model.finished", message=None, tokens=11, usage={})
             with EventLog(self.log.path.parent, price=price) as leaf:
-                leaf.append("session.started", task="Leaf", **STARTED, parent_session_id=middle.session_id,
+                leaf.append("session.started", task="Leaf", **self.child_started, parent_session_id=middle.session_id,
                             background_run_id=second)
                 middle.append("subagent.background_started", background_run_id=second, child_session_id=leaf.session_id,
                               turn=1, revision=0, call_id="leaf")
@@ -679,7 +680,7 @@ class BackgroundTests(TestCase):
     def test_settled_descendant_does_not_need_its_own_log_again(self):
         first, second = "a" * 32, "b" * 32
         with EventLog(self.log.path.parent, price=price) as middle:
-            middle.append("session.started", task="Middle", **STARTED, parent_session_id=self.log.session_id,
+            middle.append("session.started", task="Middle", **self.child_started, parent_session_id=self.log.session_id,
                           background_run_id=first)
             self.log.append("subagent.background_started", background_run_id=first, child_session_id=middle.session_id,
                             turn=1, revision=0, call_id="middle")
@@ -695,13 +696,13 @@ class BackgroundTests(TestCase):
 
     def test_mismatched_nested_run_cannot_settle_an_ancestor(self):
         with EventLog(self.log.path.parent) as middle, EventLog(self.log.path.parent) as leaf:
-            middle.append("session.started", task="Middle", **STARTED, parent_session_id=self.log.session_id,
+            middle.append("session.started", task="Middle", **self.child_started, parent_session_id=self.log.session_id,
                           background_run_id="a" * 32)
             self.log.append("subagent.background_started", background_run_id="a" * 32,
                             child_session_id=middle.session_id, turn=1, revision=0)
             middle.append("subagent.background_started", background_run_id="b" * 32,
                           child_session_id=leaf.session_id, turn=1, revision=0)
-            leaf.append("session.started", task="Leaf", **STARTED, parent_session_id=middle.session_id,
+            leaf.append("session.started", task="Leaf", **self.child_started, parent_session_id=middle.session_id,
                         background_run_id="c" * 32)
         with self.assertRaisesRegex(ResumeError, "linkage"):
             self.log.agents.reconcile()
