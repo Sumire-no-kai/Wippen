@@ -17,7 +17,7 @@ from test_repl import ScriptedSession, calling, events_of, settings, workspace
 from wippen.core.attachments import ImageBlock
 from wippen.core.context import InputCount, PreparedTurn
 from wippen.core.events import EventLog
-from wippen.core.inbox import Inbox, InboxError
+from wippen.core.inbox import MAX_WAKES, Inbox, InboxError
 from wippen.core.input_draft import InputDraft
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolMessage, ToolResult, UserMessage
 from wippen.providers import anthropic_messages, chat_completions, openai_responses
@@ -121,6 +121,22 @@ class LiveInputTests(TestCase):
             self.assertEqual(composer.run(work), "y")
         self.assertEqual(composer.draft, "unsent draft")
         self.assertFalse(self.repl.log.inbox.pending())
+
+    def test_tab_in_an_unfinished_reference_does_not_queue_it(self):
+        composer = Composer(self.repl)
+        hinted, queued = Event(), Event()
+        self.repl.display.hint = lambda text: hinted.set()
+        self.repl.display.notice = lambda text: queued.set()
+
+        def work():
+            self.keyboard.send_text("review @src/ap\t")
+            self.assertTrue(hinted.wait(3))
+            self.assertFalse(self.repl.log.inbox.pending())
+            self.keyboard.send_text(" \t")
+            self.assertTrue(queued.wait(3))
+
+        composer.run(work)
+        self.assertEqual([(row.kind, row.text) for row in self.repl.log.inbox.pending()], [("queue", "review @src/ap")])
 
     def test_stop_reaches_worker(self):
         composer = Composer(self.repl)
@@ -416,6 +432,35 @@ class LiveInputTests(TestCase):
         self.reopen()
         inputs = [message for message in repl.conversation.messages if isinstance(message, UserMessage)]
         self.assertEqual(inputs, [UserMessage("A"), UserMessage("Only for A")])
+
+    def test_skipped_messages_are_explained_once_with_their_cause(self):
+        repl = self.repl
+        hints = []
+        repl.display.hint = hints.append
+        repl.log.append("user.message", turn=1, text="A")
+        held = repl.log.inbox.enqueue("steer", "Only for A")
+        repl.log.append("user.message", turn=2, text="B")
+        for _ in range(2):
+            self.assertFalse(repl._deliver_waiting())
+        self.assertEqual(hints, [f"Corrections held for an earlier task: #{held}. /tasks discard NUMBER removes one."])
+        repl.log.inbox.enqueue("mail", "Note", sender="a" * 32)
+        repl.log.inbox.receipts.wakes = MAX_WAKES
+        for _ in range(2):
+            self.assertFalse(repl._deliver_waiting())
+        self.assertEqual(len(hints), 2)
+        self.assertTrue(hints[1].startswith(f"Agent messages wait for your next input: automatic replies stop after {MAX_WAKES}"))
+        self.assertIn(f"#{held}", hints[1])
+
+    def test_pause_hint_needs_live_input(self):
+        hints = []
+        self.repl.display.hint = hints.append
+        self.repl.log.append("inbox.paused")
+        self.repl.live_input = False  # As on native Windows or redirected input.
+        self.repl._session_notices()
+        self.assertEqual(hints, [])
+        self.repl.live_input = True
+        self.repl._session_notices()
+        self.assertEqual(hints, ["Automatic delivery paused. Use /tasks resume or send a new input."])
 
     def test_old_steer_is_held_when_a_direct_prompt_overtakes_it(self):
         repl = self.repl

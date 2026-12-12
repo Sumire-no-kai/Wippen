@@ -85,6 +85,8 @@ If a fresh direct input has already taken over, hold the stale correction
 in `/tasks`. Guessing its destination could change the next delegation.
 A late steer starts another run on the same budget. Running input
 is literal text. Stage attachments and expand references at the idle prompt.
+Tab at the end of an unfinished `@` reference queues nothing and says so,
+since at the idle prompt the same key completes a path.
 Ctrl+C signals cooperative cancellation. A blocked synchronous transport can
 still wait until its next callback or timeout. EOF also requests cancellation
 and says so. The closed editor keeps serving display calls until the worker

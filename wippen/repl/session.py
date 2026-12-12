@@ -39,7 +39,7 @@ from ..core.cost import PriceCall, TaskBaseline
 from ..core.context import ContextLimits, ContextMeter, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
 from .composer import Composer
-from ..core.inbox import Entry, InboxError, rendered, starts_task
+from ..core.inbox import MAX_WAKES, Entry, InboxError, rendered, starts_task
 from ..core.events import EventLog, LogUnavailable
 from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
@@ -247,6 +247,8 @@ class Repl:
         self._log: EventLog | None = None
         self._session_resources = ExitStack()
         self._reconcile_error: str | None = None
+        # The last explanation of skipped pending messages, shown once.
+        self._waiting_hint = ""
         self._exit_status: int | None = None
         self._clock: Callable[[], float] = monotonic
         self._quit_armed_until: float | None = None
@@ -470,8 +472,11 @@ class Repl:
             else:
                 items = self.log.inbox.select(idle=True, byte_limit=byte_limit)
             if not items:
-                if not held and self.log.inbox.pending():
-                    self.display.hint("Automatic replies paused. /tasks shows pending messages.")
+                # Say why waiting messages stay put once, not at every prompt.
+                reason = "" if held else self._waiting_reason()
+                if reason and reason != self._waiting_hint:
+                    self.display.hint(reason)
+                self._waiting_hint = reason
                 return False
             before = self.log.sequence
             try:
@@ -486,6 +491,19 @@ class Repl:
         except InboxError as exc:
             self.display.error(str(exc))
             return False
+
+    def _waiting_reason(self) -> str:
+        """Explain pending messages that the idle selection skipped, or return "" if there are none."""
+        pending = self.log.inbox.pending()
+        task = self.log.inbox.receipts.instructions.task
+        held = [f"#{row.sequence}" for row in pending if row.kind == "steer" and row.target != task]
+        reasons = []
+        # Queued tasks and current corrections are always selected, so the rest is agent mail.
+        if len(held) < len(pending):
+            reasons.append(f"Agent messages wait for your next input: automatic replies stop after {MAX_WAKES} in a row.")
+        if held:
+            reasons.append(f"Corrections held for an earlier task: {', '.join(held)}. /tasks discard NUMBER removes one.")
+        return " ".join(reasons)
 
     def _remaining_budget(self, baseline: TaskBaseline) -> tuple[int | None, Decimal | None]:
         """Use the existing session totals, including child settlements on resume."""
@@ -646,7 +664,7 @@ class Repl:
         self.answer = result.answer or self.answer
         self.last_timing = self._timing
         self._log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
-        if self.log.inbox.receipts.paused:
+        if self.live_input and self.log.inbox.receipts.paused:
             self.display.hint("Automatic delivery paused. Use /tasks resume or send a new input.")
         recovery = ""
         if result.rejected_media is not None or self._refused_turn == result.last_turn:
@@ -916,7 +934,8 @@ class Repl:
         if self._reconcile_error is not None:
             self.display.error(f"Could not queue a background result. {self._reconcile_error} "
                                "The result is saved in the log and is queued again when you resume this session.")
-        if self.log.inbox.receipts.paused:
+        # Without live input nothing is delivered automatically, so there is nothing to resume.
+        if self.live_input and self.log.inbox.receipts.paused:
             self.display.hint("Automatic delivery paused. Use /tasks resume or send a new input.")
         if self.settings.rules is not None and (warning := self.settings.rules.cap_warning()) is not None:
             self.display.error(warning)
@@ -1100,6 +1119,7 @@ class Repl:
             self._session_resources = resources.pop_all()
         self._log = opening.log
         self._reconcile_error = reconcile_error
+        self._waiting_hint = ""
         self._allowed.clear()
         if self.settings.network is not None:
             self.settings.network.new_session()

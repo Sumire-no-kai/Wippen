@@ -16,6 +16,13 @@ from ..core.inbox import Entry, InboxError, PublicationUnconfirmed
 from .display import STYLE
 
 
+def _in_reference(before_cursor: str) -> bool:
+    """Whether the cursor ends an `@word`, where the idle prompt completes a path."""
+    start = before_cursor.rfind("@")
+    return (start >= 0 and (start == 0 or before_cursor[start - 1].isspace())
+            and not any(char.isspace() for char in before_cursor[start + 1:]))
+
+
 class Composer:
     """One terminal reader. Suspend it completely before opening a modal."""
 
@@ -42,6 +49,13 @@ class Composer:
                 return
             else:
                 kind = "queue" if event.key_sequence[-1].key == Keys.ControlI else "steer"
+                if kind == "queue" and _in_reference(buf.document.text_before_cursor):
+                    # At the idle prompt this Tab would complete a path. Do not
+                    # queue a fragment the user probably meant to finish.
+                    self._show(lambda: repl.display.hint(
+                        "@ references are not completed or expanded while running. "
+                        "Type a space first to queue the text as it is."))
+                    return
                 retry = self._unconfirmed
                 try:
                     if retry and (retry.kind, retry.text) == (kind, text):
