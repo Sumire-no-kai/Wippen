@@ -246,6 +246,7 @@ class Repl:
         window.height = self._input_height
         self._log: EventLog | None = None
         self._session_resources = ExitStack()
+        self._reconcile_error: str | None = None
         self._exit_status: int | None = None
         self._clock: Callable[[], float] = monotonic
         self._quit_armed_until: float | None = None
@@ -912,6 +913,9 @@ class Repl:
 
     def _session_notices(self) -> None:
         """Show non-blocking notices once at each session opening."""
+        if self._reconcile_error is not None:
+            self.display.error(f"Could not queue a background result. {self._reconcile_error} "
+                               "The result is saved in the log and is queued again when you resume this session.")
         if self.log.inbox.receipts.paused:
             self.display.hint("Automatic delivery paused. Use /tasks resume or send a new input.")
         if self.settings.rules is not None and (warning := self.settings.rules.cap_warning()) is not None:
@@ -1092,9 +1096,10 @@ class Repl:
                 else:
                     self._task_baseline = None
                 opening.start(fields, interactive=True)
-                recovered_tokens = opening.log.agents.reconcile() if restored else 0
+                recovered_tokens, reconcile_error = self._reconcile(opening.log) if restored else (0, None)
             self._session_resources = resources.pop_all()
         self._log = opening.log
+        self._reconcile_error = reconcile_error
         self._allowed.clear()
         if self.settings.network is not None:
             self.settings.network.new_session()
@@ -1122,6 +1127,21 @@ class Repl:
             self.settings.current_log.attach(self._log)
         if finish_state is not None:
             finish_state()
+
+    @staticmethod
+    def _reconcile(log: EventLog) -> tuple[int, str | None]:
+        """Settle background runs an earlier process left open; return their tokens and any inbox error.
+
+        A run whose charge is linked but whose notice could not be published
+        is published by the next reconcile, so the session still opens. Its
+        tokens count now, as replay counts the linked record.
+        """
+        settled = {key for key, run in log.inbox.receipts.runs.items() if "status" in run}
+        try:
+            return log.agents.reconcile(), None
+        except InboxError as exc:
+            runs = log.inbox.receipts.runs.items()
+            return sum(run["tokens"] for key, run in runs if "status" in run and key not in settled), str(exc)
 
     def _sync_session_instructions(self, restored: RestoredSession) -> None:
         if "workspace_instructions" in self.settings.started:

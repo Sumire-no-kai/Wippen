@@ -16,6 +16,8 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 from test_repl import ScriptedSession, calling, events_of, settings, workspace
 from wippen.core.attachments import ImageBlock
 from wippen.core.context import InputCount, PreparedTurn
+from wippen.core.events import EventLog
+from wippen.core.inbox import Inbox, InboxError
 from wippen.core.input_draft import InputDraft
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolMessage, ToolResult, UserMessage
 from wippen.providers import anthropic_messages, chat_completions, openai_responses
@@ -236,6 +238,32 @@ class LiveInputTests(TestCase):
         path = self.repl.log.path
         self.repl._close_session()
         self.repl._open_session(self.repl._restore(path))
+
+    def test_inbox_failure_while_settling_background_work_still_opens_the_session(self):
+        repl = self.repl
+        key = "e" * 32
+        with EventLog(repl.log.path.parent) as child:
+            child.append("session.started", **repl.settings.started, task="Child", background_run_id=key,
+                         parent_session_id=repl.log.session_id)
+            repl.log.append("subagent.background_started", background_run_id=key, child_session_id=child.session_id,
+                            turn=1, call_id="a", revision=0)
+            child.append("session.finished", answer="Recovered", tokens=12, stop_reason="end_turn",
+                         background_run_id=key)
+        path = repl.log.path
+        errors = []
+        repl.display.error = errors.append
+        with patch.object(Inbox, "enqueue", side_effect=InboxError("Inbox unavailable.")):
+            self.reopen()
+        repl._session_notices()
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Inbox unavailable.", errors[0])
+        # The linked charge counts now, as it does on replay.
+        self.assertEqual(repl.tokens, restore(path, repl.settings.started).tokens)
+        self.assertEqual(repl.tokens, 12)
+        self.assertFalse(repl.log.inbox.pending())
+        self.reopen()
+        self.assertEqual([row.id for row in repl.log.inbox.pending()], [key])
+        self.assertEqual(repl.tokens, 12)
 
     def test_uncertain_journal_write_never_reuses_the_delivery_sequence(self):
         writer = self.repl.log
