@@ -69,23 +69,35 @@ Compare the next model window before and after replay, including tool result ord
 thread. A worker owns the run. It posts display and modal requests and receives
 the original return value or exception through a future. The terminal stops the
 running editor before opening a question or approval and restores unsent text
-afterwards. A second stdin reader could consume an approval as a user message.
+afterwards. Keys read together with the answer are dropped, so a habitual
+Enter after `y` cannot send that text as a correction. A second stdin reader
+could consume an approval as a user message.
 The callbacks wake the application loop and recheck the queue on re-entry,
 including the gap while a modal owns the terminal.
 
 Enter steers at a complete batch boundary. Tab defers a separate task.
 Capture the running task's original input sequence on Enter. Service its
 late corrections before starting queued work, even if Tab came first.
+Unsent editor text holds back queued work and agent mail, but not a late
+correction. The correction starts the next reply and the text stays in the
+running editor.
 If a fresh direct input has already taken over, hold the stale correction
 in `/tasks`. Guessing its destination could change the next delegation.
 A late steer starts another run on the same budget. Running input
 is literal text. Stage attachments and expand references at the idle prompt.
+Tab at the end of an unfinished `@` reference queues nothing and says so,
+since at the idle prompt the same key completes a path.
 Ctrl+C signals cooperative cancellation. A blocked synchronous transport can
-still wait until its next callback or timeout. EOF requests cancellation and
-the terminal drains pending display calls before closing the log.
+still wait until its next callback or timeout. EOF also requests cancellation
+and says so. The closed editor keeps serving display calls until the worker
+returns and ignores Ctrl+C meanwhile, so recovery never reads a log that the
+worker is still writing.
 Sync a cancelled reply, or an explicit pause if interruption bypasses normal
-completion. Restore that hold before checking the inbox. Only a direct input
-or `/tasks resume` releases it. The pause is independent of the wake counter.
+completion. Ctrl+C that clears unsent text at the idle prompt also records a
+pause when work is waiting behind that text, and nothing starts between the
+two presses that quit. Restore that hold before checking the inbox. Only a
+direct input or `/tasks resume` releases it. The pause is independent of the
+wake counter.
 
 If a refusal arrives while the user is typing, leave the live draft in the
 editor. Offer the rejected input with its original staged attachments when the
