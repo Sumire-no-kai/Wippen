@@ -192,9 +192,16 @@ class Composer:
         is not inherited by processes that tools start meanwhile.
         """
         main = current_thread() is main_thread()
-        previous = signal.signal(signal.SIGINT, lambda signum, frame: None) if main else None
+        pressed = Event()
+        previous = signal.signal(signal.SIGINT, lambda signum, frame: pressed.set()) if main else None
+        told = False
         try:
             while worker.is_alive() or not self._requests.empty():
+                if pressed.is_set() and not told:
+                    # A blocked provider call, such as a compaction, can take
+                    # a while to return. Say so rather than appear frozen.
+                    self.repl.display.notice("Still stopping: waiting for the current operation to return.")
+                    told = True
                 try:
                     future, operation, modal = self._requests.get(timeout=0.05)
                 except Empty:

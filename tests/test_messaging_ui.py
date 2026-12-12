@@ -207,9 +207,12 @@ class LiveInputTests(TestCase):
             self.keyboard.send_text("\x04")
             self.assertTrue(release.wait(3))
 
+        notices = []
+        self.repl.display.notice = notices.append
         self.block_first_request(eof_then_wait)
         with patch("wippen.repl.session.Composer", InterruptedDrain):
             self.repl.send("start")
+        self.assertIn("Still stopping: waiting for the current operation to return.", notices)
         self.assertFalse([thread for thread in threads() if thread.name == "wippen-session"])
         self.assertGreaterEqual(len(polls), 2)
         self.assertEqual(events_of(self.repl.log.path)[-1]["event"], "reply.finished")
