@@ -319,11 +319,11 @@ class Repl:
             while self._exit_status is None:
                 # After one ctrl+c the prompt returns unchanged, so a second
                 # press quits instead of stopping a request started in between.
-                if self._quit_armed_until is None and self._draft is None and not self._attachments:
-                    if self._withdrawn_drafts:
+                if self._quit_armed_until is None:
+                    if self._draft is None and not self._attachments and self._withdrawn_drafts:
                         self._set_draft(self._withdrawn_drafts.pop())
                         self.display.notice("Restored the earlier rejected input for editing.")
-                    elif self._deliver_waiting():
+                    if self._deliver_waiting():
                         continue
                 try:
                     draft = self._draft
@@ -455,20 +455,28 @@ class Repl:
     def _deliver_waiting(self) -> bool:
         if not self.live_input or self.log.inbox.receipts.paused:
             return False
+        # Unsent text in the editor holds back new tasks and agent messages.
+        # A late correction still belongs to the task that has just answered,
+        # so it goes first and the text stays in the editor.
+        held = self._draft is not None or bool(self._attachments)
         try:
             limits = self.settings.limits
             limit = limits.allowed_input(limits.reserve(limits.max_output_tokens or 1024))
             byte_limit = max(0, limit - 32) * 3
-            items = self.log.inbox.select(idle=True, byte_limit=byte_limit)
+            if held:
+                # One correction per run, as at a free editor.
+                items = self.log.inbox.select(idle=True, byte_limit=byte_limit, steers_only=True)[:1]
+            else:
+                items = self.log.inbox.select(idle=True, byte_limit=byte_limit)
             if not items:
-                if self.log.inbox.pending():
+                if not held and self.log.inbox.pending():
                     self.display.hint("Automatic replies paused. /tasks shows pending messages.")
                 return False
             before = self.log.sequence
             try:
                 self.send(rendered(items), entries=items)
             except _TaskBudgetError as exc:
-                items = self.log.inbox.select(idle=True, byte_limit=byte_limit, queued_only=True)
+                items = [] if held else self.log.inbox.select(idle=True, byte_limit=byte_limit, queued_only=True)
                 if not items:
                     raise
                 self.display.hint(str(exc))
@@ -521,19 +529,23 @@ class Repl:
             prepared = self.settings.prepare_input(source)
         message = prepared if isinstance(prepared, UserMessage) else UserMessage(prepared)
         previous, pending = self.conversation, list(self._pending)
+        # A delivered message leaves the editor's unsent text and staged
+        # attachments alone. The running editor shows the text meanwhile.
+        staged = () if entries else tuple(self._attachments)
+        kept = (self._draft.text or "") if entries and self._draft is not None else ""
         try:
             if isinstance(message, UnreadyAttachmentInput):
                 raise ModelError(message.attachment_error)
-            if self._attachments:
+            if staged:
                 blocks = message.content_blocks or (TextBlock(message.text),)
-                message = UserMessage.from_blocks((*blocks, *self._attachments))
+                message = UserMessage.from_blocks((*blocks, *staged))
             message, conversation = self._prepare_attachment_message(message)
         except ModelError as exc:
             self.display.error(str(exc))
             return
         text = message.text
         # The log keeps what was sent, so a resumed session sends it again.
-        draft_fields = {"draft_attachment_count": len(self._attachments)}
+        draft_fields = {"draft_attachment_count": len(staged)}
         before_request = self.log.inbox.receipts.instructions
         if entries:
             self.log.inbox.commit(entries, turn=self.turn + 1, new_input=True)
@@ -543,7 +555,8 @@ class Repl:
         input_sequence = self.log.sequence
         if self._task_baseline is not None and starts_task(entries):
             self._task_baseline = TaskBaseline(self.tokens, self.log.cost)
-        self._attachments.clear()
+        if not entries:
+            self._attachments.clear()
         self._draft = None
         self._refused_turn = None
         self._pending = []
@@ -567,6 +580,7 @@ class Repl:
         try:
             if self.live_input:
                 composer = self._composer = Composer(self)
+                composer.draft = kept
                 try:
                     result = composer.run(execute)
                     if composer.cancelled.is_set() and result.stop_reason != "cancelled":
@@ -614,7 +628,7 @@ class Repl:
             self.tokens += result.tokens
             self.last_timing = self._timing
             retry = input_draft({"typed": typed, "content_blocks": message.content_blocks, **draft_fields})
-            if self._draft is None:
+            if self._draft is None and not self._attachments:
                 self._set_draft(retry)
                 notice = "The message was not added. Edit the draft to retry."
             else:

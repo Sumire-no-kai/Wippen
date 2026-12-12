@@ -14,6 +14,7 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from test_repl import ScriptedSession, calling, events_of, settings, workspace
+from wippen.core.attachments import ImageBlock
 from wippen.core.context import InputCount, PreparedTurn
 from wippen.core.input_draft import InputDraft
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolMessage, ToolResult, UserMessage
@@ -336,6 +337,34 @@ class LiveInputTests(TestCase):
         self.reopen()
         self.assertEqual(repl.log.inbox.receipts.instructions.delegate("B"), "B")
 
+    def test_late_correction_leaves_unsent_text_and_attachments_in_the_editor(self):
+        repl = self.repl
+        repl.log.append("user.message", turn=1, text="A")
+        repl.log.append("reply.finished", answer="Done", tokens=0, stop_reason="end_turn")
+        repl.log.inbox.enqueue("queue", "B")
+        repl.log.inbox.enqueue("steer", "Only for A")
+        self.reopen()
+        image = ImageBlock(b"pixels", "image/png")
+        repl._set_draft(InputDraft("next", (image,)))
+        defaults = []
+
+        class Editor(Composer):
+            def run(self, operation):
+                defaults.append(self.draft)
+                return super().run(operation)
+
+        with patch("wippen.repl.session.Composer", Editor):
+            self.assertTrue(repl._deliver_waiting())
+        self.assertEqual(defaults, ["next"])
+        self.assertEqual(self.model.seen[0].messages[-1], UserMessage("Only for A"))
+        self.assertEqual((repl._draft.text, repl._attachments), ("next", [image]))
+        # The unsent text still holds back the queued task.
+        self.assertFalse(repl._deliver_waiting())
+        self.assertEqual([row.text for row in repl.log.inbox.pending()], ["B"])
+        self.reopen()
+        inputs = [message for message in repl.conversation.messages if isinstance(message, UserMessage)]
+        self.assertEqual(inputs, [UserMessage("A"), UserMessage("Only for A")])
+
     def test_old_steer_is_held_when_a_direct_prompt_overtakes_it(self):
         repl = self.repl
         repl.log.append("user.message", turn=1, text="A")
@@ -352,7 +381,7 @@ class LiveInputTests(TestCase):
 class IdlePromptTests(TestCase):
     """Drive the idle loop with scripted prompt results instead of key timing."""
 
-    def run_repl(self, answers, *, on_start=None):
+    def run_repl(self, answers, *, on_start=None, during_first_request=None):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
         self.model = ScriptedSession(*[ModelReply(AssistantMessage("done"), "end_turn", "end_turn", {}, 1) for _ in range(3)])
@@ -361,6 +390,15 @@ class IdlePromptTests(TestCase):
         self.defaults = []
         answers = iter(answers)
         with create_pipe_input() as keyboard:
+            if during_first_request is not None:
+                prepare = self.model.prepare
+
+                def first(conversation, *, allow_tools):
+                    if not self.model.seen:
+                        during_first_request(keyboard)
+                    return prepare(conversation, allow_tools=allow_tools)
+
+                self.model.prepare = first
             repl = Repl(config, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(self.shown))
             repl.live_input = True
             repl._clock = iter([0.0, 0.5, 2.0, 2.5]).__next__
@@ -370,7 +408,7 @@ class IdlePromptTests(TestCase):
                 answer = next(answers, EOFError)
                 if isinstance(answer, type) and issubclass(answer, BaseException):
                     raise answer
-                return answer(repl) if callable(answer) else answer
+                return answer(repl, default) if callable(answer) else answer
 
             with patch.object(repl._prompt, "prompt", prompt):
                 self.assertEqual(repl.run(), 0)
@@ -394,7 +432,7 @@ class IdlePromptTests(TestCase):
         self.assertEqual(self.shown.getvalue().count("press ctrl+c again to quit"), 1)
 
     def test_work_arriving_between_two_ctrl_c_presses_does_not_start(self):
-        def arrive_then_interrupt(repl):
+        def arrive_then_interrupt(repl, default):
             repl.log.inbox.enqueue("queue", "Arrived")
             raise KeyboardInterrupt
 
@@ -403,6 +441,29 @@ class IdlePromptTests(TestCase):
         self.assertEqual([row.text for row in repl.log.inbox.pending()], ["Arrived"])
         # Nothing was cleared, so nothing was paused either.
         self.assertFalse(repl.log.inbox.receipts.paused)
+
+    def test_late_correction_goes_before_unsent_text(self):
+        typed = Event()
+
+        class Editor(Composer):
+            def __init__(self, repl):
+                super().__init__(repl)
+                self.prompt.default_buffer.on_text_changed += (
+                    lambda buf: typed.set() if buf.text == "next idea" else None)
+
+        def correct_then_type(keyboard):
+            # The correction is sent with Enter; the next idea stays unsent.
+            keyboard.send_text("Leave B alone\rnext idea")
+            self.assertTrue(typed.wait(3))
+
+        send_draft = lambda repl, default: default
+        with patch("wippen.repl.session.Composer", Editor):
+            repl = self.run_repl(["Edit A and B", send_draft], during_first_request=correct_then_type)
+        self.assertEqual([request.messages[-1].text for request in self.model.seen],
+                         ["Edit A and B", "Leave B alone", "next idea"])
+        self.assertEqual(self.defaults, ["", "next idea", ""])
+        self.assertFalse(repl.log.inbox.pending())
+        self.assertNotIn("Automatic replies paused", self.shown.getvalue())
 
 
 class EncodingTests(TestCase):

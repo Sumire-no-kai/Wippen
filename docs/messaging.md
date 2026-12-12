@@ -76,6 +76,9 @@ including the gap while a modal owns the terminal.
 Enter steers at a complete batch boundary. Tab defers a separate task.
 Capture the running task's original input sequence on Enter. Service its
 late corrections before starting queued work, even if Tab came first.
+Unsent editor text holds back queued work and agent mail, but not a late
+correction. The correction starts the next reply and the text stays in the
+running editor.
 If a fresh direct input has already taken over, hold the stale correction
 in `/tasks`. Guessing its destination could change the next delegation.
 A late steer starts another run on the same budget. Running input
