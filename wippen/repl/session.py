@@ -309,8 +309,12 @@ class Repl:
             if self.settings.on_start is not None:
                 self.settings.on_start(self)
             while self._exit_status is None:
-                if self._draft is None and not self._attachments and self._deliver_waiting():
-                    continue
+                if self._draft is None and not self._attachments:
+                    if self._withdrawn_drafts:
+                        self._set_draft(self._withdrawn_drafts.pop())
+                        self.display.notice("Restored the earlier rejected input for editing.")
+                    elif self._deliver_waiting():
+                        continue
                 try:
                     draft = self._draft
                     text = self._prompt.prompt(
@@ -534,7 +538,8 @@ class Repl:
             and result.stop_reason in {"error", "context_count_error"}
             and result.last_turn == self.turn + 1 == self._refused_turn
         )
-        if (attributed and not entries) or (ambiguous and self._confirm_attachment_retry()):
+        user_input = not entries or all(entry.user for entry in entries)
+        if user_input and (attributed or (ambiguous and self._confirm_attachment_retry())):
             stop_reason = result.stop_reason if attributed else "input_refused"
             self.log.append("reply.finished", answer=None, stop_reason=stop_reason, tokens=result.tokens,
                             input_disposition="withdrawn", input_sequence=input_sequence)
@@ -543,8 +548,13 @@ class Repl:
             self.turn = result.last_turn
             self.tokens += result.tokens
             self.last_timing = self._timing
-            self._set_draft(input_draft({"typed": typed, "content_blocks": message.content_blocks, **draft_fields}))
-            notice = "The message was not added. Edit the draft to retry."
+            retry = input_draft({"typed": typed, "content_blocks": message.content_blocks, **draft_fields})
+            if self._draft is None:
+                self._set_draft(retry)
+                notice = "The message was not added. Edit the draft to retry."
+            else:
+                self._withdrawn_drafts.append(retry)
+                notice = "Your current draft is unchanged. The rejected input will return when the editor is free."
             if attributed:
                 self.display.error(f"{result.input_error} {notice}")
             else:
@@ -1007,6 +1017,7 @@ class Repl:
         self.answer = restored.answer if restored else ""
         self.last_timing: ReplyTiming | None = None
         self.context: tuple[int, int] | None = None
+        self._withdrawn_drafts: list[InputDraft] = []
         self._set_draft(restored.draft if restored else None)
         self._logged_turn = self.turn
         self._timing = ReplyTiming()

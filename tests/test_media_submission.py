@@ -7,6 +7,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -30,6 +31,7 @@ from wippen.core.messages import (
     ToolResult, UserMessage,
 )
 from wippen.providers.presets import CHAT_PRESETS
+from wippen.repl.composer import Composer
 from wippen.repl.session import Repl
 from wippen.core.sessions import ResumeError, list_sessions, restore
 from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
@@ -416,6 +418,158 @@ class MediaSubmissionTests(unittest.TestCase):
             with EventLog.reopen(restored.path, restored.session_id, restored.sequence, restored.read_size,
                                  version=restored.version) as reopened:
                 reopened.append("session.resumed", after_sequence=restored.sequence)
+
+    def test_tool_refusal_preserves_the_following_inbox_delivery(self):
+        for kind in ("steer", "mail"):
+            for preflight in (True, False):
+                with self.subTest(kind=kind, preflight=preflight):
+                    def request_preview(_):
+                        repl.log.inbox.enqueue(kind, "Keep the text.")
+                        return answer("", (ToolCall("p", "preview", {}), ToolCall("s", "sibling", {})))
+
+                    preview = Mock(return_value=(TextBlock("preview"), IMAGE))
+                    sibling = Mock(return_value="sibling text")
+                    registry = ToolRegistry((
+                        Tool(ToolDefinition("preview", "preview", {"type": "object"}), preview),
+                        Tool(ToolDefinition("sibling", "sibling", {"type": "object"}), sibling),
+                    ))
+                    model = Endpoint(request_preview, denied(2, 1, "p"), answer("OK"), preflight=preflight)
+                    repl = self.repl(model, lambda text: text, registry)
+                    if preflight:
+                        repl.settings = replace(repl.settings, policy=replace(repl.settings.policy, compact_at=100))
+                    repl._open_session()
+                    try:
+                        repl.send("preview both")
+                        self.assertEqual(repl.answer, "OK")
+                        _, submitted, retry = model.requests
+                        self.assertEqual(retry.messages[:2], submitted.messages[:2])
+                        self.assertIn("Keep the text.", retry.messages[3].text)
+                        self.assertEqual(retry.messages[3:], submitted.messages[3:])
+                        self.assertEqual(retry.messages[2].results[1], submitted.messages[2].results[1])
+                        self.assertIn("Attachment omitted", retry.messages[2].results[0].text)
+                        preview.assert_called_once()
+                        sibling.assert_called_once()
+                        path = repl.log.path
+                        rows = events_of(path)
+                        self.assertEqual(sum(row["event"] == "inbox.delivered" for row in rows), 1)
+                        self.assertEqual(sum(row["event"] == "model.finished" for row in rows), 2 if preflight else 3)
+                        marker, = [row for row in rows if row["event"] == "tool.result_replaced"]
+                        recovered = restore(path, repl.settings.started, through_sequence=marker["sequence"])
+                        self.assertEqual(recovered.conversation, retry)
+                        self.assertEqual(restore(path, repl.settings.started).conversation, repl.conversation)
+                    finally:
+                        repl._close_session()
+
+    def test_delivery_does_not_make_a_stale_tool_location_replaceable(self):
+        def request_again(_):
+            repl.log.inbox.enqueue("steer", "Keep both.")
+            return answer("", (ToolCall("new", "preview", {}),))
+
+        preview = Tool(ToolDefinition("preview", "preview", {"type": "object"}), lambda *_: (IMAGE,))
+        model = Endpoint(answer("", (ToolCall("old", "preview", {}),)), request_again, denied(2, 0, "new"))
+        repl = self.repl(model, lambda text: text, ToolRegistry((preview,)))
+        repl._open_session()
+        try:
+            repl.send("preview twice")
+            submitted = model.requests[-1]
+            self.assertEqual(len(submitted.messages), 6)
+            self.assertEqual(submitted.messages[2].results[0].content_blocks, (IMAGE,))
+            self.assertEqual(submitted.messages[4].results[0].content_blocks, (IMAGE,))
+            self.assertEqual(submitted.messages[5].text, "Keep both.")
+            self.assertNotIn("tool.result_replaced", [row["event"] for row in events_of(repl.log.path)])
+            self.assertEqual(restore(repl.log.path, repl.settings.started).conversation, submitted)
+        finally:
+            repl._close_session()
+
+    def test_refusal_keeps_live_text_and_offers_the_old_attachment_separately(self):
+        typed = Event()
+
+        class Editor(Composer):
+            def __init__(self, repl):
+                super().__init__(repl)
+                self.prompt.default_buffer.on_text_changed += lambda buf: typed.set() if buf.text == "next" else None
+
+        def refuse(_):
+            repl._prompt.app.input.send_text("next")
+            self.assertTrue(typed.wait(3))
+            raise denied()
+
+        model = Endpoint(refuse, answer("OK"))
+        repl = self.repl(model, lambda text: text)
+        repl.live_input = True
+        prompts = []
+
+        def prompt(*args, default, **kwargs):
+            prompts.append((default, tuple(repl._attachments)))
+            if len(prompts) == 1:
+                repl.stage_attachments((IMAGE,))
+                return "previous"
+            if len(prompts) == 2:
+                return default
+            return "/exit"
+
+        with patch("wippen.repl.session.Composer", Editor), patch.object(repl._prompt, "prompt", prompt):
+            repl.run()
+        self.assertEqual(prompts, [("", ()), ("next", ()), ("previous", (IMAGE,))])
+        self.assertEqual(model.requests[1].messages, (UserMessage("next"),))
+
+    def test_oversized_queued_text_can_be_edited_after_resume(self):
+        class Overflow(ModelSession):
+            def prepare(self, conversation, *, allow_tools):
+                def send(mark, show):
+                    if conversation.task.startswith("Write a handoff"):
+                        return answer("Keep the first answer.")
+                    if conversation.messages[-1].text == "too long":
+                        raise ContextWindowError("full")
+                    return answer("first")
+
+                return PreparedTurn(32, None, send)
+
+        for kind in ("queue", "steer"):
+            with self.subTest(kind=kind):
+                repl = self.repl(Overflow(), lambda text: text)
+                repl._open_session()
+                try:
+                    repl.send("existing task")
+                    before = repl.conversation
+                    prior = repl.log.inbox.receipts.instructions
+                    repl.log.inbox.enqueue(kind, "too long")
+                    entry, = repl.log.inbox.pending()
+                    repl.live_input = True
+                    self.assertTrue(repl._deliver_waiting())
+                    self.assertEqual(repl.conversation, before)
+                    self.assertEqual(repl._draft.text, "too long")
+                    self.assertEqual(repl.log.inbox.receipts.instructions, prior)
+                    path = repl.log.path
+                    for _ in range(2):
+                        repl._close_session()
+                        summaries = list_sessions(path.parent, repl.settings.started)
+                        summary, = [item for item in summaries if item.path == path]
+                        self.assertEqual(summary.inputs, 1)
+                        saved = restore(path, repl.settings.started)
+                        self.assertEqual(saved.conversation, before)
+                        self.assertEqual(saved.receipts.instructions, prior)
+                        self.assertIn(entry.id, saved.receipts.delivered)
+                        self.assertEqual(saved.draft.text, "too long")
+                        self.assertEqual(saved.tokens, 14)  # First answer and the billed handoff.
+                        repl._open_session(saved)
+                        self.assertFalse(repl.log.inbox.pending())
+                finally:
+                    repl._close_session()
+
+    def test_context_failure_never_returns_agent_mail_as_a_user_draft(self):
+        repl = self.repl(Endpoint(ContextWindowError("full"), preflight=True))
+        repl._open_session()
+        try:
+            repl.live_input = True
+            repl.log.inbox.enqueue("mail", "other agent", sender="b" * 32)
+            self.assertTrue(repl._deliver_waiting())
+            self.assertIsNone(repl._draft)
+            saved = restore(repl.log.path, repl.settings.started)
+            self.assertIsNone(saved.draft)
+            self.assertEqual(saved.receipts.wakes, 1)
+        finally:
+            repl._close_session()
 
     def test_rejected_tool_part_is_replaced_and_durable_before_retry(self):
         calls = (ToolCall("p", "preview", {}), ToolCall("s", "sibling", {}))

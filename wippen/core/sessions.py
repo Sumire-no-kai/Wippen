@@ -22,6 +22,7 @@ from .context import ContextMeter
 from .cost import CostLedger, PriceCall, SessionCost
 from .rule_items import Item, RuleError, chat_items
 from .input_draft import InputDraft, input_draft
+from .media_submission import pending_tool_batch, replace_batch_result
 from .inbox import Instructions, Receipts, decode, rendered
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, TornLogTail, block_locations, event_log_version, log_in_use
 from .session_visibility import is_hidden
@@ -220,7 +221,8 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
                     pending = before_input[active] = (title, count)
                     title = _field(data, "typed", str, default=data["text"]) if count == 0 else title
                     count += 1
-                    calls = recovery = legacy = False
+                    calls = False
+                    recovery = legacy = "inbox" in data
                 elif event == "conversation.rewound":
                     target = _field(data, "input_sequence", int)
                     if target not in before_input:
@@ -233,6 +235,7 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
                         raise ResumeError("Invalid input withdrawal.")
                     title, count = before_input[active]
                     withdrawn, active, pending = True, None, None
+                    calls = recovery = legacy = False
                 elif event == "turn.started":
                     calls = False
                 elif event == "model.finished":
@@ -240,7 +243,7 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
                     calls = bool(isinstance(message, dict) and message.get("calls"))
                 elif event == "turn.finished" and calls:
                     calls, recovery = False, True
-                elif event == "tool.result_replaced":
+                elif event in {"tool.result_replaced", "inbox.delivered"}:
                     recovery = legacy = True
                 elif event in {"tool.batch_recovered", "input.tool_progress_retained"}:
                     pending, active = None, None
@@ -468,6 +471,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     receipts = Receipts()
     before_request = receipts.instructions
     delivered_input = False
+    delivery = None
     if task is not None and 1 in targets:
         boundaries[1] = InputBoundary(None, (), (), "", copy(meter), (), (), instructions, rules, chat,
                                      _input_draft(first, task=True), dict(file_versions))
@@ -569,12 +573,14 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 exchanges.append([_field(data, "typed", str, default=text), ""])
                 open_input = True
                 delivered_input = "inbox" in data
+                delivery = None
                 if delivered_input:
                     recovery = legacy_recovery = conversation
             elif event == "inbox.delivered":
                 if calls or conversation is None or not (open_input or one_shot_open):
                     raise ResumeError("Delivery outside an active request boundary.")
-                conversation = conversation.append(UserMessage(data["text"]))
+                delivery = UserMessage(data["text"])
+                conversation = conversation.append(delivery)
                 delivered_input = True
                 recovery = legacy_recovery = conversation
             elif event in {"workspace.directory_added", "workspace.instructions_updated", "rules.changed"}:
@@ -653,6 +659,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                         one_shot_answer = _field(data, "partial_text", str, NoneType, default=None) or one_shot_answer
                     continue  # This model attempt supplied no replayable reply.
                 withdrawable, media_sequences = None, {}
+                delivery = None
                 if conversation is None:
                     raise ResumeError("A model reply has no preceding input.")
                 meter.observe(conversation, _field(data, "input_tokens", int, NoneType, default=None))
@@ -727,11 +734,12 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             elif event == "tool.result_replaced":
                 item = _field(data, "result", dict)
                 call_id = _field(item, "call_id", str)
-                batch = conversation.messages[-1] if conversation is not None else None
-                if (not isinstance(batch, ToolMessage) or call_id not in media_sequences
+                target = pending_tool_batch(conversation, delivery) if conversation is not None else None
+                if (target is None or call_id not in media_sequences
                         or item.get("is_error") is not True or data.get("tool_sequence") != media_sequences[call_id]
                         or data.get("turn") != last_turn):
                     raise ResumeError("Invalid tool result replacement.")
+                _, batch = target
                 normalized = ToolResult(call_id, _field(item, "text", str), True, item.get("content_blocks", ()))
                 original = next((result for result in batch.results if result.call_id == call_id), None)
                 if original is None or not any(
@@ -739,8 +747,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     for index, part in enumerate(original.content_blocks) if isinstance(part, (ImageBlock, PdfBlock))
                 ):
                     raise ResumeError("Replacement differs from the tool fallback.")
-                replaced = tuple(normalized if result.call_id == call_id else result for result in batch.results)
-                conversation = replace(conversation, messages=(*conversation.messages[:-1], replace(batch, results=replaced)))
+                conversation = replace_batch_result(conversation, target, normalized)
                 # Other parts of this unaccepted batch can still be individually refused.
                 # A following crash may discard a partial answer, but paired calls and their
                 # durable replacement must survive so they never need to execute again.

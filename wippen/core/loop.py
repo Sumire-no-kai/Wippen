@@ -299,6 +299,7 @@ def run(
         except MediaRejected as exc:
             stop_reason, conversation = recover_rejected_media(
                 exc, conversation, log, turn, submitted_user=new_user, new_results=new_results,
+                delivery=protected_input if new_user is None else None,
             )
             _record_timing(log, turn, turn_started, context_timing)
             if stop_reason == "input_refused":
@@ -414,6 +415,7 @@ def run(
             if isinstance(exc, MediaRejected) and first_output_ns is None:
                 stop, conversation = recover_rejected_media(
                     exc, conversation, log, turn, submitted_user=new_user, new_results=new_results,
+                    delivery=protected_input if new_user is None else None,
                 )
                 if stop == "input_refused":
                     input_error = str(exc)

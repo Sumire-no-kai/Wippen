@@ -273,7 +273,9 @@ The built-in file tools capture the first pre-image per path and input while hol
 
 [Running input and modal handoff](messaging.md#why-a-single-terminal-owner)
 keep one terminal reader. The editor stages user text and the session worker
-alone appends it to history.
+alone appends it to history. [Recovery](messaging.md#what-can-a-receipt-prove)
+uses the journal to distinguish local delivery from provider acceptance.
+The editor keeps unsent text separate from a rejected request and its media.
 
 The stage 2 interactive interface is a line-by-line REPL (decided on 2026-12-01, see the [project plan](plan.md)). Output prints straight into the terminal's own scrollback, and only the input line and the status line below it are redrawn. Starting `wippen` without a task enters an interactive session, which first shows the logo, the model, the working directory and the loaded instructions.
 

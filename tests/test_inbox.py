@@ -11,7 +11,7 @@ from wippen.core.events import EventLog
 from wippen.core.inbox import InboxError, Inbox, MAX_PENDING
 from wippen.core.loop import run
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolMessage, UserMessage
-from wippen.core.sessions import restore
+from wippen.core.sessions import list_sessions, restore
 from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
 
 
@@ -92,6 +92,29 @@ class InboxTests(TestCase):
         self.assertEqual(interrupted.conversation, model.seen[1])
         self.log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
         self.assertEqual(restore(self.log.path, STARTED).conversation, result.conversation)
+
+    def test_session_list_keeps_delivered_inputs_across_interruption(self):
+        for kind in ("queue", "steer", "pending"):
+            with self.subTest(kind=kind):
+                directory = self.root / kind
+                with EventLog(directory) as log:
+                    log.append("session.started", task=None, interactive=True, **STARTED)
+                    log.append("user.message", turn=1, text="first")
+                    if kind != "steer":
+                        log.append("reply.finished", tokens=0, stop_reason="end_turn", answer="ok")
+                    if kind != "pending":
+                        log.inbox.enqueue(kind, "second")
+                        log.inbox.commit(log.inbox.pending(), turn=2, new_input=kind == "queue")
+                    log.inbox.enqueue("queue", "still pending")
+                for _ in range(2):
+                    saved = restore(log.path, STARTED)
+                    summary, = list_sessions(directory, STARTED)
+                    self.assertEqual(summary.inputs, 2 if kind == "queue" else 1)
+                    self.assertEqual(summary.inputs, len(saved.exchanges))
+                    self.assertEqual(summary.title, "first")
+                    with EventLog.reopen(log.path, saved.session_id, saved.sequence, saved.read_size,
+                                         version=saved.version) as writer:
+                        writer.append("session.resumed", after_sequence=saved.sequence)
 
     def test_auto_wake_cap_survives_restart_and_user_resets_it(self):
         for i in range(2):

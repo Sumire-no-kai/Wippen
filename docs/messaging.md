@@ -47,8 +47,13 @@ receipt is visible and the new enqueue can finish during that callback.
 | Before atomic publication | No acknowledgement. The composer retains the draft. |
 | Publication succeeded, receipt missing | The item remains pending. Reusing the same ID returns its original sequence. |
 | Journal receipt synced, old spool still present | Replay the recorded text once. Ignore that ID in the spool, including after rewind. |
-| Provider failed after delivery | Preserve the delivered context. The receipt proves local admission only. It says nothing about provider processing or an external side effect. |
+| Provider failed after delivery | Keep the delivered context unless the journal records an explicit withdrawal. The receipt proves local admission only. |
+| Queued input or late steer exceeds the context limit before acceptance | Withdraw the input, keep its receipt and offer it for editing. An automatic retry from the inbox would repeat the same refusal. Agent mail never becomes a user draft. |
 | Branch at an earlier input | Copy retained journal history. Do not copy pending mail or an active worker. |
+
+The session picker reads the same delivery and withdrawal boundaries as full
+replay. An interrupted delivery survives inbox pruning. A steer appended to
+an open exchange keeps that exchange without increasing the input count.
 
 [Inbox tests](../tests/test_inbox.py) exercise concurrency, capacity, publication
 failure, corrupt input, interruption, trust, ordering and the wake counter.
@@ -72,6 +77,13 @@ is literal text. Stage attachments and expand references at the idle prompt.
 Ctrl+C signals cooperative cancellation. A blocked synchronous transport can
 still wait until its next callback or timeout. EOF requests cancellation and
 the terminal drains pending display calls before closing the log.
+
+If a refusal arrives while the user is typing, leave the live draft in the
+editor. Offer the rejected input with its original staged attachments when the
+editor is free, before automatic delivery resumes. Each draft needs a separate
+submission. The editor keeps this ordering in memory for the current session.
+After a restart the journal can recover the last withdrawn input until the
+next submission. Text never submitted to the session stays out of the log.
 
 Each delivered user input or batch containing a steer takes its input revision
 from the journal sequence. Revision zero denotes the initial one-shot task.
@@ -210,6 +222,7 @@ and the complete offline suite.
 
 ```sh
 python -m unittest discover -s tests -p 'test_inbox.py'
+python -m unittest discover -s tests -p 'test_media_submission.py'
 python -m unittest discover -s tests -p 'test_messaging_ui.py'
 python -m unittest discover -s tests -p 'test_background.py'
 python -m unittest discover -s tests -p 'test_resume.py'

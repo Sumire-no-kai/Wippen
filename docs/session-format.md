@@ -341,6 +341,18 @@ DeepSeek Flash enforces an 8192-pixel maximum edge for fewer than 15 images, and
 
 ### Withdrawing a provider-refused input
 
+In v8, a queued user input or late steer recorded as `user.message` can
+also be withdrawn on an initial context refusal. Restore the prior instruction
+revision and conversation, keep the incurred usage and leave the delivery ID
+consumed. An `inbox.delivered` event inside an open exchange retains that
+exchange on interruption. The session picker follows these same boundaries.
+
+An `inbox.delivered` message may immediately follow the pending tool batch.
+Live recovery and replay can replace a refused part in that batch while keeping
+the delivery in place. The refusal must identify the exact message, call and
+part. Replay checks the original tool sequence and normalized fallback. Neither
+path searches older batches for a match.
+
 On 2026-12-02, a first-party Messages HTTP 400 named the image in a leading path of the form `messages.0.content.2.image.source.base64:`, followed by the reason. Wippen resolves that path against the encoded request and requires an exact match to a tracked image. OpenAI Responses and Chat endpoints can instead identify a part through a documented image or file error code and a structured `param` path. The same rules apply at preflight and generation. Unrecognized diagnostics, including Gemini validation errors without a usable locator, remain unattributed. [Messages error shapes](https://platform.claude.com/docs/en/api/errors) · [Gemini multimodal function results](https://aistudio.google.com/docs/function-calling#multimodal)
 
 Automatically withdraw input only when the first submission is definitively rejected because of new media, before any assistant output is accepted or any tool runs. For a sanitized but unattributed HTTP 400, 413, 415 or 422 at that point, the REPL offers to drop the new media. Accepting records the withdrawal and offers the exact text projection as a draft. Declining keeps the input. When an image in the retained conversation could have caused the rejection, the REPL offers a fresh session. It suggests handoff only when the local compaction plan would discard every possible rejected image. Timeouts, disconnections, rate limits, 5xx responses, authentication errors, context-window errors, malformed streams and unclassified errors retain the input and follow the existing error path. A refusal delivered as a normal model answer also stays in the conversation.
