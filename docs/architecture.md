@@ -206,9 +206,11 @@ a disconnect and a process stop.
 
 The tool scheduler tracks consecutive failures for each input. Automatic
 refusals count as failures; a person's own denial and a nonzero shell exit
-do not. Identical neighboring invocations complete in order so a third
-failure can stop further dispatch. Interactive mode asks inline whether to
-continue before another model request. One-shot runs and child sessions stop
+do not. A background child counts when it settles, as the outcome of its
+launch call, before the next batch dispatches anything. Identical
+neighboring invocations complete in order so a third failure can stop
+further dispatch. Interactive mode asks inline whether to continue before
+another model request. One-shot runs and child sessions stop
 with their paired results and usage. The decision is durable in the log
 before any skipped siblings.
 
@@ -340,6 +342,8 @@ When a session starts, `ToolRegistry` sorts capabilities by name and saves their
 [Child execution](../wippen/tools/subagents.py) creates an independent client, history, registry and log for each child. Resumed histories that recorded `run_readonly_subagent` keep its read and search contract. `run_subagent` declares read or write access and can delegate again. Each child receives a snapshot of its parent's workspace and permission rules, and a write request needs a write-capable parent. Write access adds the built-in file writers and a confined offline shell. Child registries use the parent's filesystem scope and permission policy. The child shell requires confinement even when the primary shell uses its user-configured host opt-out. Remote MCP and outbound network capabilities stay with the primary session.
 
 [The tree limits](../wippen/tools/child_limits.py) count active descendants across all depths and keep one workspace write lease across the primary session and children. The defaults are six active descendants, kept as the release default after the [slot measurement](stage-3-child-slots.md), and depth two, with the primary session at depth zero. A launch that exceeds capacity returns immediately. The registry evaluates permissions and obtains approval before the actual file operation takes the lease. The primary shell holds that lease through launcher teardown. The session owning the terminal answers child prompts and records each operation's approval in the child's own log.
+
+`run_subagent` with `background: true` starts a fresh child and returns its ID at once. It requires a finite `--child-timeout`, and each background run takes a slot in the same tree limits. A finished run is recorded once in `subagent.linked` and reported to the parent as a completion notice. `send_message` sends data, never approval, to a live parent, direct child or sibling by exact session ID. `wait_agents` observes direct background children for up to 60 seconds, and `interrupt_agent` asks one of them to stop. [Session messaging](messaging.md) covers delivery, wakes and budgets.
 
 `run_subagent` returns the child session ID. A follow-up passes this ID and a new task, verifies an existing `subagent.linked` record in the same parent's log, then reopens the finished child's own conversation under the current grants. The child uses only previously advertised handlers that remain available. The parent is charged only the follow-up's usage. The existing exclusive log lock protects concurrent follow-ups.
 

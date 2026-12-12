@@ -11,9 +11,10 @@ from threading import Event, RLock, Thread
 from time import monotonic
 from uuid import uuid4
 
-from .cost import SessionCost
+from .cost import SessionCost, tokens_unknown
 from .events import EventLog, log_in_use
 from .inbox import InboxError, MAX_WAKES
+from .messages import ToolResult
 from .tool_registry import ToolError
 
 
@@ -36,10 +37,15 @@ class Job:
     child_id: str = ""
     status: str = "starting"
     tokens: int = 0
+    # The known part is in `tokens`. A missing report or an open request
+    # leaves the rest unknown, which a token limit must not ignore.
+    tokens_unknown: bool = False
+    requesting: bool = False
     cost: SessionCost = SessionCost()
     untrusted: bool = False
     result: str = ""
     error: BaseException | None = None
+    report_settlement: Callable[[ToolResult], None] | None = None
     thread: Thread = field(init=False, repr=False)
 
     def started(self, child_id: str) -> None:
@@ -61,6 +67,15 @@ class Job:
     def charge(self, cost: SessionCost) -> None:
         self.cost = cost
 
+    def follow(self, event: str, data: dict) -> None:
+        """Watch the child's own events, as the cost ledger does for charges."""
+        if event in ("model.started", "context.compaction_started"):
+            self.requesting = True
+        elif event in ("model.finished", "context.compacted"):
+            self.requesting = False
+        if event in ("model.finished", "context.compacted", "subagent.linked") and "cost" in data:
+            self.tokens_unknown |= tokens_unknown(data)
+
     def mark(self, _source: str) -> None:
         self.untrusted = True
 
@@ -76,6 +91,9 @@ class Agents:
         self._jobs: dict[str, Job] = {}
         self._prompts = SimpleQueue()
         self._sealed = False
+        # Problems that left work durable but unannounced. They travel up with
+        # each closing child, and the top-level run reports them when it ends.
+        self._problems: list[str] = []
 
     @contextmanager
     def child(self, child: "Agents"):
@@ -88,8 +106,47 @@ class Agents:
         finally:
             with child._lock:
                 child._sealed = True
-            with self._lock:
-                del self._children[key]
+            try:
+                child._hand_up()
+                for problem in child.take_problems():
+                    self.report(problem)
+            finally:
+                with self._lock:
+                    del self._children[key]
+
+    def report(self, problem: str) -> None:
+        with self._lock:
+            self._problems.append(problem)
+
+    def take_problems(self) -> list[str]:
+        with self._lock:
+            problems, self._problems = self._problems, []
+        return problems
+
+    def _hand_up(self) -> None:
+        """Pass every background result this closing child never read to its parent.
+
+        A child closes after its own children have settled, so nothing can
+        arrive later. A result it could not read, because it stopped or used
+        its wakes, is already charged and would otherwise reach no model. The
+        forwarded row keeps its run ID, sender and trust: delivery stays
+        idempotent and a marked result stays marked.
+        """
+        receipts = self.log.inbox.receipts
+        unread = {key: (record["notice"], record["child_session_id"], record["untrusted"])
+                  for key, record in receipts.runs.items() if "status" in record and key not in receipts.delivered}
+        try:
+            # Results that this child's own children forwarded have no run here.
+            for row in self.log.inbox.pending():
+                if row.kind == "completion":
+                    unread.setdefault(row.id, (row.text, row.sender, row.untrusted))
+            for key, (notice, sender, untrusted) in unread.items():
+                self.parent.log.inbox.enqueue(
+                    "completion", f"Child {self.log.session_id} closed before reading this result. {notice}",
+                    identifier=key, sender=sender, untrusted=untrusted,
+                )
+        except InboxError as exc:
+            self.parent.report(f"Unread background results of child {self.log.session_id} were not passed on: {exc}")
 
     def _peer(self, target: str):
         if target == self.log.session_id:
@@ -161,6 +218,11 @@ class Agents:
             if future.set_running_or_notify_cancel():
                 try:
                     future.set_result(callback(call))
+                except KeyboardInterrupt as exc:
+                    # Esc or Ctrl+C at an approval prompt stops the turn, as
+                    # for a foreground child: the child's batch and this run.
+                    future.set_exception(exc)
+                    raise
                 except BaseException as exc:
                     future.set_exception(exc)
 
@@ -265,7 +327,14 @@ class Agents:
                 job.thread.join()
                 del self._jobs[key]
                 tokens += job.tokens
-                self._settle(job)
+                record = self._settle(job)
+                try:
+                    self._publish(record)
+                except InboxError as exc:
+                    # The settlement and its charge are durable. reconcile()
+                    # rebuilds this notice on resume, and a closing child
+                    # passes it to its parent, so keep this run going.
+                    self.report(f"The result of background child {job.child_id} was not queued: {exc}")
         return tokens
 
     def shutdown(self) -> None:
@@ -276,19 +345,27 @@ class Agents:
         for job in self._jobs.values():
             job.thread.join()
 
-    def _settle(self, job: Job, *, recovered: bool = False) -> None:
+    def _settle(self, job: Job, *, recovered: bool = False) -> dict:
+        """Durably link the child with its status and charge, then return the run record to announce."""
         receipts = self.log.inbox.receipts
         start = receipts.runs[job.id]
-        label = f"Child {job.child_id} {job.status} (input revision {job.revision}, {job.tokens} tokens, {job.cost.display()})."
+        unknown = job.tokens_unknown or job.requesting
+        usage = f"{job.tokens} tokens" + (" + unknown" if unknown else "")
+        label = f"Child {job.child_id} {job.status} (input revision {job.revision}, {usage}, {job.cost.display()})."
         if job.revision != receipts.revision:
             label += " Earlier instructions. Check the latest user correction before using this result."
         snippet = job.result.split("\n\nChild session ID: ")[0][:1200]
         notice = label + (" " + snippet if snippet else " See the child log for details.")
         self.log.append("subagent.linked", turn=start["turn"], call_id=start["call_id"],
                         background_run_id=job.id, child_session_id=job.child_id, tokens=job.tokens,
-                        cost=job.cost.record(), status=job.status, notice=notice, untrusted=job.untrusted,
+                        **({"tokens_unknown": True} if unknown else {}), cost=job.cost.record(),
+                        status=job.status, notice=notice, untrusted=job.untrusted,
                         recovered=recovered, finished=_timestamp())
-        self._publish(receipts.runs[job.id])
+        if job.report_settlement is not None and job.status in ("completed", "failed", "timed out"):
+            # The launch call's real outcome. A cancelled child decided
+            # nothing, as for a foreground call that was interrupted.
+            job.report_settlement(ToolResult(start["call_id"], notice, job.status != "completed"))
+        return receipts.runs[job.id]
 
     def _publish(self, record: dict) -> None:
         self.log.inbox.enqueue("completion", record["notice"], identifier=record["background_run_id"],
@@ -309,6 +386,7 @@ class Agents:
             path = self.log.path.parent / f"{child_id}.jsonl"
             if not path.exists():
                 job.cost = job.cost.plus(SessionCost.from_record(None))
+                job.tokens_unknown = True
                 job.untrusted = True
                 continue
             if log_in_use(path):
@@ -316,7 +394,7 @@ class Agents:
             metadata = session_start(path)
             if metadata.get("parent_session_id") != parent or metadata.get("background_run_id") != run_id:
                 raise ResumeError("Background child linkage does not match.")
-            child = restore(path, metadata)
+            child = restore(path, metadata, track_task_budget=True)
             if child.session_id != child_id:
                 raise ResumeError("Background child linkage does not match.")
             job.tokens += child.tokens
@@ -327,6 +405,9 @@ class Agents:
                               else child.finished_reason)
             if not child.finished_reason and not child.cost.unpriced_calls:
                 job.cost = job.cost.plus(SessionCost.from_record(None))
+            # A child that never finished may have had a request in flight.
+            # The baseline also catches reports missing in its own records.
+            job.tokens_unknown |= not child.finished_reason or child.task_baseline.tokens is None
             for nested_id, nested in child.receipts.runs.items():
                 if "status" not in nested:
                     pending.append((child_id, nested_id, nested["child_session_id"]))
@@ -343,6 +424,6 @@ class Agents:
                 self._publish(record)
                 continue
             job = self._recover_job(key, record)
-            self._settle(job, recovered=True)
+            self._publish(self._settle(job, recovered=True))
             tokens += job.tokens
         return tokens

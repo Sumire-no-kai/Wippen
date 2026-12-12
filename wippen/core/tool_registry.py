@@ -118,6 +118,9 @@ class ToolContext:
     report_unknown_outcome: Callable[[], None] | None = None
     agents: "Agents | None" = None
     background_approval: Callable[[ToolCall], "ToolApproval"] | None = None
+    # A background launch reports its child's final result here when the
+    # owner settles it, so repeated failures count as they would in the foreground.
+    report_settlement: Callable[[ToolResult], None] | None = None
 
 
 class ToolBudget:

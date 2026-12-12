@@ -135,7 +135,8 @@ class SubagentTool:
         if call.arguments.get("session_id"):
             raise ToolError("Continue an existing child in the foreground.")
         receipts = agents.log.inbox.receipts
-        job = Job(monotonic() + self._timeout, receipts.revision, call.arguments["access"] == "write")
+        job = Job(monotonic() + self._timeout, receipts.revision, call.arguments["access"] == "write",
+                  report_settlement=context.report_settlement)
 
         def cancelled():
             if context.cancelled() or (job.writable and receipts.revision != job.revision):
@@ -270,7 +271,9 @@ class SubagentTool:
         def cancelled() -> bool:
             return parent.cancelled() or (deadline is not None and monotonic() >= deadline)
 
-        def report_cost(event: str, _data: dict) -> None:
+        def report_cost(event: str, data: dict) -> None:
+            if job is not None:
+                job.follow(event, data)
             if parent.report_child_cost is None:
                 return
             current = log.cost

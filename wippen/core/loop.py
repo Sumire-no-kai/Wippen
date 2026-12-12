@@ -237,20 +237,20 @@ def run(
         model_error = compacted.error or model_error
         return compacted.status == "ok" and not over_budget() and cost_stop() is None
 
-    def deliver(*, first_request: bool = False, steers_only: bool = False) -> None:
-        nonlocal conversation, protected_input, active_input, new_user
+    def deliver(*, steers_only: bool = False) -> None:
+        nonlocal conversation, protected_input, active_input
         if not log.inbox.path.exists():
             return
         limit = context_limits.allowed_input(context_limits.reserve(context_limits.max_output_tokens or 1024))
         available = limit - 32 - meter.estimate(conversation, tuple(session.tools), context_prefix)
-        entries = log.inbox.select(idle=False, byte_limit=max(0, available) * 3,
-                                   first_request=first_request, steers_only=steers_only)
+        entries = log.inbox.select(idle=False, byte_limit=max(0, available) * 3, steers_only=steers_only)
         if entries:
             message = UserMessage(rendered(entries))
             session.validate_input(message)
             log.inbox.commit(entries, turn=next_turn, wake=waking_child)
             conversation = conversation.append(message)
-            protected_input, new_user = message, None
+            # Deliveries follow an accepted reply, so no new input is still withdrawable.
+            protected_input = message
             if any(row.user for row in entries):
                 active_input = "\n".join(row.text for row in entries if row.user)
 
@@ -292,13 +292,14 @@ def run(
         if should_cancel is not None and should_cancel():
             stop_reason = "cancelled"
             break
-        # No steering between a call and its result, or inside a retry.
-        first_request = (logical_turn == 1 and overflow_turn is None and new_user is not None
-                         and not new_user.content_blocks and log.inbox.receipts.wakes == 0)
-        eligible = first_request or waking_child or (logical_turn > 1 and isinstance(conversation.messages[-1], ToolMessage))
+        # No steering between a call and its result, or inside a retry. A new
+        # input's first request carries only that input, so a refusal can still
+        # withdraw it and compaction keeps it as the protected request. Pending
+        # mail waits for the first paired tool boundary or the next idle wake.
+        eligible = waking_child or (logical_turn > 1 and isinstance(conversation.messages[-1], ToolMessage))
         if eligible:
             try:
-                deliver(first_request=first_request)
+                deliver()
             except (InboxError, ModelError) as exc:
                 stop_reason, model_error = "error", str(exc)
                 break
@@ -584,6 +585,12 @@ def run(
             logical_turn += 1
         elif stop_reason != "retry_tool_media":
             if log.agents.parent is not None:
+                # Settle this child's own background work before it decides
+                # to close, so a result that arrives late can still wake it.
+                child_usage = log.agents.collect(drain=True, cancel=stop_reason == "cancelled", cancelled=should_cancel)
+                tokens += child_usage
+                if child_usage and on_usage:
+                    on_usage(tokens)
                 waking_child = log.agents.wake_child(allowed=stop_reason == "end_turn" and not last_turn)
                 if waking_child:
                     logical_turn += 1
@@ -594,6 +601,10 @@ def run(
     tokens += child_usage
     if child_usage and on_usage:
         on_usage(tokens)
+    if log.agents.parent is None and (problems := log.agents.take_problems()):
+        # The work and its charge are durable, but the user should know a
+        # result was not announced. A child's problems arrive here when it closes.
+        model_error = " ".join(filter(None, (model_error, *problems)))
     if stop_reason == "end_turn" and should_cancel is not None and should_cancel():
         stop_reason = "cancelled"
     withdrawn = stop_reason == "input_refused" or (stop_reason == "context_limit" and new_user is not None)

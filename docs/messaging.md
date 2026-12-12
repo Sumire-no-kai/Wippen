@@ -5,6 +5,20 @@
 This engineering record follows the implementation. Use it alongside the
 [architecture](architecture.md) and [on-disk format](session-format.md#log-versions-and-resume).
 
+The implementation departs from that design in five places, confirmed by the
+author on 2026-12-12:
+
+- The pending spool is one `pending.jsonl` snapshot per session, replaced
+  atomically on each change, not an append-only file. The journal stays the
+  append-only record.
+- A finished child is sealed. `send_message` reaches live sessions only, and
+  `run_subagent` with the child's session ID continues a finished one.
+- Token and USD limits apply to a task, not to each message.
+- Interactive runs, like one-shot runs, wait for active background work at the
+  final answer.
+- `subagent.linked` records a background result. The proposed
+  `subagent.background_finished` event does not exist.
+
 ## Why two files?
 
 The recipient owns the only writer of its conversation. While it is streaming
@@ -18,6 +32,9 @@ delivery distinct without adding a database.
    recipient sequence, publish the item and only then acknowledge it.
 2. At an eligible boundary, take the oldest eligible prefix. The recipient
    finishes its tool batch first. Queued inputs wait for a separate run.
+   A new input's first request carries only that input, so a refusal can
+   still withdraw it and compaction keeps it whole. Pending mail waits for
+   the first paired tool boundary or the next idle wake.
 3. Commit the exact text and receipts together. Sync this record before
    making the next request. Any inherited trust restriction is recorded first.
 4. On reads, subtract journaled IDs. The next enqueue or discard physically
@@ -31,14 +48,18 @@ sidecar lock survives replacement of the data file. Close the staged file
 before replacing it on Windows. A bounded rewrite costs O(pending bytes)
 per enqueue but a torn temporary file leaves the previous generation readable.
 Never guess how to repair a corrupt published snapshot. Reject the operation
-and name the inbox. The normal limit is 64 pending messages of up to 8 KiB
-each. Completions use separate capacity. The receipt index grows with
+and name the inbox. Each message holds up to 8 KiB. User input (Enter and
+Tab) and agent mail each have their own limit of 64 pending messages, so
+agent mail can never block the user. Completions use separate capacity,
+bounded by admitted background runs. The receipt index grows with
 delivered messages and rebuilds during ordinary replay.
 
-Release the producer lock before journal callbacks run. A display listener
-can wait for the terminal while the terminal is submitting another message.
-The [concurrent enqueue test](../tests/test_background.py) checks that the
-receipt is visible and the new enqueue can finish during that callback.
+Release the producer lock before journal callbacks run, including when a
+discarded completion is journaled. A display listener can wait for the
+terminal while the terminal is submitting another message. The concurrent
+enqueue tests for [delivery](../tests/test_background.py) and
+[discard](../tests/test_inbox.py) check that the receipt is visible and the
+new enqueue can finish during that callback.
 
 ## What can a receipt prove?
 
@@ -69,23 +90,39 @@ Compare the next model window before and after replay, including tool result ord
 thread. A worker owns the run. It posts display and modal requests and receives
 the original return value or exception through a future. The terminal stops the
 running editor before opening a question or approval and restores unsent text
-afterwards. A second stdin reader could consume an approval as a user message.
+afterwards. Keys read together with the answer are dropped, so a habitual
+Enter after `y` cannot send that text as a correction. A second stdin reader
+could consume an approval as a user message.
 The callbacks wake the application loop and recheck the queue on re-entry,
 including the gap while a modal owns the terminal.
 
 Enter steers at a complete batch boundary. Tab defers a separate task.
 Capture the running task's original input sequence on Enter. Service its
 late corrections before starting queued work, even if Tab came first.
+Unsent editor text holds back queued work and agent mail, but not a late
+correction. The correction starts the next reply and the text stays in the
+running editor.
 If a fresh direct input has already taken over, hold the stale correction
 in `/tasks`. Guessing its destination could change the next delegation.
 A late steer starts another run on the same budget. Running input
 is literal text. Stage attachments and expand references at the idle prompt.
+Tab at the end of an unfinished `@` reference queues nothing and says so,
+since at the idle prompt the same key completes a path.
 Ctrl+C signals cooperative cancellation. A blocked synchronous transport can
-still wait until its next callback or timeout. EOF requests cancellation and
-the terminal drains pending display calls before closing the log.
+still wait until its next callback or timeout. EOF also requests cancellation
+and says so. The closed editor keeps serving display calls until the worker
+returns and ignores Ctrl+C meanwhile, so recovery never reads a log that the
+worker is still writing.
 Sync a cancelled reply, or an explicit pause if interruption bypasses normal
-completion. Restore that hold before checking the inbox. Only a direct input
-or `/tasks resume` releases it. The pause is independent of the wake counter.
+completion. A cancelled reply holds delivery only at v8, so the writer adds an
+explicit pause when the only message so far is still in the spool. Reopening
+after a hard stop during a run, such as a closed terminal, kill or power loss,
+records the same pause. A session that never used messaging records none, so
+an older log keeps its version. Ctrl+C that clears unsent text at the idle
+prompt also records a pause when work is waiting behind that text, and nothing
+starts between the two presses that quit. Restore that hold before checking
+the inbox. Only a direct input or `/tasks resume` releases it. The pause is
+independent of the wake counter.
 
 If a refusal arrives while the user is typing, leave the live draft in the
 editor. Offer the rejected input with its original staged attachments when the
@@ -133,8 +170,10 @@ same completion must not acquire a second identity.
    both the terminal status and charge. This reuses the existing ledger,
    audit links and file history. A separate billing event would create an
    additional crash window. Only then does the owner enqueue the notice
-   under its run ID. The preview is bounded and the child log holds the
-   complete result. A foreground follow-up requires fresh admission.
+   under its run ID. If that fails, the run reports it and continues:
+   resume rebuilds the notice, and a closing child passes it to its
+   parent. The preview is bounded and the child log holds the complete
+   result. A foreground follow-up requires fresh admission.
 
 [The live router](../wippen/core/background.py) uses direct references scoped
 to this session tree. A target string never becomes a lookup across the
@@ -142,6 +181,9 @@ log directory. The host sets sender identity and checks provenance both
 when sending and when selecting a live sender's mail. Child sealing and
 sending serialize on the recipient. A delivered message never grants
 permission. A capped or interrupted child may still have pending mail.
+A child settles its own background children before it decides whether to
+wake or close, so a late result can wake it. A completion it can no longer
+read passes to its parent with the same run ID, sender and trust.
 An explicit follow-up can continue a finished child.
 
 ### Where does concurrency stop?
@@ -153,8 +195,9 @@ model is busy is collected at the next owner boundary. Pending user work
 precedes an idle wake. One request can consume multiple attributed results
 while receipts and charges remain separate. At the final answer both CLI
 modes drain active work. The running editor remains available during drain.
-One-shot JSON preserves the answer. An interactive session can wake again
-when the composer has no draft and the automatic allowance remains.
+One-shot JSON preserves the answer. An interactive session on a live macOS
+or Linux terminal can wake again when the composer has no draft and the
+automatic allowance remains.
 
 Budgeted runs trade throughput for accounting simplicity. Children in the
 same batch share reservations. A parent with a token or USD ceiling joins
@@ -277,6 +320,12 @@ editor and synchronized handoffs. They exercise selected interruption
 boundaries. Physical console input, real model behavior, power-loss durability
 on each filesystem and long-running resource use need separate qualification.
 The stack tracks [inbox delivery](https://github.com/Sumire-no-kai/Wippen/pull/372),
-[composition](https://github.com/Sumire-no-kai/Wippen/pull/373) and
-[background work](https://github.com/Sumire-no-kai/Wippen/pull/374)
+[composition](https://github.com/Sumire-no-kai/Wippen/pull/373),
+[background work](https://github.com/Sumire-no-kai/Wippen/pull/374) and
+[delegated corrections](https://github.com/Sumire-no-kai/Wippen/pull/375)
 under [issue #371](https://github.com/Sumire-no-kai/Wippen/issues/371).
+Recovery fixes followed in
+[#387](https://github.com/Sumire-no-kai/Wippen/pull/387),
+[#388](https://github.com/Sumire-no-kai/Wippen/pull/388) and
+[#389](https://github.com/Sumire-no-kai/Wippen/pull/389), and a post-merge
+review in [issue #391](https://github.com/Sumire-no-kai/Wippen/issues/391).

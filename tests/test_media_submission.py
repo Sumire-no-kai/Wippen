@@ -557,6 +557,42 @@ class MediaSubmissionTests(unittest.TestCase):
                 finally:
                     repl._close_session()
 
+    def test_pending_mail_never_keeps_a_refused_input_out_of_the_editor(self):
+        class Overflow(ModelSession):
+            def prepare(self, conversation, *, allow_tools):
+                def send(mark, show):
+                    if conversation.task.startswith("Write a handoff"):
+                        return answer("Keep the first answer.")
+                    if any(isinstance(item, UserMessage) and item.text == "too long" for item in conversation.messages):
+                        raise ContextWindowError("full")
+                    return answer("first")
+
+                return PreparedTurn(32, None, send)
+
+        for kind in ("direct", "queue"):
+            with self.subTest(kind=kind):
+                repl = self.repl(Overflow(), lambda text: text)
+                repl._open_session()
+                try:
+                    repl.send("existing task")
+                    before = repl.conversation
+                    repl.log.inbox.enqueue("mail", "status from a finished child", sender="b" * 32)
+                    if kind == "direct":
+                        repl.send("too long")
+                    else:
+                        repl.log.inbox.enqueue("queue", "too long")
+                        repl.live_input = True
+                        self.assertTrue(repl._deliver_waiting())
+                    self.assertEqual(getattr(repl._draft, "text", None), "too long")
+                    self.assertEqual(repl.conversation, before)
+                    self.assertEqual([row.text for row in repl.log.inbox.pending()], ["status from a finished child"])
+                    path = repl.log.path
+                    repl._close_session()
+                    saved = restore(path, repl.settings.started)
+                    self.assertEqual((saved.conversation, saved.draft.text), (before, "too long"))
+                finally:
+                    repl._close_session()
+
     def test_context_failure_never_returns_agent_mail_as_a_user_draft(self):
         repl = self.repl(Endpoint(ContextWindowError("full"), preflight=True))
         repl._open_session()
