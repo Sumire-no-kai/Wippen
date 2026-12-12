@@ -31,6 +31,7 @@ from wippen.core.sessions import ResumeError, restore, restore_before_input
 from wippen.core.tool_batches import execute_tool_batch
 from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolError, ToolRegistry
 from wippen.repl.session import Repl
+from wippen.safety.policy import PermissionPolicy
 from wippen.tools.agent_messages import AGENT_TOOLS
 from wippen.tools.child_limits import ChildTree
 from wippen.tools.file_tools import read_file_tool
@@ -53,28 +54,37 @@ class BackgroundTests(TestCase):
         self.log.append("session.started", task="Parent", **STARTED)
         self.tree = ChildTree(max_depth=2, max_concurrent=2)
 
-    def registry(self, *models, timeout=5, write=None):
+    def subagent(self, *models, timeout=5, write=None, depth=1, read_tools=None, **options):
         models = iter(models)
 
         @contextmanager
         def factory(_definitions):
             yield next(models)
 
-        subagent = SubagentTool(
-            factory, lambda: (read_file_tool(self.root), *AGENT_TOOLS), workdir=self.root,
+        return SubagentTool(
+            factory, read_tools or (lambda: (read_file_tool(self.root), *AGENT_TOOLS)), workdir=self.root,
             log_dir=self.root / "logs", model="fixture", provider="fixture", system="Fixture",
             context_limits=ContextLimits(10000), price=price, timeout=timeout, tree=self.tree,
-            select_access=True, write_tools=write,
+            select_access=True, write_tools=write, depth=depth, **options,
         )
-        return ToolRegistry((subagent, *AGENT_TOOLS))
+
+    def registry(self, *models, timeout=5, write=None):
+        return ToolRegistry((self.subagent(*models, timeout=timeout, write=write), *AGENT_TOOLS))
+
+    def nested(self, middle, leaf, **options):
+        """A child that can start its own background child."""
+        self.tree = ChildTree(max_depth=2, max_concurrent=6)
+        grandchild = self.subagent(leaf, depth=2)
+        tool = self.subagent(middle, read_tools=lambda: (read_file_tool(self.root), grandchild, *AGENT_TOOLS), **options)
+        return ToolRegistry((tool, *AGENT_TOOLS))
 
     def batch(self, registry, *calls, **options):
         return execute_tool_batch(calls, registry, self.log, 1, **options).results
 
     def run_parent(self, model, registry, **options):
         result = run(model, self.log, self.root, conversation=Conversation.start("Parent"),
-                     context_limits=ContextLimits(10000), max_turns=6, on_text=lambda _: None,
-                     registry=registry, **{"token_budget": None, **options})
+                     context_limits=ContextLimits(10000), on_text=lambda _: None,
+                     registry=registry, **{"token_budget": None, "max_turns": 6, **options})
         self.log.append("session.finished", tokens=result.tokens, stop_reason=result.stop_reason, answer=result.answer)
         return result
 
@@ -280,6 +290,53 @@ class BackgroundTests(TestCase):
                     self.reopen(repl)
                     self.assertEqual(repl._deliver_waiting(), allowed)
                     self.assertEqual(len(model.conversations), 2 if allowed else 1)
+
+    def test_unknown_background_child_usage_holds_a_wake_under_a_token_limit(self):
+        def broken(*_):
+            # An unexpected failure leaves the request open in the child's log.
+            raise RuntimeError("adapter bug")
+
+        for name, step in (("no report", reply("Unmetered child", tokens=None)), ("open request", broken)):
+            with self.subTest(name):
+                model = Session(reply(calls=(launch(),)), reply("First"), reply("Woke"))
+                with self.interactive(model, tokens=100, registry=self.registry(Session(step))) as repl:
+                    repl.send("Work")
+                    run, = repl.log.inbox.receipts.runs.values()
+                    self.assertIs(run["tokens_unknown"], True)
+                    self.assertIn("0 tokens + unknown", run["notice"])
+                    repl.log.inbox.enqueue("mail", "Update")
+                    self.assertFalse(repl._deliver_waiting())
+                    self.reopen(repl)
+                    self.assertFalse(repl._deliver_waiting())
+                    self.assertEqual(len(model.conversations), 2)
+
+    def test_recovered_child_with_unknown_usage_holds_a_wake_under_a_token_limit(self):
+        # An open request, and a finished child whose last call had no report.
+        endings = (
+            [("model.started", dict(turn=1))],
+            [("model.finished", dict(message=None, tokens=None, usage=None, billing="unknown")),
+             ("session.finished", dict(answer="Done", tokens=0, stop_reason="end_turn"))],
+        )
+        for ending in endings:
+            with self.subTest(ending=ending[0][0]):
+                model = Session(reply("First"), reply("Woke"))
+                with self.interactive(model, tokens=100) as repl:
+                    repl.send("Work")
+                    key = "a" * 32
+                    with EventLog(repl.log.path.parent, price=price) as child:
+                        child.append("session.started", **self.child_started, task="Child",
+                                     background_run_id=key, parent_session_id=repl.log.session_id)
+                        repl.log.append("subagent.background_started", background_run_id=key,
+                                        child_session_id=child.session_id, turn=1, call_id="a",
+                                        revision=repl.log.inbox.receipts.revision)
+                        for event, data in ending:
+                            child.append(event, **data)
+                    repl.log.inbox.enqueue("mail", "Update")
+                    for _ in range(2):
+                        self.reopen(repl)
+                        self.assertIs(repl.log.inbox.receipts.runs[key]["tokens_unknown"], True)
+                        self.assertFalse(repl._deliver_waiting())
+                    self.assertEqual(len(model.conversations), 1)
 
     def test_unlimited_or_token_only_wakes_do_not_require_a_price(self):
         for tokens in (None, 30):
@@ -600,6 +657,59 @@ class BackgroundTests(TestCase):
             agents.send(b, "Late")
         self.assertEqual([item.kind for item in self.log.inbox.pending()], ["mail", "completion", "completion"])
 
+    def check_late_nested_result(self, call, **options):
+        """The middle child answers before its own background child finishes."""
+        release = Event()
+
+        def leaf(*_):
+            self.assertTrue(release.wait(3))
+            return reply("Leaf result", tokens=7)
+
+        def answer(*_):
+            release.set()
+            return reply("Launched the leaf")
+
+        middle = Session(reply(calls=(launch("leaf"),)), answer, reply("Middle read the leaf"))
+        parent = Session(reply(calls=(call,)), reply("Parent answer"))
+        result = self.run_parent(parent, self.nested(middle, Session(leaf), **options))
+        return parent, middle, result
+
+    def test_late_nested_result_wakes_a_background_middle_child(self):
+        _, middle, result = self.check_late_nested_result(launch("middle"))
+        self.assertIn("Leaf result", middle.conversations[2].messages[-1].text)
+        self.assertEqual(result.tokens, 57)
+        notice, = self.log.inbox.pending()
+        self.assertIn("Middle read the leaf", notice.text)
+
+    def test_late_nested_result_wakes_a_foreground_middle_child(self):
+        parent, middle, result = self.check_late_nested_result(
+            ToolCall("middle", "run_subagent", {"task": "Check.", "access": "read"}))
+        self.assertIn("Leaf result", middle.conversations[2].messages[-1].text)
+        self.assertEqual(result.tokens, 57)
+        self.assertIn("Middle read the leaf", parent.conversations[1].messages[-1].results[0].text)
+        self.assertFalse(self.log.inbox.pending())
+
+    def test_child_that_cannot_wake_passes_its_unread_result_to_the_parent(self):
+        # On its last turn the middle child cannot wake for the leaf's result.
+        parent, middle, result = self.check_late_nested_result(
+            ToolCall("middle", "run_subagent", {"task": "Check.", "access": "read"}), max_turns=2)
+        self.assertEqual(len(middle.conversations), 2)
+        delivered = parent.conversations[1].messages[-1].text
+        self.assertIn("closed before reading this result", delivered)
+        self.assertIn("Leaf result", delivered)
+        self.assertEqual((result.answer, result.tokens), ("Parent answer", 47))
+        self.assertFalse(self.log.inbox.pending())
+
+    def test_failed_hand_up_keeps_the_child_answer_and_is_reported(self):
+        with patch.object(self.log.inbox, "enqueue", side_effect=InboxError("Inbox unavailable")):
+            parent, _, result = self.check_late_nested_result(
+                ToolCall("middle", "run_subagent", {"task": "Check.", "access": "read"}), max_turns=2)
+        tool_result = parent.conversations[1].messages[-1].results[0]
+        self.assertFalse(tool_result.is_error, tool_result.text)
+        self.assertIn("Launched the leaf", tool_result.text)
+        self.assertEqual(result.answer, "Parent answer")
+        self.assertIn("were not passed on: Inbox unavailable", result.model_error)
+
     def test_delivery_rechecks_trust_without_locking_the_terminal(self):
         child = self.enterContext(EventLog(self.root / "logs"))
         child.append("session.started", task="Child", **STARTED)
@@ -616,6 +726,186 @@ class BackgroundTests(TestCase):
                 with patch.object(self.log, "_listeners", (listener,)):
                     self.log.inbox.commit(rows, turn=2, new_input=True)
         self.assertTrue(self.log.untrusted)
+
+    def test_identical_failed_background_children_stop_the_run_after_three(self):
+        # An empty answer fails the child, as a foreground child would fail.
+        # The second child completes, which resets the count.
+        answers = ("", "Done", "", "", "", "")
+        registry = self.registry(*(Session(reply(answer)) for answer in answers))
+        steps = []
+        for n in range(len(answers)):
+            def wait(*_, n=n):
+                run = list(self.log.inbox.receipts.runs.values())[-1]
+                return reply(calls=(ToolCall(f"w{n}", "wait_agents", {"targets": [run["child_session_id"]], "timeout": 5}),))
+            steps += [reply(calls=(launch(f"l{n}"),)), wait]
+        model = Session(*steps, reply("Gave up"))
+        asked = []
+        result = self.run_parent(model, registry, max_turns=None,
+                                 continue_after_failure=lambda failure: asked.append(failure) or False)
+        self.assertEqual((result.stop_reason, len(model.conversations)), ("repeated_tool_failure", 11))
+        self.assertEqual([run["status"] for run in self.log.inbox.receipts.runs.values()],
+                         ["failed", "completed", "failed", "failed", "failed"])
+        failure, = asked
+        self.assertEqual((failure.call.id, failure.count, failure.result.is_error), ("l4", 3, True))
+        self.assertIn(" failed (input revision 0", failure.result.text)
+
+    def test_marked_child_result_reaches_the_parent_marked(self):
+        class MarkingRead:
+            parallel_safe = True
+            definition = ToolDefinition("read_file", "Read a fixture.", {"type": "object"})
+
+            def invoke(self, call, context):
+                context.report_untrusted("mcp")
+                return "External text."
+
+        child = Session(reply(calls=(ToolCall("read", "read_file", {}),)), reply("Marked result"))
+        registry = ToolRegistry((self.subagent(child, read_tools=lambda: (MarkingRead(), *AGENT_TOOLS)), *AGENT_TOOLS))
+        self.batch(registry, launch())
+        self.log.agents.collect(drain=True)
+        # The child has closed, so only the recorded flag can mark its notice.
+        notice, = self.log.inbox.pending()
+        self.assertTrue(notice.untrusted)
+        self.assertIs(restore(self.log.path, STARTED).receipts.runs[notice.id]["untrusted"], True)
+        self.assertFalse(self.log.untrusted)
+        self.log.inbox.commit([notice], turn=2, new_input=True)
+        self.assertTrue(self.log.untrusted)
+
+    def test_a_running_background_child_holds_a_tree_slot(self):
+        self.tree = ChildTree(max_depth=2, max_concurrent=1)
+        release = Event()
+
+        def slow(*_):
+            self.assertTrue(release.wait(3))
+            return reply("Background")
+
+        registry = self.registry(Session(slow), Session(reply("Foreground")))
+        self.batch(registry, launch())
+        foreground, = self.batch(registry, ToolCall("fg", "run_subagent", {"task": "Check.", "access": "read"}))
+        release.set()
+        self.log.agents.collect(drain=True)
+        self.assertTrue(foreground.is_error)
+        self.assertIn("child-session limit is reached", foreground.text)
+
+    def test_a_child_wakes_for_mail_at_most_twice(self):
+        def answer(text):
+            def step(*_):
+                run, = self.log.inbox.receipts.runs.values()
+                self.log.agents.send(run["child_session_id"], f"After {text}")
+                return reply(text)
+            return step
+
+        child = Session(answer("one"), answer("two"), answer("three"), reply("four"))
+        self.batch(self.registry(child), launch())
+        self.log.agents.collect(drain=True)
+        self.assertEqual(len(child.conversations), 3)
+        self.assertIn("After two", child.conversations[2].messages[-1].text)
+        run, = self.log.inbox.receipts.runs.values()
+        self.assertEqual(run["status"], "completed")
+        self.assertIn("three", run["notice"])
+
+    def test_a_grandchild_cannot_address_its_grandparent(self):
+        with EventLog(self.root / "logs") as middle, EventLog(self.root / "logs") as leaf:
+            middle.append("session.started", task="Middle", **STARTED)
+            leaf.append("session.started", task="Leaf", **STARTED)
+            with self.log.agents.child(middle.agents), middle.agents.child(leaf.agents):
+                with self.assertRaises(ToolError):
+                    leaf.agents.send(self.log.session_id, "Past the middle")
+                self.assertEqual(leaf.agents.send(middle.session_id, "To my parent"), 1)
+        self.assertFalse(self.log.inbox.pending())
+
+    def test_recovery_without_the_child_log_marks_the_result_untrusted(self):
+        key = "f" * 32
+        self.log.append("subagent.background_started", background_run_id=key, child_session_id="d" * 32,
+                        turn=1, call_id="a", revision=0)
+        self.assertEqual(self.log.agents.reconcile(), 0)
+        record = self.log.inbox.receipts.runs[key]
+        self.assertEqual((record["status"], record["untrusted"], record["tokens_unknown"]), ("interrupted", True, True))
+        self.assertEqual(self.log.cost.unpriced_calls, 1)
+        notice, = self.log.inbox.pending()
+        self.assertTrue(notice.untrusted)
+
+    def test_a_sealed_child_refuses_mail_before_it_unregisters(self):
+        with EventLog(self.root / "logs") as child:
+            child.append("session.started", task="Child", **STARTED)
+            with self.log.agents.child(child.agents):
+                self.assertFalse(child.agents.wake_child(allowed=False))
+                with self.assertRaisesRegex(ToolError, "has finished"):
+                    self.log.agents.send(child.session_id, "Late")
+            self.assertFalse(child.inbox.pending())
+
+    def test_background_launches_never_share_a_parallel_group(self):
+        self.tree = ChildTree(max_depth=2, max_concurrent=3)
+        flags = []
+
+        def planner(calls, eligible):
+            flags.append(tuple(eligible))
+            return tuple((index,) for index in range(len(calls)))
+
+        registry = self.registry(Session(reply("A")), Session(reply("B")), Session(reply("C")))
+        foreground = ToolCall("c", "run_subagent", {"task": "Check.", "access": "read"})
+        execute_tool_batch((launch("a"), launch("b"), foreground), registry, self.log, 1, planner=planner)
+        self.log.agents.collect(drain=True)
+        # Only the foreground read child could overlap with other reads.
+        self.assertEqual(flags, [(False, False, True)])
+
+    def test_an_unanswered_child_prompt_ends_at_the_child_deadline(self):
+        job = Job(monotonic() + 0.2, 0, True)
+        asked = []
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(self.log.agents.approve, job, asked.append, ToolCall("w", "write_file", {}))
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    waiting.result(timeout=3)
+            finally:
+                job.stop.set()
+        self.log.agents._approve_waiting()
+        self.assertEqual(asked, [])
+
+    def test_a_correction_withdraws_a_stale_writer_prompt(self):
+        job = Job(monotonic() + 5, self.log.inbox.receipts.revision, True)
+        asked = []
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(self.log.agents.approve, job, lambda call: asked.append(call) or ToolApproval(True, "user"),
+                                  ToolCall("w", "write_file", {}))
+            end = monotonic() + 3
+            while self.log.agents._prompts.empty() and monotonic() < end:
+                Event().wait(0.01)
+            self.log.append("user.message", turn=2, text="Review only.")
+            self.log.agents._approve_waiting()
+            with self.assertRaises(KeyboardInterrupt):
+                waiting.result(timeout=3)
+        self.assertEqual(asked, [])
+        self.assertTrue(job.stop.is_set())
+
+    def test_a_correction_stops_a_writer_that_needs_no_prompt(self):
+        # Under auto-accept-edits, or an allow rule, no prompt can withdraw a stale writer.
+        for owner_checks in (False, True):
+            with self.subTest(owner_checks=owner_checks):
+                self.log = self.enterContext(EventLog(self.root / f"auto-{owner_checks}", price=price))
+                self.log.append("session.started", task="Parent", **STARTED)
+                release, writes = Event(), []
+
+                def pending(*_):
+                    self.assertTrue(release.wait(3))
+                    return reply(calls=(ToolCall("write", "write_file", {}),))
+
+                tool = Tool(ToolDefinition("write_file", "write", {"type": "object"}, read_only=False),
+                            lambda _: writes.append(True) or "ok")
+                registry = self.registry(Session(pending, reply("Done")), write=lambda: ToolRegistry(
+                    (read_file_tool(self.root), tool), policy=PermissionPolicy(mode="auto-accept-edits")))
+                self.batch(registry, launch(access="write"))
+                job, = self.log.agents._jobs.values()
+                self.log.append("user.message", turn=2, text="Review only.")
+                if owner_checks:
+                    # The owner stops the writer at its boundary, before the child looks.
+                    self.log.agents.collect(drain=False)
+                    self.assertTrue(job.stop.is_set())
+                release.set()
+                self.assertTrue(job.done.wait(3))
+                self.log.agents.collect(drain=True)
+                self.assertEqual(writes, [])
+                run, = self.log.inbox.receipts.runs.values()
+                self.assertEqual(run["status"], "cancelled")
 
     def test_parent_interrupt_does_not_restart_child(self):
         release = Event()
@@ -653,6 +943,35 @@ class BackgroundTests(TestCase):
         self.log.agents.collect(drain=True)
         self.assertEqual(approvals, [get_ident()])
         self.assertEqual(writes, [True])
+
+    def test_stopping_at_a_background_child_prompt_stops_the_parent(self):
+        for limits in ({}, dict(token_budget=1000)):
+            with self.subTest(limits=limits):
+                self.log = self.enterContext(EventLog(self.root / str(len(limits)), price=price))
+                self.log.append("session.started", task="Parent", **STARTED)
+                writes, prompts = [], []
+                tool = Tool(ToolDefinition("write_file", "write", {"type": "object"}, read_only=False),
+                            lambda _: writes.append(True) or "ok")
+                child = Session(reply(calls=(ToolCall("write", "write_file", {}),)), reply("Child done"))
+                registry = self.registry(child, write=lambda: ToolRegistry((read_file_tool(self.root), tool)))
+
+                def approve(call):
+                    prompts.append(call.name)
+                    raise KeyboardInterrupt
+
+                def prompt_queued(event, data):
+                    # Without a limit the owner services prompts at its next boundary.
+                    if event == "turn.finished":
+                        end = monotonic() + 3
+                        while self.log.agents._prompts.empty() and monotonic() < end:
+                            Event().wait(0.01)
+
+                parent = Session(reply(calls=(launch(access="write"),)), reply("Kept going"))
+                with patch.object(self.log, "_listeners", (prompt_queued,)), self.assertRaises(KeyboardInterrupt):
+                    self.run_parent(parent, registry, approve_tool=approve, **limits)
+                self.assertEqual((prompts, writes, len(parent.conversations)), (["write_file"], [], 1))
+                run, = self.log.inbox.receipts.runs.values()
+                self.assertEqual(run["status"], "cancelled")
 
     def test_uncertain_background_start_or_link_requires_replay(self):
         for boundary in ("start", "link"):
@@ -776,6 +1095,21 @@ class BackgroundTests(TestCase):
         self.log.inbox.receipts = saved.receipts
         self.assertEqual(self.log.agents.reconcile(), 0)
         self.assertEqual(self.log.inbox.pending()[0].id, key)
+        self.assertEqual(sum(row["event"] == "subagent.linked" for row in entries(self.log.path)), 1)
+
+    def test_unqueued_notice_is_reported_and_rebuilt_on_resume(self):
+        # A budgeted parent settles the child at the boundary before its next request.
+        parent = Session(reply(calls=(launch(),)), reply("Parent answer"))
+        registry = self.registry(Session(reply("Child result", tokens=7)))
+        with patch.object(self.log.inbox, "enqueue", side_effect=InboxError("Inbox unavailable")):
+            result = self.run_parent(parent, registry, token_budget=1000)
+        self.assertEqual((result.stop_reason, result.answer, result.tokens), ("end_turn", "Parent answer", 27))
+        self.assertIn("was not queued: Inbox unavailable", result.model_error)
+        self.assertFalse(self.log.inbox.pending())
+        self.log.inbox.receipts = restore(self.log.path, STARTED).receipts
+        self.assertEqual(self.log.agents.reconcile(), 0)
+        notice, = self.log.inbox.pending()
+        self.assertIn("Child result", notice.text)
         self.assertEqual(sum(row["event"] == "subagent.linked" for row in entries(self.log.path)), 1)
 
     def test_interrupted_child_is_not_relaunched_or_inherited_by_branch(self):

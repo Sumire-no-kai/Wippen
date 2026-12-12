@@ -80,6 +80,9 @@ class ToolFailureStreak:
 
     key: tuple[str, str] | None = None
     count: int = 0
+    # Background children settle between batches. Each settlement is the
+    # outcome of its launch call, and the next batch counts them in order.
+    settled: list[tuple[ToolCall, ToolResult]] = field(default_factory=list)
 
     identity = staticmethod(call_identity)
 
@@ -90,6 +93,38 @@ class ToolFailureStreak:
         else:
             self.key, self.count = None, 0
         return self.count == REPEATED_FAILURE_LIMIT
+
+    def report_later(self, call: ToolCall) -> Callable[[ToolResult], None]:
+        return lambda outcome: self.settled.append((call, outcome))
+
+
+def _background_launch(registry: ToolRegistry, call: ToolCall) -> bool:
+    return (registry.is_child_call(call.name) and isinstance(call.arguments, dict)
+            and bool(call.arguments.get("background")))
+
+
+def _ask_to_continue(
+    log: EventLog, turn: int, failure: RepeatedFailure, continue_after_failure: ContinueAfterFailure | None,
+) -> tuple[bool, int]:
+    """Ask at the limit and record the decision. Returns it and the time the prompt took."""
+    started = monotonic_ns()
+    prompt_error = None
+    try:
+        continued = continue_after_failure is not None and continue_after_failure(failure)
+    except KeyboardInterrupt:
+        continued = False
+    except Exception as exc:
+        # Like an approval prompt, a prompt that cannot answer
+        # fails closed. Keep only the exception type.
+        continued = False
+        prompt_error = f"The prompt failed ({type(exc).__name__})."
+    waited = monotonic_ns() - started
+    # The decision is durable before the skipped results it explains.
+    log.append("tool.repeat_failure", turn=turn, call_id=failure.call.id, name=failure.call.name,
+               failures=failure.count, decision="continue" if continued else "stop",
+               source="user" if continue_after_failure is not None else "unattended",
+               **({"error": prompt_error} if prompt_error else {}))
+    return continued, waited
 
 
 def plan_tool_groups(calls: Sequence[ToolCall], read_only: Sequence[bool]) -> ToolSchedule:
@@ -231,10 +266,22 @@ def execute_tool_batch(
     continue_after_failure: ContinueAfterFailure | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
+    failure_prompt_ns = 0
+    # Count background children that settled since the last batch before
+    # this one can repeat their launch.
+    while failure_streak is not None and failure_streak.settled:
+        launch, outcome = failure_streak.settled.pop(0)
+        if failure_streak.observe(failure_streak.identity(launch), outcome.is_error):
+            continued, waited = _ask_to_continue(
+                log, turn, RepeatedFailure(launch, outcome, failure_streak.count), continue_after_failure,
+            )
+            failure_prompt_ns += waited
+            failure_streak.key, failure_streak.count = None, 0
+            if not continued:
+                skipped = record_skipped(log, turn, calls, f"Tool skipped: {REPEATED_TOOL_FAILURE}.")
+                return ToolBatchResult(skipped, 0, False, approval_ns=failure_prompt_ns, stopped_after_repetition=True)
     # Launch records belong to this session writer, even for a read-only child.
-    eligible = tuple(registry.can_run_concurrently(call.name)
-                     and not (registry.is_child_call(call.name) and isinstance(call.arguments, dict)
-                              and call.arguments.get("background"))
+    eligible = tuple(registry.can_run_concurrently(call.name) and not _background_launch(registry, call)
                      for call in calls)
     if failure_streak is not None:
         keys = tuple(failure_streak.identity(call) for call in calls)
@@ -259,7 +306,6 @@ def execute_tool_batch(
     intervals = []
     child_tokens = 0
     approval_ns = 0
-    failure_prompt_ns = 0
     stopped_after_repetition = False
     budget = ToolBudget(available_tokens) if available_tokens is not None else None
     child_calls = max(1, sum(registry.is_child_call(call.name) for call in calls))
@@ -311,7 +357,9 @@ def execute_tool_batch(
                                   report_output=invocation.report_output, tool_sequence=log.sequence,
                                   unknown_outcomes=log.unknown_outcomes,
                                   report_unknown_outcome=invocation.report_unknown_outcome,
-                                  agents=log.agents, background_approval=approve)
+                                  agents=log.agents, background_approval=approve,
+                                  report_settlement=(failure_streak.report_later(call)
+                                                     if failure_streak is not None else None))
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
@@ -350,27 +398,17 @@ def execute_tool_batch(
             child_tokens += invocation.child_tokens or 0
             approval_ns += invocation.approval_ns
             failed = _counts_as_failure(result, invocation)
-            if not cancelled and failure_streak is not None and failure_streak.observe(keys[index], failed):
+            # A started background child, and a wait that only observes one,
+            # report no outcome of their own. The settlement counts instead.
+            deferred = not failed and (invocation.call.name == "wait_agents"
+                                       or _background_launch(registry, invocation.call))
+            if (not cancelled and failure_streak is not None and not deferred
+                    and failure_streak.observe(keys[index], failed)):
                 # The scheduler puts every call that can reach the limit in a group of one.
-                prompt_started = monotonic_ns()
-                prompt_error = None
-                try:
-                    continued = continue_after_failure is not None and continue_after_failure(RepeatedFailure(
-                        invocation.call, result, failure_streak.count, _refused_by(invocation.decision),
-                    ))
-                except KeyboardInterrupt:
-                    continued = False
-                except Exception as exc:
-                    # Like an approval prompt, a prompt that cannot answer
-                    # fails closed. Keep only the exception type.
-                    continued = False
-                    prompt_error = f"The prompt failed ({type(exc).__name__})."
-                failure_prompt_ns += monotonic_ns() - prompt_started
-                # The decision is durable before the skipped results it explains.
-                log.append("tool.repeat_failure", turn=turn, call_id=invocation.call.id, name=invocation.call.name,
-                           failures=failure_streak.count, decision="continue" if continued else "stop",
-                           source="user" if continue_after_failure is not None else "unattended",
-                           **({"error": prompt_error} if prompt_error else {}))
+                continued, waited = _ask_to_continue(log, turn, RepeatedFailure(
+                    invocation.call, result, failure_streak.count, _refused_by(invocation.decision),
+                ), continue_after_failure)
+                failure_prompt_ns += waited
                 if not continued:
                     outcomes.extend(record_skipped(log, turn, calls[index + 1:], f"Tool skipped: {REPEATED_TOOL_FAILURE}."))
                     stopped_after_repetition = True

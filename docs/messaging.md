@@ -170,8 +170,10 @@ same completion must not acquire a second identity.
    both the terminal status and charge. This reuses the existing ledger,
    audit links and file history. A separate billing event would create an
    additional crash window. Only then does the owner enqueue the notice
-   under its run ID. The preview is bounded and the child log holds the
-   complete result. A foreground follow-up requires fresh admission.
+   under its run ID. If that fails, the run reports it and continues:
+   resume rebuilds the notice, and a closing child passes it to its
+   parent. The preview is bounded and the child log holds the complete
+   result. A foreground follow-up requires fresh admission.
 
 [The live router](../wippen/core/background.py) uses direct references scoped
 to this session tree. A target string never becomes a lookup across the
@@ -179,6 +181,9 @@ log directory. The host sets sender identity and checks provenance both
 when sending and when selecting a live sender's mail. Child sealing and
 sending serialize on the recipient. A delivered message never grants
 permission. A capped or interrupted child may still have pending mail.
+A child settles its own background children before it decides whether to
+wake or close, so a late result can wake it. A completion it can no longer
+read passes to its parent with the same run ID, sender and trust.
 An explicit follow-up can continue a finished child.
 
 ### Where does concurrency stop?

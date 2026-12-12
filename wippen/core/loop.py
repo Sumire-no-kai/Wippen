@@ -585,6 +585,12 @@ def run(
             logical_turn += 1
         elif stop_reason != "retry_tool_media":
             if log.agents.parent is not None:
+                # Settle this child's own background work before it decides
+                # to close, so a result that arrives late can still wake it.
+                child_usage = log.agents.collect(drain=True, cancel=stop_reason == "cancelled", cancelled=should_cancel)
+                tokens += child_usage
+                if child_usage and on_usage:
+                    on_usage(tokens)
                 waking_child = log.agents.wake_child(allowed=stop_reason == "end_turn" and not last_turn)
                 if waking_child:
                     logical_turn += 1
@@ -595,6 +601,10 @@ def run(
     tokens += child_usage
     if child_usage and on_usage:
         on_usage(tokens)
+    if log.agents.parent is None and (problems := log.agents.take_problems()):
+        # The work and its charge are durable, but the user should know a
+        # result was not announced. A child's problems arrive here when it closes.
+        model_error = " ".join(filter(None, (model_error, *problems)))
     if stop_reason == "end_turn" and should_cancel is not None and should_cancel():
         stop_reason = "cancelled"
     withdrawn = stop_reason == "input_refused" or (stop_reason == "context_limit" and new_user is not None)
