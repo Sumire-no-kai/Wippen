@@ -1,6 +1,6 @@
 # Candidates for stages 3 to 6
 
-Started on 2026-12-01. This page collects ideas for later stages so they are not lost; **none of them is decided**. Each stage decides its items when it starts, item by item, and writes the outcome into the [plan](plan.md#decision-record). The author's aim, recorded in the plan on 2026-12-01, is a harness that combines the strengths of existing harnesses and fixes their known pain points, rather than a copy of any one of them.
+Started on 2026-12-01. This page records the original proposals and tracks which ones have since moved into the [plan](plan.md#decision-record). The remaining ideas are candidates for discussion. The author's aim, recorded in the plan on 2026-12-01, is a harness that combines the strengths of existing harnesses and fixes their known pain points, rather than a copy of any one of them.
 
 Most items come from an external research draft written on 2026-12-01 and kept outside this repository. Unless an item says **verified**, its description of another harness has not been checked against that harness's source or documentation, and it must be checked before a decision relies on it. The draft's numbers (cache hit rates, savings, issue counts) are not repeated here, because none of them was measured or verified.
 
@@ -17,19 +17,26 @@ Most items come from an external research draft written on 2026-12-01 and kept o
 
 ## Stage 4: state, memory, forks and teams
 
-- **Steering and follow-up queues** in the REPL: a message typed while the model works is appended after the current tool batch, or after the reply ends (reported for Pi).
+### Implemented
+
+- **Steering and follow-up queues.** [PR #389](https://github.com/Sumire-no-kai/Wippen/pull/389) merged session messaging on 2026-12-12. In a supported interactive terminal, Enter corrects the running task and Tab queues a separate task. [Delivery receipts](messaging.md#what-can-a-receipt-prove) survive restart. Ctrl+C pauses automatic delivery until the user explicitly resumes it or submits a new request.
+- **Child sessions.** Continue a finished child in the foreground by ID. A new [background child](messaging.md#who-owns-a-delegated-run) requires a finite deadline. Its parent can send messages, wait for a result or request a cooperative stop.
+- **Bounded file checkpoints.** [File copies](stage-4-checkpoints.md#implementation-status) have per-file and per-session limits. A [preview before rewind](minimax-code-follow-ups.md#rewind-preview) remains planned.
+- **Cross-session memory.** [Approved items](trying-wippen.md#review-saved-memory) can load at session start. The user reviews proposed changes.
+
+### Still open
+
+- **Parallel writers and teams.** The original SQLite suggestion was superseded by the [file-backed design](plan.md#decision-record). The per-session inbox is in place. [Writer isolation and team acceptance](minimax-code-follow-ups.md#parallel-writers-and-team-acceptance) still need separate worktrees, integration checks, a shared task list, claims and dependencies.
 - **Forks that carry a summary of the abandoned branch**, so a retry keeps what the failed attempt learned (reported for Pi's session tree).
-- **Bounded file checkpoints**: size limits, `.gitignore`, and cleanup, avoiding unbounded snapshot storage (a pain point reported for OpenCode).
-- **Cross-session memory** stored outside the repository, loaded once at session start so the prefix stays stable, and never written automatically from a tainted session.
-- **Team mailboxes and a shared task list** in SQLite from the standard library, with leases so a crashed member's task is released; one git worktree per parallel writer.
-- **Resumable child sessions**: continue a child by its session ID instead of starting again.
 
 ## Stage 5: evaluation and observability
 
+Optional answer validation and prompt-cache diagnostics moved into the
+[stage 5 plan](minimax-code-follow-ups.md#measurement-and-automation) on 2026-12-12.
+The exact interface for `--output-schema` remains open.
+
 - **A fixed exit-code table** for one-shot runs (done, a user-set or context limit, refusal, interruption, error).
-- **`--output-schema`** for structured final answers in automation.
 - **An offline exporter** from the JSONL event log to OpenTelemetry spans, adding no runtime dependency.
-- **Prompt-cache diagnostics**: report cache reads per call and find the first byte where two consecutive requests diverge.
 
 ## Stage 6: extensions and the challenge
 
