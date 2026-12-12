@@ -219,7 +219,31 @@ Planned waits remain within the 120-second cap. The retry record tracks
 elapsed time and indicates whether the wait was interrupted.
 [Session format](session-format.md#v1-events)
 
+## What a correction changes
+
+The [instruction trace](messaging.md#which-instructions-still-apply) ties
+an input revision to a durable journal record. Only delivered user text
+can amend the request. A stable task sequence binds each correction to the
+input that was running when it was accepted. The revision changes as those
+corrections arrive. The child runner includes those amendments in new
+delegations. Earlier writers observe a stop at their next cancellation
+boundary. Reads, results and charges keep their original attribution.
+See [background recovery](messaging.md#what-if-the-process-stops) and
+the [offline checks](messaging.md#verification) for replay and accounting.
+
+With a token or USD limit, the REPL distinguishes a [user task](messaging.md#when-does-a-task-get-a-new-budget)
+from an individual loop run. The next automatic run receives the task's
+remaining allowance before the inbox commits delivery. A session with
+neither limit bypasses this calculation. The existing loop still owns
+admission within a run, including child reservations. While joining a
+writable child at a complete tool boundary, the owner can commit a correction
+and signal outdated writers before waiting for their final charges.
+
 ## How the event log supports replay and evaluation
+
+The [messaging record](messaging.md) explains why senders stage input separately
+from the recipient's journal. The request boundary follows a complete tool batch.
+A delivery commits text and receipt together before the model sees either.
 
 Stage 2 logs start at `version: 1` and advance to v2 or v3 at the first event that requires the newer reader, and messages are written to disk together with the protocol continuation data. Stage 1 `version: 0` logs are kept as historical records. For fields and samples, see [Messages and event log](session-format.md#v1-events). The format must meet these requirements:
 - Each record identifies which session it belongs to, its position in the log, what happened and when. When it relates to a turn or a tool call, it can be matched to that turn and that call ID.
@@ -256,6 +280,12 @@ The built-in file tools capture the first pre-image per path and input while hol
 `/rewind` appends a replay boundary for the conversation and restores the window as of the selected input. Compaction and masking records in the retained prefix apply as usual. The file read records go back to that input too, and files first seen later become unread, so the stale-file check asks for a fresh read before an edit. File restore is independently selectable. It chooses the first confirmed pre-image and compares the current file to the last recorded write, then writes an inverse copy for undo. `/branch` publishes a new log and its referenced blobs in the private state directory, preserving the retained protocol payloads. Resuming the fork reconstructs its own conversation and draft. [Checkpoint decisions](stage-4-checkpoints.md)
 
 ## Interactive interface
+
+[Running input and modal handoff](messaging.md#why-a-single-terminal-owner)
+keep one terminal reader. The editor stages user text and the session worker
+alone appends it to history. [Recovery](messaging.md#what-can-a-receipt-prove)
+uses the journal to distinguish local delivery from provider acceptance.
+The editor keeps unsent text separate from a rejected request and its media.
 
 The stage 2 interactive interface is a line-by-line REPL (decided on 2026-12-01, see the [project plan](plan.md)). Output prints straight into the terminal's own scrollback, and only the input line and the status line below it are redrawn. Starting `wippen` without a task enters an interactive session, which first shows the logo, the model, the working directory and the loaded instructions.
 

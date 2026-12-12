@@ -83,6 +83,11 @@ The outer fields are `version: 1`, `session_id`, `sequence`, `event`, UTC `time`
 | `tool.started` | ID, name and arguments. | Remember the dispatched call ID for crash recovery. |
 | `memory.proposed` | Optional candidate ID, proposed scope, source `tool.started` sequence, and `queued` or `duplicate` status. Candidate text lives in the private approval queue. | Audit only. Replay does not queue the proposal again. |
 | `memory.dreamed` | The dreaming `status`, source session IDs, candidate IDs, `dropped_candidates` (the reply's invalid or surplus items, which were left out one by one) and the recorded cost. The status is `completed` (the reply was read and its candidates queued), `cancelled` (Wippen exited before the request was sent, so none was), `abandoned` (the user quit without waiting for the request, so its charge is unknown) or `error` (the request failed, the reply was not a final answer holding a JSON list, or a local write failed). The dream log starts with `memory_dream: true`, the quoted cost in `dream_quote`, and `dream_sources`. | Audit only. Dream logs record usage and do not open as conversations or enter recall. |
+| `inbox.discarded` (v8) | Completion ID and sequence dismissed by the user. | Prevent reconciliation from recreating this notice. |
+| `inbox.paused` (v8) | The interactive run was interrupted outside normal reply completion. | Hold automatic delivery across resume, just as for a cancelled `reply.finished`. |
+| `inbox.resumed` (v8) | The user requested `/tasks resume`. | Release the hold without resetting the wake count or usage. A direct user input also releases it. |
+| `subagent.background_started` (v8) | Parent call, turn, child session, input revision, remaining deadline, write scope and unique background run ID. | Reserve a completion until delivery or dismissal. Recover unresolved runs from child journals without restarting tools. |
+| `inbox.delivered` (v8) | Recipient turn, ordered `inbox` entries and rendered text. Each entry carries a host ID, recipient sequence, sender, kind, text and trust flag. | Verify receipts, order and attribution, append the exact text after the paired batch and retain this boundary across an interruption. |
 | `conversation.rewound` (v7) | `input_sequence` points to an earlier user input. Append it after the user chooses to rewind the conversation, with or without file restoration. | Use the conversation, pending messages, last answer, context meter, draft, workspace instructions, rules, roots, todos and file read records at the selected input boundary. A path first read or written after it becomes unread, so the file tools require a fresh read before changing it. Retain cumulative usage, the turn sequence and the sticky untrusted marker. |
 | `files.rewind_started` | `input_sequence` identifies the restoration target. The event's own sequence serves as the input sequence for the inverse copies and post-write digests. | No change to the model window. An undo uses the writes in this operation, even if the process stops partway through it. |
 | `file.before_write` | `input_sequence`, canonical `path`, and `state`: `absent`, `copied` (with `sha256` and `size_bytes`), `too_large`, `unreadable` (a write-only file that `write_file` replaces without a copy), `session_limit`, or `archive_unavailable`. The event reaches disk before the first built-in write to the path for this input. An unsuccessful attempt can leave a copy without a matching write. | Index the pre-write state for file restoration. No change to the model window. |
@@ -159,7 +164,19 @@ Known usage from an interrupted input is counted even when replay rolls back its
 
 A child records tool decisions in its own log, including decisions answered in the primary session. For an interactive grant, `tool.approval.scope` identifies how the call was authorized. A fresh prompt records `once` for this call or `session` for this tool in the current workspace scope: the canonical path for `edit_file` and `write_file`, and the canonical arguments for other tools. Reusing a session grant records `remembered_session`. Older v1 records have no scope. Denials, policy decisions, `--yes`, and container-trusted grants omit this field.
 
-In an interactive session, each message starts a run on the same `Conversation`, and turn numbers continue from the previous run, so `turn` never repeats within one log. `max_turns` and `token_budget` apply per message. Both are optional and unset by default, in which case `session.started` records them as `null` and a run continues until the model stops, the user interrupts, or the context window is exhausted.
+In an interactive session, each message starts a run on the same `Conversation`.
+Turn numbers continue across runs. `max_turns` applies to each run.
+`token_budget` and `max_cost` apply across a [user task](messaging.md#when-does-a-task-get-a-new-budget).
+All three limits default to `null`.
+
+For a bounded interactive resume, capture session tokens and cost just before
+the latest direct `user.message` or one with a `queue` entry. A `steer`, mail,
+completion, `inbox.delivered` or `session.resumed` preserves this baseline.
+Add usage from `context.compacted` with `trigger: "user"` to the baseline
+to exclude manual compaction. Leave child settlements in the task delta,
+including settlements recovered on startup. A missing usage report or an
+unfinished call can leave the corresponding balance unknown. Reuse the
+existing records and the limits selected for the current invocation.
 
 The next request must start with exactly the previous request plus its response, so before it continues, the conversation must meet two conditions:
 
@@ -246,7 +263,27 @@ The attachment contract was approved in #21. All four adapters use the same core
 
 A text-only session uses `version: 1`. The **first committed record that references media** uses `version: 2`, as does every subsequent record, including after compaction or resume. For a non-interactive task with an initial attachment, that record is `session.started`. An interactive session can start on v1 and switch at a later `user.message` or `tool.finished`. The session ID and sequence continue across the transition. An attachment rejected before commit, or a tool result reduced entirely to text before commit, does not trigger the switch.
 
-The first `tool.batch_recovered`, `workspace.instructions_updated` or `input.tool_progress_retained` record promotes the log to v3 because older readers would reconstruct a different conversation. Later records stay on v3, including when they first reference media. New readers accept v1 through v7 and reopen at the version of the last record. A version downgrade, unknown version or missing required promotion raises `ResumeError`. The first `security.context_marked` record promotes the log to v4. It has a `call_id` and `source` (`mcp`, `shell_network`, `child`, `parent` or `recall`). A reader recreates the marked state at that boundary and keeps it for the rest of the session. Earlier versions would continue without applying its mandatory outbound checks. The first `context.outputs_masked` record promotes the log to v5, because an older reader would rebuild the window without the replacements. Later records stay on v5. The first `rules.changed` promotes the log to v6. A session starting with file rules starts at v6 so older readers cannot resume without enforcing restrictions. The first `conversation.rewound` and a branch’s `session.started` use v7 so older readers cannot continue with an abandoned window or miss a branch draft. Earlier readers check each record and fail at a version they cannot replay. [Session reader](../wippen/core/sessions.py)
+The first `tool.batch_recovered`, `workspace.instructions_updated` or `input.tool_progress_retained` record promotes the log to v3 because older readers would reconstruct a different conversation. Later records stay on v3, including when they first reference media. New readers accept v1 through v8 and reopen at the version of the last record. A version downgrade, unknown version or missing required promotion raises `ResumeError`. The first `security.context_marked` record promotes the log to v4. It has a `call_id` and `source` (`mcp`, `shell_network`, `child`, `parent` or `recall`). A reader recreates the marked state at that boundary and keeps it for the rest of the session. Earlier versions would continue without applying its mandatory outbound checks. The first `context.outputs_masked` record promotes the log to v5, because an older reader would rebuild the window without the replacements. Later records stay on v5. The first `rules.changed` promotes the log to v6. A session starting with file rules starts at v6 so older readers cannot resume without enforcing restrictions. The first `conversation.rewound` and a branch’s `session.started` use v7 so older readers cannot continue with an abandoned window or miss a branch draft. Earlier readers check each record and fail at a version they cannot replay. [Session reader](../wippen/core/sessions.py)
+
+The first `inbox.delivered`, `inbox.discarded`, `inbox.paused`, `inbox.resumed`, `subagent.background_started`,
+`user.message` containing `inbox` or record containing `background_run_id` promotes to v8.
+A delivered user correction takes its revision from the journal sequence,
+separate from the inbox sequence. A steer carries a stable `target` equal to
+the journal sequence of its direct or queued task (zero for one-shot input).
+Accept earlier receipts without this field as historical evidence. Hold
+untargeted pending steers for inspection. Reject mismatched targets on delivery.
+Child starts with corrections record
+`parent_input_revision` and the ordered `parent_steers` inbox sequences.
+Rewind restores the instruction view alongside the model window. Delivery
+receipts and settled charges remain outside that view.
+A background `subagent.linked` settles that run exactly once. Its status, notice,
+trust and charge are authoritative for receipt recovery. Forked history conveys
+neither a live route nor authority to re-create the original notices.
+A `user.message` containing `inbox` atomically starts a new input with its receipts. A trust marker
+precedes delivery of marked text. Keep receipts independent of rewind. A
+branch copies the retained text and starts with its own empty spool.
+Only a new input made entirely of agent notices consumes an automatic wake.
+An explicit input or steer resets the count.
 
 Before reopening the log or sending a model request, validate **every recorded attachment reference**, including those in interrupted inputs and history covered by compaction. Each must resolve to a regular file in the session's attachment store with the recorded byte length and SHA-256 digest. For an unknown block type, invalid path, missing file, or size or digest mismatch, raise `ResumeError` with the source event's sequence number. Once validation succeeds, rebuild the in-memory blocks from those bytes and apply the existing rules for unfinished inputs and compaction windows.
 
@@ -321,6 +358,18 @@ Before writing `tool.finished` or appending the result to the conversation, repl
 DeepSeek Flash enforces an 8192-pixel maximum edge for fewer than 15 images, and 4096 for 15 or more. Wippen checks the dimensions before sending and includes earlier user and tool images when selecting the bound. New images from one tool result use the edge selected for that whole result. If admitting an image would invalidate an earlier image or a result already recorded in the same batch, the adapter can omit that new image with a paired error result and a size-limit explanation. When the remaining aggregate payload would force a new image below a 256-pixel long edge (or below its current dimensions if already smaller), the adapter reports an error in place of the image. Archived images stay byte-identical. The REPL resizes newly attached still images before recording them. One-shot `@` references use the same file-size checks before the CLI has selected a model. The one-shot adapter checks model-specific dimensions before submission. [DeepSeek vision limits](https://api-docs.deepseek.com/guides/vision/#limits)
 
 ### Withdrawing a provider-refused input
+
+In v8, a queued user input or late steer recorded as `user.message` can
+also be withdrawn on an initial context refusal. Restore the prior instruction
+revision and conversation, keep the incurred usage and leave the delivery ID
+consumed. An `inbox.delivered` event inside an open exchange retains that
+exchange on interruption. The session picker follows these same boundaries.
+
+An `inbox.delivered` message may immediately follow the pending tool batch.
+Live recovery and replay can replace a refused part in that batch while keeping
+the delivery in place. The refusal must identify the exact message, call and
+part. Replay checks the original tool sequence and normalized fallback. Neither
+path searches older batches for a match.
 
 On 2026-12-02, a first-party Messages HTTP 400 named the image in a leading path of the form `messages.0.content.2.image.source.base64:`, followed by the reason. Wippen resolves that path against the encoded request and requires an exact match to a tracked image. OpenAI Responses and Chat endpoints can instead identify a part through a documented image or file error code and a structured `param` path. The same rules apply at preflight and generation. Unrecognized diagnostics, including Gemini validation errors without a usable locator, remain unattributed. [Messages error shapes](https://platform.claude.com/docs/en/api/errors) · [Gemini multimodal function results](https://aistudio.google.com/docs/function-calling#multimodal)
 

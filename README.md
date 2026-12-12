@@ -252,8 +252,11 @@ calls and per-reply timings print into the terminal's scrollback; only the
 input line and the status line below it are redrawn. Press Enter to send,
 Esc then Enter or Ctrl+J for a new line, Ctrl+C to stop the current turn,
 and Ctrl+C twice, Ctrl+D or `/exit` (also `/quit` or `/q`) to quit. `/help`
-lists the commands. `--max-turns` and `--token-budget` apply to each message
-when set; by default there is no limit.
+lists the commands. Turn, token and USD limits are unset by default.
+`--max-turns` applies to each run. If you set `--token-budget` or `--max-cost`,
+the task shares those limits with its children, corrections and automatic
+replies. A new prompt at idle or a separate task queued with Tab starts a
+fresh allowance. See [task budgets](docs/messaging.md#when-does-a-task-get-a-new-budget).
 
 The session has the same tools as a one-shot run: reading, searching,
 editing and writing files, running commands, a todo list, read and write child

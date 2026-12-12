@@ -35,32 +35,54 @@ def omit_unhandled_tool_media(result: ToolResult) -> ToolResult:
     return result
 
 
+def pending_tool_batch(
+    conversation: Conversation, delivery: UserMessage | None,
+) -> tuple[int, ToolMessage] | None:
+    """Only the current inbox delivery may follow the unaccepted results."""
+    messages = conversation.messages
+    index = len(messages) - 1
+    if index >= 0 and messages[index] == delivery:
+        index -= 1
+    if index >= 0 and isinstance(batch := messages[index], ToolMessage):
+        return index, batch
+    return None
+
+
+def replace_batch_result(
+    conversation: Conversation, target: tuple[int, ToolMessage], replacement: ToolResult,
+) -> Conversation:
+    index, batch = target
+    messages = conversation.messages
+    results = tuple(replacement if item.call_id == replacement.call_id else item for item in batch.results)
+    return replace(conversation, messages=(*messages[:index], replace(batch, results=results), *messages[index + 1:]))
+
+
 def recover_rejected_media(
     error: MediaRejected, conversation: Conversation, log: EventLog, turn: int, *,
-    submitted_user: UserMessage | None, new_results: dict[str, int],
+    submitted_user: UserMessage | None, new_results: dict[str, int], delivery: UserMessage | None,
 ) -> tuple[str, Conversation]:
     """Change only a definitive rejection of the new tail, before any model output."""
     index = error.block_index
-    if (not conversation.messages or error.message_index != len(conversation.messages) - 1
+    if (not conversation.messages or type(error.message_index) is not int
             or type(index) is not int or index < 0):
         return "error", conversation
     tail = conversation.messages[-1]
     if error.call_id is None:
-        if (isinstance(tail, UserMessage) and tail is submitted_user and index < len(tail.content_blocks)
+        if (error.message_index == len(conversation.messages) - 1 and isinstance(tail, UserMessage)
+                and tail is submitted_user and index < len(tail.content_blocks)
                 and isinstance(tail.content_blocks[index], (ImageBlock, PdfBlock))):
             return "input_refused", conversation
         return "error", conversation
-    if not isinstance(tail, ToolMessage) or error.call_id not in new_results:
+    pending = pending_tool_batch(conversation, delivery)
+    if pending is None or error.message_index != pending[0] or error.call_id not in new_results:
         return "error", conversation
-    for position, result in enumerate(tail.results):
+    _, batch = pending
+    for result in batch.results:
         if result.call_id == error.call_id and index < len(result.content_blocks):
             if not isinstance(result.content_blocks[index], (ImageBlock, PdfBlock)):
                 break
             replacement = replace_tool_media(result, index)
             log.append("tool.result_replaced", turn=turn, tool_sequence=new_results[result.call_id],
                        result=result_record(replacement, log.attachments))
-            updated = (*tail.results[:position], replacement, *tail.results[position + 1:])
-            return "retry_tool_media", replace(conversation, messages=(
-                *conversation.messages[:-1], replace(tail, results=updated),
-            ))
+            return "retry_tool_media", replace_batch_result(conversation, pending, replacement)
     return "error", conversation

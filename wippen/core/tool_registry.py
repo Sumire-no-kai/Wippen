@@ -6,7 +6,10 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Lock
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
+
+if TYPE_CHECKING:
+    from .background import Agents
 
 from .attachments import ContentBlock
 from ..safety.policy import Decision, PermissionPolicy, Resource
@@ -113,6 +116,8 @@ class ToolContext:
     unknown_outcomes: Container[tuple[str, str]] = frozenset()
     # A tool calls this when it cannot tell whether its request took effect.
     report_unknown_outcome: Callable[[], None] | None = None
+    agents: "Agents | None" = None
+    background_approval: Callable[[ToolCall], "ToolApproval"] | None = None
 
 
 class ToolBudget:

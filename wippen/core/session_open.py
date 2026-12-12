@@ -118,6 +118,7 @@ def open_session(
                 untrusted=restored.untrusted, torn_tail=restored.torn_tail, unknown_outcomes=restored.unknown_outcomes,
             )
             writer.enter_context(log)
+            log.inbox.receipts = restored.receipts
         if prepare_registry is not None:
             registry = prepare_registry()
         else:

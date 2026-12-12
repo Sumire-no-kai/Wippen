@@ -41,6 +41,7 @@ from .providers.presets import CHAT_BASE_URL_ENV, CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.attachments import read_attachment, resize_new_images
 from .tools.child_limits import ChildTree
+from .tools.agent_messages import AGENT_TOOLS
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
 from .safety.container_trusted import container_requested, detect_container
@@ -184,8 +185,9 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
                         help="Grant tool approvals in a detected Linux benchmark container")
     parser.add_argument("--max-turns", type=int, help="Stop each message after this many turns (default: no limit)")
     parser.add_argument("--token-budget", type=int,
-                        help="Stop each message before another call after this many tokens (default: no limit)")
-    parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD", help="Set a billed cost limit per message in USD")
+                        help="Share this token limit across a task and its automatic replies (default: no limit)")
+    parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD",
+                        help="Share this USD limit across a task and its automatic replies (default: no limit)")
     parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for child sessions")
     parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a child session")
     parser.add_argument("--child-timeout", type=int, help="Set a child session deadline in seconds")
@@ -699,7 +701,7 @@ def _run_provider(
         def child_registry(write: bool):
             child_workspace = parent_workspace.snapshot()
             snapshot = inherited or (active_policy(), inherited_rules())
-            nested = child_capabilities(child_workspace, depth + 1, write, snapshot) if depth < tree.max_depth else ()
+            nested = child_capabilities(child_workspace, depth + 1, write, snapshot) if depth < tree.max_depth else AGENT_TOOLS
             registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
                                            policy=snapshot[0], offline_shell=not container_trusted, tree=tree,
                                            container_trusted=container_trusted,
@@ -729,8 +731,8 @@ def _run_provider(
                                resume_factory=child_session, **common)
         if depth == 1:
             # Historical parent logs can still dispatch their recorded tool.
-            return current, SubagentTool(child_session, lambda: child_registry(False), **common)
-        return (current,)
+            return current, SubagentTool(child_session, lambda: child_registry(False), **common), *AGENT_TOOLS
+        return current, *AGENT_TOOLS
 
     def fresh_registry(registry):
         return registry.restrict({definition.name for definition in registry.definitions
@@ -853,7 +855,7 @@ def _run_provider(
         started["configuration"]["network_allow"] = sorted(str(item) for item in destinations)
         if interactive or destinations:
             network = NetworkSession(
-                choose=(lambda request: repl.approve_network(request)) if interactive else None,
+                choose=(lambda request: repl.terminal(lambda: repl.approve_network(request), modal=True)) if interactive else None,
                 record=record_network, preapproved=destinations, require_human=context_marked,
             )
 
@@ -1062,7 +1064,7 @@ def _run_provider(
                     on_start=offer_dream,
                     close_session_extensions=scoped_remote.close if scoped_remote is not None else None,
                 ))
-                shell_notice = repl.display.notice
+                shell_notice = lambda message: repl.terminal(lambda: repl.display.notice(message))
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
                                          connection_settings))
                 connect_rules(repl, rules)

@@ -197,6 +197,9 @@ Wippen still applies explicit deny rules, hook vetoes and its built-in file, con
 | `/compact` | Summarize the conversation so far to free context |
 | `/add-dir PATH` | Add a read-only directory to the session |
 | `/todo` | Show the model's task list |
+| `/tasks` | Show the input revision and pending messages. At the idle prompt, `/tasks discard N` drops pending message N. |
+| Enter while running | On an interactive macOS or Linux terminal, steer before the next model request. If the answer is already complete, start a new input. |
+| Tab while running | Send the text as a separate input after this answer. While idle, Tab still completes. |
 | `/rules` | List active personal rules and their remaining instruction space |
 | `/usage` | Session tokens, context use, the last reply's timings and the log path |
 | `/<name> text` | Run a custom command |
@@ -523,13 +526,45 @@ A log holds the system prompt with `AGENTS.md` and personal instructions, every 
 
 Use `--child-depth` and `--child-concurrency`, or `child_depth` and `child_concurrency` in user configuration, to adjust the defaults of depth two and six active descendants across the tree. A child can only receive access its parent has. `run_subagent` returns the child session ID. A parent can pass that ID with another task to continue a finished child it started, including after resuming the parent. The primary agent and all children share one workspace writer. A busy lease returns a paired tool error, so the model can continue with reads or retry after the writer finishes.
 
+Set `--child-timeout 120` for a two-minute deadline before requesting
+`run_subagent` with `background: true`. Without a finite deadline the launch
+returns an error and foreground delegation stays available. A child gets
+its own session ID. Use `send_message` with an exact ID for a live parent,
+sibling or child. A receipt means queued. Use `wait_agents` to poll with
+zero seconds or wait up to 60 seconds, and `interrupt_agent` to stop a
+direct background child and its descendants. Continue a finished child in
+the foreground with its ID. One-shot output waits for children to close
+and includes their usage. It keeps the parent's answer.
+
+During a running reply use `/tasks` for IDs, revisions, progress and
+pending deliveries. `/tasks stop CHILD_ID` requests a cooperative stop.
+Ctrl+C stops the whole run. Automatic delivery stays paused even if you
+reopen the session. At the idle prompt use `/tasks resume` or submit a new
+request to release it. A late Enter correction goes to the running task
+before a queued Tab task. If you have already started another task, check
+`/tasks` for held corrections and use `/tasks discard NUMBER` to remove one.
+Two consecutive mail-driven replies
+exhaust the automatic allowance until another user input. See
+[session messaging](messaging.md) for recovery and cost limits.
+
 The [slot measurement script](../scripts/measure_child_slots.py) prints its proposed commands by default. Use one fixed read-heavy prompt, workspace, provider and budget for both settings. An approved `--execute` run alternates two and six slots, with three runs per setting by default. `--runs` changes that count, and the provider and `--max-cost` options after `--` apply to each run. It saves each run and medians for elapsed time, peak process memory, tokens, recorded cost, peak logged descendants and rate-limit retries. Peak logged descendants are computed from each child's start and finish records. The [first comparison](stage-3-child-slots.md) records the prompt, settings and results.
 
 The status line and `/usage` show the estimated session cost in USD, including native compaction and child sessions. The one-shot JSON includes `cost.total_usd`. When a rate or usage is missing, this is `null`, and `cost.known_usd` gives the priced subtotal. The status line shows “cost unknown” or a subtotal followed by “+ unknown”.
 
 Wippen reads [models.dev](https://models.dev/) prices for official Anthropic, OpenAI, Gemini, DeepSeek and Kimi endpoints. With no cache, it reports the bundled snapshot date. A cache older than 24 hours is refreshed in the background for the next invocation. Set `"model_catalog_refresh": false` in your configuration to use the cache or bundled data offline. If a refresh fails, the next start says why. To update the bundled snapshot itself, run `python -m wippen.providers.catalog YYYY-MM-DD` with that day's date.
 
-Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen checks the recorded charge before further generation, compaction, or dispatching another group of tools. A single in-flight request can cross the limit because its exact usage arrives at completion. A larger generation allowance raises the possible overshoot on that call. An unsupported model or origin cannot start with a USD limit. If submitted usage cannot be priced, the message stops before making another provider call. A request that fails before any output and is retried has no usage to price: the total shows it as unknown, but it does not stop the message. A finished answer keeps its own stop reason even when its cost crosses the limit. The limit applies to messages, so `/compact` between messages is not counted against one. The output allowance also bounds how far one request can overshoot.
+Use `--max-cost USD` or `max_cost` to set a [cost limit per task](messaging.md#when-does-a-task-get-a-new-budget).
+Wippen checks recorded charges before further generation, compaction or
+dispatching another group of tools. A single in-flight request can cross
+the limit because its exact usage arrives at completion. A larger output
+allowance raises the possible overshoot. A USD limit requires a supported
+model and origin. A finished answer keeps its own stop reason even if it
+crosses the limit. Manual `/compact` between messages is accounted separately.
+
+Unpriced usage stops a bounded run before another provider call. The
+existing retry policy can retry a failed attempt before output within
+that run. An unknown charge in the task prevents a later automatic wake
+under a USD limit. The notification stays available in `/tasks`.
 
 ## Known limits
 

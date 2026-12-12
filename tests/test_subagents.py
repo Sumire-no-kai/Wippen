@@ -225,7 +225,9 @@ class SubagentTests(unittest.TestCase):
             self.assertIn(item.text, child_request["messages"][0]["content"])
             self.assertEqual(requests[3]["messages"][0], child_request["messages"][0])
             self.assertEqual(child_request["messages"][-2]["content"], "Inspect the fixture.")
-            self.assertEqual([item["function"]["name"] for item in child_request["tools"]], ["read_file", "search_files"])
+            self.assertEqual([item["function"]["name"] for item in child_request["tools"]],
+                             ["read_file", "search_files", "send_message"])
+            self.assertIn("Parent session ID for send_message: " + output["session_id"], child_request["messages"][0]["content"])
             self.assertEqual(requests[-1]["messages"][-2]["content"].splitlines()[0], "Child continued")
             self.assertEqual(child_request["tool_choice"], "none")
             child_started, = [

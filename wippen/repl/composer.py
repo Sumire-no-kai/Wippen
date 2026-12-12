@@ -1,0 +1,168 @@
+"""Run a cancellable session worker while the terminal thread owns input."""
+
+from collections.abc import Callable
+from concurrent.futures import Future
+from contextvars import copy_context
+from queue import Empty, SimpleQueue
+from threading import Event, Thread, current_thread
+
+from prompt_toolkit import PromptSession
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.keys import Keys
+
+from ..core.inbox import Entry, InboxError, PublicationUnconfirmed
+from .display import STYLE
+
+
+class Composer:
+    """One terminal reader. Suspend it completely before opening a modal."""
+
+    def __init__(self, repl):
+        self.repl = repl
+        self.cancelled = Event()
+        self.owner = current_thread()
+        self._requests = SimpleQueue()
+        self._ended = Event()
+        self._unconfirmed: Entry | None = None
+        bindings = KeyBindings()
+
+        @bindings.add("enter")
+        @bindings.add("tab")
+        def submit(event):
+            buf = event.current_buffer
+            text = buf.text.strip()
+            if not text:
+                return
+            if text == "/tasks" or text.startswith("/tasks stop "):
+                self._show(lambda: repl.run_command(text))
+            elif text.startswith("/"):
+                self._show(lambda: repl.display.hint("Use commands at the idle prompt. Ctrl+C stops this run."))
+                return
+            else:
+                kind = "queue" if event.key_sequence[-1].key == Keys.ControlI else "steer"
+                retry = self._unconfirmed
+                try:
+                    if retry and (retry.kind, retry.text) == (kind, text):
+                        number = repl.log.inbox.enqueue(kind, text, identifier=retry.id)
+                    else:
+                        self._unconfirmed = None
+                        number = repl.log.inbox.enqueue(kind, text)
+                except InboxError as exc:
+                    if isinstance(exc, PublicationUnconfirmed):
+                        self._unconfirmed = exc.entry
+                    self._show(lambda: repl.display.error(str(exc)))
+                    return
+                self._unconfirmed = None
+                when = "after this answer" if kind == "queue" else "before the next request"
+                self._show(lambda: repl.display.notice(f"#{number} queued {when}"))
+            buf.reset()
+
+        @bindings.add("escape", "enter")
+        @bindings.add("c-j")
+        def newline(event):
+            event.current_buffer.insert_text("\n")
+
+        @bindings.add("c-c", eager=True)
+        def stop(event):
+            self.cancelled.set()
+            self._show(lambda: repl.display.notice("Stopping after the current operation."))
+
+        self.prompt = PromptSession(
+            input=repl._prompt.app.input, output=repl._prompt.app.output, key_bindings=bindings,
+            style=STYLE, include_default_pygments_style=False, erase_when_done=True,
+        )
+        self.draft = ""
+
+    def _show(self, operation):
+        app = self.prompt.app
+        app.renderer.erase()
+        try:
+            return operation()
+        finally:
+            app.invalidate()
+
+    def _wake(self):
+        loop = self.prompt.app.loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._pump)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+        # pre_run checks the queue again when returning from a modal.
+
+    def call(self, operation, *, modal=False):
+        if current_thread() is self.owner:
+            return operation()
+        future = Future()
+        self._requests.put((future, operation, modal))
+        self._wake()
+        return future.result()
+
+    @staticmethod
+    def _complete(future, operation):
+        try:
+            result = operation()
+        except BaseException as exc:
+            # Relay the original exception (including Ctrl+C) to the owner
+            # of the active run so its normal recovery path executes.
+            future.set_exception(exc)
+        else:
+            future.set_result(result)
+
+    def _pump(self):
+        app = self.prompt.app
+        if app.is_done:
+            return
+        while not self._requests.empty():
+            future, operation, modal = self._requests.get()
+            if modal:
+                app.exit(result=(future, operation))
+                return
+            self._complete(future, lambda: self._show(operation))
+        if self._ended.is_set():
+            app.exit(result=None)
+
+    def run(self, operation: Callable):
+        outcome = Future()
+
+        def work():
+            self._complete(outcome, operation)
+            self._ended.set()
+            self._wake()
+
+        worker = Thread(target=copy_context().run, args=(work,), name="wippen-session")
+        worker.start()
+        try:
+            while not self._ended.is_set() or not self._requests.empty():
+                try:
+                    request = self.prompt.prompt(
+                        "  running > ", default=self.draft, pre_run=self._wake,
+                        bottom_toolbar="Enter steer   Tab queue   /tasks status   Ctrl+C stop",
+                    )
+                except (KeyboardInterrupt, EOFError):
+                    self.cancelled.set()
+                    break
+                self.draft = self.prompt.default_buffer.text
+                if request is not None:
+                    future, modal = request
+                    self._complete(future, modal)
+        finally:
+            # An EOF or renderer exception must not leave a worker blocked
+            # waiting for an acknowledgement from a vanished terminal.
+            if not self._ended.is_set():
+                self.cancelled.set()
+            while worker.is_alive() or not self._requests.empty():
+                try:
+                    future, operation, modal = self._requests.get(timeout=0.05)
+                except Empty:
+                    continue
+                if modal:
+                    future.set_exception(KeyboardInterrupt())
+                else:
+                    self._complete(future, operation)
+            worker.join()
+            # Never promote the already published submission to a fresh idle draft.
+            if self._unconfirmed and self.draft.strip() == self._unconfirmed.text:
+                self.draft = ""
+        return outcome.result()

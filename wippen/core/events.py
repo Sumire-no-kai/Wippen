@@ -30,6 +30,9 @@ REPLAY_EVENTS_V3 = frozenset({"input.tool_progress_retained", "tool.batch_recove
 
 def event_log_version(version: int, event: str, has_media: bool, data: dict | None = None) -> int:
     """Promote at the first record an older reader cannot safely replay."""
+    if event in {"inbox.delivered", "inbox.discarded", "inbox.paused", "inbox.resumed", "subagent.background_started"} or (
+            data and ("inbox" in data or "background_run_id" in data)):
+        return max(version, 8)
     rules = data.get("rules") if event == "session.started" and data else None
     has_items = isinstance(rules, dict) and any(isinstance(scope, dict) and scope.get("ids") for scope in rules.values())
     if event == "conversation.rewound" or event == "session.started" and data and "forked_from_session_id" in data:
@@ -134,6 +137,7 @@ class EventLog:
         # Resume rebuilds the set from the log.
         self.unknown_outcomes: set[tuple[str, str]] = set()
         self._file: TextIO | None = None
+        self._write_failed = False
         self._listeners = tuple(listeners)
         self._read_size: int | None = None
         self._torn_tail: TornLogTail | None = None
@@ -161,6 +165,16 @@ class EventLog:
         log.unknown_outcomes.update(unknown_outcomes)
         return log
 
+    @cached_property
+    def agents(self):
+        from .background import Agents
+        return Agents(self)
+
+    @cached_property
+    def inbox(self):
+        from .inbox import Inbox
+        return Inbox(self)
+
     @property
     def attachments(self) -> AttachmentStore:
         return AttachmentStore(self.path)
@@ -181,6 +195,8 @@ class EventLog:
         reopened log must still end where it was read, or appending would
         follow records the reader never saw.
         """
+        if self._write_failed:
+            raise LogUnavailable("Replay the session before reopening a failed writer.")
         if self._read_size is None:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -218,9 +234,15 @@ class EventLog:
 
     def __exit__(self, *_exc: object) -> None:
         """Close the log on completion or error without suppressing exceptions."""
+        if "agents" in self.__dict__:
+            self.agents.shutdown()
         if self._file is not None:
             self._file.close()
             self._file = None
+
+    @property
+    def write_failed(self) -> bool:
+        return self._write_failed
 
     @property
     def cost(self) -> SessionCost:
@@ -241,6 +263,8 @@ class EventLog:
         """Flush one complete record and then advance the in-memory sequence."""
         if self._file is None:
             raise RuntimeError("Event log is not open")
+        if self._write_failed:
+            raise OSError("Session log write outcome unknown. Close and resume the session.")
         if self._torn_tail is not None:
             # A torn final write is removed together with the first record
             # written after it, which reports its length. A writer that stops
@@ -260,6 +284,9 @@ class EventLog:
             "data": data,
         }
         line = json.dumps(record, allow_nan=False) + "\n"
+        # A failed flush or sync may still have published the entire record.
+        # Keep the lock but forbid all further writes until a fresh replay.
+        self._write_failed = True
         if self._torn_tail is not None:
             # The lock has been held since the size and file state were checked.
             # O_APPEND writes the record at the new end.
@@ -267,10 +294,16 @@ class EventLog:
             self._torn_tail = None
         self._file.write(line)
         self._file.flush()
-        if event in {"file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}:
+        cancelled = event == "reply.finished" and data.get("stop_reason") == "cancelled"
+        if (cancelled or "inbox" in data or "background_run_id" in data or event in {
+                "inbox.discarded", "inbox.paused", "inbox.resumed",
+                "file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}):
             os.fsync(self._file.fileno())
         self._sequence += 1
         self.version = version
         self._costs = costs
+        if cancelled or event.startswith("inbox.") or event == "user.message" or "background_run_id" in data:
+            self.inbox.receipts.advance(event, data, self._sequence)
+        self._write_failed = False
         for listener in self._listeners:
             listener(event, data)

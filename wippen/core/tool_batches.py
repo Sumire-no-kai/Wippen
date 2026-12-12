@@ -231,7 +231,11 @@ def execute_tool_batch(
     continue_after_failure: ContinueAfterFailure | None = None,
 ) -> ToolBatchResult:
     """Execute ordered groups, enforcing serial barriers and pairing every outcome."""
-    eligible = tuple(registry.can_run_concurrently(call.name) for call in calls)
+    # Launch records belong to this session writer, even for a read-only child.
+    eligible = tuple(registry.can_run_concurrently(call.name)
+                     and not (registry.is_child_call(call.name) and isinstance(call.arguments, dict)
+                              and call.arguments.get("background"))
+                     for call in calls)
     if failure_streak is not None:
         keys = tuple(failure_streak.identity(call) for call in calls)
         previous = (failure_streak.key, *keys[:-1])
@@ -306,7 +310,8 @@ def execute_tool_batch(
                                   capture_output=capture_output,
                                   report_output=invocation.report_output, tool_sequence=log.sequence,
                                   unknown_outcomes=log.unknown_outcomes,
-                                  report_unknown_outcome=invocation.report_unknown_outcome)
+                                  report_unknown_outcome=invocation.report_unknown_outcome,
+                                  agents=log.agents, background_approval=approve)
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
@@ -325,7 +330,7 @@ def execute_tool_batch(
         else:
             invocations, cancelled = _run_read_group(
                 [calls[index] for index in group], registry, log.session_id, turn, budget, resolve, cost_allowance,
-                approve, should_cancel, child_calls, file_versions=log.file_versions.copy(), untrusted=log.untrusted,
+                approve, should_cancel, child_calls, agents=log.agents, file_versions=log.file_versions.copy(), untrusted=log.untrusted,
                 output_store=log.output_store, capture_output=capture_output,
             )
             # Workers can only perform eligible reads and never write the log.
@@ -390,7 +395,7 @@ def _run_read_group(
     should_cancel: Callable[[], bool] | None,
     child_calls: int,
     *,
-    file_versions: dict[str, str | None], untrusted: bool, output_store: OutputStore, capture_output: bool,
+    agents, file_versions: dict[str, str | None], untrusted: bool, output_store: OutputStore, capture_output: bool,
 ) -> tuple[list[_Invocation], bool]:
     """Collect read outcomes and freeze the exact started set when interrupted."""
     stop = Event()
@@ -443,7 +448,7 @@ def _run_read_group(
                 return
             invocation.started_ns = monotonic_ns()
         try:
-            context = ToolContext(session_id, turn, cancelled, report_child, budget,
+            context = ToolContext(session_id, turn, cancelled, report_child, budget, agents=agents,
                                   report_child_cost=report_child_cost, cost_allowance=cost_allowance,
                                   approve_child=(lambda call: prompt(call, invocation)) if approve is not None else None,
                                   child_calls=child_calls,
