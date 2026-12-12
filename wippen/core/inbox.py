@@ -318,15 +318,18 @@ class Inbox:
                 else row for row in batch]
 
     def discard(self, sequence: int) -> None:
+        """Only the idle owner discards. Never hold the producer lock across a journal callback."""
         with self._locked():
             seq, rows = self._read()
             match = next((row for row in rows if row.sequence == sequence), None)
             if match is None:
                 raise InboxError("No pending message with that sequence.")
-            if match.kind == "completion":
-                # Otherwise reconciliation could recreate a dismissed notice.
-                self.log.append("inbox.discarded", id=match.id, sequence=sequence)
-            self._publish(seq, [row for row in rows if row.sequence != sequence])
+            if match.kind != "completion":
+                self._publish(seq, [row for row in rows if row.sequence != sequence])
+                return
+        # Otherwise reconciliation could recreate a dismissed notice. Like a
+        # delivery receipt, this hides the row at once. The next rewrite prunes it.
+        self.log.append("inbox.discarded", id=match.id, sequence=sequence)
 
     def commit(self, rows: list[Entry], *, turn: int, new_input: bool = False, wake: bool = False) -> None:
         """Only the owner can remove entries. Never hold the producer lock across a UI callback."""
@@ -344,6 +347,7 @@ class Inbox:
         text = rendered(rows)
         data = dict(turn=turn, text=text, inbox=[asdict(item) for item in rows])
         if new_input:
-            self.log.append("user.message", **data, typed=text if rows[0].user else "")
+            # Delivered text is literal and stages no media.
+            self.log.append("user.message", **data, typed=text if rows[0].user else "", draft_attachment_count=0)
         else:
             self.log.append("inbox.delivered", **data, wake=wake)

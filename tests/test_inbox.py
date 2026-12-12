@@ -90,6 +90,25 @@ class InboxTests(TestCase):
             self.box.enqueue("steer", "second")
         self.assertTrue(self.box.path.read_bytes().endswith(b"broken\n"))
 
+    def test_discard_releases_the_producer_lock_before_journal_callbacks(self):
+        self.box.enqueue("completion", "done", sender="a" * 32)
+        notice, = self.box.pending()
+        with ThreadPoolExecutor(1) as pool:
+            def listener(event, data):
+                if event == "inbox.discarded":
+                    self.assertEqual(pool.submit(self.box.enqueue, "queue", "Next").result(2), 2)
+                    self.assertEqual([row.text for row in self.box.pending()], ["Next"])
+            with patch.object(self.log, "_listeners", (listener,)):
+                self.box.discard(notice.sequence)
+        reopened = Inbox(self.log, restore(self.log.path, STARTED).receipts)
+        self.assertEqual([row.text for row in reopened.pending()], ["Next"])
+
+    def test_delivered_input_records_its_draft_fields(self):
+        self.box.enqueue("queue", "next")
+        self.box.commit(self.box.pending(), turn=1, new_input=True)
+        data = events_of(self.log.path)[-1]["data"]
+        self.assertEqual((data["typed"], data["draft_attachment_count"]), ("next", 0))
+
     def test_uncertain_discard_retires_the_writer(self):
         self.box.enqueue("completion", "done", sender="a" * 32)
         with patch("wippen.core.events.os.fsync", side_effect=OSError("sync")):

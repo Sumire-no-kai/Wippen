@@ -40,10 +40,12 @@ agent mail can never block the user. Completions use separate capacity,
 bounded by admitted background runs. The receipt index grows with
 delivered messages and rebuilds during ordinary replay.
 
-Release the producer lock before journal callbacks run. A display listener
-can wait for the terminal while the terminal is submitting another message.
-The [concurrent enqueue test](../tests/test_background.py) checks that the
-receipt is visible and the new enqueue can finish during that callback.
+Release the producer lock before journal callbacks run, including when a
+discarded completion is journaled. A display listener can wait for the
+terminal while the terminal is submitting another message. The concurrent
+enqueue tests for [delivery](../tests/test_background.py) and
+[discard](../tests/test_inbox.py) check that the receipt is visible and the
+new enqueue can finish during that callback.
 
 ## What can a receipt prove?
 
