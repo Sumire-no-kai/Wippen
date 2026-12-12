@@ -1,8 +1,9 @@
 """Drive the production composer and request encoders without a real terminal."""
 
+import _thread
 import json
 from dataclasses import replace
-from threading import Event, current_thread
+from threading import Event, current_thread, enumerate as threads
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -11,9 +12,11 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from test_repl import ScriptedSession, calling, events_of, settings, workspace
+from wippen.core.context import InputCount, PreparedTurn
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolMessage, ToolResult, UserMessage
 from wippen.providers import anthropic_messages, chat_completions, openai_responses
 from wippen.providers.gemini_interactions import GeminiSession
+from wippen.core.sessions import restore
 from wippen.providers.media import WireMedia
 from wippen.repl.composer import Composer
 from wippen.repl.session import Repl
@@ -97,6 +100,96 @@ class LiveInputTests(TestCase):
             return composer.cancelled.wait(3)
 
         self.assertTrue(composer.run(work))
+
+    def block_first_request(self, before_reply):
+        """Hold the first request until `before_reply` returns, then answer."""
+        prepare = self.model.prepare
+
+        def blocked(conversation, *, allow_tools):
+            if self.model.seen:
+                return prepare(conversation, allow_tools=allow_tools)
+            self.model.seen.append(conversation)
+
+            def send(on_output, on_text):
+                before_reply()
+                return ModelReply(AssistantMessage("late"), "end_turn", "end_turn", {}, 5)
+
+            return PreparedTurn(100, lambda: InputCount(10), send)
+
+        self.model.prepare = blocked
+
+    def test_eof_while_running_stops_the_reply_and_says_so(self):
+        notices = []
+        self.repl.display.notice = notices.append
+
+        def eof():
+            self.keyboard.send_text("\x04")  # Ctrl+D on the empty running editor
+            self.assertTrue(self.repl._composer.cancelled.wait(3))
+
+        self.block_first_request(eof)
+        self.repl.send("start")
+        self.assertIn("Stopping after the current operation.", notices)
+        self.assertEqual(len(self.model.seen), 1)
+        finished = [row["data"] for row in events_of(self.repl.log.path) if row["event"] == "reply.finished"]
+        self.assertEqual([data["stop_reason"] for data in finished], ["cancelled"])
+        self.assertIsNone(self.repl._exit_status)
+
+    def test_ctrl_c_while_draining_after_eof_waits_for_the_worker(self):
+        release = Event()
+        self.addCleanup(release.set)
+        polls = []
+
+        class InterruptedDrain(Composer):
+            """Ctrl+C arrives while the closed editor waits for the worker."""
+
+            def __init__(self, repl):
+                super().__init__(repl)
+                queue = self._requests
+
+                def get(block=True, timeout=None):
+                    if timeout is not None:  # Only the drain polls.
+                        polls.append(timeout)
+                        if len(polls) == 1:
+                            _thread.interrupt_main()
+                        else:
+                            release.set()
+                    return queue.get(block, timeout)
+
+                self._requests = SimpleNamespace(put=queue.put, empty=queue.empty, get=get)
+
+        def eof_then_wait():
+            self.keyboard.send_text("\x04")
+            self.assertTrue(release.wait(3))
+
+        self.block_first_request(eof_then_wait)
+        with patch("wippen.repl.session.Composer", InterruptedDrain):
+            self.repl.send("start")
+        self.assertFalse([thread for thread in threads() if thread.name == "wippen-session"])
+        self.assertGreaterEqual(len(polls), 2)
+        self.assertEqual(events_of(self.repl.log.path)[-1]["event"], "reply.finished")
+        restored = restore(self.repl.log.path, self.repl.settings.started)
+        self.assertEqual([message.text for message in restored.conversation.messages], ["start", "late"])
+
+    def test_draft_survives_ctrl_c_while_running(self):
+        typed = Event()
+
+        class Editor(Composer):
+            def __init__(self, repl):
+                super().__init__(repl)
+                self.prompt.default_buffer.on_text_changed += (
+                    lambda buf: typed.set() if buf.text == "keep me" else None)
+
+        def type_then_stop():
+            self.keyboard.send_text("keep me")
+            self.assertTrue(typed.wait(3))
+            self.keyboard.send_text("\x03")
+            self.assertTrue(self.repl._composer.cancelled.wait(3))
+
+        self.block_first_request(type_then_stop)
+        with patch("wippen.repl.session.Composer", Editor):
+            self.repl.send("start")
+        self.assertEqual(self.repl._draft.text, "keep me")
+        self.assertFalse(self.repl.log.inbox.pending())
 
     def test_queue_failure_keeps_draft(self):
         composer = Composer(self.repl)

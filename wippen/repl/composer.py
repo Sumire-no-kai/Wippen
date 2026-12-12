@@ -1,10 +1,11 @@
 """Run a cancellable session worker while the terminal thread owns input."""
 
+import signal
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextvars import copy_context
 from queue import Empty, SimpleQueue
-from threading import Event, Thread, current_thread
+from threading import Event, Thread, current_thread, main_thread
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.key_binding import KeyBindings
@@ -142,6 +143,9 @@ class Composer:
                     )
                 except (KeyboardInterrupt, EOFError):
                     self.cancelled.set()
+                    if not self._ended.is_set():
+                        # The editor has closed, so say why the reply goes on for a moment.
+                        self.repl.display.notice("Stopping after the current operation.")
                     break
                 self.draft = self.prompt.default_buffer.text
                 if request is not None:
@@ -152,6 +156,26 @@ class Composer:
             # waiting for an acknowledgement from a vanished terminal.
             if not self._ended.is_set():
                 self.cancelled.set()
+            self._drain(worker)
+            # Never promote the already published submission to a fresh idle draft.
+            if self._unconfirmed and self.draft.strip() == self._unconfirmed.text:
+                self.draft = ""
+        return outcome.result()
+
+    def _drain(self, worker: Thread) -> None:
+        """Answer the worker's remaining requests until it has ended.
+
+        By now the stop has been requested or the run has returned. With the
+        editor closed the terminal is in cooked mode, where Ctrl+C raises
+        KeyboardInterrupt at any bytecode, also outside a try block. The
+        caller would then recover the interrupted input from the log while
+        the worker can still write to it, so ignore Ctrl+C until it returns.
+        Only the main thread receives it. A Python handler, unlike SIG_IGN,
+        is not inherited by processes that tools start meanwhile.
+        """
+        main = current_thread() is main_thread()
+        previous = signal.signal(signal.SIGINT, lambda signum, frame: None) if main else None
+        try:
             while worker.is_alive() or not self._requests.empty():
                 try:
                     future, operation, modal = self._requests.get(timeout=0.05)
@@ -162,7 +186,6 @@ class Composer:
                 else:
                     self._complete(future, operation)
             worker.join()
-            # Never promote the already published submission to a fresh idle draft.
-            if self._unconfirmed and self.draft.strip() == self._unconfirmed.text:
-                self.draft = ""
-        return outcome.result()
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGINT, previous)

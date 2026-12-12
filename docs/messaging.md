@@ -81,8 +81,10 @@ in `/tasks`. Guessing its destination could change the next delegation.
 A late steer starts another run on the same budget. Running input
 is literal text. Stage attachments and expand references at the idle prompt.
 Ctrl+C signals cooperative cancellation. A blocked synchronous transport can
-still wait until its next callback or timeout. EOF requests cancellation and
-the terminal drains pending display calls before closing the log.
+still wait until its next callback or timeout. EOF also requests cancellation
+and says so. The closed editor keeps serving display calls until the worker
+returns and ignores Ctrl+C meanwhile, so recovery never reads a log that the
+worker is still writing.
 Sync a cancelled reply, or an explicit pause if interruption bypasses normal
 completion. Restore that hold before checking the inbox. Only a direct input
 or `/tasks resume` releases it. The pause is independent of the wake counter.
