@@ -199,6 +199,27 @@ class InboxTests(TestCase):
         self.box.commit(self.box.select(idle=True, byte_limit=1000), turn=3, new_input=True)
         self.assertEqual(self.box.receipts.wakes, 0)
 
+    def test_only_a_session_that_uses_messaging_pauses_on_a_cancelled_reply(self):
+        def cancel(turn):
+            self.log.append("user.message", turn=turn, text="Work")
+            self.log.append("reply.finished", answer=None, tokens=None, stop_reason="cancelled")
+            saved = restore(self.log.path, STARTED)
+            self.assertEqual(saved.receipts.paused, self.box.receipts.paused)
+            return saved
+
+        older = cancel(1)
+        self.assertEqual((older.version, older.receipts.paused), (1, False))
+        # Tab during the run stages the input in the spool only.
+        self.box.enqueue("queue", "Queued during the run")
+        staged = cancel(2)
+        self.assertEqual([row["event"] for row in events_of(self.log.path)][-2:], ["inbox.paused", "reply.finished"])
+        self.assertEqual((staged.version, staged.receipts.paused), (8, True))
+        self.log.append("inbox.resumed")
+        before = self.log.sequence
+        journaled = cancel(3)
+        self.assertEqual(self.log.sequence, before + 2)
+        self.assertTrue(journaled.receipts.paused)
+
     def run_input(self, model, text, **options):
         self.log.append("user.message", turn=1, text=text)
         return run(model, self.log, self.root, conversation=Conversation.start(text), input_sequence=self.log.sequence,

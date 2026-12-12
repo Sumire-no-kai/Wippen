@@ -500,7 +500,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 if track_task_budget and starts_task(items if "inbox" in data else None):
                     task_baseline = TaskBaseline(tokens, costs.cost)
             if record["sequence"] > fork_prefix or event in {"user.message", "inbox.delivered"}:
-                receipts.advance(event, data, record["sequence"])
+                receipts.advance(event, data, record["sequence"], record["version"])
             if event == "subagent.linked" and data.get("recovered") and not (open_input or one_shot_open):
                 tokens += _field(data, "tokens", int)
             if event in {"model.finished", "subagent.linked", "context.compacted"} and data.get("trigger") != "user":

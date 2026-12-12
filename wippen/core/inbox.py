@@ -111,9 +111,12 @@ class Receipts:
     def revision(self) -> int:
         return self.instructions.revision
 
-    def advance(self, event: str, data: dict, sequence: int) -> None:
+    def advance(self, event: str, data: dict, sequence: int, version: int) -> None:
         """Apply committed records identically on the live writer and replay."""
-        if event == "inbox.paused" or event == "reply.finished" and data.get("stop_reason") == "cancelled":
+        # Writers before v8 had no inbox. Their cancelled replies hold nothing,
+        # and pausing on them would show a hint and invite a v8 record.
+        if event == "inbox.paused" or (event == "reply.finished" and data.get("stop_reason") == "cancelled"
+                                       and version >= 8):
             self.paused = True
         elif event == "inbox.resumed":
             self.paused = False
@@ -263,6 +266,15 @@ class Inbox:
                 raise InboxError("Inbox full. Wait for delivery or discard a pending message.")
             self._publish(seq + 1, [*rows, entry], submitted=entry)
             return seq
+
+    @property
+    def used(self) -> bool:
+        """Whether this session has journaled or staged any message.
+
+        A pause holds only messaging work, so a session without any never
+        records one. That keeps older logs at their version.
+        """
+        return self.log.version >= 8 or self.path.exists()
 
     def pending(self) -> list[Entry]:
         if not self.path.exists():
