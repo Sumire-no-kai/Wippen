@@ -358,7 +358,8 @@ def execute_tool_batch(
                                   unknown_outcomes=log.unknown_outcomes,
                                   report_unknown_outcome=invocation.report_unknown_outcome,
                                   agents=log.agents, background_approval=approve,
-                                  report_settlement=failure_streak.report_later(call) if failure_streak is not None else None)
+                                  report_settlement=(failure_streak.report_later(call)
+                                                     if failure_streak is not None else None))
             try:
                 intercepted = resolve(call) if resolve is not None else None
                 invocation.result = intercepted if intercepted is not None else registry.execute(
