@@ -183,7 +183,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
     parser.add_argument("--container-trusted", action="store_true",
                         help="Grant tool approvals in a detected Linux benchmark container")
-    parser.add_argument("--max-turns", type=int, help="Stop each message after this many turns (default: no limit)")
+    parser.add_argument("--max-turns", type=int, help="Stop each run after this many turns (default: no limit)")
     parser.add_argument("--token-budget", type=int,
                         help="Share this token limit across a task and its automatic replies (default: no limit)")
     parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD",

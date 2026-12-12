@@ -35,6 +35,7 @@ The development checkout also includes:
 - Archive, restore and confirmed deletion of closed sessions and their derived logs.
 - Resumable tool results, repeated-failure stops and bounded model retry delays. [Error recovery](docs/trying-wippen.md#recover-from-tool-failures)
 - Typed draft recovery, file checkpoints and interactive `/rewind` and `/branch`.
+- Steering and queueing while a reply runs on macOS and Linux terminals, a private session inbox, and background children with completion notices. [Session messaging](docs/messaging.md)
 - Container-trusted one-shot runs and an installed Harbor agent for Terminal-Bench 4.1.
 
 [User guide](docs/trying-wippen.md) · [Benchmark runbook](bench/harbor/README.md)
@@ -253,9 +254,10 @@ input line and the status line below it are redrawn. Press Enter to send,
 Esc then Enter or Ctrl+J for a new line, Ctrl+C to stop the current turn,
 and Ctrl+C twice, Ctrl+D or `/exit` (also `/quit` or `/q`) to quit. `/help`
 lists the commands. Turn, token and USD limits are unset by default.
-`--max-turns` applies to each run. If you set `--token-budget` or `--max-cost`,
-the task shares those limits with its children, corrections and automatic
-replies. A new prompt at idle or a separate task queued with Tab starts a
+`--max-turns` applies to each run. In the development checkout, if you set
+`--token-budget` or `--max-cost`, the task shares those limits with its
+children, corrections and automatic replies; 0.1.0b5 applies them to each
+message. A new prompt at idle or a separate task queued with Tab starts a
 fresh allowance. See [task budgets](docs/messaging.md#when-does-a-task-get-a-new-budget).
 
 The session has the same tools as a one-shot run: reading, searching,

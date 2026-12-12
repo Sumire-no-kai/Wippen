@@ -5,6 +5,20 @@
 This engineering record follows the implementation. Use it alongside the
 [architecture](architecture.md) and [on-disk format](session-format.md#log-versions-and-resume).
 
+The implementation departs from that design in five places, confirmed by the
+author on 2026-12-12:
+
+- The pending spool is one `pending.jsonl` snapshot per session, replaced
+  atomically on each change, not an append-only file. The journal stays the
+  append-only record.
+- A finished child is sealed. `send_message` reaches live sessions only, and
+  `run_subagent` with the child's session ID continues a finished one.
+- Token and USD limits apply to a task, not to each message.
+- Interactive runs, like one-shot runs, wait for active background work at the
+  final answer.
+- `subagent.linked` records a background result. The proposed
+  `subagent.background_finished` event does not exist.
+
 ## Why two files?
 
 The recipient owns the only writer of its conversation. While it is streaming
@@ -153,8 +167,9 @@ model is busy is collected at the next owner boundary. Pending user work
 precedes an idle wake. One request can consume multiple attributed results
 while receipts and charges remain separate. At the final answer both CLI
 modes drain active work. The running editor remains available during drain.
-One-shot JSON preserves the answer. An interactive session can wake again
-when the composer has no draft and the automatic allowance remains.
+One-shot JSON preserves the answer. An interactive session on a live macOS
+or Linux terminal can wake again when the composer has no draft and the
+automatic allowance remains.
 
 Budgeted runs trade throughput for accounting simplicity. Children in the
 same batch share reservations. A parent with a token or USD ceiling joins
@@ -277,6 +292,12 @@ editor and synchronized handoffs. They exercise selected interruption
 boundaries. Physical console input, real model behavior, power-loss durability
 on each filesystem and long-running resource use need separate qualification.
 The stack tracks [inbox delivery](https://github.com/Sumire-no-kai/Wippen/pull/372),
-[composition](https://github.com/Sumire-no-kai/Wippen/pull/373) and
-[background work](https://github.com/Sumire-no-kai/Wippen/pull/374)
+[composition](https://github.com/Sumire-no-kai/Wippen/pull/373),
+[background work](https://github.com/Sumire-no-kai/Wippen/pull/374) and
+[delegated corrections](https://github.com/Sumire-no-kai/Wippen/pull/375)
 under [issue #371](https://github.com/Sumire-no-kai/Wippen/issues/371).
+Recovery fixes followed in
+[#387](https://github.com/Sumire-no-kai/Wippen/pull/387),
+[#388](https://github.com/Sumire-no-kai/Wippen/pull/388) and
+[#389](https://github.com/Sumire-no-kai/Wippen/pull/389), and a post-merge
+review in [issue #391](https://github.com/Sumire-no-kai/Wippen/issues/391).
