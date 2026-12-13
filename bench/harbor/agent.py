@@ -1,5 +1,10 @@
 """Harbor v0.28.0 adapter. This module is used only in Harbor's host process."""
 
+import json
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import BaseInstalledAgent
 from harbor.agents.options import InstalledAgentOptions
@@ -7,6 +12,35 @@ from harbor.utils.env import resolve_env_vars
 
 from .results import post_run_fields
 from .wiring import DEFAULT_TOOL_PATH, context_flags, install_command, install_requirement, model_flags, run_command
+
+
+def extension_flags(skills_dir, servers):
+    """Only accept task-local services in the trusted benchmark container."""
+    flags = []
+    if skills_dir:
+        flags.extend(("--skill-dir", str(skills_dir)))
+    for server in servers:
+        if server.headers:
+            raise ValueError("Harbor MCP headers are unsupported.")
+        if server.transport == "stdio":
+            config = dict(transport="stdio", command=server.command, args=server.args)
+        elif server.transport in ("sse", "streamable-http"):
+            if any(c.isspace() or ord(c) < 32 or c == "\\" for c in server.url):
+                raise ValueError("Invalid MCP service URL.")
+            url = urlsplit(server.url)
+            if (url.scheme not in ("http", "https") or url.username is not None or url.query or url.fragment
+                    or not re.fullmatch(r"[a-z][a-z0-9_-]*", url.hostname or "") or not url.port):
+                raise ValueError("Expected a Docker MCP service name and explicit port without credentials.")
+            bridge = Path(__file__).with_name("mcp_bridge.py").read_text(encoding="utf-8")
+            # Use the same SDK as the pinned trial. Pass data as positional
+            # arguments, never interpolate task values into shell source.
+            launcher = 'exec "$(uv tool dir)/wippen/bin/python" -I -c "$@"'
+            config = dict(transport="stdio", command="sh",
+                          args=["-c", launcher, "mcp-bridge", bridge, server.transport, server.url])
+        else:
+            raise ValueError("Unsupported Harbor MCP transport.")
+        flags.extend(("--mcp-server", f"{server.name}={json.dumps(config)}"))
+    return tuple(flags)
 
 
 class WippenOptions(InstalledAgentOptions):
@@ -19,7 +53,7 @@ class WippenOptions(InstalledAgentOptions):
 
 class WippenAgent(BaseInstalledAgent):
     options_model = WippenOptions
-    capabilities = AgentCapabilities(reasoning_effort=True)
+    capabilities = AgentCapabilities(reasoning_effort=True, skills=True, mcp_servers=True)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -30,6 +64,7 @@ class WippenAgent(BaseInstalledAgent):
             *model_flags(self.model_name, self.options.reasoning_effort),
             *context_flags(self.options.context_window, self.options.compact_at),
         )
+        self._arguments += extension_flags(self.skills_dir, self.mcp_servers)
 
     @staticmethod
     def name() -> str:

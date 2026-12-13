@@ -96,6 +96,11 @@ The model base URL can point to Tapedeck. The API key is used only to send reque
 
 ### Deferred loading of MCP tool definitions
 
+Loading a definition and invoking it are separate actions. The loader points to the
+call and lists short sets of required argument names. A repeated load of an
+available definition returns an actionable error without running a handler,
+asking for permission or appending a second schema.
+
 Remote MCP discovery requires a matching origin admitted on the command line or in the current interactive session. Interactive grants are cleared on `/new` and `/resume`. The REPL sets the new or restored workspace roots before remote discovery. [The remote transport](../wippen/safety/remote_endpoint.py) checks each HTTP exchange against the approved origin. One private broker route and connection pool stay open for each server session. Each new socket receives a fresh numeric address check while the pool preserves origin certificate verification and can maintain a long-lived event stream. [The scope owner](../wippen/tools/mcp_tools.py) closes a remote server before discovering its replacement after a workspace change. Advertised tools keep their original schemas and dispatch only to a replacement with a matching definition.
 
 The registry fixes the names, complete parameter schemas and permissions of MCP tools when the session starts. Adapters that support appending definitions put the complete built-in tools and `load_tool` in the initial `tools`. The catalog is sent with the description of `load_tool`, and each MCP tool has only its name and a one-line summary in the catalog. Other tools are declared in full at startup as usual.
@@ -343,6 +348,14 @@ When a session starts, `ToolRegistry` sorts capabilities by name and saves their
 
 [The tree limits](../wippen/tools/child_limits.py) count active descendants across all depths and keep one workspace write lease across the primary session and children. The defaults are six active descendants, kept as the release default after the [slot measurement](stage-3-child-slots.md), and depth two, with the primary session at depth zero. A launch that exceeds capacity returns immediately. The registry evaluates permissions and obtains approval before the actual file operation takes the lease. The primary shell holds that lease through launcher teardown. The session owning the terminal answers child prompts and records each operation's approval in the child's own log.
 
+New sessions advertise background execution only with a finite positive child
+deadline and offer write access only when the parent can delegate it. The
+registry retains the full validator and live permission checks for existing
+calls. New CLI children receive their workspace paths and access modes in
+the logged system prompt. Continuations reuse the recorded prompt. An output
+limit returns the child ID and a suggestion to check existing work and narrow
+the next step. It never automatically repeats the operation.
+
 `run_subagent` with `background: true` starts a fresh child and returns its ID at once. It requires a finite `--child-timeout`, and each background run takes a slot in the same tree limits. A finished run is recorded once in `subagent.linked` and reported to the parent as a completion notice. `send_message` sends data, never approval, to a live parent, direct child or sibling by exact session ID. `wait_agents` observes direct background children for up to 60 seconds, and `interrupt_agent` asks one of them to stop. [Session messaging](messaging.md) covers delivery, wakes and budgets.
 
 `run_subagent` returns the child session ID. A follow-up passes this ID and a new task, verifies an existing `subagent.linked` record in the same parent's log, then reopens the finished child's own conversation under the current grants. The child uses only previously advertised handlers that remain available. The parent is charged only the follow-up's usage. The existing exclusive log lock protects concurrent follow-ups.
@@ -373,6 +386,12 @@ The shell capability identifies the agreed [destructive command families](../wip
 A multi-directory session consists of the primary directory and the directories added in input order. Relative paths resolve from the primary directory, and files in additional directories can be referenced by absolute path. Tools first resolve symbolic links, then check that the target is still inside an allowed directory. The restrictions on environment files apply in all directories. At startup, `--load-dir-config` explicitly allows loading the `AGENTS.md`, `.wippen/config.json`, skills and commands of additional directories. When a directory is added mid-session, the command layer appends a conversation message and records an event. The tool list and the system prefix keep their original values.
 
 ### Built-in tools and session todos
+
+The foreground `wait` tool pauses for 1 to 3600 seconds per request using a
+monotonic deadline. It checks cancellation and can yield to pending messages.
+It does not run shell commands, verify an external outcome or extend a deadline.
+Verification guidance asks the model to check observable requirements and
+identify gaps without adding a compulsory turn.
 
 The built-in file tools read and write through the same directory resolver. An edit looks for one occurrence after normalizing line endings and treating a leading byte order mark as optional in the supplied text. It preserves the file's existing mark and the bytes outside the match. Replacement lines use the matched line ending where available. Before replacing the file, it checks that the file has not changed since it was opened for the edit. A write first writes a temporary file next to the target and then replaces the target atomically. Search applies nested Git ignore rules per directory and limits the number of results returned. The Python standard library has no Git ignore semantics, so PathSpec 0.12.1 is pinned. The rules and the interface were compared against [gitignore(5)](https://git-scm.com/docs/gitignore) and [PathSpec](https://pypi.org/project/pathspec/0.12.1/) on 2026-12-01.
 

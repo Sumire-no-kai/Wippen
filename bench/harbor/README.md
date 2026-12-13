@@ -24,6 +24,29 @@ repository.
 [Claude Code](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/agents/installed/claude_code.py) ·
 [Terminal-Bench release](https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0)
 
+### Private logs and verifier staging
+
+On Linux run `python -m bench.harbor.launch OUTPUT_DIR` followed by the
+arguments after `harbor run` in the examples below. Use a fresh directory
+per job. Supervisors can call [start_run](launch.py) and monitor its process.
+It creates private output and jobs directories (0700) and a console log
+(0600). Only the Harbor subprocess receives umask 022. Harbor 0.28.0's
+tar transfer recreates nested directories under that mask. A supervisor's
+077 can otherwise leave the separate verifier user unable to traverse them.
+Keep the enclosing directory private when copying results.
+
+### Task extensions
+
+The adapter passes Harbor's in-container skill directory to `--skill-dir`.
+It forwards stdio MCP definitions and relays SSE or Streamable HTTP through
+[an in-container stdio bridge](mcp_bridge.py) using the installed MCP SDK.
+Use trusted Docker task definitions with a single-label service name and an
+explicit port. Headers, URL credentials, queries and fragments are unsupported.
+The bridge runs in the trial network. It does not grant the host access to
+task services. Record the adapter revision alongside the installed Wippen pin
+when comparing runs. Check `mcp.server` for a ready event and a positive tool
+count before counting a trial that requires a server.
+
 ## 1. Install the runner and select the tasks
 
 Harbor accepts Python 3.12, but the adapter imports Wippen, which needs 3.13.

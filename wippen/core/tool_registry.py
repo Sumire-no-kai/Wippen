@@ -237,6 +237,10 @@ class ToolRegistry:
             # fetching external schemas. See docs/architecture.md.
             self._validators[definition.name] = validator(definition.parameters, registry=Registry())
             self._tools[definition.name] = tool
+            # A fresh session can advertise a subset of the arguments used
+            # by older transcripts. Keep validation and live admission intact.
+            if (parameters := getattr(tool, "advertised_parameters", None)) is not None:
+                definition = replace(definition, parameters=deepcopy(parameters))
             self._definitions[definition.name] = definition
 
     @property

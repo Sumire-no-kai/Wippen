@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 import sys
+import time
 
 from ..core.events import EventLog
 from ..core.messages import ToolCall
@@ -14,7 +15,9 @@ from .search import search
 from .child_limits import ChildTree, WorkspaceWrite
 from .hooks import pre_tool_check
 from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, ShellTool
-from ..core.tool_registry import Capability, ReadOnlyResource, ResourceUnavailable, Tool, ToolDefinition, ToolError, ToolRegistry
+from ..core.tool_registry import (
+    Capability, ReadOnlyResource, ResourceUnavailable, Tool, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry,
+)
 from ..safety.policy import EDIT_ACTIONS, PermissionPolicy, Resource
 from .recall import Recall
 from .saved_output import ReadSavedOutput
@@ -27,6 +30,37 @@ class Todo:
 
     text: str
     status: str
+
+
+class Wait:
+    """Pause one foreground turn without tying up a shell or polling the model."""
+
+    parallel_safe = False
+    definition = ToolDefinition(
+        "wait",
+        "Pause for a known delay in seconds instead of repeating shell sleeps. "
+        "May return early for messages. Check the outcome separately.",
+        {"type": "object", "properties": {"seconds": {"type": "integer", "minimum": 1, "maximum": 3600}},
+         "required": ["seconds"], "additionalProperties": False},
+    )
+
+    def invoke(self, call: ToolCall, context: ToolContext | None) -> str:
+        if context is None:
+            raise ToolError("Waiting requires a live session.")
+        seconds = call.arguments["seconds"]
+        deadline = time.monotonic() + seconds
+        while True:
+            if context.cancelled():
+                raise ToolInterrupted("Wait cancelled.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return f"Waited {seconds} seconds. No external status was checked."
+            if context.agents is not None:
+                inbox = context.agents.log.inbox
+                if any(row.kind != "queue" and (row.kind != "steer" or row.target == inbox.receipts.instructions.task)
+                       for row in inbox.pending()):
+                    return "Wait ended early for pending input."
+            time.sleep(min(remaining, 0.25))
 
 
 class SessionTodos:
@@ -143,6 +177,7 @@ def builtin_registry(
         *readers,
         search_tool,
         ReadSavedOutput(),
+        Wait(),
         Recall(recall_scope, memory_secrets),
         *writes,
         Tool(todo, todos.update, parallel_safe=False),

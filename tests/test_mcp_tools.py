@@ -403,6 +403,21 @@ class MCPToolsTests(unittest.TestCase):
             self.assertNotIn(part, text)
         self.assertLessEqual(len(text.encode()), 2048)
 
+    def test_bridge_round_trip_requires_an_actual_approved_call(self):
+        requests, events = [], []
+        bridge = Path(__file__).resolve().parents[1] / "bench/harbor/mcp_bridge.py"
+        with http_fixture(requests) as url, TemporaryDirectory() as tmp:
+            server = MCPServerConfig("web", "user", "stdio", sys.executable,
+                                     ("-I", str(bridge), "streamable-http", url))
+            with open_mcp_tools([server], Path(tmp), events.append) as tools:
+                registry = ToolRegistry(tools)
+                call = ToolCall("id", "mcp__web__echo", {"text": "round trip"})
+                self.assertTrue(registry.execute(call).is_error)
+                self.assertNotIn("tools/call", [r["method"] for r in requests])
+                result = registry.execute(call, approve=approve)
+                self.assertEqual((result.text, result.is_error), ("round trip", False))
+        self.assertEqual([r["method"] for r in requests].count("tools/call"), 1)
+
     def test_streamable_http_discovers_once_and_calls_only_with_approval(self):
         events = []
         requests = []
