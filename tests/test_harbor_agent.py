@@ -6,6 +6,7 @@ import shlex
 import sys
 import unittest
 from argparse import Namespace
+from contextlib import chdir
 from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -21,27 +22,35 @@ from wippen.repl.audit import audit_rows
 
 
 class HarborWiringTests(unittest.TestCase):
+    def run_launcher_fixture(self, output, body):
+        # With Python as the executable, the launcher's "run" subcommand
+        # names a script on both Windows and POSIX, without a shell.
+        script = output.parent / "run"
+        script.write_text("from pathlib import Path\nimport sys\n"
+                          "if sys.argv[1] != '--jobs-dir': raise SystemExit(2)\n"
+                          "jobs = Path(sys.argv[2])\n" + body, encoding="utf-8")
+        with chdir(output.parent), start_run(output, [], harbor=sys.executable) as process:
+            self.assertEqual(process.wait(timeout=30), 0, (output / "harbor.log").read_text()[-400:])
+
     def test_supervisor_mask_does_not_leak_to_harbor_or_expose_logs(self):
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "private run"
-            fake = Path(tmp) / "harbor"
-            fake.write_text("#!/bin/sh\nset -eu\ntest \"$1\" = run && test \"$2\" = --jobs-dir || exit 2\n"
-                            "mkdir \"$3/nested\"\necho done\n")
-            fake.chmod(0o700)
-            before = os.umask(0o077)
+            before = os.umask(0o077) if os.name == "posix" else None
             try:
-                with start_run(output, ["--help"], harbor=str(fake)) as process:
-                    self.assertEqual(process.wait(timeout=10), 0)
-                self.assertEqual(os.umask(0o077), 0o077)
+                self.run_launcher_fixture(output, "(jobs / 'nested').mkdir()\nprint('done')\n")
             finally:
-                os.umask(before)
-            for path, mode in [(output, 0o700), (output / "harbor.log", 0o600),
-                               (output / "jobs", 0o700), (output / "jobs/nested", 0o755)]:
-                self.assertEqual(path.stat().st_mode & 0o777, mode)
+                if before is not None:
+                    self.assertEqual(os.umask(before), 0o077)
+            self.assertTrue((output / "jobs/nested").is_dir())
+            self.assertEqual((output / "harbor.log").read_text().strip(), "done")
+            if os.name == "posix":
+                for path, mode in [(output, 0o700), (output / "harbor.log", 0o600),
+                                   (output / "jobs", 0o700), (output / "jobs/nested", 0o755)]:
+                    self.assertEqual(path.stat().st_mode & 0o777, mode)
             with self.assertRaises(FileExistsError):
-                start_run(output, [], harbor=str(fake))
+                start_run(output, [], harbor=sys.executable)
             with self.assertRaises(ValueError):
-                start_run(output, ["--jobs-dir=elsewhere"], harbor=str(fake))
+                start_run(output, ["--jobs-dir=elsewhere"], harbor=sys.executable)
 
     @unittest.skipUnless(find_spec("harbor"), "Requires the pinned Harbor runner")
     def test_harbor_tar_transfer_preserves_nested_content_for_non_owner(self):
@@ -51,20 +60,15 @@ class HarborWiringTests(unittest.TestCase):
             fixture = src / "pkg/item"
             fixture.write_bytes(b"identical\n")
             fixture.chmod(0o644)
-            script = Path(tmp) / "transfer"
-            script.write_text(f"#!{sys.executable}\n"
-                              "from pathlib import Path\nimport sys\n"
-                              "from harbor.environments.tar_transfer import copy_via_tar\n"
-                              f"copy_via_tar(Path({str(src)!r}), Path(sys.argv[3]))\n")
-            script.chmod(0o700)
-            output = Path(tmp) / "run"
-            with start_run(output, [], harbor=str(script)) as process:
-                self.assertEqual(process.wait(timeout=30), 0, (output / "harbor.log").read_text()[-400:])
+            output = Path(tmp) / "transfer"
+            self.run_launcher_fixture(output, "from harbor.environments.tar_transfer import copy_via_tar\n"
+                                              "copy_via_tar(Path('src').resolve(), jobs)\n")
             target = output / "jobs/src/pkg/item"
             self.assertEqual(target.read_bytes(), fixture.read_bytes())
-            self.assertTrue(target.stat().st_mode & 0o004)
-            for parent in (target.parent, target.parent.parent):
-                self.assertTrue(parent.stat().st_mode & 0o001)
+            if os.name == "posix":
+                self.assertTrue(target.stat().st_mode & 0o004)
+                for parent in (target.parent, target.parent.parent):
+                    self.assertTrue(parent.stat().st_mode & 0o001)
 
     def test_accepts_only_pinned_distribution_sources(self):
         self.assertEqual(install_requirement("0.1.0b4", None), "wippen==0.1.0b4")
