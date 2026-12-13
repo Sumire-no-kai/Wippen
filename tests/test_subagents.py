@@ -252,7 +252,7 @@ class SubagentTests(unittest.TestCase):
                 code = cli_main([
                     "--provider", "chat-completions", "--base-url", "http://test.invalid/v1",
                     "--model", "fixture-model", "--context-window", "16000", "--max-turns", "3",
-                    "--workdir", tmp, "--log-dir", str(root / "logs"), "--child-max-turns", "1", "--child-depth", "1", "Parent task.",
+                    "--workdir", tmp, "--log-dir", str(root / "logs"), "--child-max-turns", "1", "Parent task.",
                 ])
             output = json.loads(stdout.getvalue())
             self.assertEqual((code, output["answer"], output["tokens"]), (0, "Parent result", 225))

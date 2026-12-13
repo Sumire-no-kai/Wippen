@@ -7,6 +7,7 @@ import sys
 import unittest
 from argparse import Namespace
 from contextlib import chdir
+from decimal import Decimal
 from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -14,14 +15,35 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from bench.harbor.launch import start_run
-from bench.harbor.results import measured_tokens, post_run_fields, trial_metrics
+from bench.harbor.results import job_spend, measured_tokens, post_run_fields, trial_metrics
 from bench.harbor.wiring import context_flags, install_command, install_requirement, model_flags, run_command
 from wippen.cli import _resolve_endpoint
 from wippen.core.events import EventLog
+from wippen.core.cost import SessionCost
 from wippen.repl.audit import audit_rows
 
 
 class HarborWiringTests(unittest.TestCase):
+    def test_job_spend_counts_each_ledger_once_and_preserves_gaps(self):
+        def trial(cost):
+            return {"cost_usd": None if cost.unpriced_calls else float(cost.known_usd),
+                    "metadata": {"wippen_cost": cost.record()}}
+
+        complete = trial(SessionCost(Decimal("1.12"), 1))
+        partial = trial(SessionCost(Decimal("0.002"), 2, 1))
+        free = trial(SessionCost())
+        self.assertEqual(job_spend([complete, free])["total_usd"], "1.12")
+        self.assertEqual(job_spend([complete, partial, free]), {
+            "known_usd": "1.122", "complete_usd": "1.12", "total_usd": None,
+            "unpriced_calls": 1, "invalid_trials": 0,
+        })
+        missing = job_spend([None, {}, {"metadata": {"wippen_cost": {"currency": "EUR"}}},
+                             {**complete, "cost_usd": 9}, trial(SessionCost(unpriced_calls=2))])
+        self.assertEqual(missing["invalid_trials"], 4)
+        self.assertEqual(missing["known_usd"], "1.12")
+        self.assertEqual(missing["unpriced_calls"], 2)
+        self.assertIsNone(missing["total_usd"])
+
     def run_launcher_fixture(self, output, body):
         # With Python as the executable, the launcher's "run" subcommand
         # names a script on both Windows and POSIX, without a shell.

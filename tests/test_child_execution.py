@@ -15,16 +15,48 @@ from wippen.core.context import ContextLimits
 from wippen.core.cost import SharedCostAllowance
 from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
-from wippen.core.tool_batches import execute_tool_batch
+from wippen.core.tool_batches import execute_tool_batch, plan_tool_groups
 from wippen.core.tool_registry import Tool, ToolApproval, ToolContext, ToolDefinition, ToolError, ToolRegistry
 from wippen.tools.builtins import builtin_registry
 from wippen.tools.child_limits import ChildTree, WorkspaceWrite
 from wippen.tools.file_tools import read_file_tool
-from wippen.tools.subagents import SubagentTool
+from wippen.tools.subagents import CHILD_EXECUTION, SubagentTool
 from wippen.tools.workspace import Workspace, WorkspaceRoot
 
 
 class ChildExecutionTests(unittest.TestCase):
+    def test_foreground_writers_are_barriers_and_reads_remain_parallel(self):
+        calls = tuple(ToolCall(str(i), "run_subagent", {"access": access, "task": task})
+                      for i, (access, task) in enumerate((
+                          ("write", "first"), ("write", "second"), ("read", "A"), ("read", "B"),
+                          ("read", "A"), ("write", "third"), ("read", "A"),
+                      )))
+        seen = []
+
+        def planner(proposed, eligible):
+            groups = plan_tool_groups(proposed, eligible)
+            self.assertEqual(groups, ((0,), (1,), (2, 3, 4), (5,), (6,)))
+            return groups
+
+        def record(args):
+            seen.append(args["task"])
+            return args["task"]
+
+        registry = ToolRegistry((Tool(CHILD_EXECUTION, record),))
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            batch = execute_tool_batch(calls, registry, log, 1, planner=planner)
+            self.assertEqual(seen[:2], ["first", "second"])
+            self.assertCountEqual(seen[2:4], ["A", "B"])
+            self.assertEqual(seen[4:], ["third", "A"])
+            self.assertEqual([r.call_id for r in batch.results], [call.id for call in calls])
+            self.assertEqual([r.call_id for r in batch.results if r.is_error], ["4"])
+            self.assertIn("Duplicate", batch.results[4].text)
+            seen.clear()
+            stopped = execute_tool_batch(calls[:2], registry, log, 2, should_cancel=lambda: bool(seen))
+            self.assertTrue(stopped.cancelled)
+            self.assertEqual(seen, ["first"])
+            self.assertEqual(len(stopped.results), 2)
+
     def test_child_slots_are_shared_by_depth_and_release_on_exit(self):
         tree = ChildTree(max_depth=2, max_concurrent=2)
         with tree.child(1), tree.child(2):

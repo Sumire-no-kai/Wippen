@@ -299,6 +299,15 @@ Read the trial result for `agent_result.n_input_tokens`,
 charges when usage is incomplete. In that case,
 `agent_result.metadata.wippen_known_tokens` keeps the subtotals from calls
 with reported token usage. Harbor's totals stay null when some usage is missing.
+
+For a job, pass one `result.get("agent_result")` per trial to
+[`job_spend`](results.py). Use `known_usd` for the sum of all known charges,
+including partial trials. `complete_usd` covers fully priced ledgers only.
+Both amounts come from the native ledger, which already includes linked
+children. Never add Harbor's top-level charge a second time. A null
+`total_usd`, nonzero `unpriced_calls` or `invalid_trials` means the job needs
+reconciliation before authorizing another round.
+
 `agent_result.metadata.wippen_compactions` counts completed context
 compactions in the primary log and in its children. Failed attempts still
 contribute any recorded usage and cost. The original JSONL, saved outputs and

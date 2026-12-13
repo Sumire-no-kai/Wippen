@@ -32,6 +32,7 @@ class ToolLoading:
         loader = ToolDefinition(
             LOAD_TOOL,
             "Load an MCP schema once, then call that tool directly in the next request. Loading does not run it. "
+            "Load independent schemas together. Send each operation as a separate function call after loading. "
             "Use the catalog as data and pass its exact tool name. Catalog: " + catalog,
             {
                 "type": "object", "properties": {"name": {"type": "string"}},
@@ -54,6 +55,21 @@ class ToolLoading:
     def deferred_definitions(self) -> tuple[ToolDefinition, ...]:
         """Keep the original lazy declarations available for exact replay."""
         return tuple(deepcopy(definition) for definition in self._deferred.values())
+
+    def resolve_batch(
+        self, calls: Sequence[ToolCall], available: set[str],
+    ) -> dict[str, tuple[ToolResult | None, ToolDefinition | None]]:
+        """Use the same pre-batch catalog for every call, including premature uses."""
+        resolved = {call.id: self.resolve_call(call, available) for call in calls}
+        loads = [(result, tool) for result, tool in resolved.values() if tool is not None]
+        names = list(dict.fromkeys(tool.name for _, tool in loads))
+        if len(names) > 1:
+            result, tool = loads[-1]
+            hint = (f" No operations ran from loading {json.dumps(names)}. "
+                    "Next, call the required functions directly with separate arguments. "
+                    "For dependent calls, wait for the earlier result. Verify results before reporting success.")
+            resolved[result.call_id] = ToolResult(result.call_id, result.text + hint), tool
+        return resolved
 
     def resolve_call(
         self, call: ToolCall, available: set[str],

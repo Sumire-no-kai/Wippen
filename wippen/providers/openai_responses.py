@@ -15,7 +15,7 @@ from .media import RESPONSES_INPUTS, SessionMedia, WireMedia, inline_url, pdf_na
 from .media_rejection import classify_media_rejection
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError, ModelReply, NativeContent,
-    ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
+    RetryableModelError, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from ..tools.tool_loading import ToolLoading
 from ..core.tool_registry import ToolDefinition
@@ -29,6 +29,7 @@ REQUEST_OPTIONS = {
 }
 INLINE_TOOL_MODELS = {"gpt-6.2-sol"}
 TERMINAL_EVENTS = {"response.completed", "response.incomplete", "response.failed"}
+STREAM_EOF = "OpenAI stream ended before a terminal response event."
 
 
 class ResponsesSession(SessionMedia):
@@ -256,6 +257,9 @@ class ResponsesSession(SessionMedia):
         *, output_tokens: int | None = None,
     ) -> ModelReply:
         """Stream a terminal response and keep opaque output items for continuation."""
+        # No local function can run until a terminal response has been decoded.
+        provisional = False
+        replayable = all(tool.get("type") == "function" for tool in request.get("tools", ()))
         try:
             with self._client.responses.create(
                 stream=True, truncation="disabled", max_output_tokens=output_tokens or self._output_tokens,
@@ -279,12 +283,23 @@ class ResponsesSession(SessionMedia):
                             raise retry
                         detail = f" ({code})" if isinstance(code, str) and len(code) <= 80 and code.isidentifier() else ""
                         raise ModelError(f"OpenAI sent an error in the response stream{detail}.")
+                    if event.type in {"response.created", "response.in_progress", "response.queued"}:
+                        continue
+                    if (event.type == "response.output_item.added"
+                            and getattr(getattr(event, "item", None), "type", None) in {"reasoning", "function_call"}):
+                        provisional = True
+                    elif event.type in {"response.reasoning_text.delta", "response.function_call_arguments.delta"}:
+                        provisional = True
+                    else:
+                        replayable = False
                     if event.type == "response.output_text.delta":
                         on_text(event.delta)
                     elif event.type.endswith(".delta") or event.type == "response.output_item.added":
                         on_output()
                 else:
-                    raise transport_retry(timeout=False, message="OpenAI stream ended before a terminal response event.")
+                    if not replayable:
+                        raise ModelError(STREAM_EOF)
+                    raise RetryableModelError("connection", STREAM_EOF, provisional_output=provisional)
         except openai.APIStatusError as exc:
             retry = http_retry(exc.status_code, exc.response.headers)
             if retry is not None:

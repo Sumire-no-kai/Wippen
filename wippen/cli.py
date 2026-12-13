@@ -196,7 +196,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for child sessions")
     parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a child session")
     parser.add_argument("--child-timeout", type=int, help="Set a child session deadline in seconds")
-    parser.add_argument("--child-depth", type=int, help="Set the maximum child depth (default: 2)")
+    parser.add_argument("--child-depth", type=int, help="Set the maximum child depth (default: 1, direct children only)")
     parser.add_argument("--child-concurrency", type=int, help="Set the maximum active descendants (default: 6)")
     parser.add_argument("--max-output-tokens", type=int,
                         help="Cap output tokens for each response")

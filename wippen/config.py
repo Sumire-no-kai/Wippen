@@ -30,7 +30,7 @@ _RUN_DEFAULTS: dict[str, object] = {
     "child_max_turns": None,
     "child_token_budget": None,
     "child_timeout": None,
-    "child_depth": 2,
+    "child_depth": 1,
     "child_concurrency": 6,
     "max_cost": None,
     "max_output_tokens": None,

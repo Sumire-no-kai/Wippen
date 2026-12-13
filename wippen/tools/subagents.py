@@ -40,7 +40,8 @@ WRITE_TOOL_NAMES = frozenset({"edit_file", "write_file"})
 CHILD_EXECUTION = ToolDefinition(
     "run_subagent",
     "Delegate distinct work when useful. Include known paths, relevant findings and a specific deliverable. "
-    "Avoid overlapping investigations. Use session_id for follow-ups. Request only the access needed.",
+    "Give each investigation one owner. Share evidence instead of repeating searches. "
+    "Use session_id for follow-ups. Request only the access needed. Foreground writers run in sequence.",
     {
         "type": "object",
         "properties": {
@@ -270,6 +271,14 @@ class SubagentTool:
                 raise ToolError("Unable to read the linked child session.") from exc
             if self._resume_registry is not None:
                 tools = self._resume_registry(tools, restored)
+            # Saved declarations stay in the wire prefix. State the live restriction
+            # in the new input, including when a later grant restores write access.
+            if restored.started.get("child_workspace_write") or writable:
+                available = sorted(tool.name for tool in tools.definitions)
+                access = "write-capable" if writable and self._write_names.intersection(available) else "read-only"
+                task = (f"Current workspace access for this follow-up: {access}. "
+                        f"Only these tools are available: {', '.join(available)}. "
+                        "Ignore earlier grants and any other saved tool declarations.\n\n" + task)
             if self._resume_factory is not None:
                 open_model = lambda definitions: self._resume_factory(definitions, restored)
             fields.update(saved_memory_context(restored.started))

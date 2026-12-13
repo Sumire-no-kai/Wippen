@@ -91,6 +91,51 @@ class OpenAIResponsesTests(unittest.TestCase):
         self.addCleanup(client.close)
         return ResponsesSession(client, "gpt-6.2-sol", "Stable instructions"), requests, client
 
+    def test_truncated_stream_recovers_only_once_before_visible_output(self):
+        def item(content):
+            return {"type": "response.output_item.added", "item": content, "output_index": 0, "sequence_number": 0}
+
+        visible = {"type": "response.output_text.delta", "delta": "partial", "item_id": "msg_test",
+                   "output_index": 0, "content_index": 0, "sequence_number": 1}
+        for label, events, budget, second_eof, expected in (
+            ("empty", [], False, False, 2),
+            ("reasoning", [item(REASONING)], False, False, 2),
+            ("local function", [item(CALL)], False, False, 2),
+            ("repeated", [item(CALL)], False, True, 2),
+            ("budget", [item(REASONING)], True, False, 1),
+            ("visible", [item(REASONING), visible], False, False, 1),
+            ("message", [item(ANSWER)], False, False, 1),
+            ("hosted", [item({"type": "web_search_call", "id": "ws_1"})], False, False, 1),
+        ):
+            with self.subTest(case=label), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _, requests, client = self.create_session(
+                    sse(*events), sse() if second_eof else sse(terminal([ANSWER])),
+                )
+                stdout = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"OPENAI_API_KEY": "fixture"}, clear=True),
+                    patch.object(cli, "load_dotenv"), patch("openai.OpenAI", return_value=client),
+                    patch("wippen.core.loop.retry_delay", return_value=0),
+                    redirect_stdout(stdout), redirect_stderr(io.StringIO()),
+                ):
+                    cli_main(["--provider", "openai", "--workdir", tmp, "--log-dir", str(root / "logs"),
+                              *(["--max-cost", "1"] if budget else []), "Check the fixture."])
+                path, = (root / "logs").glob("*.jsonl")
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                finished = [row["data"] for row in rows if row["event"] == "model.finished"]
+                self.assertEqual((len(requests), len(finished)), (expected, expected))
+                self.assertEqual(sum(r["event"] == "model.retry" for r in rows), expected - 1)
+                self.assertFalse(any(r["event"] == "tool.started" for r in rows))
+                self.assertEqual(finished[0]["billing"], "unknown")
+                self.assertEqual(finished[0]["partial_text"], "partial" if label == "visible" else "")
+                if expected == 2:
+                    self.assertEqual(requests[0], requests[1])
+                    self.assertEqual(finished[0].get("provisional_output", False), bool(events))
+                    self.assertEqual(finished[0]["first_output_ns"] is not None, bool(events))
+                self.assertEqual(json.loads(stdout.getvalue())["stop_reason"],
+                                 "end_turn" if expected == 2 and not second_eof else "error")
+
     def test_replays_reasoning_tool_output_and_last_turn_without_server_state(self):
         session, requests, _ = self.create_session(
             sse({"type": "response.output_item.added", "item": CALL, "output_index": 1, "sequence_number": 0},

@@ -103,6 +103,34 @@ def _background_launch(registry: ToolRegistry, call: ToolCall) -> bool:
             and bool(call.arguments.get("background")))
 
 
+def _can_overlap(registry: ToolRegistry, call: ToolCall) -> bool:
+    # A foreground writer can hold the shared lease throughout a shell command.
+    # Background admission also belongs to the session writer.
+    if registry.is_child_call(call.name) and isinstance(call.arguments, dict):
+        if call.arguments.get("background") or call.arguments.get("access") == "write":
+            return False
+    return registry.can_run_concurrently(call.name)
+
+
+def _duplicate_reads(registry: ToolRegistry, calls: Sequence[ToolCall]) -> set[str]:
+    """Suppress only exact fresh investigations within a contiguous run of reads."""
+    seen = set()
+    duplicates = set()
+    for call in calls:
+        args = call.arguments
+        if not (registry.is_child_call(call.name) and isinstance(args, dict)
+                and args.keys() <= {"task", "access", "background"}
+                and args.get("access") == "read" and args.get("background", False) is False
+                and isinstance(args.get("task"), str) and args["task"]):
+            seen.clear()
+            continue
+        key = (call.name, args["task"])
+        if key in seen:
+            duplicates.add(call.id)
+        seen.add(key)
+    return duplicates
+
+
 def _ask_to_continue(
     log: EventLog, turn: int, failure: RepeatedFailure, continue_after_failure: ContinueAfterFailure | None,
 ) -> tuple[bool, int]:
@@ -280,9 +308,18 @@ def execute_tool_batch(
             if not continued:
                 skipped = record_skipped(log, turn, calls, f"Tool skipped: {REPEATED_TOOL_FAILURE}.")
                 return ToolBatchResult(skipped, 0, False, approval_ns=failure_prompt_ns, stopped_after_repetition=True)
-    # Launch records belong to this session writer, even for a read-only child.
-    eligible = tuple(registry.can_run_concurrently(call.name) and not _background_launch(registry, call)
-                     for call in calls)
+    eligible = tuple(_can_overlap(registry, call) for call in calls)
+    duplicates = _duplicate_reads(registry, calls)
+    if duplicates:
+        original_resolve = resolve
+
+        def resolve_unique(call: ToolCall) -> ToolResult | None:
+            if call.id in duplicates:
+                return ToolResult(call.id, "Duplicate investigation skipped. Check the earlier identical request "
+                                  "in this batch or specify a distinct verification task.", True)
+            return original_resolve(call) if original_resolve is not None else None
+
+        resolve = resolve_unique
     if failure_streak is not None:
         keys = tuple(failure_streak.identity(call) for call in calls)
         previous = (failure_streak.key, *keys[:-1])
@@ -308,7 +345,7 @@ def execute_tool_batch(
     approval_ns = 0
     stopped_after_repetition = False
     budget = ToolBudget(available_tokens) if available_tokens is not None else None
-    child_calls = max(1, sum(registry.is_child_call(call.name) for call in calls))
+    child_calls = max(1, sum(registry.is_child_call(call.name) and call.id not in duplicates for call in calls))
     capture_output = bool(registry.is_read_only("read_saved_output") and registry.output_directory_allowed
                           and registry.output_directory_allowed(log.path.parent))
     cancelled_by_parent = should_cancel if should_cancel is not None else lambda: False
