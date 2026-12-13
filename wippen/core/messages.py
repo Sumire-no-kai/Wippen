@@ -87,14 +87,15 @@ class ContextWindowError(ModelError):
 
 
 class RetryableModelError(ModelError):
-    """A transport failure that can be retried before any output is observed."""
+    """Only the adapter can certify a truncated stream as wholly provisional."""
 
     def __init__(self, kind: str, message: str, retry_after: float | None = None, *,
-                 transport_cause: dict[str, str] | None = None):
+                 transport_cause: dict[str, str] | None = None, provisional_output: bool = False):
         super().__init__(message)
         self.kind = kind
         self.retry_after = retry_after
         self.transport_cause = transport_cause
+        self.provisional_output = provisional_output
 
 
 class CompactionError(ModelError):

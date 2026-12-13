@@ -72,8 +72,12 @@ class ChildFollowupTests(unittest.TestCase):
                     ToolCall("follow", "run_subagent", {"task": "Follow-up task.", "access": "read", "session_id": child_id}),
                 ), registry, reopened, previous.last_turn + 1)
             self.assertEqual(continued.results[0].text, f"Second child answer.\n\nChild session ID: {child_id}")
-            self.assertEqual([m.text for m in follow.conversations[0].messages],
-                             ["First task.", "First child answer.", "Follow-up task."])
+            first, answer, grant = [m.text for m in follow.conversations[0].messages]
+            self.assertEqual((first, answer), ("First task.", "First child answer."))
+            self.assertIn("read-only", grant)
+            self.assertIn("read_file", grant)
+            self.assertNotIn("write_file", grant)
+            self.assertTrue(grant.endswith("\n\nFollow-up task."))
             self.assertIn("write_file", declarations[0])
             self.assertNotIn("write_file", declarations[1])
             self.assertFalse((root / "blocked.txt").exists())
@@ -82,6 +86,8 @@ class ChildFollowupTests(unittest.TestCase):
                              [(child_id, 5, "0.01"), (child_id, 5, "0.02")])
             child_log = parent.path.parent / f"{child_id}.jsonl"
             self.assertEqual([row["event"] for row in entries(child_log)].count("session.resumed"), 1)
+            self.assertEqual([row["data"]["text"] for row in entries(child_log)
+                              if row["event"] == "user.message"][-1], grant)
             self.assertEqual(restore(child_log, params).tokens, 10)
 
     def test_resumed_writer_keeps_versions_from_parallel_child_reads(self):

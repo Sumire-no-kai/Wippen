@@ -386,6 +386,7 @@ def run(
 
         model_started = monotonic_ns()
         attempt = 1
+        recovered_output = False
         attempt_open = False
         attempt_started = model_started
         try:
@@ -400,15 +401,22 @@ def run(
                     break
                 except RetryableModelError as exc:
                     delay = retry_delay(exc, attempt)
-                    if first_output_ns is not None or delay is None:
+                    provisional = exc.provisional_output and first_output_ns is not None and first_text_ns is None
+                    if delay is None or recovered_output or (first_output_ns is not None and not provisional):
+                        raise
+                    if provisional and (attempt != 1 or max_cost is not None):
                         raise
                     log.append(
                         "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason="error",
                         message=None, partial_text="", usage=None, tokens=None, error=str(exc), billing=billing_failure(exc),
-                        elapsed_ns=monotonic_ns() - attempt_started, first_output_ns=None, first_text_ns=None,
+                        elapsed_ns=monotonic_ns() - attempt_started, first_text_ns=None,
+                        first_output_ns=first_output_ns - (attempt_started - model_started) if provisional else None,
+                        **({"provisional_output": True} if provisional else {}),
                         **({"transport_cause": exc.transport_cause} if exc.transport_cause is not None else {}),
                     )
                     attempt_open = False
+                    recovered_output = provisional
+                    first_output_ns = None
                     if should_cancel is not None and should_cancel():
                         # A cancelled run, such as a child past its deadline,
                         # sends no retry, so it records none.
@@ -526,9 +534,8 @@ def run(
                 stop = cost_stop() or stop
             if stop == "tool_use" and not last_turn and not over_budget():
                 loaded_names = {definition.name for definition in conversation.loaded_tool_definitions()}
-                intercepted = {
-                    call.id: tool_loading.resolve_call(call, loaded_names) for call in message.calls
-                } if tool_loading is not None and tool_loading.active else {}
+                intercepted = (tool_loading.resolve_batch(message.calls, loaded_names)
+                               if tool_loading is not None and tool_loading.active else {})
 
                 def resolve(call: ToolCall) -> ToolResult | None:
                     return intercepted.get(call.id, (None, None))[0]
