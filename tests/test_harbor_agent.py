@@ -3,14 +3,17 @@
 import json
 import os
 import shlex
+import sys
 import unittest
 from argparse import Namespace
+from contextlib import chdir
 from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from bench.harbor.launch import start_run
 from bench.harbor.results import measured_tokens, post_run_fields, trial_metrics
 from bench.harbor.wiring import context_flags, install_command, install_requirement, model_flags, run_command
 from wippen.cli import _resolve_endpoint
@@ -19,6 +22,54 @@ from wippen.repl.audit import audit_rows
 
 
 class HarborWiringTests(unittest.TestCase):
+    def run_launcher_fixture(self, output, body):
+        # With Python as the executable, the launcher's "run" subcommand
+        # names a script on both Windows and POSIX, without a shell.
+        script = output.parent / "run"
+        script.write_text("from pathlib import Path\nimport sys\n"
+                          "if sys.argv[1] != '--jobs-dir': raise SystemExit(2)\n"
+                          "jobs = Path(sys.argv[2])\n" + body, encoding="utf-8")
+        with chdir(output.parent), start_run(output, [], harbor=sys.executable) as process:
+            self.assertEqual(process.wait(timeout=30), 0, (output / "harbor.log").read_text()[-400:])
+
+    def test_supervisor_mask_does_not_leak_to_harbor_or_expose_logs(self):
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "private run"
+            before = os.umask(0o077) if os.name == "posix" else None
+            try:
+                self.run_launcher_fixture(output, "(jobs / 'nested').mkdir()\nprint('done')\n")
+            finally:
+                if before is not None:
+                    self.assertEqual(os.umask(before), 0o077)
+            self.assertTrue((output / "jobs/nested").is_dir())
+            self.assertEqual((output / "harbor.log").read_text().strip(), "done")
+            if os.name == "posix":
+                for path, mode in [(output, 0o700), (output / "harbor.log", 0o600),
+                                   (output / "jobs", 0o700), (output / "jobs/nested", 0o755)]:
+                    self.assertEqual(path.stat().st_mode & 0o777, mode)
+            with self.assertRaises(FileExistsError):
+                start_run(output, [], harbor=sys.executable)
+            with self.assertRaises(ValueError):
+                start_run(output, ["--jobs-dir=elsewhere"], harbor=sys.executable)
+
+    @unittest.skipUnless(find_spec("harbor"), "Requires the pinned Harbor runner")
+    def test_harbor_tar_transfer_preserves_nested_content_for_non_owner(self):
+        with TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            (src / "pkg").mkdir(parents=True)
+            fixture = src / "pkg/item"
+            fixture.write_bytes(b"identical\n")
+            fixture.chmod(0o644)
+            output = Path(tmp) / "transfer"
+            self.run_launcher_fixture(output, "from harbor.environments.tar_transfer import copy_via_tar\n"
+                                              "copy_via_tar(Path('src').resolve(), jobs)\n")
+            target = output / "jobs/src/pkg/item"
+            self.assertEqual(target.read_bytes(), fixture.read_bytes())
+            if os.name == "posix":
+                self.assertTrue(target.stat().st_mode & 0o004)
+                for parent in (target.parent, target.parent.parent):
+                    self.assertTrue(parent.stat().st_mode & 0o001)
+
     def test_accepts_only_pinned_distribution_sources(self):
         self.assertEqual(install_requirement("0.1.0b4", None), "wippen==0.1.0b4")
         self.assertTrue(install_requirement(None, "a" * 40).endswith("@" + "a" * 40))
@@ -223,3 +274,43 @@ class HarborWiringTests(unittest.TestCase):
             self.assertIn("--container-trusted", execute.call_args.kwargs["command"])
             self.assertIn("--reasoning-effort max", execute.call_args.kwargs["command"])
             self.assertIn("--compact-at 80000", execute.call_args.kwargs["command"])
+
+    @unittest.skipUnless(find_spec("harbor"), "requires the pinned Harbor package")
+    def test_task_extensions_reach_wippen_as_individual_arguments(self):
+        from harbor.models.task.config import MCPServerConfig
+        from bench.harbor.agent import WippenAgent, extension_flags
+        from wippen.config import cli_overrides
+
+        self.assertTrue(WippenAgent.capabilities.skills)
+        self.assertTrue(WippenAgent.capabilities.mcp_servers)
+        self.assertEqual(extension_flags(None, []), ())
+        servers = [
+            MCPServerConfig(name="local", transport="stdio", command="demo", args=["two words"]),
+            MCPServerConfig(name="one", transport="sse", url="http://service-one:1234/events"),
+            MCPServerConfig(name="two", transport="streamable-http", url="http://service-two:4321/mcp"),
+        ]
+        flags = extension_flags("/work/agent's skills", servers)
+        command = run_command(flags, "Task", PurePosixPath("/logs"))
+        args = shlex.split(command.split("exec wippen ", 1)[1])
+        self.assertEqual(args[1:1 + len(flags)], list(flags))
+        self.assertEqual(flags[:2], ("--skill-dir", "/work/agent's skills"))
+        config = cli_overrides({}, flags[3::2])["mcp_servers"]
+        self.assertEqual(config["local"], {"transport": "stdio", "command": "demo", "args": ["two words"]})
+        for server in servers[1:]:
+            entry = config[server.name]
+            self.assertEqual(entry["transport"], "stdio")
+            self.assertEqual(entry["args"][-2:], [server.transport, server.url])
+            self.assertNotIn(server.url, entry["args"][1])
+
+    @unittest.skipUnless(find_spec("harbor"), "requires the pinned Harbor package")
+    def test_bridge_rejects_unsupported_destinations_and_headers(self):
+        from harbor.models.task.config import MCPServerConfig
+        from bench.harbor.agent import extension_flags
+
+        for url in ("http://example.org:8080/events", "http://user@service:8080/events",
+                    "http://service:8080/events?token=value", "http://127.0.0.1:8080/"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                extension_flags(None, [MCPServerConfig(name="demo", transport="sse", url=url)])
+        with self.assertRaisesRegex(ValueError, "headers"):
+            extension_flags(None, [MCPServerConfig(name="demo", transport="sse", url="http://service:8080/",
+                                                   headers={"X-Example": "value"})])

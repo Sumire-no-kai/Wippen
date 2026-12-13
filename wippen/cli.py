@@ -50,7 +50,12 @@ from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructi
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol", "gemini": "gemini-3.8-flash"}
-SYSTEM = "Work inside the selected directory. Use read_file when needed and answer concisely."
+SYSTEM = (
+    "Work inside the selected directory. Use read_file when needed and answer concisely. "
+    "Check the requested outcomes directly, including relevant boundary and failure cases. "
+    "Distinguish successful execution from evidence of correct results. "
+    "Reuse existing evidence and state any remaining gaps."
+)
 DEFAULT_ENDPOINTS = {
     "anthropic": ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
     "openai": ("OPENAI_BASE_URL", "https://api.openai.com/v1"),

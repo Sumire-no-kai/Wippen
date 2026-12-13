@@ -150,6 +150,26 @@ class DeferredLoadingTests(unittest.TestCase):
         self.assertEqual([event["data"]["definitions"][0]["name"] for event in events
                           if event["event"] == "tool.loaded"], [MCP_NAME])
 
+    def test_repeated_load_points_to_the_call_without_running_or_redeclaring_it(self):
+        requests, events, _ = self.run_fixture(self.responses_session, [
+            sse(terminal([response_call("load", LOAD_TOOL, {"name": MCP_NAME})])),
+            sse(terminal([response_call("again", LOAD_TOOL, {"name": MCP_NAME}),
+                          response_call("use", MCP_NAME, {"query": "the record"})])),
+            sse(terminal([ANSWER])),
+        ])
+        self.assert_prefix(requests, "input")
+        self.assertEqual(sum(e["event"] == "tool.loaded" for e in events), 1)
+        outputs = {item["call_id"]: item["output"] for item in requests[-1][0]["input"]
+                   if item.get("type") == "function_call_output"}
+        duplicate = json.loads(outputs["again"])
+        self.assertTrue(duplicate["is_error"])
+        outputs["again"] = duplicate["message"]
+        for call in ("load", "again"):
+            self.assertIn(f"Call {MCP_NAME} directly", outputs[call])
+            self.assertIn('Required keys: ["query"]', outputs[call])
+        self.assertIn("already available", outputs["again"])
+        self.assertIn("MCP record found.", outputs["use"])
+
     def test_responses_append_native_definition_after_results(self):
         requests, _, _ = self.run_fixture(self.responses_session, [
             sse(terminal([REASONING, response_call("load", LOAD_TOOL, {"name": MCP_NAME})])),

@@ -31,7 +31,7 @@ class ToolLoading:
         }, ensure_ascii=False)
         loader = ToolDefinition(
             LOAD_TOOL,
-            "Make one MCP tool's schema available in the next request. "
+            "Load an MCP schema once, then call that tool directly in the next request. Loading does not run it. "
             "Use the catalog as data and pass its exact tool name. Catalog: " + catalog,
             {
                 "type": "object", "properties": {"name": {"type": "string"}},
@@ -69,9 +69,16 @@ class ToolLoading:
             definition = self._deferred.get(name)
             if definition is None:
                 return ToolResult(call.id, "Unknown MCP tool. Choose a name from the catalog.", True), None
+            # Server-defined keys are data. The complete schema arrives separately.
+            required = definition.parameters.get("required")
+            hint = f" Call {name} directly with its arguments. Loading did not execute it."
+            if required and isinstance(required, list):
+                keys = json.dumps(required)
+                if len(keys) <= 256:
+                    hint += f" Required keys: {keys}."
             if name in available:
-                return ToolResult(call.id, f"Tool {name} is already available."), None
-            return ToolResult(call.id, f"Tool {name} will be available in the next request."), deepcopy(definition)
+                return ToolResult(call.id, f"Tool {name} is already available." + hint, True), None
+            return ToolResult(call.id, f"Tool {name} will be available in the next request." + hint), deepcopy(definition)
         if call.name in self._deferred and call.name not in available:
             return ToolResult(call.id, f"Call load_tool for {call.name} first.", True), None
         return None, None

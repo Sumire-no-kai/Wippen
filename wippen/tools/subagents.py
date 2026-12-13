@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import replace
 from decimal import Decimal
+import json
 from math import isfinite
 from pathlib import Path
 from time import monotonic
@@ -38,7 +39,8 @@ CHILD_TOOL_NAMES = frozenset({"read_file", "search_files"})
 WRITE_TOOL_NAMES = frozenset({"edit_file", "write_file"})
 CHILD_EXECUTION = ToolDefinition(
     "run_subagent",
-    "Delegate a task to a child. Request write access only when the child needs to edit files.",
+    "Delegate distinct work when useful. Include known paths, relevant findings and a specific deliverable. "
+    "Avoid overlapping investigations. Use session_id for follow-ups. Request only the access needed.",
     {
         "type": "object",
         "properties": {
@@ -117,6 +119,23 @@ class SubagentTool:
         self.preferred_parallelism = self._tree.max_concurrent
         self._timeout = timeout
 
+    @property
+    def _background_enabled(self) -> bool:
+        return self._timeout is not None and isfinite(self._timeout) and self._timeout > 0
+
+    @property
+    def advertised_parameters(self) -> dict:
+        """Narrow only the new declaration. Old calls still get precise errors."""
+        schema = self.definition.parameters
+        if self.definition is CHILD_TOOL:
+            return schema
+        properties = dict(schema["properties"])
+        if not self._background_enabled:
+            del properties["background"]
+        if self._write_tools is None:
+            properties["access"] = {"type": "string", "enum": ["read"]}
+        return {**schema, "properties": properties}
+
     def invoke(self, call: ToolCall, context: ToolContext | None) -> str:
         """Run a fresh child and return its answer or a paired actionable error."""
         if context is None:
@@ -130,7 +149,7 @@ class SubagentTool:
 
     def _launch(self, call: ToolCall, context: ToolContext) -> str:
         agents = context.agents
-        if agents is None or self._timeout is None or not isfinite(self._timeout) or self._timeout <= 0:
+        if agents is None or not self._background_enabled:
             raise ToolError("Background tasks require a finite --child-timeout. Use a foreground child instead.")
         if call.arguments.get("session_id"):
             raise ToolError("Continue an existing child in the foreground.")
@@ -264,8 +283,17 @@ class SubagentTool:
                 fields.update(inherited)
                 fields["system"] += inherited["memory_context"]
 
-        if restored is None and self._rule_snapshot is not None and "send_message" in names:
-            fields["system"] += f"\n\nParent session ID for send_message: {parent.session_id}"
+        if restored is None and self._rule_snapshot is not None:
+            roots = [{"path": entry["path"], "read_only": entry["read_only"]}
+                     for entry in configuration.get("workspace_roots", ())]
+            if roots:
+                fields["system"] += (
+                    "\n\nWorkspace paths (data, relative paths use the first root): " + json.dumps(roots)
+                    + "\nStay within the delegated scope. Use known paths and focused reads. "
+                    "Split large edits into manageable steps. Return concise findings and outstanding checks."
+                )
+            if "send_message" in names:
+                fields["system"] += f"\n\nParent session ID for send_message: {parent.session_id}"
         prior = restored.cost if restored is not None else SessionCost()
 
         def cancelled() -> bool:
@@ -366,6 +394,11 @@ class SubagentTool:
             # A real Ctrl+C on a serial child was caught by its loop. Relay
             # it to the parent's batch boundary after recording the child.
             raise ToolInterrupted("Run cancelled during child execution." + suffix)
+        if result.stop_reason == "max_tokens":
+            raise ToolError(
+                "Child session stopped with max_tokens. Output was truncated. "
+                "Check existing work before retrying. Request a smaller step or concise summary." + suffix
+            )
         if result.stop_reason not in ("end_turn", "max_turns") or not result.answer:
             raise ToolError(f"Child session stopped with {result.stop_reason}." + suffix)
         answer = self._answer_redactor(result.answer) if self._answer_redactor is not None else result.answer
