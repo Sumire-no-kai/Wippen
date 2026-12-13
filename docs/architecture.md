@@ -97,7 +97,9 @@ The model base URL can point to Tapedeck. The API key is used only to send reque
 ### Deferred loading of MCP tool definitions
 
 Loading a definition and invoking it are separate actions. The loader points to the
-call and lists short sets of required argument names. A repeated load of an
+call and lists short sets of required argument names. When several distinct
+definitions load together, the last load result explains how to issue separate
+calls and wait for dependencies. A repeated load of an
 available definition returns an actionable error without running a handler,
 asking for permission or appending a second schema.
 

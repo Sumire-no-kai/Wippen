@@ -15,7 +15,7 @@ from wippen.core.context import ContextLimits
 from wippen.core.cost import SharedCostAllowance
 from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
-from wippen.core.tool_batches import execute_tool_batch, plan_tool_groups
+from wippen.core.tool_batches import ToolFailureStreak, execute_tool_batch, plan_tool_groups
 from wippen.core.tool_registry import Tool, ToolApproval, ToolContext, ToolDefinition, ToolError, ToolRegistry
 from wippen.tools.builtins import builtin_registry
 from wippen.tools.child_limits import ChildTree, WorkspaceWrite
@@ -25,6 +25,33 @@ from wippen.tools.workspace import Workspace, WorkspaceRoot
 
 
 class ChildExecutionTests(unittest.TestCase):
+    def test_skipped_duplicate_reads_do_not_trigger_the_repeated_failure_limit(self):
+        seen = []
+
+        def investigate(args):
+            seen.append(args["task"])
+            return args["task"]
+
+        calls = tuple(ToolCall(str(i), "run_subagent", {"task": task, "access": "read"})
+                      for i, task in enumerate(["same"] * 6 + ["distinct"]))
+        registry = ToolRegistry((Tool(CHILD_EXECUTION, investigate),))
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            batch = execute_tool_batch(calls, registry, log, 1, failure_streak=ToolFailureStreak())
+            self.assertFalse(batch.stopped_after_repetition)
+            self.assertEqual(seen, ["same", "distinct"])
+            self.assertEqual([r.call_id for r in batch.results], [call.id for call in calls])
+            self.assertEqual(sum(r.is_error for r in batch.results), 5)
+
+    def test_followups_and_background_calls_are_never_coalesced(self):
+        read = {"task": "Review changes", "access": "read"}
+        calls = tuple(ToolCall(str(i), "run_subagent", {**read, **extra})
+                      for i, extra in enumerate(({}, {"session_id": "a" * 32},
+                                                 {"background": True}, {"background": True}, {})))
+        registry = ToolRegistry((Tool(CHILD_EXECUTION, lambda args: "checked"),))
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            batch = execute_tool_batch(calls, registry, log, 1)
+            self.assertEqual([r.text for r in batch.results], ["checked"] * len(calls))
+
     def test_foreground_writers_are_barriers_and_reads_remain_parallel(self):
         calls = tuple(ToolCall(str(i), "run_subagent", {"access": access, "task": task})
                       for i, (access, task) in enumerate((

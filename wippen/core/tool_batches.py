@@ -434,6 +434,10 @@ def execute_tool_batch(
                 intervals.append(interval)
             child_tokens += invocation.child_tokens or 0
             approval_ns += invocation.approval_ns
+            # A paired skip is neither a failed investigation nor a successful
+            # execution that should reset the original investigation's streak.
+            if invocation.call.id in duplicates:
+                continue
             failed = _counts_as_failure(result, invocation)
             # A started background child, and a wait that only observes one,
             # report no outcome of their own. The settlement counts instead.
