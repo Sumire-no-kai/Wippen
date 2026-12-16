@@ -8,13 +8,15 @@ from base64 import b64decode, b64encode
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, wait
 from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
 
 import httpx2
 from anyio import EndOfStream, Event as AsyncEvent, fail_after
-from anyio.abc import ObjectReceiveStream
+from anyio.abc import ObjectReceiveStream, ObjectSendStream
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 from jsonschema import SchemaError
 from mcp import Client, StdioServerParameters
@@ -39,6 +41,20 @@ from .workspace import TEXT_LIMIT
 _SERVER_TIMEOUT = 15.0
 _TOOL_NAME_LIMIT = 64
 MCPEvent = dict[str, str | int]
+_UNKNOWN_OUTCOME = ("The outcome is unknown. "
+                    "Check the external service with a read-only lookup before repeating any write.")
+
+
+@dataclass
+class _Delivery:
+    """Whether the transport accepted one tool call's request."""
+
+    sent: bool = False
+
+
+# Each tool call runs as its own task on the portal's event loop, and the SDK
+# writes the request from that task. The writer marks the delivery found here.
+_call_delivery: ContextVar[_Delivery | None] = ContextVar("_call_delivery", default=None)
 
 
 def _tool_name(server: str, name: str) -> str:
@@ -97,6 +113,25 @@ class _StdioReader(ObjectReceiveStream[SessionMessage | Exception]):
         await self.source.aclose()
 
 
+class _RequestWriter(ObjectSendStream[SessionMessage]):
+    """Record that the transport accepted a tool call's request.
+
+    From then on the server may act on it, whatever fails afterwards. A call
+    that fails before that point is known never to have reached the server.
+    """
+
+    def __init__(self, target: ObjectSendStream[SessionMessage]):
+        self.target = target
+
+    async def send(self, item: SessionMessage) -> None:
+        await self.target.send(item)
+        if (delivery := _call_delivery.get()) is not None:
+            delivery.sent = True
+
+    async def aclose(self) -> None:
+        await self.target.aclose()
+
+
 @asynccontextmanager
 async def _connect(server: MCPServerConfig, workdir: Path, timeout: float, disconnected: Event,
                    origin: RemoteOrigin | None, confined=None):
@@ -109,7 +144,7 @@ async def _connect(server: MCPServerConfig, workdir: Path, timeout: float, disco
         @asynccontextmanager
         async def transport():
             async with confined as (read, write):
-                yield _StdioReader(read, disconnected), write
+                yield _StdioReader(read, disconnected), _RequestWriter(write)
 
         async with Client(transport(), **options) as client:
             yield client
@@ -119,7 +154,7 @@ async def _connect(server: MCPServerConfig, workdir: Path, timeout: float, disco
             @asynccontextmanager
             async def transport():
                 async with stdio_client(parameters, errlog=errlog) as (read, write):
-                    yield _StdioReader(read, disconnected), write
+                    yield _StdioReader(read, disconnected), _RequestWriter(write)
 
             async with Client(transport(), **options) as client:
                 yield client
@@ -130,8 +165,12 @@ async def _connect(server: MCPServerConfig, workdir: Path, timeout: float, disco
         # exact approved origin on every request, including redirected ones.
         async with httpx2.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False,
                                       transport=ApprovedRemoteTransport(origin, timeout)) as http:
-            transport = streamable_http_client(server.url, http_client=http)
-            async with Client(transport, **options) as client:
+            @asynccontextmanager
+            async def transport():
+                async with streamable_http_client(server.url, http_client=http) as (read, write):
+                    yield read, _RequestWriter(write)
+
+            async with Client(transport(), **options) as client:
                 yield client
 
 
@@ -152,8 +191,9 @@ async def _discover(client: Client, timeout: float):
             cursors.add(cursor)
 
 
-async def _invoke(client: Client, name: str, arguments: dict, timeout: float) -> CallToolResult:
+async def _invoke(client: Client, name: str, arguments: dict, timeout: float, delivery: _Delivery) -> CallToolResult:
     """Perform one approved operation without retrying side effects."""
+    _call_delivery.set(delivery)
     # Use the underlying session. The higher-level Client.call_tool may
     # repeat a call or drive input requests according to the new revision.
     return await client.session.call_tool(name, arguments, read_timeout_seconds=timeout)
@@ -325,22 +365,33 @@ def _tool(
         # only, so a pooled client cannot reuse a once-approved connection
         # in the next call. See _CommandNetwork.call().
         with route.call(call_id) if route is not None else nullcontext():
-            running = portal.start_task_soon(_invoke, client, spec.name, arguments, timeout)
+            delivery = _Delivery()
+            running = portal.start_task_soon(_invoke, client, spec.name, arguments, timeout, delivery)
             try:
                 result = _wait_for_server(running, pump)
             except KeyboardInterrupt:
                 running.cancel()
+                # The request may already be with the server.
+                _report_unknown_outcome(context)
                 raise
             except Exception as exc:
                 reason = _failure(exc)
                 emit({"server": server.name, "transport": server.transport, "status": "request_failed", "reason": reason})
                 if reason == "timeout":
-                    raise ToolError(f"MCP server {server.name} timed out.") from exc
-                if reason == "connection_closed":
-                    raise ToolError(f"MCP server {server.name} disconnected.") from exc
-                if reason == "response_too_large":
-                    raise ToolError(f"MCP server {server.name} returned too much data. Try a narrower request.") from exc
-                raise ToolError(f"MCP server {server.name} could not complete the request ({reason}).") from exc
+                    message = f"MCP server {server.name} timed out."
+                elif reason == "connection_closed":
+                    message = f"MCP server {server.name} disconnected."
+                elif reason == "response_too_large":
+                    message = f"MCP server {server.name} returned too much data. Try a narrower request."
+                else:
+                    message = f"MCP server {server.name} could not complete the request ({reason})."
+                # After the transport accepted the request, no failure shows
+                # whether the service acted on it: it may have committed and
+                # then disconnected, or answered with a reply that was lost.
+                if delivery.sent:
+                    message += f" {_UNKNOWN_OUTCOME}"
+                    _report_unknown_outcome(context)
+                raise ToolError(message) from exc
         with ExitStack() as resources:
             store = context.output_store if context is not None and context.capture_output else None
             capture = begin_capture(resources, store)
@@ -353,6 +404,16 @@ def _tool(
     definition = ToolDefinition(name, redact(spec.description or "MCP tool."), _redact_json(spec.input_schema, redact),
                                 source="mcp", read_only=False)
     return _MCPTool(definition, invoke, external=external)
+
+
+def _report_unknown_outcome(context) -> None:
+    """Let the session require a person before an identical call is sent again.
+
+    Wippen keeps no MCP annotations (see `_tool`), so every MCP tool is
+    treated as one that can change something.
+    """
+    if context is not None and context.report_unknown_outcome is not None:
+        context.report_unknown_outcome()
 
 
 class _MCPTool(Tool):

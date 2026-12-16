@@ -3,15 +3,17 @@
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from decimal import Decimal
+from functools import wraps
 from itertools import count
 from pathlib import Path
-from time import monotonic_ns, sleep
+from time import monotonic_ns
 from typing import Protocol
 
 from .context import CompactedTurn, ContextLimits, ContextMeter, ContextPolicy, InputCount, PreparedTurn
 from .compaction import compact_context, count_with_retries
 from .cost import SharedCostAllowance
 from .events import EventLog
+from .inbox import InboxError, rendered
 from .manual_compaction import ManualCompaction, check_plan
 from .output_masking import mask_context
 from .media_submission import omit_unhandled_tool_media, recover_rejected_media
@@ -21,7 +23,9 @@ from .messages import (
 )
 from .retries import billing_failure, retry_delay, wait_for_retry
 from .file_checkpoints import FileCheckpoints
-from .tool_batches import execute_tool_batch, record_skipped
+from .tool_batches import (
+    REPEATED_TOOL_FAILURE, ContinueAfterFailure, ToolFailureStreak, execute_tool_batch, record_skipped,
+)
 from .tool_registry import ToolApproval, ToolDefinition, ToolRegistry
 
 
@@ -111,6 +115,22 @@ class RunResult:
     rejected_media: MediaRejected | None = None
 
 
+def _stop_children_on_error(operation):
+    @wraps(operation)
+    def guarded(session, log, workdir, **options):
+        try:
+            return operation(session, log, workdir, **options)
+        except BaseException:
+            # A terminal can recover from an interrupt and reuse this same writer.
+            if log.write_failed:
+                log.agents.shutdown()
+            else:
+                log.agents.collect(drain=True, cancel=True)
+            raise
+    return guarded
+
+
+@_stop_children_on_error
 def run(
     session: ModelSession,
     log: EventLog,
@@ -127,6 +147,7 @@ def run(
     context_policy: ContextPolicy = ContextPolicy(),
     registry: ToolRegistry,
     approve_tool: Callable[[ToolCall], ToolApproval] | None = None,
+    continue_after_failure: ContinueAfterFailure | None = None,
     should_cancel: Callable[[], bool] | None = None,
     on_usage: Callable[[int], None] | None = None,
     final_turn_prompt: str = FINAL_TURN,
@@ -164,6 +185,7 @@ def run(
     # Attempts that failed before any output and were retried. Their charge is
     # recorded as unknown, but they do not stop a cost-limited message.
     retried_unpriced = 0
+    failure_streak = ToolFailureStreak()
 
     def over_budget() -> bool:
         return token_budget is not None and tokens >= token_budget
@@ -215,18 +237,73 @@ def run(
         model_error = compacted.error or model_error
         return compacted.status == "ok" and not over_budget() and cost_stop() is None
 
+    def deliver(*, steers_only: bool = False) -> None:
+        nonlocal conversation, protected_input, active_input
+        if not log.inbox.path.exists():
+            return
+        limit = context_limits.allowed_input(context_limits.reserve(context_limits.max_output_tokens or 1024))
+        available = limit - 32 - meter.estimate(conversation, tuple(session.tools), context_prefix)
+        entries = log.inbox.select(idle=False, byte_limit=max(0, available) * 3, steers_only=steers_only)
+        if entries:
+            message = UserMessage(rendered(entries))
+            session.validate_input(message)
+            log.inbox.commit(entries, turn=next_turn, wake=waking_child)
+            conversation = conversation.append(message)
+            # Deliveries follow an accepted reply, so no new input is still withdrawable.
+            protected_input = message
+            if any(row.user for row in entries):
+                active_input = "\n".join(row.text for row in entries if row.user)
+
+    def steer_before_wait() -> bool:
+        nonlocal delivery_error
+        # During a budget drain, keep servicing corrections at the completed
+        # batch boundary. Mail alone should never consume this opportunity.
+        try:
+            deliver(steers_only=True)
+        except (InboxError, ModelError) as exc:
+            delivery_error = str(exc)
+            return False
+        return True
+
     # A metadata-attributed rejection did not produce a model decision. Give its
     # corrected continuation a distinct audit turn, with the same tool/limit policy.
     logical_turn = 1
+    waking_child = False
+    bounded = token_budget is not None or max_cost is not None
+    delivery_error = None
     for next_turn in count(first_turn):
+        after_tools = logical_turn > 1 and isinstance(conversation.messages[-1], ToolMessage)
+        child_usage = log.agents.collect(drain=bounded, cancelled=should_cancel,
+                                         before_wait=steer_before_wait if bounded and after_tools else None)
+        tokens += child_usage
+        if child_usage and on_usage:
+            on_usage(tokens)
+        if delivery_error is not None:
+            stop_reason, model_error = "error", delivery_error
+            break
+        if over_budget():
+            stop_reason = "token_budget"
+            break
         if (limit := cost_stop()) is not None:
             stop_reason = limit
             break
-        if token_budget == 0 or (max_turns is not None and logical_turn > max_turns):
+        if max_turns is not None and logical_turn > max_turns:
             break
         if should_cancel is not None and should_cancel():
             stop_reason = "cancelled"
             break
+        # No steering between a call and its result, or inside a retry. A new
+        # input's first request carries only that input, so a refusal can still
+        # withdraw it and compaction keeps it as the protected request. Pending
+        # mail waits for the first paired tool boundary or the next idle wake.
+        eligible = waking_child or (logical_turn > 1 and isinstance(conversation.messages[-1], ToolMessage))
+        if eligible:
+            try:
+                deliver()
+            except (InboxError, ModelError) as exc:
+                stop_reason, model_error = "error", str(exc)
+                break
+        waking_child = False
         turn = next_turn
         turn_started = monotonic_ns()
         last_turn = max_turns is not None and logical_turn == max_turns
@@ -250,6 +327,7 @@ def run(
         except MediaRejected as exc:
             stop_reason, conversation = recover_rejected_media(
                 exc, conversation, log, turn, submitted_user=new_user, new_results=new_results,
+                delivery=protected_input if new_user is None else None,
             )
             _record_timing(log, turn, turn_started, context_timing)
             if stop_reason == "input_refused":
@@ -308,6 +386,7 @@ def run(
 
         model_started = monotonic_ns()
         attempt = 1
+        recovered_output = False
         attempt_open = False
         attempt_started = model_started
         try:
@@ -322,14 +401,25 @@ def run(
                     break
                 except RetryableModelError as exc:
                     delay = retry_delay(exc, attempt)
-                    if first_output_ns is not None or delay is None:
+                    provisional = exc.provisional_output and first_output_ns is not None and first_text_ns is None
+                    if delay is None or recovered_output or (first_output_ns is not None and not provisional):
+                        raise
+                    # The lost attempt reports no usage, so a token or USD
+                    # limit could not count what it spent.
+                    if provisional and (attempt != 1 or token_budget is not None or max_cost is not None):
                         raise
                     log.append(
                         "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason="error",
                         message=None, partial_text="", usage=None, tokens=None, error=str(exc), billing=billing_failure(exc),
-                        elapsed_ns=monotonic_ns() - attempt_started, first_output_ns=None, first_text_ns=None,
+                        elapsed_ns=monotonic_ns() - attempt_started, first_text_ns=None,
+                        first_output_ns=first_output_ns - (attempt_started - model_started) if provisional else None,
+                        **({"provisional_output": True} if provisional else {}),
+                        **({"stream_error": exc.stream_error} if exc.stream_error else {}),
+                        **({"transport_cause": exc.transport_cause} if exc.transport_cause is not None else {}),
                     )
                     attempt_open = False
+                    recovered_output = provisional
+                    first_output_ns = None
                     if should_cancel is not None and should_cancel():
                         # A cancelled run, such as a child past its deadline,
                         # sends no retry, so it records none.
@@ -338,11 +428,8 @@ def run(
                         retried_unpriced += 1
                     if cost_stop():
                         raise ModelError(model_error or "The cost limit was reached.") from exc
-                    log.append("model.retry", turn=turn, attempt=attempt + 1, error_class=exc.kind, delay_seconds=delay)
-                    if should_cancel is None:
-                        sleep(delay)
-                    else:
-                        wait_for_retry(delay, should_cancel)
+                    wait_for_retry(delay, should_cancel, log, turn=turn, attempt=attempt + 1,
+                                   error_class=exc.kind, transport_cause=exc.transport_cause)
                     attempt += 1
         except (KeyboardInterrupt, ModelError) as exc:
             model_ns = monotonic_ns() - model_started - display_ns
@@ -354,6 +441,8 @@ def run(
                 stop = "error"
                 model_error = str(exc)
             if attempt_open:
+                cause = exc.transport_cause if isinstance(exc, RetryableModelError) else None
+                stream_error = exc.stream_error if isinstance(exc, ModelError) else None
                 log.append(
                     "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason=stop,
                     message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
@@ -361,10 +450,13 @@ def run(
                     elapsed_ns=monotonic_ns() - attempt_started - display_ns,
                     first_output_ns=first_output_ns - (attempt_started - model_started) if first_output_ns is not None else None,
                     first_text_ns=first_text_ns - (attempt_started - model_started) if first_text_ns is not None else None,
+                    **({"transport_cause": cause} if cause is not None else {}),
+                    **({"stream_error": stream_error} if stream_error else {}),
                 )
             if isinstance(exc, MediaRejected) and first_output_ns is None:
                 stop, conversation = recover_rejected_media(
                     exc, conversation, log, turn, submitted_user=new_user, new_results=new_results,
+                    delivery=protected_input if new_user is None else None,
                 )
                 if stop == "input_refused":
                     input_error = str(exc)
@@ -447,9 +539,8 @@ def run(
                 stop = cost_stop() or stop
             if stop == "tool_use" and not last_turn and not over_budget():
                 loaded_names = {definition.name for definition in conversation.loaded_tool_definitions()}
-                intercepted = {
-                    call.id: tool_loading.resolve_call(call, loaded_names) for call in message.calls
-                } if tool_loading is not None and tool_loading.active else {}
+                intercepted = (tool_loading.resolve_batch(message.calls, loaded_names)
+                               if tool_loading is not None and tool_loading.active else {})
 
                 def resolve(call: ToolCall) -> ToolResult | None:
                     return intercepted.get(call.id, (None, None))[0]
@@ -463,7 +554,8 @@ def run(
                     normalize_result=normalize,
                     available_tokens=None if token_budget is None else token_budget - tokens,
                     cost_allowance=allowance, cost_stop=cost_stop if max_cost is not None else None,
-                    should_cancel=should_cancel, checkpoints=checkpoints,
+                    should_cancel=should_cancel, checkpoints=checkpoints, failure_streak=failure_streak,
+                    continue_after_failure=continue_after_failure,
                 )
                 new_results = batch.media_sequences
                 tool_ns = batch.elapsed_ns
@@ -473,6 +565,8 @@ def run(
                     on_usage(tokens)
                 if batch.cancelled:
                     stop = "cancelled"
+                elif batch.stopped_after_repetition:
+                    stop = REPEATED_TOOL_FAILURE
                 else:
                     stop = cost_stop() or ("token_budget" if over_budget() else stop)
                 # Results include interrupted and skipped calls even when a
@@ -502,8 +596,29 @@ def run(
         if stop_reason == "tool_use":
             logical_turn += 1
         elif stop_reason != "retry_tool_media":
+            if log.agents.parent is not None:
+                # Settle this child's own background work before it decides
+                # to close, so a result that arrives late can still wake it.
+                child_usage = log.agents.collect(drain=True, cancel=stop_reason == "cancelled", cancelled=should_cancel)
+                tokens += child_usage
+                if child_usage and on_usage:
+                    on_usage(tokens)
+                waking_child = log.agents.wake_child(allowed=stop_reason == "end_turn" and not last_turn)
+                if waking_child:
+                    logical_turn += 1
+                    continue
             break
 
+    child_usage = log.agents.collect(drain=True, cancel=stop_reason == "cancelled", cancelled=should_cancel)
+    tokens += child_usage
+    if child_usage and on_usage:
+        on_usage(tokens)
+    if log.agents.parent is None and (problems := log.agents.take_problems()):
+        # The work and its charge are durable, but the user should know a
+        # result was not announced. A child's problems arrive here when it closes.
+        model_error = " ".join(filter(None, (model_error, *problems)))
+    if stop_reason == "end_turn" and should_cancel is not None and should_cancel():
+        stop_reason = "cancelled"
     withdrawn = stop_reason == "input_refused" or (stop_reason == "context_limit" and new_user is not None)
     if withdrawn and stop_reason == "context_limit":
         input_error = input_error or model_error or "This input does not fit in the model's context window after checking for compaction."

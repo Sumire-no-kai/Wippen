@@ -34,6 +34,37 @@ class ChildFollowupTests(unittest.TestCase):
             select_access=True, write_tools=lambda: registry, tree=tree, price=lambda *_, **__: Decimal("0.01"),
         )
 
+    def test_independent_review_starts_fresh_read_only_and_replays_the_exact_task(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            child = Session(reply("Missing evidence."))
+            declarations = []
+
+            @contextmanager
+            def factory(definitions):
+                declarations.append({tool.name for tool in definitions})
+                yield child
+
+            with EventLog(root / "logs") as log:
+                registry = ToolRegistry((self.tool(root, log, factory),))
+                reports = []
+                context = ToolContext(log.session_id, 1, lambda: False, lambda *args: reports.append(args) or True)
+                read = {"task": "Check the default behavior.", "access": "read", "review": True}
+                for extra in ({"access": "write"}, {"session_id": "a" * 32}, {"access": "write", "background": True}):
+                    result = registry.execute(ToolCall("bad", "run_subagent", {**read, **extra}), context=context)
+                    self.assertTrue(result.is_error)
+                    self.assertIn("fresh session", result.text)
+                self.assertFalse(reports)
+                result = registry.execute(ToolCall("ok", "run_subagent", read), context=context)
+                self.assertFalse(result.is_error, result.text)
+                self.assertEqual(declarations, [{"read_file", "search_files"}])
+                task = child.conversations[0].messages[0].text
+                self.assertIn("counterexample", task)
+                self.assertTrue(task.endswith(read["task"]))
+                path = log.path.parent / f"{reports[0][0]}.jsonl"
+                restored = restore(path, started(root), require_finished=True)
+                self.assertEqual(restored.conversation.messages[0].text, task)
+
     def test_followup_after_parent_resume_restores_child_and_charges_only_new_work(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -72,8 +103,12 @@ class ChildFollowupTests(unittest.TestCase):
                     ToolCall("follow", "run_subagent", {"task": "Follow-up task.", "access": "read", "session_id": child_id}),
                 ), registry, reopened, previous.last_turn + 1)
             self.assertEqual(continued.results[0].text, f"Second child answer.\n\nChild session ID: {child_id}")
-            self.assertEqual([m.text for m in follow.conversations[0].messages],
-                             ["First task.", "First child answer.", "Follow-up task."])
+            first, answer, grant = [m.text for m in follow.conversations[0].messages]
+            self.assertEqual((first, answer), ("First task.", "First child answer."))
+            self.assertIn("read-only", grant)
+            self.assertIn("read_file", grant)
+            self.assertNotIn("write_file", grant)
+            self.assertTrue(grant.endswith("\n\nFollow-up task."))
             self.assertIn("write_file", declarations[0])
             self.assertNotIn("write_file", declarations[1])
             self.assertFalse((root / "blocked.txt").exists())
@@ -82,6 +117,8 @@ class ChildFollowupTests(unittest.TestCase):
                              [(child_id, 5, "0.01"), (child_id, 5, "0.02")])
             child_log = parent.path.parent / f"{child_id}.jsonl"
             self.assertEqual([row["event"] for row in entries(child_log)].count("session.resumed"), 1)
+            self.assertEqual([row["data"]["text"] for row in entries(child_log)
+                              if row["event"] == "user.message"][-1], grant)
             self.assertEqual(restore(child_log, params).tokens, 10)
 
     def test_resumed_writer_keeps_versions_from_parallel_child_reads(self):

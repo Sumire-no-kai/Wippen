@@ -251,6 +251,8 @@ class ReplCompactTests(unittest.TestCase):
         repl, _, _ = self.drive(mock, "Hello.\r/compact\r/exit\r")
         self.assertEqual(len(mock.requests), 2)
         self.assertIn("Write a handoff", mock.requests[1]["messages"][0]["content"])
+        self.assertIn("contradictory evidence, proxy checks and unverified requirements",
+                      mock.requests[1]["messages"][0]["content"])
         self.assertEqual(mock.requests[1]["tool_choice"], {"type": "none"})
         self.assertIn("Handoff for this session.", repl.conversation.messages[0].text)
 

@@ -20,12 +20,19 @@ from test_repl import MockAnthropic, sse
 from wippen import cli
 from wippen.core.dreaming import IDLE_SECONDS
 from wippen.core.events import EventLog
-from wippen.core.memory_items import LOADED_COUNT, LOADED_LIMIT, MemoryStore, project_key
+from wippen.core.memory_items import LOADED_COUNT, LOADED_LIMIT, MEMORY_CONTEXT_HEADING, MemoryStore, project_key, saved_memory_context
 from wippen.core.memory_items import MemoryItemError
 from wippen.repl.session import Repl
 
 
 class MemoryItemsTests(TestCase):
+    def test_b5_memory_snapshot_uses_only_the_recorded_system_prompt(self):
+        block = MEMORY_CONTEXT_HEADING + "- A recorded preference."
+        fields = {"system": "Previous instructions." + block, "memory_loaded": ["recorded-id"]}
+        self.assertEqual(saved_memory_context(fields), {"memory_loaded": ["recorded-id"], "memory_context": block})
+        self.assertEqual(saved_memory_context({"system": fields["system"]}), {})
+        self.assertEqual(saved_memory_context({**fields, "system": fields["system"] + block}), {})
+
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.work = self.root / "work"
@@ -238,8 +245,11 @@ class MemoryItemsTests(TestCase):
         self.assertIn(" · all · 15 chars · loads here · ", row[everywhere.id])
         self.assertIn("New sessions here load 2/20 items · 30/10,000 characters", rows)
         rows, _ = self.memory_list(read="project")
-        self.assertIn("not loaded: memory.read is project", next(line for line in rows if line.startswith(everywhere.id)))
-        self.assertIn("New sessions here load 1/20 items · 15/10,000 characters", rows)
+        self.assertIn("loads here", next(line for line in rows if line.startswith(everywhere.id)))
+        self.assertIn("not loaded: another project", next(line for line in rows if line.startswith(theirs.id)))
+        self.assertIn("New sessions here load 2/20 items · 30/10,000 characters", rows)
+        self.assertEqual({item.id for item in self.store.loaded(self.project, "project")}, {mine.id, everywhere.id})
+        self.assertEqual(self.store.loaded(self.project, "off"), ())
 
     def test_review_list_shows_each_item_on_one_line(self):
         # A candidate's own line breaks must not draw rows that look like other items.

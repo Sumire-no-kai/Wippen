@@ -35,6 +35,7 @@ def log_metrics(directory):
                     spans.append((ended, -1))
         retries += sum(
             row["event"] in ("model.retry", "context.retry") and row["data"].get("error_class") == "rate_limit"
+            and not row["data"].get("interrupted")
             for row in rows
         )
     active = peak = 0

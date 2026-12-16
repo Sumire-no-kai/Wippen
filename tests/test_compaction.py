@@ -144,7 +144,10 @@ class CompactionTests(unittest.TestCase):
         self.assertEqual([event["status"] for event in compacted], ["compaction_error", "ok"])
         self.assertEqual(compacted[0]["cost"]["total_usd"], "0")
         self.assertEqual(result.answer, "result")
-        pause.assert_called_once_with(1.0)
+        pause.assert_called_once()
+        self.assertTrue(1.0 <= pause.call_args.args[0] <= 1.25)
+        retry, = [row["data"] for row in events if row["event"] in ("context.retry", "model.retry")]
+        self.assertEqual((retry["operation"], retry["error_class"], retry["attempt"]), ("compaction", "rate_limit", 2))
 
     def test_output_limit_fits_remaining_room_with_small_admission_reserve(self):
         limits = ContextLimits(100_000)

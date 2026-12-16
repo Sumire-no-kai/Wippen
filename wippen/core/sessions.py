@@ -19,9 +19,11 @@ from typing import BinaryIO
 
 from .attachments import AttachmentStore, ImageBlock, PdfBlock, decode_blocks
 from .context import ContextMeter
-from .cost import CostLedger, PriceCall, SessionCost
+from .cost import CostLedger, PriceCall, SessionCost, TaskBaseline
 from .rule_items import Item, RuleError, chat_items
 from .input_draft import InputDraft, input_draft
+from .media_submission import pending_tool_batch, replace_batch_result
+from .inbox import Instructions, Receipts, decode, rendered, starts_task
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, TornLogTail, block_locations, event_log_version, log_in_use
 from .session_visibility import is_hidden
 from .file_versions import UNREAD_VERSION, FileVersion, earlier_file_versions
@@ -30,7 +32,7 @@ from .messages import (
 )
 from .output_masking import OutputMask, apply_masks
 from .saved_outputs import SavedOutput
-from .tool_registry import MCP_TOOL_PREFIX, ToolDefinition
+from .tool_registry import MCP_TOOL_PREFIX, ToolDefinition, call_identity
 
 # The request prefix is replayed from the log. Only the session identity
 # has to match the command opening it.
@@ -118,9 +120,21 @@ class RestoredSession:
     file_versions: dict[str, str | None] = field(default_factory=dict)
     untrusted: bool = False
     torn_tail: TornLogTail | None = None
+    # Calls whose outcome is unknown, by call_identity. Not part of the window.
+    unknown_outcomes: frozenset[tuple[str, str]] = frozenset()
+
+    receipts: Receipts = field(default_factory=Receipts)
+    finished_reason: str | None = None
+    task_baseline: TaskBaseline = TaskBaseline()
+    # An input was still open at the end of the log: the process stopped during a run.
+    interrupted: bool = False
 
     def record_recovery(self, log: EventLog) -> bool:
         """Commit the same interruption decision for startup and an in-process cancel."""
+        if self.interrupted and not self.receipts.paused and log.inbox.used:
+            # A hard stop writes no pause, so hold automatic delivery as Ctrl+C
+            # does. Pause first: a stop during the repair still keeps the hold.
+            log.append("inbox.paused")
         if self.interrupted_batch is not None:
             log.append("tool.batch_recovered", turn=self.last_turn, results=[asdict(item) for item in self.interrupted_batch])
         elif self.retained_tool_turn is not None:
@@ -146,6 +160,7 @@ class InputBoundary:
     chat: tuple[Item, ...]
     draft: InputDraft
     file_versions: dict[str, str | None]
+    request: Instructions = Instructions()
 
 
 def _complete_lines(stream: BinaryIO, through_sequence: int | None = None,
@@ -213,7 +228,8 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
                     pending = before_input[active] = (title, count)
                     title = _field(data, "typed", str, default=data["text"]) if count == 0 else title
                     count += 1
-                    calls = recovery = legacy = False
+                    calls = False
+                    recovery = legacy = "inbox" in data
                 elif event == "conversation.rewound":
                     target = _field(data, "input_sequence", int)
                     if target not in before_input:
@@ -226,6 +242,7 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
                         raise ResumeError("Invalid input withdrawal.")
                     title, count = before_input[active]
                     withdrawn, active, pending = True, None, None
+                    calls = recovery = legacy = False
                 elif event == "turn.started":
                     calls = False
                 elif event == "model.finished":
@@ -233,7 +250,7 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
                     calls = bool(isinstance(message, dict) and message.get("calls"))
                 elif event == "turn.finished" and calls:
                     calls, recovery = False, True
-                elif event == "tool.result_replaced":
+                elif event in {"tool.result_replaced", "inbox.delivered"}:
                     recovery = legacy = True
                 elif event in {"tool.batch_recovered", "input.tool_progress_retained"}:
                     pending, active = None, None
@@ -312,6 +329,18 @@ def _interrupted_results(
     ) for call in calls if call.id not in results)
 
 
+def _unconfirmed_mcp_calls(
+    calls: tuple[ToolCall, ...], results: dict[str, ToolResult], started_calls: set[str],
+) -> set[tuple[str, str]]:
+    """MCP calls that started and have no logged result, because the process stopped first.
+
+    Their outcome is unknown. Wippen keeps no MCP read-only annotations, so
+    every MCP tool counts.
+    """
+    return {call_identity(call) for call in calls
+            if call.id in started_calls and call.id not in results and call.name.startswith(MCP_TOOL_PREFIX)}
+
+
 def restore_child(directory: Path, parent_id: str, child_id: str, started: dict,
                   *, price: PriceCall | None = None) -> RestoredSession:
     """Verify a durable parent link before reading a finished child's history."""
@@ -336,20 +365,21 @@ def restore_child(directory: Path, parent_id: str, child_id: str, started: dict,
 
 
 def restore(path: Path, started: dict, *, price: PriceCall | None = None,
-            require_finished: bool = False, through_sequence: int | None = None) -> RestoredSession:
-    """Replay a session or inspect its state at a fixed, inclusive event boundary."""
+            require_finished: bool = False, through_sequence: int | None = None,
+            track_task_budget: bool = False) -> RestoredSession:
+    """Replay through an inclusive boundary. Bounded interactive callers also request the task baseline."""
     if through_sequence is not None and (type(through_sequence) is not int or through_sequence < 1):
         raise ValueError("through_sequence must be a positive sequence number.")
     with path.open("rb") as stream:
         result = _restore(path, stream, started, price=price, require_finished=require_finished,
-                          through_sequence=through_sequence)
+                          through_sequence=through_sequence, track_task_budget=track_task_budget)
     if through_sequence is not None and result.sequence != through_sequence:
         raise ResumeError(f"The log ends before record {through_sequence}.")
     return result
 
 
 def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | None,
-             require_finished: bool, through_sequence: int | None = None) -> RestoredSession:
+             require_finished: bool, track_task_budget: bool, through_sequence: int | None = None) -> RestoredSession:
     # Replay in order so only data still needed by the conversation stays live.
     observed = os.fstat(stream.fileno())
     targets = _rewind_targets(stream, through_sequence)
@@ -441,10 +471,16 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     calls: tuple[ToolCall, ...] = ()
     results: dict[str, ToolResult] = {}
     started_calls: set[str] = set()
+    unknown_outcomes: set[tuple[str, str]] = set()
     loaded: tuple[ToolDefinition, ...] = ()
     costs = CostLedger(started=first, price=price)
+    task_baseline = TaskBaseline()
     meter = ContextMeter()
     trust = HistoryTrust()
+    receipts = Receipts()
+    before_request = receipts.instructions
+    delivered_input = False
+    delivery = None
     if task is not None and 1 in targets:
         boundaries[1] = InputBoundary(None, (), (), "", copy(meter), (), (), instructions, rules, chat,
                                      _input_draft(first, task=True), dict(file_versions))
@@ -453,8 +489,26 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         try:
             if record["sequence"] == fork_prefix + 1:
                 draft = forked_draft
-            costs, _ = costs.advance(event, data, record["time"])
+            if track_task_budget and event == "session.resumed" and costs.began is not None:
+                task_baseline = replace(task_baseline, tokens=None)
+            costs, charge = costs.advance(event, data, record["time"])
+            if track_task_budget and charge is not None and event != "session.finished":
+                task_baseline = task_baseline.after_charge(event, data, charge)
             trust.advance(event, data)
+            if event == "inbox.delivered" or event == "user.message" and "inbox" in data:
+                items = [decode(row) for row in _field(data, "inbox", list)]
+                if rendered(items) != data.get("text") or any(row.untrusted for row in items) and not trust.untrusted:
+                    raise ResumeError("Invalid delivery text or provenance.")
+            if event == "user.message":
+                before_request = receipts.instructions
+                # Automatic replies have their own user.message too. Only an
+                # explicit task resets the baseline, even across repeated resumes.
+                if track_task_budget and starts_task(items if "inbox" in data else None):
+                    task_baseline = TaskBaseline(tokens, costs.cost)
+            if record["sequence"] > fork_prefix or event in {"user.message", "inbox.delivered"}:
+                receipts.advance(event, data, record["sequence"], record["version"])
+            if event == "subagent.linked" and data.get("recovered") and not (open_input or one_shot_open):
+                tokens += _field(data, "tokens", int)
             if event in {"model.finished", "subagent.linked", "context.compacted"} and data.get("trigger") != "user":
                 reply_tokens += _field(data, "tokens", int, NoneType, default=None) or 0
             if event in {"reply.finished", "session.finished"} and "input_disposition" in data:
@@ -467,6 +521,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 draft = _input_draft(input_data, task=event == "session.finished")
                 conversation, pending = before
                 tokens += _field(data, "tokens", int)
+                receipts.instructions = before_request
                 exchanges.pop()
                 withdrawable, open_input, one_shot_open = None, False, False
                 recovery = legacy_recovery = None
@@ -476,6 +531,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 boundary = boundaries.get(target)
                 if boundary is None or target >= record["sequence"] or open_input or calls:
                     raise ResumeError("Invalid conversation rewind boundary.")
+                receipts.instructions = boundary.request
                 conversation, pending = boundary.conversation, list(boundary.pending)
                 exchanges = [list(exchange) for exchange in boundary.exchanges]
                 todos, roots = list(boundary.todos), list(boundary.roots)
@@ -503,6 +559,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 if legacy_recovery is not None:
                     conversation = legacy_recovery
                 else:
+                    receipts.instructions = before_request
                     conversation, pending = before
                     exchanges.pop()
                 open_input, recovery, withdrawable = False, None, None
@@ -514,7 +571,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     boundaries[sequence] = InputBoundary(
                         conversation, tuple(pending), tuple((user, reply) for user, reply in exchanges),
                         answer, copy(meter), tuple(todos), tuple(roots), instructions, rules, chat, _input_draft(data),
-                        dict(file_versions),
+                        dict(file_versions), before_request,
                     )
                 draft = None
                 input_data = data
@@ -532,6 +589,17 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     conversation = conversation.append(user)
                 exchanges.append([_field(data, "typed", str, default=text), ""])
                 open_input = True
+                delivered_input = "inbox" in data
+                delivery = None
+                if delivered_input:
+                    recovery = legacy_recovery = conversation
+            elif event == "inbox.delivered":
+                if calls or conversation is None or not (open_input or one_shot_open):
+                    raise ResumeError("Delivery outside an active request boundary.")
+                delivery = UserMessage(data["text"])
+                conversation = conversation.append(delivery)
+                delivered_input = True
+                recovery = legacy_recovery = conversation
             elif event in {"workspace.directory_added", "workspace.instructions_updated", "rules.changed"}:
                 if event == "workspace.directory_added":
                     roots.append(_workspace_root(_field(data, "root", dict)))
@@ -594,6 +662,10 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 meter.compacted(conversation, _field(data, "input_tokens_after", int, NoneType, default=None))
                 if recovery is not None:
                     recovery = conversation
+                # A journaled input survives a resume without an extra recovery
+                # marker. Legacy media replacements still follow their old boundary.
+                if delivered_input and legacy_recovery is not None:
+                    legacy_recovery = conversation
             elif event == "model.finished":
                 saved_message = _field(data, "message", dict, NoneType)
                 if saved_message is None:
@@ -604,6 +676,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                         one_shot_answer = _field(data, "partial_text", str, NoneType, default=None) or one_shot_answer
                     continue  # This model attempt supplied no replayable reply.
                 withdrawable, media_sequences = None, {}
+                delivery = None
                 if conversation is None:
                     raise ResumeError("A model reply has no preceding input.")
                 meter.observe(conversation, _field(data, "input_tokens", int, NoneType, default=None))
@@ -640,6 +713,8 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 if data.get("content_blocks"):
                     media_sequences[result.call_id] = record["sequence"]
                 results[result.call_id] = result
+                if data.get("outcome") == "unknown":
+                    unknown_outcomes.update(call_identity(call) for call in calls if call.id == result.call_id)
             elif event == "tool.loaded":
                 loaded = tuple(_definition(item) for item in _field(data, "definitions", list))
             elif event == "tool.batch_recovered":
@@ -652,6 +727,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                         or _field(data, "turn", int) != last_turn
                         or tuple(item.call_id for item in recovered) != missing_ids):
                     raise ResumeError("Invalid interrupted tool batch.")
+                unknown_outcomes.update(_unconfirmed_mcp_calls(calls, results, started_calls))
                 results.update((item.call_id, item) for item in recovered)
                 conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
                 tokens += reply_tokens
@@ -675,11 +751,12 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             elif event == "tool.result_replaced":
                 item = _field(data, "result", dict)
                 call_id = _field(item, "call_id", str)
-                batch = conversation.messages[-1] if conversation is not None else None
-                if (not isinstance(batch, ToolMessage) or call_id not in media_sequences
+                target = pending_tool_batch(conversation, delivery) if conversation is not None else None
+                if (target is None or call_id not in media_sequences
                         or item.get("is_error") is not True or data.get("tool_sequence") != media_sequences[call_id]
                         or data.get("turn") != last_turn):
                     raise ResumeError("Invalid tool result replacement.")
+                _, batch = target
                 normalized = ToolResult(call_id, _field(item, "text", str), True, item.get("content_blocks", ()))
                 original = next((result for result in batch.results if result.call_id == call_id), None)
                 if original is None or not any(
@@ -687,8 +764,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     for index, part in enumerate(original.content_blocks) if isinstance(part, (ImageBlock, PdfBlock))
                 ):
                     raise ResumeError("Replacement differs from the tool fallback.")
-                replaced = tuple(normalized if result.call_id == call_id else result for result in batch.results)
-                conversation = replace(conversation, messages=(*conversation.messages[:-1], replace(batch, results=replaced)))
+                conversation = replace_batch_result(conversation, target, normalized)
                 # Other parts of this unaccepted batch can still be individually refused.
                 # A following crash may discard a partial answer, but paired calls and their
                 # durable replacement must survive so they never need to execute again.
@@ -713,6 +789,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                     # The REPL kept the conversation from before an interrupted message.
                     tokens += reply_tokens
                     if legacy_recovery is None:
+                        receipts.instructions = before_request
                         conversation, pending = before
                         exchanges.pop()
                     else:
@@ -739,7 +816,9 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         raise ResumeError("The child session has not finished.")
     interrupted_batch = None
     retained_tool_turn = None
+    interrupted = open_input or one_shot_open
     if calls and conversation is not None and (open_input or one_shot_open):
+        unknown_outcomes.update(_unconfirmed_mcp_calls(calls, results, started_calls))
         interrupted_batch = _interrupted_results(calls, results, started_calls)
         results.update((item.call_id, item) for item in interrupted_batch)
         conversation = conversation.append(ToolMessage(tuple(results[call.id] for call in calls), loaded))
@@ -752,6 +831,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
             if recovery is not legacy_recovery:
                 retained_tool_turn = completed_tool_turn
         else:
+            receipts.instructions = before_request
             conversation, pending = before
             exchanges.pop()
     elif legacy_recovery is not None and one_shot_open:
@@ -767,8 +847,11 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
         tuple(todos), tuple(roots), tuple(pending), cost=costs.cost, version=record["version"], draft=draft,
         interrupted_batch=interrupted_batch, workspace_instructions=instructions, deferred_tools=deferred_tools,
         context_meter=meter, rules=rules, chat_rules=chat,
-        retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
-        torn_tail=TornLogTail(tail[0], observed) if tail else None,
+        finished_reason=record["data"].get("stop_reason") if record["event"] == "session.finished" else None,
+        receipts=receipts, retained_tool_turn=retained_tool_turn, file_versions=file_versions, untrusted=trust.untrusted,
+        task_baseline=replace(task_baseline, tokens=None) if track_task_budget and costs.began else task_baseline,
+        torn_tail=TornLogTail(tail[0], observed) if tail else None, unknown_outcomes=frozenset(unknown_outcomes),
+        interrupted=interrupted,
     )
 
 

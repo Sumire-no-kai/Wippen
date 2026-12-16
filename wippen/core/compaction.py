@@ -32,7 +32,8 @@ Use these headings:
 - Open work and the next action
 - Files, symbols and evidence needed to resume
 
-Keep explicit user requirements, unresolved questions and uncertainty. Preserve exact paths, names and error
+Keep explicit user requirements, unresolved questions and uncertainty. Pair targets with measured results and
+conditions. Preserve contradictory evidence, proxy checks and unverified requirements. Keep exact paths, names and error
 strings when they matter. Distinguish a completed action from an intended one. Omit credentials and bulky
 tool output. Return the handoff alone."""
 
@@ -185,9 +186,8 @@ def compact_context(
                            elapsed_ns=monotonic_ns() - attempt_started, billing=billing_failure(exc),
                            stop_reason=None, usage=None, tokens=None, error=str(exc))
                 attempt_open = False
-                log.append("context.retry", turn=turn, operation="compaction", attempt=attempt + 1,
-                           error_class=exc.kind, delay_seconds=delay)
-                wait_for_retry(delay, should_cancel)
+                wait_for_retry(delay, should_cancel, log, turn=turn, operation="compaction",
+                               attempt=attempt + 1, error_class=exc.kind)
                 attempt += 1
     except (KeyboardInterrupt, ModelError) as exc:
         elapsed = monotonic_ns() - started
@@ -288,9 +288,8 @@ def count_with_retries(
             delay = retry_delay(exc, attempt)
             if delay is None:
                 raise
-            log.append("context.retry", turn=turn, operation="token_count", attempt=attempt + 1,
-                       error_class=exc.kind, delay_seconds=delay)
-            wait_for_retry(delay, should_cancel)
+            wait_for_retry(delay, should_cancel, log, turn=turn, operation="token_count",
+                           attempt=attempt + 1, error_class=exc.kind)
     raise AssertionError("Retry loop must return or raise")
 
 def _prepare_summary(

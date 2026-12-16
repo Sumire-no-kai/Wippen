@@ -76,6 +76,47 @@ wippen --provider anthropic --workdir ~/code/my-project --resume 3f2a
 
 An explicit ID restores its saved directory, provider, preset and model unless you supply an explicit route or model that differs, which produces an error. A matching prefix in the current directory wins if it identifies one session there. Resume restores the recorded system prompt and tool definitions. Use the original endpoint and log directory. At startup a refused resume opens a new session. A session that another Wippen process has open is not listed.
 
+### Recover from tool failures
+
+When Wippen stopped before an external tool returned, or an MCP request
+timed out, lost its connection or failed in transport after it was sent, the
+service may already have committed the action. The tool result says the
+outcome is unknown. Use a read-only lookup with the original operation ID
+when the service provides one. If the lookup cannot establish the result,
+treat the outcome as unknown.
+
+Wippen never sends such an MCP call again unattended. In the same session,
+also after resume, a call with the same tool and arguments needs your
+approval for that one call, even with `--yes`, an allow rule or
+container-trusted mode. Where nobody can approve, as in a one-shot run, the
+call is refused with an error that suggests a lookup. Wippen keeps no MCP
+read-only annotations, so this applies to every MCP tool.
+
+After three consecutive failures of the same tool name and arguments within
+one message, Wippen stops or asks. A failure is a tool error: an unknown
+tool, invalid arguments, a missing file, an error the tool raised or an MCP
+server reported, a command timeout or a command that could not start. An
+automatic refusal counts too: by a permission rule, by a hook, or because
+no one could approve the call. Your own denial at a prompt does not count. A
+shell command that exits with a nonzero status returns an ordinary result,
+so polling with `curl` or `test -f` is never stopped. Any result that is not
+a failure ends the count.
+
+The interactive session asks below the results, showing the call with its
+arguments and the last error, or who refused it. Stop is the default: Enter,
+Esc and Ctrl+C stop and keep the partial reply. Continue starts a fresh count
+for that message. A one-shot run keeps its results and exits with
+`repeated_tool_failure` and status 1. A child session never asks, also inside
+an interactive session: it ends with `repeated_tool_failure`, which its
+parent receives as the child's tool error. Resuming uses the recorded tool
+results and keeps the previous decision in the log.
+
+Transient model failures before output can retry with bounded random delays.
+A reply cut off while the model is still reasoning or writing a tool call is
+retried once, unless a token or USD limit is set.
+The wait respects the provider's `Retry-After`. The log records the elapsed wait.
+[Session format](session-format.md#v1-events)
+
 ## What the model can do, and what asks first
 
 | Tool | What it does | Asks first |
@@ -149,7 +190,7 @@ Wippen still applies explicit deny rules, hook vetoes and its built-in file, con
 | `/` | Shows matching commands as you type; Tab moves through them |
 | `@path` | Completes a workspace path and includes that file in the message |
 | Ctrl+C | Stops the current turn; at the prompt, clears the line |
-| Ctrl+C twice within a second at the prompt, Ctrl+D on an empty line, or `/exit` (also `/quit` or `/q`) | Quit |
+| Ctrl+C twice within a second at the prompt, Ctrl+D on an empty line, or `/exit` (also `/quit` or `/q`) | Quit. While a reply is running on an interactive macOS or Linux terminal, Ctrl+D on an empty line stops the reply instead. |
 | `/help` | List commands and keys |
 | `/new` | Start a new session with an empty conversation and a new log |
 | `/resume [ID]` | Switch to an earlier session for this directory and model |
@@ -158,6 +199,9 @@ Wippen still applies explicit deny rules, hook vetoes and its built-in file, con
 | `/compact` | Summarize the conversation so far to free context |
 | `/add-dir PATH` | Add a read-only directory to the session |
 | `/todo` | Show the model's task list |
+| `/tasks` | Show the input revision and pending messages. At the idle prompt, `/tasks discard N` drops pending message N. |
+| Enter while running | On an interactive macOS or Linux terminal, steer before the next model request. If the answer is already complete, the correction starts the next reply, before queued input and while unsent text stays in the editor. |
+| Tab while running | On an interactive macOS or Linux terminal, send the text as a separate input after this answer. Running input is literal, so `@` references are neither completed nor expanded; Tab right after an unfinished one queues nothing and says so. While idle, Tab still completes. |
 | `/rules` | List active personal rules and their remaining instruction space |
 | `/usage` | Session tokens, context use, the last reply's timings and the log path |
 | `/<name> text` | Run a custom command |
@@ -176,7 +220,7 @@ Use `workspace_dirs` in user or project configuration for fixed file-access fold
 
 The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. The duration and the timings that close each reply leave out time spent waiting for you to approve a tool call or answer the model's questions; that wait is shown on its own after them, as `waiting for you`. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
 
-By default a message has no turn or token limit: the model works until it answers, you press Ctrl+C, or the context window runs out (automatic compaction helps with the last). To bound a message, use `--max-turns` and `--token-budget`, or the matching configuration keys. With a turn limit, the last turn has tools switched off and the model answers with what it has.
+By default a task has no turn or token limit: the model works until it answers, you press Ctrl+C, or the context window runs out (automatic compaction helps with the last). `--max-turns` bounds each run. `--token-budget` and `--max-cost` bound a task, which its corrections, agent mail and automatic replies share; a prompt sent at idle or an item queued with Tab starts a new task. The matching configuration keys do the same. With a turn limit, the last turn has tools switched off and the model answers with what it has.
 
 Read-only children also have no extra turn, token or session deadline by default. Configure them with `--child-max-turns`, `--child-token-budget` or `--child-timeout` (seconds), or the matching underscore-separated configuration keys. The remaining child time also caps provider HTTP socket operations, including when no response has arrived. Children always share a bounded parent's available token allowance.
 
@@ -267,13 +311,18 @@ are available.
 }
 ```
 
-An existing `memory.recall_past_sessions` setting keeps its behavior:
-`true` reads the current project and `false` turns past reads off. Replace
-that key when moving to `memory.read`.
+For the legacy `memory.recall_past_sessions` key, `true` sets reading and writing
+to `all`, and `false` sets both to `off`. Each explicit `memory.read` or
+`memory.write` setting overrides the legacy value for that setting.
 
 Ask Wippen to use `recall` with `scope: "past"`. It searches user and
 assistant text and summaries. Cross-project queries use a local FTS5
-index and verify hits against the original log. Short queries and
+index and verify hits against the original log. A refresh of the index
+has a budget of three seconds and 64 MiB of log reads, and one log can
+use all of it. A log over 64 MiB, or with more than 8,388,608 characters
+of searchable text, is reported as too large to index. Logs the refresh
+did not reach or finish are reported as not yet indexed, and a log that
+ran out of time is tried after the others next time. Short queries and
 installations without trigram support use the bounded substring scan.
 Matching excerpts become tool results in the current model request. A result
 from a marked session carries the untrusted marker into the current session.
@@ -293,7 +342,9 @@ allow, a warning here and at the start of each new session says how many
 did not load. The project is named from the source session's log
 while that log is in the session directory. Approval and edits affect
 future sessions. A resumed session keeps the system prompt that was
-originally sent.
+originally sent. With `memory.read: "project"`, global items and items
+scoped to the current project apply. Children reuse the memory snapshot
+their parent loaded. Memory proposals remain a primary-session tool.
 
 At interactive startup, Wippen announces pending candidates without
 opening a confirmation prompt. One-shot runs can load approved items and
@@ -305,11 +356,15 @@ At interactive startup, dreaming can consolidate closed sessions that
 have been idle for at least 12 hours and whose conversation has changed
 since it was last consolidated. Resuming a session without adding input
 does not make it eligible again. Temporary sessions, child sessions,
-sessions influenced by untrusted content and logs over 2 MiB are
-excluded. A run takes up to four sessions and sends the last 6,000
-characters of each one's typed input, replies and summaries, after
-removing recognizable credentials. It is not offered while the approval
-list is nearly full. Before any request, Wippen lists each session it
+sessions influenced by untrusted content and logs over 8 MiB are
+excluded. A run takes up to four sessions. It removes recognizable
+credentials before taking up to 20,000 characters per source, in
+sections labelled "User inputs:", "Compaction summaries:" and
+"Assistant replies:". The earliest typed inputs and compaction summaries
+come first, and the newest summary is always included. The remaining
+room holds the most recent assistant replies, oldest first. Dreaming is
+unavailable while the approval list is nearly full. Before any request,
+Wippen lists each session it
 would send, with its first input, project and age, and an upper-bound
 token and USD estimate. After you decline, it asks again only once the eligible sessions
 change, and a connection change through `/settings` does not ask again. If you confirm, one bounded request runs in the background at
@@ -318,9 +373,16 @@ review like other proposals. A candidate that is malformed, names another
 session or exceeds 1,000 characters after credentials are removed is
 dropped on its own, and so is any beyond the first eight. `/usage` shows
 the run, its log and the number dropped, and `/audit dream` shows the
-recorded charge. The run's own log
-keeps the excerpts it sent. Set `memory.write` to `off` to disable both
-proposals and dreaming.
+recorded charge. The dream log keeps the excerpts it sent. Set
+`memory.write` to `off` to disable proposals and dreaming.
+
+If you quit or start a new chat through `/settings` while the request is
+in flight, Wippen asks below the output whether to wait or abandon it. The
+question closes by itself if the request ends meanwhile. Wait shows how long
+it has waited, and Ctrl+C abandons the request while you wait. Abandon
+leaves the charge unknown because the provider may still finish the
+request. A reply that has already arrived is saved without asking, and
+Ctrl+C does not interrupt that local save.
 
 ## Archive or delete a session
 
@@ -332,10 +394,12 @@ Neither command rewrites the log.
 
 `/delete ID` shows the session's first input and date, and asks before
 removing the session log, attachments, saved outputs, file copies and
-pending candidates drawn from that session.
-Child logs, independent branches and the logs of dreaming runs that
-read the session are kept. If the session contributed
-approved memory, choose whether to keep or delete each item. The command
+pending candidates drawn from that session. The confirmation also lists
+its child and descendant logs, their artifacts, and dreaming logs that
+quoted any of these sessions. A shared dream log is removed as derived
+data, even when it quoted other sessions. Independent branches are kept.
+If the session contributed approved memory, choose whether to keep or
+delete each item. The command
 refuses an open session, even in another process. A partially deleted
 session stays hidden and `/delete ID` can finish its cleanup.
 After deletion, an empty ID marker prevents an older local copy from
@@ -462,7 +526,30 @@ A session can own sibling `<session_id>.attachments/`, `<session_id>.outputs/`, 
 
 A log holds the system prompt with `AGENTS.md` and personal instructions, every message as sent (including the full text of `@` references), tool arguments and results (file contents and command output), and the model's replies, with usage and timings. Wippen does not write API keys to it. Treat a log like the repository it came from. `/usage` prints the current log's path, and a one-shot run returns it as `event_log` in its JSON.
 
-Use `--child-depth` and `--child-concurrency`, or `child_depth` and `child_concurrency` in user configuration, to adjust the defaults of depth two and six active descendants across the tree. A child can only receive access its parent has. `run_subagent` returns the child session ID. A parent can pass that ID with another task to continue a finished child it started, including after resuming the parent. The primary agent and all children share one workspace writer. A busy lease returns a paired tool error, so the model can continue with reads or retry after the writer finishes.
+Use `--child-depth` and `--child-concurrency`, or `child_depth` and `child_concurrency` in user configuration, to adjust the defaults of one level and six active descendants across the tree. By default, only the primary agent delegates. Set `--child-depth 2` to let children delegate too. In a single response, foreground writers run in order and independent read-only children can run together. Give independent reviewers distinct tasks. An exact duplicate within consecutive fresh foreground child reads is skipped. A child can only receive access its parent has. `run_subagent` returns the child session ID. A parent can pass that ID with another task to continue a finished child it started, including after resuming the parent. The primary agent and all children share one workspace writer. A busy lease returns a paired tool error, so the model can continue with reads or retry after the writer finishes.
+
+Set `--child-timeout 120` for a two-minute deadline before requesting
+`run_subagent` with `background: true`. Without a finite deadline the launch
+returns an error and foreground delegation stays available. A child gets
+its own session ID. Use `send_message` with an exact ID for a live parent,
+sibling or child. A receipt means queued. Use `wait_agents` to poll with
+zero seconds or wait up to 60 seconds, and `interrupt_agent` to stop a
+direct background child and its descendants. Continue a finished child in
+the foreground with its ID. One-shot output waits for children to close
+and includes their usage. It keeps the parent's answer.
+
+During a running reply use `/tasks` for IDs, revisions, progress and
+pending deliveries. `/tasks stop CHILD_ID` requests a cooperative stop.
+Ctrl+C stops the whole run. At the idle prompt, Ctrl+C that clears unsent
+text also pauses the work waiting behind it. Automatic delivery stays paused even if you
+reopen the session. It also pauses when you reopen a session whose run was
+cut off, for example by closing the terminal. At the idle prompt use
+`/tasks resume` or submit a new request to release it. A late Enter correction goes to the running task
+before a queued Tab task. If you have already started another task, check
+`/tasks` for held corrections and use `/tasks discard NUMBER` to remove one.
+Two consecutive mail-driven replies
+exhaust the automatic allowance until another user input. See
+[session messaging](messaging.md) for recovery and cost limits.
 
 The [slot measurement script](../scripts/measure_child_slots.py) prints its proposed commands by default. Use one fixed read-heavy prompt, workspace, provider and budget for both settings. An approved `--execute` run alternates two and six slots, with three runs per setting by default. `--runs` changes that count, and the provider and `--max-cost` options after `--` apply to each run. It saves each run and medians for elapsed time, peak process memory, tokens, recorded cost, peak logged descendants and rate-limit retries. Peak logged descendants are computed from each child's start and finish records. The [first comparison](stage-3-child-slots.md) records the prompt, settings and results.
 
@@ -470,7 +557,18 @@ The status line and `/usage` show the estimated session cost in USD, including n
 
 Wippen reads [models.dev](https://models.dev/) prices for official Anthropic, OpenAI, Gemini, DeepSeek and Kimi endpoints. With no cache, it reports the bundled snapshot date. A cache older than 24 hours is refreshed in the background for the next invocation. Set `"model_catalog_refresh": false` in your configuration to use the cache or bundled data offline. If a refresh fails, the next start says why. To update the bundled snapshot itself, run `python -m wippen.providers.catalog YYYY-MM-DD` with that day's date.
 
-Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen checks the recorded charge before further generation, compaction, or dispatching another group of tools. A single in-flight request can cross the limit because its exact usage arrives at completion. A larger generation allowance raises the possible overshoot on that call. An unsupported model or origin cannot start with a USD limit. If submitted usage cannot be priced, the message stops before making another provider call. A request that fails before any output and is retried has no usage to price: the total shows it as unknown, but it does not stop the message. A finished answer keeps its own stop reason even when its cost crosses the limit. The limit applies to messages, so `/compact` between messages is not counted against one. The output allowance also bounds how far one request can overshoot.
+Use `--max-cost USD` or `max_cost` to set a [cost limit per task](messaging.md#when-does-a-task-get-a-new-budget).
+Wippen checks recorded charges before further generation, compaction or
+dispatching another group of tools. A single in-flight request can cross
+the limit because its exact usage arrives at completion. A larger output
+allowance raises the possible overshoot. A USD limit requires a supported
+model and origin. A finished answer keeps its own stop reason even if it
+crosses the limit. Manual `/compact` between messages is accounted separately.
+
+Unpriced usage stops a bounded run before another provider call. The
+existing retry policy can retry a failed attempt before output within
+that run. An unknown charge in the task prevents a later automatic wake
+under a USD limit. The notification stays available in `/tasks`.
 
 ## Known limits
 
@@ -488,11 +586,15 @@ Use `--max-cost USD` or `max_cost` to set a cost limit per message. Wippen check
   roots. Archives keep up to 2 MiB per output and 64 MiB per session. Once a
   limit is reached, only the captured prefix is available for lookup.
 - A `recall` query holds up to 1,000 characters and 20 lines, and a result
-  up to 10,000 bytes. Past-session search covers
-  user text, assistant text and summaries in the project's other sessions. It
-  stops after one second or 8 MiB of this project's log reads, and skips and
-  counts a log larger than the bytes that remain. Linked child logs stay
-  separate. Long child answers can be searched in the parent's saved outputs.
+  up to 10,000 bytes. Past-session search covers user text, assistant text
+  and summaries. The cross-project index refreshes within a budget of three
+  seconds and 64 MiB of log reads, and leaves out logs over 64 MiB or with
+  more than 8,388,608 characters of searchable text. The bounded scan, used
+  when reading is limited to this project, for queries shorter than three
+  characters and without SQLite trigram support, stops after one second or
+  8 MiB of reads from the logs it covers, and skips and counts a log larger
+  than the bytes that remain. Linked child logs stay separate. Long child
+  answers can be searched in the parent's saved outputs.
 - File restoration covers built-in writes with confirmed checkpoints. Shell-only changes, missing older copies, files above 16 MiB, write-only files Wippen could not read and copies omitted by the provisional 64 MiB session cap cannot be restored. A current file that cannot be copied for undo is left in place. The shell drift estimate covers only later observations. It cannot tell whether the shell, a user or another program made the change.
 - Branch creation and file restoration require a private state directory outside the workspace. Branches share the same on-disk checkout unless you restore its files.
 - File edits and overwrites check whether a previously read or written file has changed. Read the file again to continue after a stale-version error. If it was deleted, a read that reports it missing lets a later write recreate it.

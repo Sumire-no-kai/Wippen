@@ -87,6 +87,11 @@ def recorded_user_inputs(path: Path, through_sequence: int | None = None) -> tup
             sent[event["sequence"]] = data.get("task")
             if isinstance(data.get("typed"), str):
                 inputs[event["sequence"]] = data["typed"]
+        elif name == "inbox.delivered":
+            # Only the local user's corrections can become verbatim user pins.
+            inputs[event["sequence"]] = "\n".join(row["text"] for row in data["inbox"]
+                                                 if row["kind"] == "steer")
+            replaced = True
         elif name == "user.message":
             text = data["text"]
             if "typed" in data:
@@ -96,7 +101,7 @@ def recorded_user_inputs(path: Path, through_sequence: int | None = None) -> tup
             else:
                 inputs[event["sequence"]] = text
             sent[event["sequence"]], draft = text, None
-            open_input, replaced = event["sequence"], False
+            open_input, replaced = event["sequence"], "inbox" in data
         elif name == "tool.result_replaced":
             replaced = True
         elif name in {"session.finished", "reply.finished"} and data.get("input_disposition") == "withdrawn":

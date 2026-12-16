@@ -63,6 +63,7 @@ _STOP_NOTES = {
     "max_turns": "stopped at the turn limit",
     "token_budget": "stopped at the token budget",
     "cost_limit": "stopped at the cost limit",
+    "repeated_tool_failure": "stopped after repeated tool failures",
     "cancelled": "stopped with ctrl+c",
     "refusal": "the model declined",
     "max_tokens": "the reply reached the output limit",

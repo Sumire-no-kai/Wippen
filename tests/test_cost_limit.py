@@ -135,7 +135,7 @@ class CostLimitRetryAndAnswerTests(unittest.TestCase):
             return Decimal(usage["usd"]) if usage else None
 
         with TemporaryDirectory() as tmp, EventLog(Path(tmp), price=price) as log, \
-                patch("wippen.core.loop.sleep"):
+                patch("wippen.core.retries.sleep"):
             result = run(
                 Session(), log, Path(tmp), conversation=Conversation.start("A task"),
                 context_limits=ContextLimits(10_000), max_turns=None, token_budget=None,

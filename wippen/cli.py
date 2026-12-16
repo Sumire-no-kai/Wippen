@@ -41,6 +41,7 @@ from .providers.presets import CHAT_BASE_URL_ENV, CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.attachments import read_attachment, resize_new_images
 from .tools.child_limits import ChildTree
+from .tools.agent_messages import AGENT_TOOLS
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
 from .safety.container_trusted import container_requested, detect_container
@@ -49,7 +50,14 @@ from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructi
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol", "gemini": "gemini-3.8-flash"}
-SYSTEM = "Work inside the selected directory. Use read_file when needed and answer concisely."
+SYSTEM = (
+    "Work inside the selected directory. Use read_file when needed and answer concisely. "
+    "Check the requested outcomes directly, including relevant defaults, boundaries and failure cases. "
+    "Successful execution alone does not establish correctness. "
+    "Match each explicit requirement to evidence under the requested conditions. For numeric targets, "
+    "compare the measured value with the threshold. Label proxy checks and test independent inputs where relevant. "
+    "Reuse evidence, resolve discrepancies where feasible and report unmet or unverified requirements."
+)
 DEFAULT_ENDPOINTS = {
     "anthropic": ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
     "openai": ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
@@ -182,14 +190,15 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
     parser.add_argument("--container-trusted", action="store_true",
                         help="Grant tool approvals in a detected Linux benchmark container")
-    parser.add_argument("--max-turns", type=int, help="Stop each message after this many turns (default: no limit)")
+    parser.add_argument("--max-turns", type=int, help="Stop each run after this many turns (default: no limit)")
     parser.add_argument("--token-budget", type=int,
-                        help="Stop each message before another call after this many tokens (default: no limit)")
-    parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD", help="Set a billed cost limit per message in USD")
+                        help="Share this token limit across a task and its automatic replies (default: no limit)")
+    parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD",
+                        help="Share this USD limit across a task and its automatic replies (default: no limit)")
     parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for child sessions")
     parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a child session")
     parser.add_argument("--child-timeout", type=int, help="Set a child session deadline in seconds")
-    parser.add_argument("--child-depth", type=int, help="Set the maximum child depth (default: 2)")
+    parser.add_argument("--child-depth", type=int, help="Set the maximum child depth (default: 1, direct children only)")
     parser.add_argument("--child-concurrency", type=int, help="Set the maximum active descendants (default: 6)")
     parser.add_argument("--max-output-tokens", type=int,
                         help="Cap output tokens for each response")
@@ -514,7 +523,7 @@ def _run_provider(
     identity = str(project_identity(workdir))
     from sqlite3 import Error as DatabaseError
 
-    from .core.memory_items import MemoryItemError, MemoryStore, project_key
+    from .core.memory_items import MEMORY_CONTEXT_HEADING, MemoryItemError, MemoryStore, project_key
 
     memory = MemoryStore(_user_directory(), (api_key,))
     memory_project = project_key(identity)
@@ -570,7 +579,8 @@ def _run_provider(
         if items:
             fields["memory_loaded"] = [item.id for item in items]
             notes = "\n".join(f"- {item.text}" for item in items)
-            fields["system"] += "\n\nApproved memory from earlier sessions:\n" + notes
+            fields["memory_context"] = MEMORY_CONTEXT_HEADING + notes
+            fields["system"] += fields["memory_context"]
         return fields
 
     def active_policy():
@@ -698,7 +708,7 @@ def _run_provider(
         def child_registry(write: bool):
             child_workspace = parent_workspace.snapshot()
             snapshot = inherited or (active_policy(), inherited_rules())
-            nested = child_capabilities(child_workspace, depth + 1, write, snapshot) if depth < tree.max_depth else ()
+            nested = child_capabilities(child_workspace, depth + 1, write, snapshot) if depth < tree.max_depth else AGENT_TOOLS
             registry, _ = builtin_registry(child_workspace, current_log, extra_tools=nested,
                                            policy=snapshot[0], offline_shell=not container_trusted, tree=tree,
                                            container_trusted=container_trusted,
@@ -728,8 +738,8 @@ def _run_provider(
                                resume_factory=child_session, **common)
         if depth == 1:
             # Historical parent logs can still dispatch their recorded tool.
-            return current, SubagentTool(child_session, lambda: child_registry(False), **common)
-        return (current,)
+            return current, SubagentTool(child_session, lambda: child_registry(False), **common), *AGENT_TOOLS
+        return current, *AGENT_TOOLS
 
     def fresh_registry(registry):
         return registry.restrict({definition.name for definition in registry.definitions
@@ -852,7 +862,7 @@ def _run_provider(
         started["configuration"]["network_allow"] = sorted(str(item) for item in destinations)
         if interactive or destinations:
             network = NetworkSession(
-                choose=(lambda request: repl.approve_network(request)) if interactive else None,
+                choose=(lambda request: repl.terminal(lambda: repl.approve_network(request), modal=True)) if interactive else None,
                 record=record_network, preapproved=destinations, require_human=context_marked,
             )
 
@@ -1008,7 +1018,7 @@ def _run_provider(
                     fields = {
                         **started, **{key: saved[key] for key in (
                             "system", "workspace_instructions", "final_turn_prompt", "tools", "tool_loading", "deferred_tools",
-                            "memory_temporary", "memory_loaded",
+                            "memory_temporary", "memory_loaded", "memory_context",
                         ) if key in saved},
                         "request_options": request_options,
                         **{key: options[key] for key in session_options},
@@ -1061,7 +1071,7 @@ def _run_provider(
                     on_start=offer_dream,
                     close_session_extensions=scoped_remote.close if scoped_remote is not None else None,
                 ))
-                shell_notice = repl.display.notice
+                shell_notice = lambda message: repl.terminal(lambda: repl.display.notice(message))
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
                                          connection_settings))
                 connect_rules(repl, rules)
@@ -1161,9 +1171,10 @@ def _run_provider(
         return 1
     if result.stop_reason == "error":
         reason = result.model_error or "Model call failed"
-        print(f"wippen: {reason}. See {log.path} for details.", file=sys.stderr)
+        print(f"wippen: {reason.rstrip('.')}. See {log.path} for details.", file=sys.stderr)
         return 1
-    if result.stop_reason in {"context_limit", "context_count_error", "compaction_error", "usage_unavailable"}:
+    if result.stop_reason in {"context_limit", "context_count_error", "compaction_error",
+                              "usage_unavailable", "repeated_tool_failure"}:
         print(f"wippen: {result.stop_reason}. See {log.path} for details.", file=sys.stderr)
         return 1
     return 0

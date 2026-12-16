@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
@@ -13,6 +14,35 @@ from wippen.repl.audit import audit_rows
 from wippen.tools.subagents import SPAWN_TOOL_NAMES
 
 IDENTIFIER = re.compile(r"[a-f0-9]{32}")
+
+
+def job_spend(agent_results: Iterable[dict | None]) -> dict:
+    """Aggregate one native ledger per trial, including interrupted trials."""
+    total = SessionCost()
+    complete = SessionCost()
+    invalid = 0
+    for result in agent_results:
+        metadata = result.get("metadata") if isinstance(result, dict) else None
+        record = metadata.get("wippen_cost") if isinstance(metadata, dict) else None
+        cost = SessionCost.from_record(record)
+        if not isinstance(record, dict) or any(k not in record or record[k] != v for k, v in cost.record().items()):
+            invalid += 1
+            continue
+        total = total.plus(cost)
+        if not cost.unpriced_calls:
+            complete = complete.plus(cost)
+        amount = result.get("cost_usd")
+        if "cost_usd" not in result or (cost.unpriced_calls and amount is not None) or (
+            not cost.unpriced_calls and (type(amount) not in (int, float) or amount != float(cost.known_usd))
+        ):
+            invalid += 1
+    return {
+        "known_usd": format(total.known_usd, "f"),
+        "complete_usd": format(complete.known_usd, "f"),
+        "total_usd": None if invalid or total.unpriced_calls else format(total.known_usd, "f"),
+        "unpriced_calls": total.unpriced_calls,
+        "invalid_trials": invalid,
+    }
 
 
 def records(path: Path):

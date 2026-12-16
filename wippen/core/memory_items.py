@@ -17,6 +17,7 @@ ITEM_LIMIT = 1_000
 LOADED_LIMIT = 10_000
 LOADED_COUNT = 20
 PENDING_LIMIT = 200
+MEMORY_CONTEXT_HEADING = "\n\nApproved memory from earlier sessions:\n"
 # The version changes only when an older Wippen would misread or damage the
 # store. Rows are written by column name, so a later version can add a
 # nullable column without changing it. Version 0 is the first release,
@@ -28,6 +29,25 @@ _INSERT = f"({_FIELDS}, text_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
 class MemoryItemError(ValueError):
     """A candidate or approval could not be recorded."""
+
+
+def saved_memory_context(started: dict) -> dict:
+    """Read an immutable memory snapshot, including the legacy b5 prompt encoding."""
+    identifiers = started.get("memory_loaded")
+    if not isinstance(identifiers, list) or not identifiers or not all(isinstance(identifier, str) for identifier in identifiers):
+        return {}
+    context = started.get("memory_context")
+    if context is None:
+        system = started.get("system", "")
+        # b5 stored the generated section in the system prompt alone. Only
+        # slice it when there is one unambiguous heading.
+        if not isinstance(system, str) or system.count(MEMORY_CONTEXT_HEADING) != 1:
+            return {}
+        _, heading, body = system.partition(MEMORY_CONTEXT_HEADING)
+        context = heading + body
+    if not isinstance(context, str) or not context.startswith(MEMORY_CONTEXT_HEADING):
+        return {}
+    return {"memory_loaded": identifiers, "memory_context": context}
 
 
 def project_key(identity: str) -> str:
@@ -65,7 +85,7 @@ def applies(item: MemoryItem, project: str, scope: str) -> str | None:
     if scope == "off":
         return "memory.read is off"
     if item.scope == "all":
-        return None if scope == "all" else "memory.read is project"
+        return None
     if item.scope == "project":
         return None if item.project == project else "another project"
     # Fail closed: a scope this version does not know loads nowhere.

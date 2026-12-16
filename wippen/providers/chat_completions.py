@@ -198,16 +198,20 @@ class ChatCompletionsSession(SessionMedia):
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"Chat Completions returned HTTP {exc.status_code}.")).rejected_http() from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
-            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException),
+                                  provisional_output=not content and not refusals) from exc
         except openai.APIConnectionError as exc:
-            raise transport_retry(timeout=isinstance(exc, openai.APITimeoutError)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, openai.APITimeoutError),
+                                  provisional_output=not content and not refusals) from exc
         except openai.APIError as exc:
             raise ModelError(f"Chat Completions request failed ({type(exc).__name__}).") from exc
         except (TypeError, ValueError) as exc:
             raise ModelError("Chat Completions returned an invalid stream.") from exc
 
         if finish_reason is None:
-            raise transport_retry(timeout=False, message="Chat Completions stream ended without a finish reason.")
+            # Reasoning and unfinished calls can be replayed. Text and refusals cannot.
+            raise transport_retry(timeout=False, message="Chat Completions stream ended without a finish reason.",
+                                  provisional_output=not content and not refusals)
         text = "".join(content)
         native = {"role": "assistant", "content": text if content else None}
         if reasoning:

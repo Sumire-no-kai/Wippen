@@ -30,7 +30,7 @@ _RUN_DEFAULTS: dict[str, object] = {
     "child_max_turns": None,
     "child_token_budget": None,
     "child_timeout": None,
-    "child_depth": 2,
+    "child_depth": 1,
     "child_concurrency": 6,
     "max_cost": None,
     "max_output_tokens": None,
@@ -351,11 +351,8 @@ def load_config(
                         or type(value.get("recall_past_sessions", False)) is not bool
                         or any(value.get(name, "all") not in ("off", "project", "all") for name in ("read", "write"))):
                     raise ConfigError("Set memory.read and memory.write to off, project or all in user configuration.")
-                if "recall_past_sessions" in value and "read" in value:
-                    raise ConfigError("Choose memory.read or the legacy memory.recall_past_sessions in user configuration.")
-                legacy = value.get("recall_past_sessions")
-                read = value.get("read", "all" if legacy is None else "project" if legacy else "off")
-                memory = MemorySettings(read, value.get("write", "all"))
+                default_scope = "all" if value.get("recall_past_sessions", True) else "off"
+                memory = MemorySettings(value.get("read", default_scope), value.get("write", default_scope))
             elif key == "hooks":
                 if source == "user":
                     user_hooks = _pre_tool_hooks(value)
