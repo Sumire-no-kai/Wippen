@@ -547,6 +547,14 @@ class ResumeTests(unittest.TestCase):
         summary, = list_sessions(self.root / "logs", STARTED)
         self.assertEqual(summary.label, "Keep me")
 
+    def test_a_branch_ignores_processes_recorded_in_its_copied_prefix(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task=None, forked_from_session_id="a" * 32, forked_from_sequence=3,
+                       forked_input={"typed": "Draft"}, **STARTED)
+            log.append("session.resumed", after_sequence=1, **STARTED)
+        summary, = list_sessions(self.root / "logs", STARTED)
+        self.assertEqual((summary.label, summary.interrupted), ("Draft", False))
+
     def test_sessions_for_other_models_do_not_crowd_out_the_ones_that_can_continue(self):
         original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Still here.\r/exit\r")
         for number in range(25):
