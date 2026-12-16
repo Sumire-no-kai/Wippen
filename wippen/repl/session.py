@@ -1293,7 +1293,9 @@ class Repl:
             return None
         if not answer:
             return None
-        if not answer.isdigit() or not 1 <= int(answer) <= len(sessions):
+        # isdigit() also accepts characters such as a superscript two, which
+        # int() rejects, as it does numbers with thousands of digits.
+        if not answer.isdecimal() or len(answer) > 3 or not 1 <= int(answer) <= len(sessions):
             self.display.error("No session with that number.")
             return None
         return sessions[int(answer) - 1]

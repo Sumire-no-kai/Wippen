@@ -612,6 +612,17 @@ class ResumeTests(unittest.TestCase):
         resumed = [e["data"] for e in events_of(login) if e["event"] == "session.resumed"]
         self.assertEqual([data["git_branch"] for data in resumed], ["main"])
 
+    def test_picker_refuses_answers_that_are_not_row_numbers(self):
+        self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
+        for answer in ("\u00b2", "\u2460", "-1", "0", "2", "1.0", "9" * 5000):
+            with self.subTest(answer=answer[:8]):
+                repl, shown = self.repl(MockAnthropic(), f"/resume\r{answer}\r/exit\r")
+                self.assertIn("No session with that number.", shown)
+                self.assertIsNone(repl.conversation)
+        # Digits typed with a full-width input method still work.
+        repl, _ = self.repl(MockAnthropic(), "/resume\r\uff11\r/exit\r")
+        self.assertEqual(repl.conversation.messages[0].text, "Hello.")
+
     def test_a_damaged_worktree_pointer_does_not_stop_a_session_from_starting(self):
         (self.root / "work" / ".git").write_bytes(b"gitdir: a\x00b\n")
         self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
