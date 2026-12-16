@@ -100,8 +100,9 @@ Loading a definition and invoking it are separate actions. The loader points to 
 call and lists short sets of required argument names. When several distinct
 definitions load together, the last load result explains how to issue separate
 calls and wait for dependencies. A repeated load of an
-available definition returns an actionable error without running a handler,
-asking for permission or appending a second schema.
+available definition points to the call again without running a handler,
+asking for permission or appending a second schema. It is not a failure, so it
+does not count toward the stop after three identical failed calls.
 
 Remote MCP discovery requires a matching origin admitted on the command line or in the current interactive session. Interactive grants are cleared on `/new` and `/resume`. The REPL sets the new or restored workspace roots before remote discovery. [The remote transport](../wippen/safety/remote_endpoint.py) checks each HTTP exchange against the approved origin. One private broker route and connection pool stay open for each server session. Each new socket receives a fresh numeric address check while the pool preserves origin certificate verification and can maintain a long-lived event stream. [The scope owner](../wippen/tools/mcp_tools.py) closes a remote server before discovering its replacement after a workspace change. Advertised tools keep their original schemas and dispatch only to a replacement with a matching definition.
 
@@ -396,7 +397,9 @@ A multi-directory session consists of the primary directory and the directories 
 ### Built-in tools and session todos
 
 The foreground `wait` tool pauses for 1 to 3600 seconds per request using a
-monotonic deadline. It checks cancellation and can yield to pending messages.
+monotonic deadline. It checks cancellation and returns early for pending messages,
+for a background child that has finished, and for one that needs an approval. The
+session collects results and asks for approvals between tool batches.
 It does not run shell commands, verify an external outcome or extend a deadline.
 Verification guidance asks the model to check observable requirements and
 identify gaps without adding a compulsory turn.
@@ -462,7 +465,7 @@ Automatic compaction defaults to 90% of usable input after a fixed 1,024-token r
 
 Generation asks for the published output ceiling up to 256,000 tokens, with a 32,000-token fallback. The request leaves 1% window headroom, applies 15% safety margin to an estimated input, and respects the explicit output cap. A larger output allowance can increase the amount by which one in-flight request exceeds `--max-cost`. [Output fitting and margins, checked 2026-12-02](https://github.com/anomalyco/opencode/blob/43a85e8/packages/core/src/session/model-request.ts)
 
-Generation, count and compaction retry explicit transient failures at most four times before receiving output. A stateless Responses stream that ends early or reports an explicit transient error on the first attempt can also retry once after exclusively provisional reasoning or local function signals. Visible text, unrecognized events, hosted tools and a USD limit rule out this exception. No partial function runs and a failed recovery ends the turn. A Retry-After above 120 seconds ends the operation immediately. Actual HTTP rejections before output count as zero. Stream and transport failures with no usage remain unknown. The retry event records the measured wait, whether the wait was interrupted, and, for counting and compaction, the operation.
+Generation, count and compaction retry explicit transient failures at most four times before receiving output. On the first attempt, a stream on any of the four protocols can also retry once after some output, if that output was only reasoning or calls to Wippen's own tools, finished or not. This covers a stream that ends early, a dropped connection, a read timeout and an explicit transient error. Visible text, a refusal and any other output rule it out. So does a token or USD limit, because the lost attempt reports no usage to count. No function runs from the lost attempt, and a failed recovery ends the turn. An event type that Wippen does not know carries no output on its own and leaves the normal retry in place. A Retry-After above 120 seconds ends the operation immediately. Actual HTTP rejections before output count as zero. Stream and transport failures with no usage remain unknown. The retry event records the measured wait, whether the wait was interrupted, and, for counting and compaction, the operation.
 
 A failed Responses terminal event with reported usage or output ends the
 attempt through the normal metering path. Its tool calls are never replayed.
@@ -477,7 +480,7 @@ For endpoints without native compaction, the same model writes a handoff from a 
 - *A summary fallback for protocols without native compaction* (task 25): the same model writes a handoff summary; messages are kept by the author's `/compact` rule; the author approved the prompt on 2026-12-02.
 - *Overflow*: compact and retry once; if the input still does not fit, withdraw it with the mechanism from the attachment design (task 25).
 - *One compaction implementation* serves automatic, manual and overflow compaction; the REPL only triggers it (task 25). `--compact-after-turn` counts turns within the current message.
-- *Retries* (task 26): 429, 5xx, connection failures and timeouts are retried up to 4 times with exponential backoff, honouring `Retry-After`, before output. The single provisional recovery described above has its own stricter conditions. Each retry is an event. Adapters classify the errors, and the wait counts as model time.
+- *Retries* (task 26): 429, 5xx, connection failures and timeouts are retried up to 4 times with exponential backoff, honouring `Retry-After`, before output. The single recovery after provisional output, described above, has its own stricter conditions. Each retry is an event. Adapters classify the errors, and the wait counts as model time.
 
 **State ownership and structure**
 - *Approvals remembered for a session* are logged and asked again after resume: the one exception to the source-of-truth rule, as in Codex. Lasting rules belong to stage 3.

@@ -93,7 +93,9 @@ class ToolLoading:
                 if len(keys) <= 256:
                     hint += f" Required keys: {keys}."
             if name in available:
-                return ToolResult(call.id, f"Tool {name} is already available." + hint, True), None
+                # Not a failure: repeating it must not count toward the stop
+                # after three identical failed calls.
+                return ToolResult(call.id, f"Tool {name} is already available." + hint), None
             return ToolResult(call.id, f"Tool {name} will be available in the next request." + hint), deepcopy(definition)
         if call.name in self._deferred and call.name not in available:
             return ToolResult(call.id, f"Call load_tool for {call.name} first.", True), None

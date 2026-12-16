@@ -12,6 +12,7 @@ import httpx2
 from openai import OpenAI
 
 from catalog_fixture import cli_main
+from stream_fixture import cut
 from wippen import cli
 from wippen.core.tool_registry import ToolRegistry
 from wippen.tools.file_tools import read_file_tool
@@ -92,49 +93,86 @@ class OpenAIResponsesTests(unittest.TestCase):
         return ResponsesSession(client, "gpt-6.2-sol", "Stable instructions"), requests, client
 
     def test_truncated_stream_recovers_only_once_before_visible_output(self):
-        def item(content):
-            return {"type": "response.output_item.added", "item": content, "output_index": 0, "sequence_number": 0}
+        def item(content, state="added"):
+            return {"type": f"response.output_item.{state}", "item": content, "output_index": 0, "sequence_number": 0}
 
         visible = {"type": "response.output_text.delta", "delta": "partial", "item_id": "msg_test",
                    "output_index": 0, "content_index": 0, "sequence_number": 1}
-        for label, events, budget, second_eof, expected in (
-            ("empty", [], False, False, 2),
-            ("reasoning", [item(REASONING)], False, False, 2),
-            ("local function", [item(CALL)], False, False, 2),
-            ("repeated", [item(CALL)], False, True, 2),
-            ("budget", [item(REASONING)], True, False, 1),
-            ("visible", [item(REASONING), visible], False, False, 1),
-            ("message", [item(ANSWER)], False, False, 1),
-            ("hosted", [item({"type": "web_search_call", "id": "ws_1"})], False, False, 1),
+        arguments = {"type": "response.function_call_arguments.done", "arguments": "{}", "name": "read_file",
+                     "item_id": "fc_test", "output_index": 0, "sequence_number": 1}
+        summary = {"type": "response.reasoning_summary_text.delta", "delta": "Plan", "item_id": "rs_test",
+                   "output_index": 0, "summary_index": 0, "sequence_number": 1}
+        refusal = {"type": "response.refusal.delta", "delta": "No", "item_id": "msg_test",
+                   "output_index": 0, "content_index": 0, "sequence_number": 1}
+        for label, events, limit, second_eof, expected in (
+            ("empty", [], (), False, 2),
+            ("finished reasoning", [item(REASONING), item(REASONING, "done")], (), False, 2),
+            ("reasoning summary", [item(REASONING), summary], (), False, 2),
+            ("finished call", [item(CALL), arguments, item(CALL, "done")], (), False, 2),
+            ("refusal", [item(REASONING), refusal], (), False, 1),
+            ("reasoning", [item(REASONING)], (), False, 2),
+            ("local function", [item(CALL)], (), False, 2),
+            ("repeated", [item(CALL)], (), True, 2),
+            ("USD limit", [item(REASONING)], ("--max-cost", "1"), False, 1),
+            ("token limit", [item(REASONING)], ("--token-budget", "1000"), False, 1),
+            ("visible", [item(REASONING), visible], (), False, 1),
+            ("message", [item(ANSWER)], (), False, 1),
+            ("hosted", [item({"type": "web_search_call", "id": "ws_1"})], (), False, 1),
         ):
-            with self.subTest(case=label), TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                _, requests, client = self.create_session(
-                    sse(*events), sse() if second_eof else sse(terminal([ANSWER])),
-                )
+            for dropped in (None, httpx2.RemoteProtocolError("closed"), httpx2.ReadError("reset"), httpx2.ReadTimeout("late")):
+                with self.subTest(case=label, dropped=type(dropped).__name__):
+                    self.check_truncated(events, dropped, limit, second_eof, expected, visible=label == "visible")
+
+    def check_truncated(self, events, dropped, limit, second_eof, expected, *, visible):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def interrupted(*sent):
+                return sse(*sent) if dropped is None else cut(sse(*sent), dropped)
+
+            _, requests, client = self.create_session(
+                interrupted(*events), interrupted() if second_eof else sse(terminal([ANSWER])),
+            )
+            stdout = io.StringIO()
+            with (
+                patch.dict(os.environ, {"OPENAI_API_KEY": "fixture"}, clear=True),
+                patch.object(cli, "load_dotenv"), patch("openai.OpenAI", return_value=client),
+                patch("wippen.core.loop.retry_delay", return_value=0),
+                redirect_stdout(stdout), redirect_stderr(io.StringIO()),
+            ):
+                cli_main(["--provider", "openai", "--workdir", tmp, "--log-dir", str(root / "logs"),
+                          *limit, "Check the fixture."])
+            path, = (root / "logs").glob("*.jsonl")
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            finished = [row["data"] for row in rows if row["event"] == "model.finished"]
+            self.assertEqual((len(requests), len(finished)), (expected, expected))
+            self.assertEqual(sum(r["event"] == "model.retry" for r in rows), expected - 1)
+            self.assertFalse(any(r["event"] == "tool.started" for r in rows))
+            self.assertEqual(finished[0]["billing"], "unknown")
+            self.assertEqual(finished[0]["partial_text"], "partial" if visible else "")
+            if expected == 2:
+                self.assertEqual(requests[0], requests[1])
+                self.assertEqual(finished[0].get("provisional_output", False), bool(events))
+                self.assertEqual(finished[0]["first_output_ns"] is not None, bool(events))
+            self.assertEqual(json.loads(stdout.getvalue())["stop_reason"],
+                             "end_turn" if expected == 2 and not second_eof else "error")
+
+    def test_unrecognized_event_before_output_keeps_the_normal_retry(self):
+        # The wire can carry event types that this SDK version does not name.
+        unknown = {"type": "response.fixture_notice", "sequence_number": 0}
+        failure = {"type": "error", "error": {"code": "server_error", "message": "Try again."}}
+        for label, response in (("end of stream", sse(unknown)), ("stream error", sse(unknown, failure)),
+                                ("dropped", cut(sse(unknown)))):
+            with self.subTest(label), TemporaryDirectory() as tmp:
+                _, requests, client = self.create_session(response, sse(terminal([ANSWER])))
                 stdout = io.StringIO()
                 with (
                     patch.dict(os.environ, {"OPENAI_API_KEY": "fixture"}, clear=True),
                     patch.object(cli, "load_dotenv"), patch("openai.OpenAI", return_value=client),
-                    patch("wippen.core.loop.retry_delay", return_value=0),
-                    redirect_stdout(stdout), redirect_stderr(io.StringIO()),
+                    patch("wippen.core.retries.sleep"), redirect_stdout(stdout), redirect_stderr(io.StringIO()),
                 ):
-                    cli_main(["--provider", "openai", "--workdir", tmp, "--log-dir", str(root / "logs"),
-                              *(["--max-cost", "1"] if budget else []), "Check the fixture."])
-                path, = (root / "logs").glob("*.jsonl")
-                rows = [json.loads(line) for line in path.read_text().splitlines()]
-                finished = [row["data"] for row in rows if row["event"] == "model.finished"]
-                self.assertEqual((len(requests), len(finished)), (expected, expected))
-                self.assertEqual(sum(r["event"] == "model.retry" for r in rows), expected - 1)
-                self.assertFalse(any(r["event"] == "tool.started" for r in rows))
-                self.assertEqual(finished[0]["billing"], "unknown")
-                self.assertEqual(finished[0]["partial_text"], "partial" if label == "visible" else "")
-                if expected == 2:
-                    self.assertEqual(requests[0], requests[1])
-                    self.assertEqual(finished[0].get("provisional_output", False), bool(events))
-                    self.assertEqual(finished[0]["first_output_ns"] is not None, bool(events))
-                self.assertEqual(json.loads(stdout.getvalue())["stop_reason"],
-                                 "end_turn" if expected == 2 and not second_eof else "error")
+                    cli_main(["--provider", "openai", "--workdir", tmp, "--log-dir", str(Path(tmp) / "logs"), "Check."])
+                self.assertEqual((json.loads(stdout.getvalue())["stop_reason"], len(requests)), ("end_turn", 2))
 
     def test_nested_stream_errors_are_classified_without_leaking_the_body(self):
         provisional = {"type": "response.function_call_arguments.delta", "delta": "{",
@@ -148,7 +186,8 @@ class OpenAIResponsesTests(unittest.TestCase):
             ({"code": "rate_limit_exceeded"}, [provisional], "provisional", "rate_limit", False),
             ({"code": "server_error"}, [provisional], "provisional", None, True),
             ({"code": "server_error"}, [visible], "visible", None, False),
-            ({"code": "server_error"}, [{"type": "response.output_item.done", "item": CALL}], "other", None, False),
+            ({"code": "server_error"}, [{"type": "response.output_item.done", "item": CALL}], "provisional", "server_error", False),
+            ({"code": "server_error"}, [{"type": "response.output_item.done", "item": ANSWER}], "other", None, False),
             ({"code": "insufficient_quota", "type": "rate_limit_error"}, [], "before_output", None, False),
             ({"code": "server_error", "type": "invalid_request_error"}, [], "before_output", None, False),
             ({"type": "invalid_request_error"}, [], "before_output", None, False),

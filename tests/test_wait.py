@@ -30,6 +30,7 @@ class WaitTests(unittest.TestCase):
             self.registry.execute(self.call, context=context)
         sleep.assert_called_once()
         agents = Mock()
+        agents.needs_owner.return_value = False
         agents.log.inbox.pending.side_effect = [[SimpleNamespace(kind="queue")], [SimpleNamespace(kind="message")]]
         context = ToolContext("parent", 1, lambda: False, Mock(), agents=agents)
         self.assertIn("early", self.registry.execute(self.call, context=context).text)

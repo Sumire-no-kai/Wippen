@@ -14,6 +14,7 @@ import httpx2
 from openai import OpenAI
 
 from catalog_fixture import cli_main
+from stream_fixture import cut
 from wippen import cli
 from wippen.tools.builtins import SessionTodos
 from wippen.core.messages import FINAL_TURN
@@ -161,9 +162,25 @@ class ChatCompletionsTests(unittest.TestCase):
                 self.assertEqual(requests[0]["stream_options"], {"include_usage": True})
 
     def test_incomplete_stream_never_dispatches(self):
-        code, output, events, requests, _ = self.run_cli(tool_stream(finish=None))
-        self.assertEqual((code, output["stop_reason"], len(requests)), (1, "error", 1))
+        with patch("wippen.core.retries.sleep"):
+            code, output, events, requests, _ = self.run_cli(*(tool_stream(finish=None) for _ in range(2)))
+        self.assertEqual((code, output["stop_reason"], len(requests)), (1, "error", 2))
         self.assertFalse(any(event["event"] == "tool.started" for event in events))
+
+    def test_interrupted_reasoning_or_call_recovers_once_but_shown_text_does_not(self):
+        done = stream(chunk({"content": "Done."}, finish="stop"), chunk(usage=USAGE))
+        call = tool_stream(finish=None, include_usage=False)
+        for label, interrupted, expected in (
+            ("ended call", call, 2), ("dropped call", cut(call), 2),
+            ("dropped reasoning", cut(stream(chunk({"reasoning_content": "Plan."}))), 2),
+            ("dropped text", cut(stream(chunk({"reasoning_content": "Plan."}), chunk({"content": "Do"}))), 1),
+            ("dropped refusal", cut(stream(chunk({"refusal": "No"}))), 1),
+        ):
+            with self.subTest(label), patch("wippen.core.retries.sleep"):
+                _, output, events, requests, _ = self.run_cli(interrupted, done)
+                self.assertEqual((output["stop_reason"], len(requests)), ("end_turn" if expected == 2 else "error", expected))
+                self.assertEqual(requests, [requests[0]] * expected)
+                self.assertFalse(any(event["event"] == "tool.started" for event in events))
 
     def test_malformed_tool_arguments_return_a_paired_error_and_valid_siblings_run(self):
         calls = [

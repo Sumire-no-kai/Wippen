@@ -15,6 +15,7 @@ import httpx2
 from PIL import Image
 
 from catalog_fixture import cli_main
+from stream_fixture import cut
 from wippen import cli
 from wippen.core.attachments import ImageBlock, TextBlock
 from wippen.core.tool_registry import ToolDefinition
@@ -110,6 +111,29 @@ class AnthropicRunTests(unittest.TestCase):
         with patch("wippen.core.retries.sleep") as sleep:
             code, _, requests, _, _ = self.run_cli([incomplete])
         self.assertEqual((code, len(requests), sleep.call_count), (1, 1, 0))
+
+    def test_interrupted_thinking_or_call_recovers_once_but_shown_text_does_not(self):
+        call = stream({"type": "tool_use", "id": "read-1", "name": "read_file", "input": {}}, "tool_use", finished=False)
+        text = stream({"type": "text", "text": ""}, "end_turn", finished=False)
+        overloaded = 'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Busy"}}\n\n'
+
+        def failed(response):
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=response.text + overloaded)
+
+        opened = stream({"type": "thinking", "thinking": "", "signature": ""}, "end_turn").text
+        # The fixture's delta is text, so keep only the start of the block.
+        thinking = httpx2.Response(200, text=opened.partition("event: content_block_delta")[0])
+        for label, interrupted, budget, expected in (
+            ("ended call", call, None, 2), ("dropped call", cut(call), None, 2), ("overloaded call", failed(call), None, 2),
+            ("dropped thinking", cut(thinking), None, 2), ("dropped call, token limit", cut(call), 100_000, 1),
+            ("dropped text", cut(text), None, 1), ("overloaded text", failed(text), None, 1),
+        ):
+            with self.subTest(label), patch("wippen.core.retries.sleep"):
+                _, output, requests, events, _ = self.run_cli(
+                    [interrupted, stream({"type": "text", "text": ""}, "end_turn")], token_budget=budget)
+                self.assertEqual((output["stop_reason"], len(requests)), ("end_turn" if expected == 2 else "error", expected))
+                self.assertEqual(requests, [requests[0]] * expected)
+                self.assertFalse(any(row["event"] == "tool.started" for row in events))
 
     def test_transport_cause_distinguishes_refusal_dns_and_read_timeout_without_request_data(self):
         private = "https://fixture:private-password@example.test/ private-header private-body"
@@ -240,7 +264,8 @@ class AnthropicRunTests(unittest.TestCase):
                 code = cli_main([
                     "--provider", "anthropic", "--base-url", "http://tapedeck.test",
                     "--workdir", str(workdir), "--log-dir", str(root / "logs"),
-                    "--max-turns", str(max_turns), "--token-budget", str(token_budget),
+                    "--max-turns", str(max_turns),
+                    *(() if token_budget is None else ("--token-budget", str(token_budget))),
                     "--context-window", str(context_window), *flags, task,
                 ])
             constructor.assert_called_once_with(
