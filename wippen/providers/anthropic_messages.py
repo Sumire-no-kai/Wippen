@@ -296,6 +296,8 @@ class AnthropicSession(SessionMedia):
     ) -> ModelReply:
         """Read a terminal SDK response before committing any assistant blocks."""
         tool_input_fragments: dict[int, list[str]] = {}
+        # Thinking and calls to local tools can be replayed until the message ends.
+        provisional = True
         try:
             with self._messages_api(request).stream(max_tokens=output_tokens or self._output_tokens, **request) as stream:
                 for event in stream:
@@ -312,21 +314,27 @@ class AnthropicSession(SessionMedia):
                             tool_input_fragments.setdefault(event.index, []).append(event.delta.partial_json)
                     elif event.type == "content_block_start":
                         on_output()
+                        provisional = provisional and event.content_block.type in {"thinking", "redacted_thinking", "tool_use"}
                 else:
-                    raise transport_retry(timeout=False, message="Anthropic stream ended before message_stop.")
+                    raise transport_retry(timeout=False, message="Anthropic stream ended before message_stop.",
+                                          provisional_output=provisional)
         except anthropic.APIStatusError as exc:
             if 200 <= exc.status_code < 300:
                 body = exc.body.get("error", exc.body) if isinstance(exc.body, dict) else {}
                 code = body.get("type") if isinstance(body, dict) else None
                 retry = stream_retry(code if isinstance(code, str) else None)
+                if retry is not None:
+                    retry.provisional_output = provisional
                 raise (retry or ModelError("Anthropic returned an error in the message stream.")) from exc
             retry = http_retry(exc.status_code, exc.response.headers)
             rejection = classify_messages_media_rejection(exc, request, media.locations)
             raise (retry or rejection or _status_error(exc, "generation").rejected_http()) from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
-            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException),
+                                  provisional_output=provisional) from exc
         except anthropic.APIConnectionError as exc:
-            raise transport_retry(exc, timeout=isinstance(exc, anthropic.APITimeoutError)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, anthropic.APITimeoutError),
+                                  provisional_output=provisional) from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic request failed ({type(exc).__name__}).") from exc
         except (ValueError, IndexError) as exc:

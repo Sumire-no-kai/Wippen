@@ -112,6 +112,8 @@ parent receives as the child's tool error. Resuming uses the recorded tool
 results and keeps the previous decision in the log.
 
 Transient model failures before output can retry with bounded random delays.
+A reply cut off while the model is still reasoning or writing a tool call is
+retried once, unless a token or USD limit is set.
 The wait respects the provider's `Retry-After`. The log records the elapsed wait.
 [Session format](session-format.md#v1-events)
 
@@ -188,7 +190,7 @@ Wippen still applies explicit deny rules, hook vetoes and its built-in file, con
 | `/` | Shows matching commands as you type; Tab moves through them |
 | `@path` | Completes a workspace path and includes that file in the message |
 | Ctrl+C | Stops the current turn; at the prompt, clears the line |
-| Ctrl+C twice within a second at the prompt, Ctrl+D on an empty line, or `/exit` (also `/quit` or `/q`) | Quit |
+| Ctrl+C twice within a second at the prompt, Ctrl+D on an empty line, or `/exit` (also `/quit` or `/q`) | Quit. While a reply is running on an interactive macOS or Linux terminal, Ctrl+D on an empty line stops the reply instead. |
 | `/help` | List commands and keys |
 | `/new` | Start a new session with an empty conversation and a new log |
 | `/resume [ID]` | Switch to an earlier session for this directory and model |
@@ -198,8 +200,8 @@ Wippen still applies explicit deny rules, hook vetoes and its built-in file, con
 | `/add-dir PATH` | Add a read-only directory to the session |
 | `/todo` | Show the model's task list |
 | `/tasks` | Show the input revision and pending messages. At the idle prompt, `/tasks discard N` drops pending message N. |
-| Enter while running | On an interactive macOS or Linux terminal, steer before the next model request. If the answer is already complete, start a new input. |
-| Tab while running | Send the text as a separate input after this answer. While idle, Tab still completes. |
+| Enter while running | On an interactive macOS or Linux terminal, steer before the next model request. If the answer is already complete, the correction starts the next reply, before queued input and while unsent text stays in the editor. |
+| Tab while running | On an interactive macOS or Linux terminal, send the text as a separate input after this answer. Running input is literal, so `@` references are neither completed nor expanded; Tab right after an unfinished one queues nothing and says so. While idle, Tab still completes. |
 | `/rules` | List active personal rules and their remaining instruction space |
 | `/usage` | Session tokens, context use, the last reply's timings and the log path |
 | `/<name> text` | Run a custom command |
@@ -218,7 +220,7 @@ Use `workspace_dirs` in user or project configuration for fixed file-access fold
 
 The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. The duration and the timings that close each reply leave out time spent waiting for you to approve a tool call or answer the model's questions; that wait is shown on its own after them, as `waiting for you`. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
 
-By default a message has no turn or token limit: the model works until it answers, you press Ctrl+C, or the context window runs out (automatic compaction helps with the last). To bound a message, use `--max-turns` and `--token-budget`, or the matching configuration keys. With a turn limit, the last turn has tools switched off and the model answers with what it has.
+By default a task has no turn or token limit: the model works until it answers, you press Ctrl+C, or the context window runs out (automatic compaction helps with the last). `--max-turns` bounds each run. `--token-budget` and `--max-cost` bound a task, which its corrections, agent mail and automatic replies share; a prompt sent at idle or an item queued with Tab starts a new task. The matching configuration keys do the same. With a turn limit, the last turn has tools switched off and the model answers with what it has.
 
 Read-only children also have no extra turn, token or session deadline by default. Configure them with `--child-max-turns`, `--child-token-budget` or `--child-timeout` (seconds), or the matching underscore-separated configuration keys. The remaining child time also caps provider HTTP socket operations, including when no response has arrived. Children always share a bounded parent's available token allowance.
 
@@ -524,7 +526,7 @@ A session can own sibling `<session_id>.attachments/`, `<session_id>.outputs/`, 
 
 A log holds the system prompt with `AGENTS.md` and personal instructions, every message as sent (including the full text of `@` references), tool arguments and results (file contents and command output), and the model's replies, with usage and timings. Wippen does not write API keys to it. Treat a log like the repository it came from. `/usage` prints the current log's path, and a one-shot run returns it as `event_log` in its JSON.
 
-Use `--child-depth` and `--child-concurrency`, or `child_depth` and `child_concurrency` in user configuration, to adjust the defaults of depth two and six active descendants across the tree. A child can only receive access its parent has. `run_subagent` returns the child session ID. A parent can pass that ID with another task to continue a finished child it started, including after resuming the parent. The primary agent and all children share one workspace writer. A busy lease returns a paired tool error, so the model can continue with reads or retry after the writer finishes.
+Use `--child-depth` and `--child-concurrency`, or `child_depth` and `child_concurrency` in user configuration, to adjust the defaults of one level and six active descendants across the tree. By default, only the primary agent delegates. Set `--child-depth 2` to let children delegate too. In a single response, foreground writers run in order and independent read-only children can run together. Give independent reviewers distinct tasks. An exact duplicate within consecutive fresh foreground child reads is skipped. A child can only receive access its parent has. `run_subagent` returns the child session ID. A parent can pass that ID with another task to continue a finished child it started, including after resuming the parent. The primary agent and all children share one workspace writer. A busy lease returns a paired tool error, so the model can continue with reads or retry after the writer finishes.
 
 Set `--child-timeout 120` for a two-minute deadline before requesting
 `run_subagent` with `background: true`. Without a finite deadline the launch
@@ -538,9 +540,11 @@ and includes their usage. It keeps the parent's answer.
 
 During a running reply use `/tasks` for IDs, revisions, progress and
 pending deliveries. `/tasks stop CHILD_ID` requests a cooperative stop.
-Ctrl+C stops the whole run. Automatic delivery stays paused even if you
-reopen the session. At the idle prompt use `/tasks resume` or submit a new
-request to release it. A late Enter correction goes to the running task
+Ctrl+C stops the whole run. At the idle prompt, Ctrl+C that clears unsent
+text also pauses the work waiting behind it. Automatic delivery stays paused even if you
+reopen the session. It also pauses when you reopen a session whose run was
+cut off, for example by closing the terminal. At the idle prompt use
+`/tasks resume` or submit a new request to release it. A late Enter correction goes to the running task
 before a queued Tab task. If you have already started another task, check
 `/tasks` for held corrections and use `/tasks discard NUMBER` to remove one.
 Two consecutive mail-driven replies

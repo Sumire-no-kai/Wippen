@@ -96,6 +96,14 @@ The model base URL can point to Tapedeck. The API key is used only to send reque
 
 ### Deferred loading of MCP tool definitions
 
+Loading a definition and invoking it are separate actions. The loader points to the
+call and lists short sets of required argument names. When several distinct
+definitions load together, the last load result explains how to issue separate
+calls and wait for dependencies. A repeated load of an
+available definition points to the call again without running a handler,
+asking for permission or appending a second schema. It is not a failure, so it
+does not count toward the stop after three identical failed calls.
+
 Remote MCP discovery requires a matching origin admitted on the command line or in the current interactive session. Interactive grants are cleared on `/new` and `/resume`. The REPL sets the new or restored workspace roots before remote discovery. [The remote transport](../wippen/safety/remote_endpoint.py) checks each HTTP exchange against the approved origin. One private broker route and connection pool stay open for each server session. Each new socket receives a fresh numeric address check while the pool preserves origin certificate verification and can maintain a long-lived event stream. [The scope owner](../wippen/tools/mcp_tools.py) closes a remote server before discovering its replacement after a workspace change. Advertised tools keep their original schemas and dispatch only to a replacement with a matching definition.
 
 The registry fixes the names, complete parameter schemas and permissions of MCP tools when the session starts. Adapters that support appending definitions put the complete built-in tools and `load_tool` in the initial `tools`. The catalog is sent with the description of `load_tool`, and each MCP tool has only its name and a one-line summary in the catalog. Other tools are declared in full at startup as usual.
@@ -206,9 +214,11 @@ a disconnect and a process stop.
 
 The tool scheduler tracks consecutive failures for each input. Automatic
 refusals count as failures; a person's own denial and a nonzero shell exit
-do not. Identical neighboring invocations complete in order so a third
-failure can stop further dispatch. Interactive mode asks inline whether to
-continue before another model request. One-shot runs and child sessions stop
+do not. A background child counts when it settles, as the outcome of its
+launch call, before the next batch dispatches anything. Identical
+neighboring invocations complete in order so a third failure can stop
+further dispatch. Interactive mode asks inline whether to continue before
+another model request. One-shot runs and child sessions stop
 with their paired results and usage. The decision is durable in the log
 before any skipped siblings.
 
@@ -339,7 +349,23 @@ When a session starts, `ToolRegistry` sorts capabilities by name and saves their
 
 [Child execution](../wippen/tools/subagents.py) creates an independent client, history, registry and log for each child. Resumed histories that recorded `run_readonly_subagent` keep its read and search contract. `run_subagent` declares read or write access and can delegate again. Each child receives a snapshot of its parent's workspace and permission rules, and a write request needs a write-capable parent. Write access adds the built-in file writers and a confined offline shell. Child registries use the parent's filesystem scope and permission policy. The child shell requires confinement even when the primary shell uses its user-configured host opt-out. Remote MCP and outbound network capabilities stay with the primary session.
 
-[The tree limits](../wippen/tools/child_limits.py) count active descendants across all depths and keep one workspace write lease across the primary session and children. The defaults are six active descendants, kept as the release default after the [slot measurement](stage-3-child-slots.md), and depth two, with the primary session at depth zero. A launch that exceeds capacity returns immediately. The registry evaluates permissions and obtains approval before the actual file operation takes the lease. The primary shell holds that lease through launcher teardown. The session owning the terminal answers child prompts and records each operation's approval in the child's own log.
+[The tree limits](../wippen/tools/child_limits.py) count active descendants across all depths and keep one workspace write lease across the primary session and children. The defaults are six active descendants, kept as the release default after the [slot measurement](stage-3-child-slots.md), and depth one, with the primary session at depth zero. Set `--child-depth 2` for grandchildren. Foreground write-capable children form serial barriers in each batch. Independent reads can still overlap. A repeated identical fresh foreground read in a contiguous sequence of child reads gets its own skipped result. Session follow-ups and background jobs remain independent. A continued writer receives its current tool list in the logged follow-up input, while the saved prefix and live registry remain separate. A launch that exceeds capacity returns immediately. The registry evaluates permissions and obtains approval before the actual file operation takes the lease. The primary shell holds that lease through launcher teardown. The session owning the terminal answers child prompts and records each operation's approval in the child's own log.
+
+An optional `review: true` on `run_subagent` requires a fresh read-only child.
+The first logged task asks it to check defaults, seek counterexamples and cite
+evidence. Review and ordinary investigation are distinct for duplicate detection.
+The parent still judges conflicting findings against the user's requirement.
+No review starts automatically.
+
+New sessions advertise background execution only with a finite positive child
+deadline and offer write access only when the parent can delegate it. The
+registry retains the full validator and live permission checks for existing
+calls. New CLI children receive their workspace paths and access modes in
+the logged system prompt. Continuations reuse the recorded prompt. An output
+limit returns the child ID and a suggestion to check existing work and narrow
+the next step. It never automatically repeats the operation.
+
+`run_subagent` with `background: true` starts a fresh child and returns its ID at once. It requires a finite `--child-timeout`, and each background run takes a slot in the same tree limits. A finished run is recorded once in `subagent.linked` and reported to the parent as a completion notice. `send_message` sends data, never approval, to a live parent, direct child or sibling by exact session ID. `wait_agents` observes direct background children for up to 60 seconds, and `interrupt_agent` asks one of them to stop. [Session messaging](messaging.md) covers delivery, wakes and budgets.
 
 `run_subagent` returns the child session ID. A follow-up passes this ID and a new task, verifies an existing `subagent.linked` record in the same parent's log, then reopens the finished child's own conversation under the current grants. The child uses only previously advertised handlers that remain available. The parent is charged only the follow-up's usage. The existing exclusive log lock protects concurrent follow-ups.
 
@@ -369,6 +395,14 @@ The shell capability identifies the agreed [destructive command families](../wip
 A multi-directory session consists of the primary directory and the directories added in input order. Relative paths resolve from the primary directory, and files in additional directories can be referenced by absolute path. Tools first resolve symbolic links, then check that the target is still inside an allowed directory. The restrictions on environment files apply in all directories. At startup, `--load-dir-config` explicitly allows loading the `AGENTS.md`, `.wippen/config.json`, skills and commands of additional directories. When a directory is added mid-session, the command layer appends a conversation message and records an event. The tool list and the system prefix keep their original values.
 
 ### Built-in tools and session todos
+
+The foreground `wait` tool pauses for 1 to 3600 seconds per request using a
+monotonic deadline. It checks cancellation and returns early for pending messages,
+for a background child that has finished, and for one that needs an approval. The
+session collects results and asks for approvals between tool batches.
+It does not run shell commands, verify an external outcome or extend a deadline.
+Verification guidance asks the model to check observable requirements and
+identify gaps without adding a compulsory turn.
 
 The built-in file tools read and write through the same directory resolver. An edit looks for one occurrence after normalizing line endings and treating a leading byte order mark as optional in the supplied text. It preserves the file's existing mark and the bytes outside the match. Replacement lines use the matched line ending where available. Before replacing the file, it checks that the file has not changed since it was opened for the edit. A write first writes a temporary file next to the target and then replaces the target atomically. Search applies nested Git ignore rules per directory and limits the number of results returned. The Python standard library has no Git ignore semantics, so PathSpec 0.12.1 is pinned. The rules and the interface were compared against [gitignore(5)](https://git-scm.com/docs/gitignore) and [PathSpec](https://pypi.org/project/pathspec/0.12.1/) on 2026-12-01.
 
@@ -431,14 +465,22 @@ Automatic compaction defaults to 90% of usable input after a fixed 1,024-token r
 
 Generation asks for the published output ceiling up to 256,000 tokens, with a 32,000-token fallback. The request leaves 1% window headroom, applies 15% safety margin to an estimated input, and respects the explicit output cap. A larger output allowance can increase the amount by which one in-flight request exceeds `--max-cost`. [Output fitting and margins, checked 2026-12-02](https://github.com/anomalyco/opencode/blob/43a85e8/packages/core/src/session/model-request.ts)
 
-Generation, count and compaction retry explicit transient failures at most four times before receiving output. A Retry-After above 120 seconds ends the operation immediately. Actual HTTP rejections before output count as zero. Stream and transport failures with no usage remain unknown. The retry event records the measured wait, whether the wait was interrupted, and, for counting and compaction, the operation.
+Generation, count and compaction retry explicit transient failures at most four times before receiving output. On the first attempt, a stream on any of the four protocols can also retry once after some output, if that output was only reasoning or calls to Wippen's own tools, finished or not. This covers a stream that ends early, a dropped connection, a read timeout and an explicit transient error. Visible text, a refusal and any other output rule it out. So does a token or USD limit, because the lost attempt reports no usage to count. No function runs from the lost attempt, and a failed recovery ends the turn. An event type that Wippen does not know carries no output on its own and leaves the normal retry in place. A Retry-After above 120 seconds ends the operation immediately. Actual HTTP rejections before output count as zero. Stream and transport failures with no usage remain unknown. The retry event records the measured wait, whether the wait was interrupted, and, for counting and compaction, the operation.
+
+A failed Responses terminal event with reported usage or output ends the
+attempt through the normal metering path. Its tool calls are never replayed.
+
+New CLI sessions ask for evidence under the requested conditions. When a changed,
+nonempty todo list is fully complete, its tool result prompts a check for missing
+or proxy evidence. Text handoffs ask to preserve measurements, conditions and
+contradictions. These instructions add no completion gate or extra request.
 
 For endpoints without native compaction, the same model writes a handoff from a bounded text projection while tool dispatch is disabled. The author's retention rule chooses the recent messages to keep. If the new window, with its summary, would still exceed the usable input, the oldest retained images are replaced with text placeholders, based on the context meter's flat media estimate. The handoff carries the objective, constraints, evidence, decisions and next step. Its structure draws on the upstream handoff templates checked on 2026-12-02. [Codex handoff template](https://github.com/openai/codex/blob/main/codex-rs/prompts/templates/compact/prompt.md) · [OpenCode compaction template](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/session/compaction.ts)
 - *Automatic compaction is on by default* at 90% of the usable input, checked before a new message and between tool steps (task 25). Codex uses 90%, OpenCode about 85%.
 - *A summary fallback for protocols without native compaction* (task 25): the same model writes a handoff summary; messages are kept by the author's `/compact` rule; the author approved the prompt on 2026-12-02.
 - *Overflow*: compact and retry once; if the input still does not fit, withdraw it with the mechanism from the attachment design (task 25).
 - *One compaction implementation* serves automatic, manual and overflow compaction; the REPL only triggers it (task 25). `--compact-after-turn` counts turns within the current message.
-- *Retries* (task 26): 429, 5xx, connection failures and timeouts are retried up to 4 times with exponential backoff, honouring `Retry-After`, only before any output arrived; each retry is an event, adapters classify the errors, and the wait counts as model time.
+- *Retries* (task 26): 429, 5xx, connection failures and timeouts are retried up to 4 times with exponential backoff, honouring `Retry-After`, before output. The single recovery after provisional output, described above, has its own stricter conditions. Each retry is an event. Adapters classify the errors, and the wait counts as model time.
 
 **State ownership and structure**
 - *Approvals remembered for a session* are logged and asked again after resume: the one exception to the source-of-truth rule, as in Codex. Lasting rules belong to stage 3.

@@ -265,6 +265,12 @@ class EventLog:
             raise RuntimeError("Event log is not open")
         if self._write_failed:
             raise OSError("Session log write outcome unknown. Close and resume the session.")
+        cancelled = event == "reply.finished" and data.get("stop_reason") == "cancelled"
+        if cancelled and self.version < 8 and self.inbox.used:
+            # Replay pauses on a cancelled reply only from v8, so an older
+            # writer's cancel holds nothing. A Tab queued during this run is
+            # still only in the spool, so record the hold explicitly.
+            self.append("inbox.paused")
         if self._torn_tail is not None:
             # A torn final write is removed together with the first record
             # written after it, which reports its length. A writer that stops
@@ -294,7 +300,6 @@ class EventLog:
             self._torn_tail = None
         self._file.write(line)
         self._file.flush()
-        cancelled = event == "reply.finished" and data.get("stop_reason") == "cancelled"
         if (cancelled or "inbox" in data or "background_run_id" in data or event in {
                 "inbox.discarded", "inbox.paused", "inbox.resumed",
                 "file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}):
@@ -303,7 +308,7 @@ class EventLog:
         self.version = version
         self._costs = costs
         if cancelled or event.startswith("inbox.") or event == "user.message" or "background_run_id" in data:
-            self.inbox.receipts.advance(event, data, self._sequence)
+            self.inbox.receipts.advance(event, data, self._sequence, version)
         self._write_failed = False
         for listener in self._listeners:
             listener(event, data)

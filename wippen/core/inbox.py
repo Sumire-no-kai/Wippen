@@ -13,6 +13,9 @@ from .events import EventLog, _lock_writer
 from .session_visibility import SESSION_ID, is_hidden
 
 MAX_BYTES = 8192
+# Per class: user input (steer and queue) and agent mail each have their own
+# limit, so chatty agents can never block the user. Completions are bounded
+# by admitted background runs instead.
 MAX_PENDING = 64
 MAX_WAKES = 2
 
@@ -108,9 +111,12 @@ class Receipts:
     def revision(self) -> int:
         return self.instructions.revision
 
-    def advance(self, event: str, data: dict, sequence: int) -> None:
+    def advance(self, event: str, data: dict, sequence: int, version: int) -> None:
         """Apply committed records identically on the live writer and replay."""
-        if event == "inbox.paused" or event == "reply.finished" and data.get("stop_reason") == "cancelled":
+        # Writers before v8 had no inbox. Their cancelled replies hold nothing,
+        # and pausing on them would show a hint and invite a v8 record.
+        if event == "inbox.paused" or (event == "reply.finished" and data.get("stop_reason") == "cancelled"
+                                       and version >= 8):
             self.paused = True
         elif event == "inbox.resumed":
             self.paused = False
@@ -255,10 +261,20 @@ class Inbox:
                 if old.id == entry.id:
                     self._sync_directory()
                     return old.sequence
-            if kind != "completion" and sum(row.kind != "completion" for row in rows) >= MAX_PENDING:
+            if kind != "completion" and sum(row.kind != "completion" and row.user == entry.user
+                                            for row in rows) >= MAX_PENDING:
                 raise InboxError("Inbox full. Wait for delivery or discard a pending message.")
             self._publish(seq + 1, [*rows, entry], submitted=entry)
             return seq
+
+    @property
+    def used(self) -> bool:
+        """Whether this session has journaled or staged any message.
+
+        A pause holds only messaging work, so a session without any never
+        records one. That keeps older logs at their version.
+        """
+        return self.log.version >= 8 or self.path.exists()
 
     def pending(self) -> list[Entry]:
         if not self.path.exists():
@@ -266,7 +282,7 @@ class Inbox:
         with self._locked():
             return self._read()[1]
 
-    def select(self, *, idle: bool, byte_limit: int, allow_wake: bool = True, first_request: bool = False,
+    def select(self, *, idle: bool, byte_limit: int, allow_wake: bool = True,
                steers_only: bool = False, queued_only: bool = False) -> list[Entry]:
         """Select an eligible prefix. A queued input always gets its own run."""
         task = self.receipts.instructions.task
@@ -275,10 +291,6 @@ class Inbox:
         rows = [row for row in self.pending() if row.kind != "steer" or row.target == task]
         if steers_only:
             rows = [row for row in rows if row.kind == "steer"]
-        elif first_request:
-            # The composer already admitted the user. Late steering still
-            # belongs to the next complete tool boundary.
-            rows = [row for row in rows if not row.user]
         elif idle:
             if self.receipts.paused:
                 return []
@@ -298,7 +310,7 @@ class Inbox:
         for row in rows:
             used += len(row.render().encode()) + (2 if batch else 0)
             if used > byte_limit:
-                if not batch and not first_request:
+                if not batch:
                     raise InboxError(f"Message {row.sequence} cannot fit. Shorten or discard it with /tasks discard {row.sequence}.")
                 break
             batch.append(row)
@@ -306,15 +318,18 @@ class Inbox:
                 else row for row in batch]
 
     def discard(self, sequence: int) -> None:
+        """Only the idle owner discards. Never hold the producer lock across a journal callback."""
         with self._locked():
             seq, rows = self._read()
             match = next((row for row in rows if row.sequence == sequence), None)
             if match is None:
                 raise InboxError("No pending message with that sequence.")
-            if match.kind == "completion":
-                # Otherwise reconciliation could recreate a dismissed notice.
-                self.log.append("inbox.discarded", id=match.id, sequence=sequence)
-            self._publish(seq, [row for row in rows if row.sequence != sequence])
+            if match.kind != "completion":
+                self._publish(seq, [row for row in rows if row.sequence != sequence])
+                return
+        # Otherwise reconciliation could recreate a dismissed notice. Like a
+        # delivery receipt, this hides the row at once. The next rewrite prunes it.
+        self.log.append("inbox.discarded", id=match.id, sequence=sequence)
 
     def commit(self, rows: list[Entry], *, turn: int, new_input: bool = False, wake: bool = False) -> None:
         """Only the owner can remove entries. Never hold the producer lock across a UI callback."""
@@ -332,6 +347,7 @@ class Inbox:
         text = rendered(rows)
         data = dict(turn=turn, text=text, inbox=[asdict(item) for item in rows])
         if new_input:
-            self.log.append("user.message", **data, typed=text if rows[0].user else "")
+            # Delivered text is literal and stages no media.
+            self.log.append("user.message", **data, typed=text if rows[0].user else "", draft_attachment_count=0)
         else:
             self.log.append("inbox.delivered", **data, wake=wake)

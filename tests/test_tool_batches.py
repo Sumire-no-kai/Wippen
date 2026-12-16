@@ -9,7 +9,7 @@ from unittest.mock import patch
 from wippen.core.context import ContextLimits, InputCount, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession, run
-from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall
+from wippen.core.messages import AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall, ToolResult
 from wippen.core.tool_batches import ToolFailureStreak, _interval_union_ns, execute_tool_batch, plan_tool_groups
 from wippen.core.tool_registry import (
     ToolError, ToolInterrupted, Tool, ToolApproval, ToolDefinition, ToolRegistry, call_identity,
@@ -202,6 +202,39 @@ class ToolBatchTests(unittest.TestCase):
         self.assertEqual((stopped, prompted), ([[False, False, True]] * 2, ["because no one could approve it"]))
         self.assertEqual({row["data"]["source"] for row in events if row["event"] == "tool.approval"}, {"unknown_outcome"})
         self.assertEqual(ran, [])
+
+    def test_background_children_count_when_they_settle_and_launches_and_waits_do_not(self):
+        reports = []
+
+        class Launch:
+            definition = ToolDefinition("run_subagent", "A fixture", {"type": "object"}, source="subagent")
+            parallel_safe = True
+
+            def invoke(self, call, context):
+                reports.append(context.report_settlement)
+                return "Status: running."
+
+        registry = ToolRegistry((Launch(), tool("wait_agents", lambda arguments: "{}", parallel_safe=False)))
+        launch = {"task": "Same task", "background": True}
+        batches = []
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            streak = ToolFailureStreak()
+            # A completed child resets the count, as any other success does.
+            for n, status in enumerate(("failed", "completed", "failed", "timed out", "failed")):
+                batches.append(execute_tool_batch([ToolCall(f"l{n}", "run_subagent", launch)], registry, log, 2 * n + 1,
+                                                  failure_streak=streak))
+                batches.append(execute_tool_batch([ToolCall(f"w{n}", "wait_agents", {})], registry, log, 2 * n + 2,
+                                                  failure_streak=streak))
+                reports[-1](ToolResult(f"l{n}", f"Child {status}.", status != "completed"))
+            last = execute_tool_batch([ToolCall("l5", "run_subagent", launch)], registry, log, 11, failure_streak=streak)
+            events = [json.loads(line) for line in log.path.read_text().splitlines()]
+        self.assertEqual([batch.stopped_after_repetition for batch in batches], [False] * 10)
+        self.assertTrue(last.stopped_after_repetition)
+        self.assertEqual(last.results, (ToolResult("l5", "Tool skipped: repeated_tool_failure.", True),))
+        self.assertEqual(len(reports), 5)
+        decision, = [row["data"] for row in events if row["event"] == "tool.repeat_failure"]
+        self.assertEqual((decision["call_id"], decision["turn"], decision["failures"], decision["decision"]),
+                         ("l4", 11, 3, "stop"))
 
     def test_a_persons_own_denial_does_not_count(self):
         write = tool("write", lambda arguments: "written", read_only=False)

@@ -118,6 +118,9 @@ class ToolContext:
     report_unknown_outcome: Callable[[], None] | None = None
     agents: "Agents | None" = None
     background_approval: Callable[[ToolCall], "ToolApproval"] | None = None
+    # A background launch reports its child's final result here when the
+    # owner settles it, so repeated failures count as they would in the foreground.
+    report_settlement: Callable[[ToolResult], None] | None = None
 
 
 class ToolBudget:
@@ -234,6 +237,10 @@ class ToolRegistry:
             # fetching external schemas. See docs/architecture.md.
             self._validators[definition.name] = validator(definition.parameters, registry=Registry())
             self._tools[definition.name] = tool
+            # A fresh session can advertise a subset of the arguments used
+            # by older transcripts. Keep validation and live admission intact.
+            if (parameters := getattr(tool, "advertised_parameters", None)) is not None:
+                definition = replace(definition, parameters=deepcopy(parameters))
             self._definitions[definition.name] = definition
 
     @property

@@ -39,7 +39,7 @@ from ..core.cost import PriceCall, TaskBaseline
 from ..core.context import ContextLimits, ContextMeter, ContextPolicy
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
 from .composer import Composer
-from ..core.inbox import Entry, InboxError, rendered, starts_task
+from ..core.inbox import MAX_WAKES, Entry, InboxError, rendered, starts_task
 from ..core.events import EventLog, LogUnavailable
 from .interaction import (
     Approval, ApprovalChoice, ApprovalRequest, Command, CompletionSource, Suggestion, TodoItem, TodoSource,
@@ -246,6 +246,9 @@ class Repl:
         window.height = self._input_height
         self._log: EventLog | None = None
         self._session_resources = ExitStack()
+        self._reconcile_error: str | None = None
+        # The last explanation of skipped pending messages, shown once.
+        self._waiting_hint = ""
         self._exit_status: int | None = None
         self._clock: Callable[[], float] = monotonic
         self._quit_armed_until: float | None = None
@@ -317,11 +320,13 @@ class Repl:
             if self.settings.on_start is not None:
                 self.settings.on_start(self)
             while self._exit_status is None:
-                if self._draft is None and not self._attachments:
-                    if self._withdrawn_drafts:
+                # After one ctrl+c the prompt returns unchanged, so a second
+                # press quits instead of stopping a request started in between.
+                if self._quit_armed_until is None:
+                    if self._draft is None and not self._attachments and self._withdrawn_drafts:
                         self._set_draft(self._withdrawn_drafts.pop())
                         self.display.notice("Restored the earlier rejected input for editing.")
-                    elif self._deliver_waiting():
+                    if self._deliver_waiting():
                         continue
                 try:
                     draft = self._draft
@@ -330,8 +335,11 @@ class Repl:
                         placeholder=FormattedText([("class:placeholder", "Ask Wippen. / opens commands.")]),
                     )
                 except KeyboardInterrupt:
+                    cleared = draft is not None or bool(self._attachments or self._prompt.default_buffer.text.strip())
                     self._draft = None
                     self._attachments.clear()
+                    if cleared:
+                        self._pause_held_work()
                     now = self._clock()
                     if self._quit_armed_until is not None and now <= self._quit_armed_until:
                         break
@@ -429,23 +437,52 @@ class Repl:
                     return
                 self.display.notice("The reply has arrived. Saving it before exiting.")
 
+    def _pause_held_work(self) -> None:
+        """Treat ctrl+c on unsent text as a stop for the work that text was holding back.
+
+        Otherwise clearing the editor would start the next queued task at once.
+        """
+        if not self.live_input or self.log.inbox.receipts.paused:
+            return
+        try:
+            pending = self.log.inbox.pending()
+        except InboxError as exc:
+            self.display.error(str(exc))
+            return
+        task = self.log.inbox.receipts.instructions.task
+        # A correction held for an earlier task never starts by itself.
+        if any(row.kind != "steer" or row.target == task for row in pending):
+            self.log.append("inbox.paused")
+            self.display.hint("Automatic delivery paused. Use /tasks resume or send a new input.")
+
     def _deliver_waiting(self) -> bool:
         if not self.live_input or self.log.inbox.receipts.paused:
             return False
+        # Unsent text in the editor holds back new tasks and agent messages.
+        # A late correction still belongs to the task that has just answered,
+        # so it goes first and the text stays in the editor.
+        held = self._draft is not None or bool(self._attachments)
         try:
             limits = self.settings.limits
             limit = limits.allowed_input(limits.reserve(limits.max_output_tokens or 1024))
             byte_limit = max(0, limit - 32) * 3
-            items = self.log.inbox.select(idle=True, byte_limit=byte_limit)
+            if held:
+                # One correction per run, as at a free editor.
+                items = self.log.inbox.select(idle=True, byte_limit=byte_limit, steers_only=True)[:1]
+            else:
+                items = self.log.inbox.select(idle=True, byte_limit=byte_limit)
             if not items:
-                if self.log.inbox.pending():
-                    self.display.hint("Automatic replies paused. /tasks shows pending messages.")
+                # Say why waiting messages stay put once, not at every prompt.
+                reason = "" if held else self._waiting_reason()
+                if reason and reason != self._waiting_hint:
+                    self.display.hint(reason)
+                self._waiting_hint = reason
                 return False
             before = self.log.sequence
             try:
                 self.send(rendered(items), entries=items)
             except _TaskBudgetError as exc:
-                items = self.log.inbox.select(idle=True, byte_limit=byte_limit, queued_only=True)
+                items = [] if held else self.log.inbox.select(idle=True, byte_limit=byte_limit, queued_only=True)
                 if not items:
                     raise
                 self.display.hint(str(exc))
@@ -454,6 +491,19 @@ class Repl:
         except InboxError as exc:
             self.display.error(str(exc))
             return False
+
+    def _waiting_reason(self) -> str:
+        """Explain pending messages that the idle selection skipped, or return "" if there are none."""
+        pending = self.log.inbox.pending()
+        task = self.log.inbox.receipts.instructions.task
+        held = [f"#{row.sequence}" for row in pending if row.kind == "steer" and row.target != task]
+        reasons = []
+        # Queued tasks and current corrections are always selected, so the rest is agent mail.
+        if len(held) < len(pending):
+            reasons.append(f"Agent messages wait for your next input: automatic replies stop after {MAX_WAKES} in a row.")
+        if held:
+            reasons.append(f"Corrections held for an earlier task: {', '.join(held)}. /tasks discard NUMBER removes one.")
+        return " ".join(reasons)
 
     def _remaining_budget(self, baseline: TaskBaseline) -> tuple[int | None, Decimal | None]:
         """Use the existing session totals, including child settlements on resume."""
@@ -498,19 +548,23 @@ class Repl:
             prepared = self.settings.prepare_input(source)
         message = prepared if isinstance(prepared, UserMessage) else UserMessage(prepared)
         previous, pending = self.conversation, list(self._pending)
+        # A delivered message leaves the editor's unsent text and staged
+        # attachments alone. The running editor shows the text meanwhile.
+        staged = () if entries else tuple(self._attachments)
+        kept = (self._draft.text or "") if entries and self._draft is not None else ""
         try:
             if isinstance(message, UnreadyAttachmentInput):
                 raise ModelError(message.attachment_error)
-            if self._attachments:
+            if staged:
                 blocks = message.content_blocks or (TextBlock(message.text),)
-                message = UserMessage.from_blocks((*blocks, *self._attachments))
+                message = UserMessage.from_blocks((*blocks, *staged))
             message, conversation = self._prepare_attachment_message(message)
         except ModelError as exc:
             self.display.error(str(exc))
             return
         text = message.text
         # The log keeps what was sent, so a resumed session sends it again.
-        draft_fields = {"draft_attachment_count": len(self._attachments)}
+        draft_fields = {"draft_attachment_count": len(staged)}
         before_request = self.log.inbox.receipts.instructions
         if entries:
             self.log.inbox.commit(entries, turn=self.turn + 1, new_input=True)
@@ -520,7 +574,8 @@ class Repl:
         input_sequence = self.log.sequence
         if self._task_baseline is not None and starts_task(entries):
             self._task_baseline = TaskBaseline(self.tokens, self.log.cost)
-        self._attachments.clear()
+        if not entries:
+            self._attachments.clear()
         self._draft = None
         self._refused_turn = None
         self._pending = []
@@ -544,6 +599,7 @@ class Repl:
         try:
             if self.live_input:
                 composer = self._composer = Composer(self)
+                composer.draft = kept
                 try:
                     result = composer.run(execute)
                     if composer.cancelled.is_set() and result.stop_reason != "cancelled":
@@ -591,7 +647,7 @@ class Repl:
             self.tokens += result.tokens
             self.last_timing = self._timing
             retry = input_draft({"typed": typed, "content_blocks": message.content_blocks, **draft_fields})
-            if self._draft is None:
+            if self._draft is None and not self._attachments:
                 self._set_draft(retry)
                 notice = "The message was not added. Edit the draft to retry."
             else:
@@ -608,7 +664,7 @@ class Repl:
         self.answer = result.answer or self.answer
         self.last_timing = self._timing
         self._log.append("reply.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens)
-        if self.log.inbox.receipts.paused:
+        if self.live_input and self.log.inbox.receipts.paused:
             self.display.hint("Automatic delivery paused. Use /tasks resume or send a new input.")
         recovery = ""
         if result.rejected_media is not None or self._refused_turn == result.last_turn:
@@ -875,7 +931,11 @@ class Repl:
 
     def _session_notices(self) -> None:
         """Show non-blocking notices once at each session opening."""
-        if self.log.inbox.receipts.paused:
+        if self._reconcile_error is not None:
+            self.display.error(f"Could not queue a background result. {self._reconcile_error} "
+                               "The result is saved in the log and is queued again when you resume this session.")
+        # Without live input nothing is delivered automatically, so there is nothing to resume.
+        if self.live_input and self.log.inbox.receipts.paused:
             self.display.hint("Automatic delivery paused. Use /tasks resume or send a new input.")
         if self.settings.rules is not None and (warning := self.settings.rules.cap_warning()) is not None:
             self.display.error(warning)
@@ -1055,9 +1115,11 @@ class Repl:
                 else:
                     self._task_baseline = None
                 opening.start(fields, interactive=True)
-                recovered_tokens = opening.log.agents.reconcile() if restored else 0
+                recovered_tokens, reconcile_error = self._reconcile(opening.log) if restored else (0, None)
             self._session_resources = resources.pop_all()
         self._log = opening.log
+        self._reconcile_error = reconcile_error
+        self._waiting_hint = ""
         self._allowed.clear()
         if self.settings.network is not None:
             self.settings.network.new_session()
@@ -1085,6 +1147,21 @@ class Repl:
             self.settings.current_log.attach(self._log)
         if finish_state is not None:
             finish_state()
+
+    @staticmethod
+    def _reconcile(log: EventLog) -> tuple[int, str | None]:
+        """Settle background runs an earlier process left open; return their tokens and any inbox error.
+
+        A run whose charge is linked but whose notice could not be published
+        is published by the next reconcile, so the session still opens. Its
+        tokens count now, as replay counts the linked record.
+        """
+        settled = {key for key, run in log.inbox.receipts.runs.items() if "status" in run}
+        try:
+            return log.agents.reconcile(), None
+        except InboxError as exc:
+            runs = log.inbox.receipts.runs.items()
+            return sum(run["tokens"] for key, run in runs if "status" in run and key not in settled), str(exc)
 
     def _sync_session_instructions(self, restored: RestoredSession) -> None:
         if "workspace_instructions" in self.settings.started:

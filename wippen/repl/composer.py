@@ -1,17 +1,26 @@
 """Run a cancellable session worker while the terminal thread owns input."""
 
+import signal
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextvars import copy_context
 from queue import Empty, SimpleQueue
-from threading import Event, Thread, current_thread
+from threading import Event, Thread, current_thread, main_thread
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 
 from ..core.inbox import Entry, InboxError, PublicationUnconfirmed
 from .display import STYLE
+
+
+def _in_reference(before_cursor: str) -> bool:
+    """Whether the cursor ends an `@word`, where the idle prompt completes a path."""
+    start = before_cursor.rfind("@")
+    return (start >= 0 and (start == 0 or before_cursor[start - 1].isspace())
+            and not any(char.isspace() for char in before_cursor[start + 1:]))
 
 
 class Composer:
@@ -40,6 +49,13 @@ class Composer:
                 return
             else:
                 kind = "queue" if event.key_sequence[-1].key == Keys.ControlI else "steer"
+                if kind == "queue" and _in_reference(buf.document.text_before_cursor):
+                    # At the idle prompt this Tab would complete a path. Do not
+                    # queue a fragment the user probably meant to finish.
+                    self._show(lambda: repl.display.hint(
+                        "@ references are not completed or expanded while running. "
+                        "Type a space first to queue the text as it is."))
+                    return
                 retry = self._unconfirmed
                 try:
                     if retry and (retry.kind, retry.text) == (kind, text):
@@ -142,17 +158,50 @@ class Composer:
                     )
                 except (KeyboardInterrupt, EOFError):
                     self.cancelled.set()
+                    if not self._ended.is_set():
+                        # The editor has closed, so say why the reply goes on for a moment.
+                        self.repl.display.notice("Stopping after the current operation.")
                     break
                 self.draft = self.prompt.default_buffer.text
                 if request is not None:
                     future, modal = request
                     self._complete(future, modal)
+                    # Keys read together with the modal's answer were kept as
+                    # type-ahead. A trailing Enter would send the unsent text.
+                    clear_typeahead(self.prompt.app.input)
         finally:
             # An EOF or renderer exception must not leave a worker blocked
             # waiting for an acknowledgement from a vanished terminal.
             if not self._ended.is_set():
                 self.cancelled.set()
+            self._drain(worker)
+            # Never promote the already published submission to a fresh idle draft.
+            if self._unconfirmed and self.draft.strip() == self._unconfirmed.text:
+                self.draft = ""
+        return outcome.result()
+
+    def _drain(self, worker: Thread) -> None:
+        """Answer the worker's remaining requests until it has ended.
+
+        By now the stop has been requested or the run has returned. With the
+        editor closed the terminal is in cooked mode, where Ctrl+C raises
+        KeyboardInterrupt at any bytecode, also outside a try block. The
+        caller would then recover the interrupted input from the log while
+        the worker can still write to it, so ignore Ctrl+C until it returns.
+        Only the main thread receives it. A Python handler, unlike SIG_IGN,
+        is not inherited by processes that tools start meanwhile.
+        """
+        main = current_thread() is main_thread()
+        pressed = Event()
+        previous = signal.signal(signal.SIGINT, lambda signum, frame: pressed.set()) if main else None
+        told = False
+        try:
             while worker.is_alive() or not self._requests.empty():
+                if pressed.is_set() and not told:
+                    # A blocked provider call, such as a compaction, can take
+                    # a while to return. Say so rather than appear frozen.
+                    self.repl.display.notice("Still stopping: waiting for the current operation to return.")
+                    told = True
                 try:
                     future, operation, modal = self._requests.get(timeout=0.05)
                 except Empty:
@@ -162,7 +211,6 @@ class Composer:
                 else:
                     self._complete(future, operation)
             worker.join()
-            # Never promote the already published submission to a fresh idle draft.
-            if self._unconfirmed and self.draft.strip() == self._unconfirmed.text:
-                self.draft = ""
-        return outcome.result()
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGINT, previous)

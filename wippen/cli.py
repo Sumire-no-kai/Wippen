@@ -50,7 +50,14 @@ from .tools.workspace import ReadError, Workspace, WorkspaceRoot, read_instructi
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol", "gemini": "gemini-3.8-flash"}
-SYSTEM = "Work inside the selected directory. Use read_file when needed and answer concisely."
+SYSTEM = (
+    "Work inside the selected directory. Use read_file when needed and answer concisely. "
+    "Check the requested outcomes directly, including relevant defaults, boundaries and failure cases. "
+    "Successful execution alone does not establish correctness. "
+    "Match each explicit requirement to evidence under the requested conditions. For numeric targets, "
+    "compare the measured value with the threshold. Label proxy checks and test independent inputs where relevant. "
+    "Reuse evidence, resolve discrepancies where feasible and report unmet or unverified requirements."
+)
 DEFAULT_ENDPOINTS = {
     "anthropic": ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
     "openai": ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
@@ -183,7 +190,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--yes", action="store_true", help="Allow tools with side effects for this run")
     parser.add_argument("--container-trusted", action="store_true",
                         help="Grant tool approvals in a detected Linux benchmark container")
-    parser.add_argument("--max-turns", type=int, help="Stop each message after this many turns (default: no limit)")
+    parser.add_argument("--max-turns", type=int, help="Stop each run after this many turns (default: no limit)")
     parser.add_argument("--token-budget", type=int,
                         help="Share this token limit across a task and its automatic replies (default: no limit)")
     parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD",
@@ -191,7 +198,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for child sessions")
     parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a child session")
     parser.add_argument("--child-timeout", type=int, help="Set a child session deadline in seconds")
-    parser.add_argument("--child-depth", type=int, help="Set the maximum child depth (default: 2)")
+    parser.add_argument("--child-depth", type=int, help="Set the maximum child depth (default: 1, direct children only)")
     parser.add_argument("--child-concurrency", type=int, help="Set the maximum active descendants (default: 6)")
     parser.add_argument("--max-output-tokens", type=int,
                         help="Cap output tokens for each response")

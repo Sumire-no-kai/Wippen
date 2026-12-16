@@ -32,22 +32,35 @@ are separate from opt-in memory and asynchronous review gating.
 The baseline includes source inspection and offline function checks. It covers
 the public CLI and local runtime. Live model quality, desktop UI behaviour and
 cloud services remain unverified. The implementation update below uses
-[Wippen at d24f223](https://github.com/Sumire-no-kai/Wippen/commit/d24f223fe8047ef63e858d09c0d5091bfbc266a5).
+[Wippen at 7b45023](https://github.com/Sumire-no-kai/Wippen/commit/7b4502323d2d07dec120b449e75554e9591ed064).
 The original comparison and measurements still refer to c0d8431.
 
 ## Stage 4 reliability
 
 [PR #389](https://github.com/Sumire-no-kai/Wippen/pull/389) completed the first
 [Messaging batch](https://github.com/Sumire-no-kai/Wippen/issues/371) on
-2026-12-12. The table separates implemented behaviour from remaining work across the twelve P0 comparisons.
+2026-12-12. Later changes that touch these comparisons:
 
-| Status at d24f223 | Comparison IDs | Evidence and next check |
+- [#393](https://github.com/Sumire-no-kai/Wippen/pull/393) fixed the problems
+  found in a review of that batch. Mail no longer travels with a new input's
+  first request. A child that closes passes unread results to its parent.
+- [#404](https://github.com/Sumire-no-kai/Wippen/pull/404) runs foreground
+  writers in one batch one after another and sets the default child depth to one.
+- [#408](https://github.com/Sumire-no-kai/Wippen/pull/408) added an optional
+  read-only review by a fresh child. It is not tied to a delivered revision.
+- [#410](https://github.com/Sumire-no-kai/Wippen/pull/410) ends a wait when a
+  background child finishes or needs an approval.
+
+The table separates implemented behaviour from remaining work across the twelve P0 comparisons.
+
+| Status at 7b45023 | Comparison IDs | Evidence and next check |
 |---|---|---|
 | Implemented for session messaging | 2, 45, 46, 53 | Keep [terminal input](../tests/test_messaging_ui.py), [receipt replay](../tests/test_inbox.py) and [background recovery](../tests/test_background.py) as regression tests. Physical console qualification remains open. |
 | Partly implemented | 17, 55, 57 | Delivered corrections survive delegation and replay. [The task view](../wippen/repl/session.py) shows live progress. Team dependencies, objective acceptance and a structured record of missing evidence remain open. |
-| Design only | 44, 54, 47, 48, 50 | The existing child limits and shared writer lease are the starting point. Next isolate writes and verify integration, then add team claims and acceptance against a particular revision. |
+| Design only | 44, 54, 47, 48, 50 | The existing child limits, shared writer lease and optional review are the starting point. Isolate writes and verify integration first, then add team claims and acceptance against a particular revision. |
 
-Follow the [stage 4 order of work](stage-4-research.md#order-of-work).
+Follow the [stage 4 order of work](stage-4-research.md#order-of-work), after
+the release and evaluation work that the [plan](plan.md#work-from-the-minimax-code-comparison) puts first.
 Keep the [session journal](session-format.md) authoritative for what the model
 saw. The cases below describe both regressions to prevent and checks still
 needed for M4. M4 acceptance remains open.
@@ -140,7 +153,7 @@ Keep [Tapedeck's CLI boundary](plan.md#design-principles) and use the
 |---|---|---|
 | [78. Offline regressions](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/scripts/perf/run.mjs#L71) | Use a simulated model and fixed workspaces. Pair baseline and candidate runs after warm-up, alternating their order. Record the revision, platform, fixture digest, startup latency, records parsed, request bytes, CPU time and peak memory. | Compare an empty start, short and long histories, exact-ID resume among many unrelated logs, and a large tool set. Changing the distractor count should reveal any extra scans. Verify the same reconstructed state before comparing timings. |
 | [10. Request prefix](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/llm-context-inspector/prefix-comparator.ts#L65) | At each adapter's test transport classify identical, append-only, unexpected change, incomparable and new model or session. Link intended changes to [context boundaries](architecture.md#two-constraints-on-context). Diagnostics need the first changed path, lengths and cause only. | Exercise all four adapters with normal continuation, tool loading, changed instructions, compaction, resume and model switch. A tool rename and an edited old message must be distinguishable. Compare provider cache counts separately. |
-| [11. Whole-task cost](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/tui/src/headless/contract.ts#L35) | Extend the [existing ledger](../wippen/core/cost.py) and reports with a breakdown by logical request, attempts, children, compaction and review. Retain the original usage source and uncertainty. | Simulate a failed attempt followed by success, an interrupted child and an unpriced call. Reconcile known charges once after resume. Show unknown use or missing prices explicitly. Include failed work in cost per pass. |
+| [11. Whole-task cost](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/tui/src/headless/contract.ts#L35) | The [Harbor results reader](../bench/harbor/results.py) now sums known charges for every trial, including interrupted ones. Extend the [existing ledger](../wippen/core/cost.py) and reports with a breakdown by logical request, attempts, children, compaction and review. Retain the original usage source and uncertainty. | Simulate a failed attempt followed by success, an interrupted child and an unpriced call. Reconcile known charges once after resume. Show unknown use or missing prices explicitly. Include failed work in cost per pass. |
 | [71. One-shot answer schema](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/tui/src/headless/contract.ts#L62) | Add optional validation of the answer inside the [existing CLI result](../wippen/cli.py). Keep answer validity, tool outcome and run stop reason distinct. Decide supported schema features and failure signalling before exposing the option. | With the option absent, existing consumers see unchanged JSON. With it enabled, distinguish valid, empty, invalid JSON and valid JSON of the wrong shape. Preserve the answer and log. Never repeat an external write to repair formatting. |
 
 ### Tool discovery and results
