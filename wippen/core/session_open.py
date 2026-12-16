@@ -115,7 +115,8 @@ def current_branch(workdir: Path) -> str | None:
             else:
                 continue
             head = _short_text(git_dir / "HEAD")
-        except (OSError, UnicodeDecodeError):
+        except (OSError, ValueError):
+            # ValueError covers text that is not UTF-8 and a path with a null character.
             return None
         if head is None or not head.startswith("ref: refs/heads/"):
             return None

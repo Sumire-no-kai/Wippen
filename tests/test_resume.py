@@ -612,6 +612,13 @@ class ResumeTests(unittest.TestCase):
         resumed = [e["data"] for e in events_of(login) if e["event"] == "session.resumed"]
         self.assertEqual([data["git_branch"] for data in resumed], ["main"])
 
+    def test_a_damaged_worktree_pointer_does_not_stop_a_session_from_starting(self):
+        (self.root / "work" / ".git").write_bytes(b"gitdir: a\x00b\n")
+        self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
+        log, = self.logs()
+        self.assertNotIn("git_branch", events_of(log)[0]["data"])
+        self.assertEqual(events_of(log)[-1]["event"], "session.finished")
+
     def test_picker_explains_when_no_listed_session_can_continue(self):
         original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
         with EventLog(self.root / "logs") as other:
@@ -673,8 +680,10 @@ class CurrentBranchTests(unittest.TestCase):
             # A FIFO would block a plain open() until a writer appears.
             self.assertIsNone(current_branch(work))
         (self.root / "bad").mkdir()
-        (self.root / "bad" / ".git").write_text("not a pointer\n", encoding="utf-8")
-        self.assertIsNone(current_branch(self.root / "bad"))
+        for pointer in (b"not a pointer\n", b"gitdir: a\x00b\n", b"gitdir: \xff\n", b"gitdir: \n", b""):
+            with self.subTest(pointer=pointer):
+                (self.root / "bad" / ".git").write_bytes(pointer)
+                self.assertIsNone(current_branch(self.root / "bad"))
         (self.root / "dangling").mkdir()
         (self.root / "dangling" / ".git").write_text("gitdir: missing\n", encoding="utf-8")
         self.assertIsNone(current_branch(self.root / "dangling"))
