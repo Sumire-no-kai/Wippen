@@ -2,7 +2,7 @@
 
 Design for steps 6 and 7 of [Stage 4 research](stage-4-research.md#order-of-work).
 Parallel writers depend on [checkpoints](stage-4-checkpoints.md) and
-[messaging](stage-4-messaging.md). Teams also depend on error recovery.
+[messaging](messaging.md), which is built. Teams also depend on error recovery.
 The [decision record](plan.md#decision-record) fixes the isolated writing
 worktree from the parent's HEAD, integration with parent approval, separate
 directory leases outside Git, one fixed lead, persisted file mailboxes, a
@@ -163,9 +163,10 @@ once. Preserve unknown cost after a failed or cancelled request and refuse
 further spending when the configured limit cannot be enforced. There is no
 separate retry budget that can spend beyond the team allowance.
 
-Reuse the six live descendant slots and depth two by default. Use the same
-mail limits, automatic wake cap and explicit finite child deadline proposed
-in [messaging](stage-4-messaging.md#background-children-and-addressing).
+Reuse the six live descendant slots and the default child depth of one:
+members are direct children of the lead. Use the same mail limits, automatic
+wake cap and explicit finite child deadline as
+[messaging](messaging.md#where-does-concurrency-stop).
 Propose up to 64 task records per team to bound the locked JSON transaction.
 Keep completed records and dependency references until the lead explicitly
 ends or archives the team. Each team has one primary session and no

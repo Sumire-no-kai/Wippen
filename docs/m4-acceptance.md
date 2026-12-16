@@ -4,7 +4,7 @@
 three conditions in [M4](plan.md#stages-and-milestones). It follows the
 requirement, executable evidence and qualification format of
 [M3 acceptance](m3-acceptance.md). The relevant designs are
-[messaging](stage-4-messaging.md), [parallel writers and teams](stage-4-teams.md)
+[messaging](messaging.md), [parallel writers and teams](stage-4-teams.md)
 and [checkpoints and rewind](stage-4-checkpoints.md).
 
 Run against one recorded Wippen commit with the features under test.
