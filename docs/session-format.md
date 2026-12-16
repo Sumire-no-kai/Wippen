@@ -114,15 +114,15 @@ A `scores.csv` session that completes normally has two `model.started`, two `mod
 
 After three consecutive failures of the same call (tool name and canonical arguments) in one input, the run stops or asks. A failure is an error result from a call that ran or was rejected before it could run: an unknown tool, invalid arguments, a missing file, an error the tool raised or an MCP server reported, a command timeout or a launch failure. Automatic refusals count too: a permission rule, plan mode or a workspace boundary, a hook, or no one able to approve the call. A person's own denial does not count. A shell command that exits nonzero is an ordinary result, not a failure. Any result that is not a failure resets the count. A one-shot run then exits with status 1 and `stop_reason: "repeated_tool_failure"`. A child session stops with the same reason, also inside an interactive session, and returns it to its parent as a tool error. The partial answer, usage and paired tool results are retained. An interactive reply records the same reason when the user chooses Stop. Continue starts a fresh count within that input. A background child counts when it settles, as the outcome of its launch call: a failed or timed-out child is a failure, a completed one resets the count and a cancelled one does neither. The next tool batch counts these settlements before it dispatches anything. A successful launch and a successful `wait_agents` call leave the count unchanged.
 
-On an early stream end or a transient stream error, `model.finished` may record `provisional_output: true`
-when the adapter observed only provisional generation and the loop accepted a
+On an early stream end, a dropped connection, a read timeout or a transient stream error, `model.finished` may record `provisional_output: true`
+when the adapter observed only reasoning and calls to Wippen's own tools and the loop accepted a
 single recovery. The first signal retains its latency. The attempt has unknown
 billing and no replayable assistant message. Only a later terminal response
 can supply a tool call. The optional marker is for audit only.
 
 For stream errors, `model.finished` may carry an audit-only `stream_error`.
-Its `phase` is `before_output`, `provisional`, `visible` or `other` (an event
-outside the safe replay set). `visible_text` records whether text was emitted.
+Its `phase` is `before_output`, `provisional`, `visible` or `other` (output
+that cannot be replayed, such as a message item or a hosted tool call). `visible_text` records whether text was emitted.
 `code` and `type` are allowlisted labels, `unknown` for unrecognized values
 and null for absent fields. The Responses adapter includes `request_id` only
 for an HTTP request ID matching `req_` followed by 32 hexadecimal digits.

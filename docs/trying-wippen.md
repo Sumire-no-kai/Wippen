@@ -112,6 +112,8 @@ parent receives as the child's tool error. Resuming uses the recorded tool
 results and keeps the previous decision in the log.
 
 Transient model failures before output can retry with bounded random delays.
+A reply cut off while the model is still reasoning or writing a tool call is
+retried once, unless a token or USD limit is set.
 The wait respects the provider's `Retry-After`. The log records the elapsed wait.
 [Session format](session-format.md#v1-events)
 
