@@ -39,7 +39,7 @@ class Wait:
     definition = ToolDefinition(
         "wait",
         "Pause for a known delay in seconds instead of repeating shell sleeps. "
-        "May return early for messages. Check the outcome separately.",
+        "May return early for messages or background children. Check the outcome separately.",
         {"type": "object", "properties": {"seconds": {"type": "integer", "minimum": 1, "maximum": 3600}},
          "required": ["seconds"], "additionalProperties": False},
     )
@@ -56,6 +56,10 @@ class Wait:
             if remaining <= 0:
                 return f"Waited {seconds} seconds. No external status was checked."
             if context.agents is not None:
+                # The session collects results and asks for approvals between
+                # tool batches, so a child would otherwise wait for this delay.
+                if context.agents.needs_owner():
+                    return "Wait ended early. A background child has finished or needs approval."
                 inbox = context.agents.log.inbox
                 if any(row.kind != "queue" and (row.kind != "steer" or row.target == inbox.receipts.instructions.task)
                        for row in inbox.pending()):

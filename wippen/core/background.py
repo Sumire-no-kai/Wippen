@@ -204,6 +204,10 @@ class Agents:
             future.cancel()
             job.status = "running"
 
+    def needs_owner(self) -> bool:
+        """Whether a child has finished or waits for an approval only this session can give."""
+        return not self._prompts.empty() or any(job.done.is_set() for job in self._jobs.values())
+
     def _approve_waiting(self) -> None:
         while True:
             try:

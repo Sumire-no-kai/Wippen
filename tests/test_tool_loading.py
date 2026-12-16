@@ -165,14 +165,25 @@ class DeferredLoadingTests(unittest.TestCase):
         self.assertEqual(sum(e["event"] == "tool.loaded" for e in events), 1)
         outputs = {item["call_id"]: item["output"] for item in requests[-1][0]["input"]
                    if item.get("type") == "function_call_output"}
-        duplicate = json.loads(outputs["again"])
-        self.assertTrue(duplicate["is_error"])
-        outputs["again"] = duplicate["message"]
         for call in ("load", "again"):
             self.assertIn(f"Call {MCP_NAME} directly", outputs[call])
             self.assertIn('Required keys: ["query"]', outputs[call])
         self.assertIn("already available", outputs["again"])
         self.assertIn("MCP record found.", outputs["use"])
+
+    def test_repeated_loads_do_not_count_as_identical_failures(self):
+        again = [sse(terminal([response_call(f"load-{n}", LOAD_TOOL, {"name": MCP_NAME})])) for n in range(4)]
+        queue = iter([*again, sse(terminal([ANSWER]))])
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry = ToolRegistry([read_file_tool(root), Tool(MCP_TOOL, Mock())])
+            client, session = self.responses_session(
+                httpx2.Client(transport=httpx2.MockTransport(lambda _: next(queue))), registry.definitions)
+            with client, EventLog(root / "logs") as log:
+                result = run(session, log, root, conversation=Conversation.start("Find it."), max_turns=6,
+                             token_budget=None, context_limits=ContextLimits(18_000), on_text=lambda _: None,
+                             registry=registry)
+        self.assertEqual(result.stop_reason, "end_turn")
 
     def test_multi_load_then_separate_invocations_still_require_approval(self):
         other = "mcp_fixture_update"

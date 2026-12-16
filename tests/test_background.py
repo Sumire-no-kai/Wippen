@@ -29,10 +29,11 @@ from wippen.core.loop import run
 from wippen.core.messages import Conversation, ToolCall, UserMessage
 from wippen.core.sessions import ResumeError, restore, restore_before_input
 from wippen.core.tool_batches import execute_tool_batch
-from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolError, ToolRegistry
+from wippen.core.tool_registry import Tool, ToolApproval, ToolContext, ToolDefinition, ToolError, ToolRegistry
 from wippen.repl.session import Repl
 from wippen.safety.policy import PermissionPolicy
 from wippen.tools.agent_messages import AGENT_TOOLS
+from wippen.tools.builtins import Wait
 from wippen.tools.child_limits import ChildTree
 from wippen.tools.file_tools import read_file_tool
 from wippen.tools.subagents import SubagentTool
@@ -120,6 +121,30 @@ class BackgroundTests(TestCase):
         self.log.inbox.receipts = restore(self.log.path, STARTED).receipts
         self.log.agents.reconcile()
         self.assertFalse(self.log.inbox.pending())
+
+    def test_wait_returns_when_a_child_finishes_and_its_result_is_then_delivered(self):
+        registry = ToolRegistry((self.subagent(Session(reply("Child"))), Wait(), *AGENT_TOOLS))
+        parent = Session(reply(calls=(launch(), ToolCall("wait", "wait", {"seconds": 600}))),
+                         reply(calls=(ToolCall("short", "wait", {"seconds": 1}),)), reply("Done"))
+        started = monotonic()
+        self.assertEqual(self.run_parent(parent, registry).answer, "Done")
+        self.assertLess(monotonic() - started, 60)
+        waits = {row["data"]["call_id"]: row["data"]["text"] for row in entries(self.log.path)
+                 if row["event"] == "tool.finished"}
+        self.assertIn("background child", waits["wait"])
+        # The result is collected once, so it cannot keep ending later waits.
+        self.assertIn("Waited 1 seconds", waits["short"])
+
+    def test_wait_returns_for_a_child_approval(self):
+        agents = self.log.agents
+        job = SimpleNamespace(stop=Event(), deadline=monotonic() + 60, status="running", writable=False)
+        context = ToolContext(self.log.session_id, 1, lambda: False, None, agents=agents)
+        with ThreadPoolExecutor(1) as pool:
+            answer = pool.submit(agents.approve, job, lambda call: "approved", None)
+            text = Wait().invoke(ToolCall("wait", "wait", {"seconds": 600}), context)
+            agents._approve_waiting()
+            self.assertEqual(answer.result(timeout=5), "approved")
+        self.assertIn("needs approval", text)
 
     def test_both_parent_ceilings_prevent_a_second_request(self):
         parent = Session(reply(calls=(launch(),)))
