@@ -350,6 +350,12 @@ When a session starts, `ToolRegistry` sorts capabilities by name and saves their
 
 [The tree limits](../wippen/tools/child_limits.py) count active descendants across all depths and keep one workspace write lease across the primary session and children. The defaults are six active descendants, kept as the release default after the [slot measurement](stage-3-child-slots.md), and depth one, with the primary session at depth zero. Set `--child-depth 2` for grandchildren. Foreground write-capable children form serial barriers in each batch. Independent reads can still overlap. A repeated identical fresh foreground read in a contiguous sequence of child reads gets its own skipped result. Session follow-ups and background jobs remain independent. A continued writer receives its current tool list in the logged follow-up input, while the saved prefix and live registry remain separate. A launch that exceeds capacity returns immediately. The registry evaluates permissions and obtains approval before the actual file operation takes the lease. The primary shell holds that lease through launcher teardown. The session owning the terminal answers child prompts and records each operation's approval in the child's own log.
 
+An optional `review: true` on `run_subagent` requires a fresh read-only child.
+The first logged task asks it to check defaults, seek counterexamples and cite
+evidence. Review and ordinary investigation are distinct for duplicate detection.
+The parent still judges conflicting findings against the user's requirement.
+No review starts automatically.
+
 New sessions advertise background execution only with a finite positive child
 deadline and offer write access only when the parent can delegate it. The
 registry retains the full validator and live permission checks for existing
@@ -456,7 +462,15 @@ Automatic compaction defaults to 90% of usable input after a fixed 1,024-token r
 
 Generation asks for the published output ceiling up to 256,000 tokens, with a 32,000-token fallback. The request leaves 1% window headroom, applies 15% safety margin to an estimated input, and respects the explicit output cap. A larger output allowance can increase the amount by which one in-flight request exceeds `--max-cost`. [Output fitting and margins, checked 2026-12-02](https://github.com/anomalyco/opencode/blob/43a85e8/packages/core/src/session/model-request.ts)
 
-Generation, count and compaction retry explicit transient failures at most four times before receiving output. A stateless Responses stream ending early on the first attempt can also retry once after exclusively provisional reasoning or local function signals. Visible text, unrecognized events, hosted tools and a USD limit rule out this exception. No partial function runs and a failed recovery ends the turn. A Retry-After above 120 seconds ends the operation immediately. Actual HTTP rejections before output count as zero. Stream and transport failures with no usage remain unknown. The retry event records the measured wait, whether the wait was interrupted, and, for counting and compaction, the operation.
+Generation, count and compaction retry explicit transient failures at most four times before receiving output. A stateless Responses stream that ends early or reports an explicit transient error on the first attempt can also retry once after exclusively provisional reasoning or local function signals. Visible text, unrecognized events, hosted tools and a USD limit rule out this exception. No partial function runs and a failed recovery ends the turn. A Retry-After above 120 seconds ends the operation immediately. Actual HTTP rejections before output count as zero. Stream and transport failures with no usage remain unknown. The retry event records the measured wait, whether the wait was interrupted, and, for counting and compaction, the operation.
+
+A failed Responses terminal event with reported usage or output ends the
+attempt through the normal metering path. Its tool calls are never replayed.
+
+New CLI sessions ask for evidence under the requested conditions. When a changed,
+nonempty todo list is fully complete, its tool result prompts a check for missing
+or proxy evidence. Text handoffs ask to preserve measurements, conditions and
+contradictions. These instructions add no completion gate or extra request.
 
 For endpoints without native compaction, the same model writes a handoff from a bounded text projection while tool dispatch is disabled. The author's retention rule chooses the recent messages to keep. If the new window, with its summary, would still exceed the usable input, the oldest retained images are replaced with text placeholders, based on the context meter's flat media estimate. The handoff carries the objective, constraints, evidence, decisions and next step. Its structure draws on the upstream handoff templates checked on 2026-12-02. [Codex handoff template](https://github.com/openai/codex/blob/main/codex-rs/prompts/templates/compact/prompt.md) · [OpenCode compaction template](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/session/compaction.ts)
 - *Automatic compaction is on by default* at 90% of the usable input, checked before a new message and between tool steps (task 25). Codex uses 90%, OpenCode about 85%.

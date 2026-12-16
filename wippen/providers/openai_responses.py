@@ -1,6 +1,7 @@
 """Stateless OpenAI Responses adapter."""
 
 import json
+import re
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from functools import partial
@@ -10,7 +11,7 @@ import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
-from .retries import http_retry, stream_retry, transport_retry
+from .retries import TRANSIENT_STREAM_CODES, http_retry, stream_retry, transport_retry
 from .media import RESPONSES_INPUTS, SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
 from ..core.messages import (
@@ -30,6 +31,40 @@ REQUEST_OPTIONS = {
 INLINE_TOOL_MODELS = {"gpt-6.2-sol"}
 TERMINAL_EVENTS = {"response.completed", "response.incomplete", "response.failed"}
 STREAM_EOF = "OpenAI stream ended before a terminal response event."
+PERMANENT_ERRORS = frozenset({
+    "invalid_request_error", "invalid_request", "authentication_error", "permission_denied",
+    "insufficient_quota", "billing_hard_limit_reached", "context_length_exceeded", "model_not_found",
+    "content_policy_violation", "content_filter", "invalid_api_key",
+})
+
+
+def _stream_label(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str) and (value in PERMANENT_ERRORS or value in TRANSIENT_STREAM_CODES):
+        return value
+    return "unknown"
+
+
+def _stream_error(code: object, kind: object, request_id: str | None, phase: str, local_only: bool) -> ModelError:
+    """Handle flat events and SDK-intercepted envelopes without copying untrusted error text."""
+    code, kind = _stream_label(code), _stream_label(kind)
+    # A specific code (including an unknown one) takes precedence over a broad type.
+    label = code or kind or "unknown"
+    retry = stream_retry(label)
+    error: ModelError
+    if label == "context_length_exceeded" and local_only and phase == "before_output":
+        error = ContextWindowError("OpenAI generation stream exceeded the model's input context window.")
+    elif (retry is not None and kind not in PERMANENT_ERRORS
+          and local_only and phase in {"before_output", "provisional"}):
+        retry.provisional_output = phase == "provisional"
+        error = retry
+    else:
+        error = ModelError(f"OpenAI sent an error in the response stream ({label}).")
+    error.stream_error = {"code": code, "type": kind, "phase": phase, "visible_text": phase == "visible"}
+    if request_id and re.fullmatch(r"req_[0-9a-fA-F]{32}", request_id):
+        error.stream_error["request_id"] = request_id
+    return error
 
 
 class ResponsesSession(SessionMedia):
@@ -258,48 +293,46 @@ class ResponsesSession(SessionMedia):
     ) -> ModelReply:
         """Stream a terminal response and keep opaque output items for continuation."""
         # No local function can run until a terminal response has been decoded.
-        provisional = False
-        replayable = all(tool.get("type") == "function" for tool in request.get("tools", ()))
+        phase = "before_output"
+        local_only = all(tool.get("type") == "function" for tool in request.get("tools", ()))
+        request_id = None
+        stream = None
         try:
             with self._client.responses.create(
                 stream=True, truncation="disabled", max_output_tokens=output_tokens or self._output_tokens,
                 store=False, include=self._request_options["include"], **request,
             ) as stream:
+                request_id = stream.response.headers.get("x-request-id")
                 for event in stream:
                     if event.type in TERMINAL_EVENTS:
                         response = event.response
-                        error = getattr(response, "error", None)
-                        code = getattr(error, "code", None)
-                        if event.type == "response.failed" and (retry := stream_retry(code)) is not None:
-                            raise retry
+                        code = _stream_label(getattr(getattr(response, "error", None), "code", None))
+                        # A terminal failure can include billable usage or output. Preserve it
+                        # through the normal reply path and never replay a failed tool call.
+                        if (event.type == "response.failed" and code in TRANSIENT_STREAM_CODES
+                                and response.usage is None and not response.output):
+                            raise _stream_error(code, None, request_id, phase, local_only)
                         status = event.type.removeprefix("response.")
                         break
                     if event.type == "error":
-                        code = event.code
-                        if code == "context_length_exceeded":
-                            raise ContextWindowError("OpenAI generation stream exceeded the model's input context window.")
-                        retry = stream_retry(code if isinstance(code, str) else None)
-                        if retry is not None:
-                            raise retry
-                        detail = f" ({code})" if isinstance(code, str) and len(code) <= 80 and code.isidentifier() else ""
-                        raise ModelError(f"OpenAI sent an error in the response stream{detail}.")
+                        raise _stream_error(getattr(event, "code", None), None, request_id, phase, local_only)
                     if event.type in {"response.created", "response.in_progress", "response.queued"}:
                         continue
-                    if (event.type == "response.output_item.added"
-                            and getattr(getattr(event, "item", None), "type", None) in {"reasoning", "function_call"}):
-                        provisional = True
-                    elif event.type in {"response.reasoning_text.delta", "response.function_call_arguments.delta"}:
-                        provisional = True
-                    else:
-                        replayable = False
+                    if phase in {"before_output", "provisional"}:
+                        item_type = getattr(getattr(event, "item", None), "type", None)
+                        local_item = event.type == "response.output_item.added" and item_type in ("reasoning", "function_call")
+                        delta = event.type in {"response.reasoning_text.delta", "response.function_call_arguments.delta"}
+                        phase = "provisional" if local_item or delta else "other"
                     if event.type == "response.output_text.delta":
+                        if event.delta:
+                            phase = "visible"
                         on_text(event.delta)
                     elif event.type.endswith(".delta") or event.type == "response.output_item.added":
                         on_output()
                 else:
-                    if not replayable:
+                    if not local_only or phase not in {"before_output", "provisional"}:
                         raise ModelError(STREAM_EOF)
-                    raise RetryableModelError("connection", STREAM_EOF, provisional_output=provisional)
+                    raise RetryableModelError("connection", STREAM_EOF, provisional_output=phase == "provisional")
         except openai.APIStatusError as exc:
             retry = http_retry(exc.status_code, exc.response.headers)
             if retry is not None:
@@ -313,6 +346,9 @@ class ResponsesSession(SessionMedia):
         except openai.APIConnectionError as exc:
             raise transport_retry(exc, timeout=isinstance(exc, openai.APITimeoutError)) from exc
         except openai.APIError as exc:
+            # The SDK raises a plain APIError for a nested SSE error before yielding the event.
+            if stream is not None and type(exc) is openai.APIError:
+                raise _stream_error(exc.code, exc.type, request_id, phase, local_only) from None
             raise ModelError(f"OpenAI request failed ({type(exc).__name__}).") from exc
         except ValueError as exc:
             raise ModelError("OpenAI returned an invalid response stream.") from exc
@@ -328,7 +364,7 @@ class ResponsesSession(SessionMedia):
             or len({item.call_id for item in function_calls}) != len(function_calls)
         )
         calls = ()
-        if not invalid_calls:
+        if status != "failed" and not invalid_calls:
             try:
                 calls = tuple(
                     ToolCall(item.call_id, item.name, _decode_arguments(item.arguments))
@@ -347,7 +383,7 @@ class ResponsesSession(SessionMedia):
             detail = response.incomplete_details.reason if response.incomplete_details else None
             stop = {"max_output_tokens": "max_tokens", "content_filter": "refusal"}.get(detail, "error")
         elif status == "failed":
-            detail = response.error.code if response.error else None
+            detail = code
             stop = "context_limit" if detail == "context_length_exceeded" else "error"
         elif invalid_calls:
             detail = "invalid_function_calls"
@@ -369,7 +405,7 @@ class ResponsesSession(SessionMedia):
             usage=usage.to_dict() if usage is not None else None,
             tokens=usage.total_tokens if usage is not None else None,
             input_tokens=usage.input_tokens if usage is not None else None,
-            replayable=not invalid_calls,
+            replayable=status != "failed" and not invalid_calls,
         )
 
 

@@ -263,9 +263,11 @@ class SubagentTests(unittest.TestCase):
             self.assertNotIn("run_readonly_subagent", exposed)
             child_request = requests[1]
             self.assertIn("requested outcomes", requests[0]["messages"][0]["content"])
+            self.assertIn("compare the measured value with the threshold", requests[0]["messages"][0]["content"])
             delegate = next(t["function"] for t in requests[0]["tools"] if t["function"]["name"] == "run_subagent")
             self.assertIn("background", delegate["parameters"]["properties"])
             self.assertIn("known paths", delegate["description"])
+            self.assertIn("review", delegate["parameters"]["properties"])
             self.assertIn(json.dumps({"path": str(root.resolve()), "read_only": True}), child_request["messages"][0]["content"])
             self.assertEqual(child_request["model"], requests[0]["model"])
             self.assertIn("Keep the child answer brief.", child_request["messages"][0]["content"])

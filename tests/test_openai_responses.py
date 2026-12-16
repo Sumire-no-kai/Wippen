@@ -136,6 +136,55 @@ class OpenAIResponsesTests(unittest.TestCase):
                 self.assertEqual(json.loads(stdout.getvalue())["stop_reason"],
                                  "end_turn" if expected == 2 and not second_eof else "error")
 
+    def test_nested_stream_errors_are_classified_without_leaking_the_body(self):
+        provisional = {"type": "response.function_call_arguments.delta", "delta": "{",
+                       "item_id": "fc_test", "output_index": 0, "sequence_number": 0}
+        visible = {"type": "response.output_text.delta", "delta": "partial", "item_id": "msg_test",
+                   "output_index": 0, "content_index": 0, "sequence_number": 0}
+        request_id = "req_" + "c" * 32
+        for body, events, phase, retry, budget in (
+            ({"code": "server_error"}, [], "before_output", "server_error", False),
+            ({"type": "rate_limit_error"}, [], "before_output", "rate_limit", False),
+            ({"code": "rate_limit_exceeded"}, [provisional], "provisional", "rate_limit", False),
+            ({"code": "server_error"}, [provisional], "provisional", None, True),
+            ({"code": "server_error"}, [visible], "visible", None, False),
+            ({"code": "server_error"}, [{"type": "response.output_item.done", "item": CALL}], "other", None, False),
+            ({"code": "insufficient_quota", "type": "rate_limit_error"}, [], "before_output", None, False),
+            ({"code": "server_error", "type": "invalid_request_error"}, [], "before_output", None, False),
+            ({"type": "invalid_request_error"}, [], "before_output", None, False),
+            ({"code": "private_value", "type": "server_error"}, [], "before_output", None, False),
+            ({"code": ["private_value"]}, [], "before_output", None, False),
+        ):
+            with self.subTest(body=body, phase=phase, budget=budget), TemporaryDirectory() as tmp:
+                failure = sse(*events, {"type": "error", "error": {**body, "message": "private_value"}})
+                unknown = "private_value" in str(body)
+                failure.headers["x-request-id"] = "req_private_value" if unknown else request_id
+                _, requests, client = self.create_session(failure, sse(terminal([ANSWER])))
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    patch.dict(os.environ, {"OPENAI_API_KEY": "fixture"}, clear=True),
+                    patch.object(cli, "load_dotenv"), patch("openai.OpenAI", return_value=client),
+                    patch("wippen.core.retries.sleep"), redirect_stdout(stdout), redirect_stderr(stderr),
+                ):
+                    cli_main(["--provider", "openai", "--workdir", tmp, "--log-dir", str(Path(tmp) / "logs"),
+                              *(["--max-cost", "1"] if budget else []), "Check the fixture."])
+                path, = (Path(tmp) / "logs").glob("*.jsonl")
+                raw = path.read_text()
+                self.assertNotIn("private_value", raw + stdout.getvalue() + stderr.getvalue())
+                rows = [json.loads(line) for line in raw.splitlines()]
+                finished = [row["data"] for row in rows if row["event"] == "model.finished"]
+                self.assertEqual((len(requests), len(finished)), (2, 2) if retry else (1, 1))
+                self.assertEqual([r["data"]["error_class"] for r in rows if r["event"] == "model.retry"],
+                                 [retry] if retry else [])
+                self.assertFalse(any(r["event"] == "tool.started" for r in rows))
+                self.assertEqual(finished[0]["billing"], "unknown")
+                self.assertEqual(finished[0]["stream_error"], {
+                    "phase": phase, "visible_text": phase == "visible",
+                    "code": "unknown" if unknown else body.get("code"),
+                    "type": body.get("type"), **({} if unknown else {"request_id": request_id}),
+                })
+                self.assertEqual(json.loads(stdout.getvalue())["stop_reason"], "end_turn" if retry else "error")
+
     def test_replays_reasoning_tool_output_and_last_turn_without_server_state(self):
         session, requests, _ = self.create_session(
             sse({"type": "response.output_item.added", "item": CALL, "output_index": 1, "sequence_number": 0},
@@ -302,6 +351,19 @@ class OpenAIResponsesTests(unittest.TestCase):
         }))
         with self.assertRaisesRegex(ModelError, "temporary server error"):
             reply(session, Conversation.start("Read scores.csv."), allow_tools=True, on_output=lambda: None, on_text=self.fail)
+
+    def test_terminal_failure_retains_reported_usage_and_never_replays_a_tool(self):
+        for output in ([], [CALL]):
+            with self.subTest(output=output):
+                failed = terminal(output, "failed")
+                failed["response"]["error"] = {"code": "server_error", "message": "private"}
+                session, requests, _ = self.create_session(sse(failed))
+                result = reply(session, Conversation.start("Check."), allow_tools=True,
+                               on_output=lambda: None, on_text=self.fail)
+                self.assertEqual((result.stop_reason, result.provider_detail, result.usage), ("error", "server_error", USAGE))
+                self.assertFalse(result.replayable)
+                self.assertFalse(result.message.calls)
+                self.assertEqual(len(requests), 1)
 
     def test_unusable_compaction_retains_usage_and_tier(self):
         session, _, _ = self.create_session(
