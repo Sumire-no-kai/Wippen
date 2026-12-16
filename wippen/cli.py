@@ -52,9 +52,11 @@ DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_MODELS = {"anthropic": DEFAULT_MODEL, "openai": "gpt-6.2-sol", "gemini": "gemini-3.8-flash"}
 SYSTEM = (
     "Work inside the selected directory. Use read_file when needed and answer concisely. "
-    "Check the requested outcomes directly, including relevant boundary and failure cases. "
-    "Distinguish successful execution from evidence of correct results. "
-    "Reuse existing evidence and state any remaining gaps."
+    "Check the requested outcomes directly, including relevant defaults, boundaries and failure cases. "
+    "Successful execution alone does not establish correctness. "
+    "Match each explicit requirement to evidence under the requested conditions. For numeric targets, "
+    "compare the measured value with the threshold. Label proxy checks and test independent inputs where relevant. "
+    "Reuse evidence, resolve discrepancies where feasible and report unmet or unverified requirements."
 )
 DEFAULT_ENDPOINTS = {
     "anthropic": ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),

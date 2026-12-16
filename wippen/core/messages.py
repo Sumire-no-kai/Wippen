@@ -66,6 +66,7 @@ class ModelError(Exception):
     # A transport error or a status embedded in a successful stream is
     # different from an actual HTTP rejection.
     http_rejected = False
+    stream_error: dict[str, str | bool | None] | None = None
 
     def rejected_http(self) -> "ModelError":
         self.http_rejected = True

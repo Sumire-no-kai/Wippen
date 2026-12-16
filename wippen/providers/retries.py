@@ -15,6 +15,10 @@ from ..core.messages import RetryableModelError
 _DNS_ERRORS = {value: name for name, value in vars(socket).items()
                if name.startswith("EAI_") and isinstance(value, int)}
 _DNS_ERRORS[socket.EAI_NONAME] = "EAI_NONAME"
+_RATE_LIMIT = frozenset({"rate_limit", "rate_limit_error", "rate_limit_exceeded", "resource_exhausted", "429"})
+_SERVER_ERROR = frozenset({"overloaded", "overloaded_error", "server_error", "api_error", "internal",
+                           "internal_server_error", "unavailable", "service_unavailable", "500", "502", "503", "504", "529"})
+TRANSIENT_STREAM_CODES = _RATE_LIMIT | _SERVER_ERROR
 
 
 def http_retry(status: int, headers: Mapping[str, str], *, operation: str = "generation") -> RetryableModelError | None:
@@ -28,10 +32,9 @@ def http_retry(status: int, headers: Mapping[str, str], *, operation: str = "gen
 
 def stream_retry(code: str | None) -> RetryableModelError | None:
     """Classify explicit transient errors from a provider's stream envelope."""
-    if code in {"rate_limit", "rate_limit_error", "rate_limit_exceeded", "resource_exhausted", "429"}:
+    if code in _RATE_LIMIT:
         return RetryableModelError("rate_limit", "The provider stream reported rate limiting.")
-    if code in {"overloaded", "overloaded_error", "server_error", "api_error", "internal",
-                "internal_server_error", "unavailable", "service_unavailable", "500", "502", "503", "504", "529"}:
+    if code in _SERVER_ERROR:
         return RetryableModelError("server_error", "The provider stream reported a temporary server error.")
     return None
 

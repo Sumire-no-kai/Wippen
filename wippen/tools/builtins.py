@@ -83,8 +83,13 @@ class SessionTodos:
         """Replace the list only after its new value is recorded."""
         items = tuple(Todo(item["text"], item["status"]) for item in arguments["items"])
         self._log.append("todo.updated", items=[{"text": item.text, "status": item.status} for item in items])
+        changed = items != self._items
         self._items = items
-        return f"Updated the session todo list with {len(items)} entries."
+        result = f"Updated the session todo list with {len(items)} entries."
+        if changed and items and all(item.status == "completed" for item in items):
+            result += (" Before reporting completion, compare the evidence with each requested outcome "
+                       "under the requested conditions. Identify any failed, proxy-only or missing checks.")
+        return result
 
 
 def workspace_read_tools(workspace: Workspace, *, bound_paths: bool = False) -> tuple[Tool, Tool]:

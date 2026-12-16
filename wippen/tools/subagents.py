@@ -41,12 +41,15 @@ CHILD_EXECUTION = ToolDefinition(
     "run_subagent",
     "Delegate distinct work when useful. Include known paths, relevant findings and a specific deliverable. "
     "Give each investigation one owner. Share evidence instead of repeating searches. "
+    "For independent review, supply the requirement and artifacts without suggesting a verdict. "
+    "Resolve disagreements against the original request. "
     "Use session_id for follow-ups. Request only the access needed. Foreground writers run in sequence.",
     {
         "type": "object",
         "properties": {
             "task": CHILD_TOOL.parameters["properties"]["task"],
             "access": {"type": "string", "enum": ["read", "write"]},
+            "review": {"type": "boolean", "description": "Independently check a claim. Requires read access and a fresh session."},
             "background": {"type": "boolean", "description": "Start a fresh task asynchronously. Requires a configured child deadline."},
             "session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$",
                            "description": "Continue a finished child started in this parent session."},
@@ -143,6 +146,8 @@ class SubagentTool:
             raise ToolError("A child session requires a parent session context.")
         if context.cancelled():
             raise KeyboardInterrupt
+        if call.arguments.get("review") and (call.arguments.get("access") != "read" or "session_id" in call.arguments):
+            raise ToolError("Independent review requires access=read and a fresh session. Omit session_id.")
         if self.definition is CHILD_EXECUTION and call.arguments.get("background"):
             return self._launch(call, context)
         with self._tree.child(self._depth):
@@ -216,6 +221,12 @@ class SubagentTool:
                    max_cost: Decimal | None, job: Job | None = None) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
+        if call.arguments.get("review"):
+            task = (
+                "Independently check the requirement against the available artifacts. Trace the actual defaults "
+                "and look for a counterexample to the proposed behavior. Cite concrete evidence for findings, "
+                "separate assumptions from observations and identify checks you could not perform.\n\n" + task
+            )
         request = parent.agents.log.inbox.receipts.instructions if parent.agents else None
         if request is not None:
             task = request.delegate(task)

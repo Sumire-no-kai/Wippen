@@ -412,6 +412,7 @@ def run(
                         elapsed_ns=monotonic_ns() - attempt_started, first_text_ns=None,
                         first_output_ns=first_output_ns - (attempt_started - model_started) if provisional else None,
                         **({"provisional_output": True} if provisional else {}),
+                        **({"stream_error": exc.stream_error} if exc.stream_error else {}),
                         **({"transport_cause": exc.transport_cause} if exc.transport_cause is not None else {}),
                     )
                     attempt_open = False
@@ -439,6 +440,7 @@ def run(
                 model_error = str(exc)
             if attempt_open:
                 cause = exc.transport_cause if isinstance(exc, RetryableModelError) else None
+                stream_error = exc.stream_error if isinstance(exc, ModelError) else None
                 log.append(
                     "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason=stop,
                     message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
@@ -447,6 +449,7 @@ def run(
                     first_output_ns=first_output_ns - (attempt_started - model_started) if first_output_ns is not None else None,
                     first_text_ns=first_text_ns - (attempt_started - model_started) if first_text_ns is not None else None,
                     **({"transport_cause": cause} if cause is not None else {}),
+                    **({"stream_error": stream_error} if stream_error else {}),
                 )
             if isinstance(exc, MediaRejected) and first_output_ns is None:
                 stop, conversation = recover_rejected_media(

@@ -42,6 +42,15 @@ class ChildExecutionTests(unittest.TestCase):
             self.assertEqual([r.call_id for r in batch.results], [call.id for call in calls])
             self.assertEqual(sum(r.is_error for r in batch.results), 5)
 
+    def test_duplicate_reviews_are_distinct_from_ordinary_investigations(self):
+        read = {"task": "Check the defaults", "access": "read"}
+        calls = tuple(ToolCall(str(i), "run_subagent", {**read, **extra})
+                      for i, extra in enumerate(({}, {"review": True}, {"review": False}, {"review": True})))
+        registry = ToolRegistry((Tool(CHILD_EXECUTION, lambda args: "checked"),))
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            batch = execute_tool_batch(calls, registry, log, 1)
+            self.assertEqual([r.is_error for r in batch.results], [False, False, True, True])
+
     def test_followups_and_background_calls_are_never_coalesced(self):
         read = {"task": "Review changes", "access": "read"}
         calls = tuple(ToolCall(str(i), "run_subagent", {**read, **extra})

@@ -119,12 +119,13 @@ def _duplicate_reads(registry: ToolRegistry, calls: Sequence[ToolCall]) -> set[s
     for call in calls:
         args = call.arguments
         if not (registry.is_child_call(call.name) and isinstance(args, dict)
-                and args.keys() <= {"task", "access", "background"}
+                and args.keys() <= {"task", "access", "background", "review"}
+                and isinstance(args.get("review", False), bool)
                 and args.get("access") == "read" and args.get("background", False) is False
                 and isinstance(args.get("task"), str) and args["task"]):
             seen.clear()
             continue
-        key = (call.name, args["task"])
+        key = (call.name, args["task"], args.get("review", False))
         if key in seen:
             duplicates.add(call.id)
         seen.add(key)

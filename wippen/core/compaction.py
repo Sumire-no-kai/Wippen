@@ -32,7 +32,8 @@ Use these headings:
 - Open work and the next action
 - Files, symbols and evidence needed to resume
 
-Keep explicit user requirements, unresolved questions and uncertainty. Preserve exact paths, names and error
+Keep explicit user requirements, unresolved questions and uncertainty. Pair targets with measured results and
+conditions. Preserve contradictory evidence, proxy checks and unverified requirements. Keep exact paths, names and error
 strings when they matter. Distinguish a completed action from an intended one. Omit credentials and bulky
 tool output. Return the handoff alone."""
 

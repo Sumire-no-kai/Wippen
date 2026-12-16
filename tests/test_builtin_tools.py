@@ -332,6 +332,17 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertEqual(record["event"], "todo.updated")
         self.assertEqual(record["data"], {"items": items})
 
+    def test_completion_check_only_on_a_changed_nonempty_finished_list(self):
+        def update(*states):
+            items = [{"text": str(i), "status": state} for i, state in enumerate(states)]
+            return self.call("update_todos", {"items": items}, approve=False).text
+
+        self.assertNotIn("proxy-only", update("completed", "pending"))
+        self.assertIn("proxy-only", update("completed", "completed"))
+        self.assertNotIn("proxy-only", update("completed", "completed"))
+        self.assertNotIn("proxy-only", update())
+        self.assertIn("proxy-only", update("completed"))
+
     def test_read_only_child_registry_exposes_only_read_and_search(self):
         (self.project / "fixture.txt").write_text("initial")
         child = ToolRegistry(workspace_read_tools(Workspace(self.project)))
