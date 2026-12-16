@@ -1,0 +1,81 @@
+name: Windows sandbox pilot
+on:
+  pull_request:
+    paths:
+      - 'experiments/windows-sandbox/**'
+      - '.github/workflows/windows-sandbox-pilot.yml'
+permissions:
+  contents: read
+jobs:
+  processcontainer:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            python-arch: x64
+            expected: unsupported
+          - os: windows-11-arm
+            rid: win-arm64
+            python-arch: arm64
+            expected: native
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    env:
+      DOTNET_ROLL_FORWARD: Major
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.python-arch }}
+      - name: Record the runner OS and preparation state
+        shell: pwsh
+        run: |
+          $key = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          $key | Select-Object EditionID, InstallationType, DisplayVersion, CurrentBuild, UBR | ConvertTo-Json
+          Write-Output "Image $env:ImageOS $env:ImageVersion"
+      - name: Publish and measure framework-dependent and self-contained helper layouts
+        shell: pwsh
+        env:
+          PILOT_RID: ${{ matrix.rid }}
+        run: |
+          $project = 'experiments/windows-sandbox/mxc/Probe.csproj'
+          foreach ($layout in @('framework', 'self-contained')) {
+            $output = Join-Path $env:RUNNER_TEMP "mxc-$layout"
+            $contained = if ($layout -eq 'framework') { 'false' } else { 'true' }
+            dotnet publish $project -c Release -r $env:PILOT_RID --self-contained $contained -o $output
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $files = Get-ChildItem $output -File -Recurse
+            $archive = Join-Path $env:RUNNER_TEMP "mxc-$layout.zip"
+            Compress-Archive -Path "$output\*" -DestinationPath $archive
+            $dll = @(Get-ChildItem $output -Filter mxc_ffi.dll -File -Recurse)
+            if ($dll.Count -ne 1) { throw 'Expected one architecture-specific MXC FFI library' }
+            [ordered]@{
+              layout = $layout
+              files = $files.Count
+              bytes = ($files | Measure-Object Length -Sum).Sum
+              zipBytes = (Get-Item $archive).Length
+              helperBytes = (Get-Item "$output\Probe.exe").Length
+              helperSignature = (Get-AuthenticodeSignature "$output\Probe.exe").Status.ToString()
+              nativeDllBytes = $dll[0].Length
+              nativeDllSignature = (Get-AuthenticodeSignature $dll[0].FullName).Status.ToString()
+            } | ConvertTo-Json
+            if ($layout -eq 'framework') {
+              "MXC_PILOT_DLL=$($dll[0].FullName)" >> $env:GITHUB_ENV
+            }
+          }
+      - name: Try the unsigned helper as an ordinary unpackaged executable
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\mxc-framework\Probe.exe"
+          exit $LASTEXITCODE
+      - name: Qualify the exact native request, or verify refusal
+        shell: pwsh
+        env:
+          PILOT_EXPECTED: ${{ matrix.expected }}
+        run: python -u experiments/windows-sandbox/pilot.py "$env:MXC_PILOT_DLL" --expect "$env:PILOT_EXPECTED"

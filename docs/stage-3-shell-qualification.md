@@ -1,6 +1,12 @@
 # Offline shell qualification
 
-The starting point was master `3adad61`. The config switch is `offline_shell` in the user config. It defaults to false. File edit grants still use the canonical path. Other tool grants include the canonical arguments. An unavailable resource retains its existing paired tool error and produces no approval record.
+The starting point was master `3adad61`. The config switch is `shell_sandbox` in user configuration. The slice 2 name `offline_shell` remains a deprecated alias and initially defaulted to false. Slice 3 introduces the default-on rollout after managed HTTP(S) qualification. File edit grants still use the canonical path. Other tool grants include the canonical arguments. An unavailable resource retains its existing paired tool error and produces no approval record.
+
+## Managed HTTP(S) rollout
+
+The slice 3 integration passed the native [macOS hosted job](https://github.com/Sumire-no-kai/Wippen/actions/runs/47474826959/job/145531681196) and [Linux hosted job](https://github.com/Sumire-no-kai/Wippen/actions/runs/47474826959/job/145531681438) on 2026-12-05, on integration commit `deacb88`. Each ran the production launcher with local positive proxy and negative direct connection fixtures, a late approval, an invocation-credential check, and Git and pip against a disposable HTTPS origin. The pip fixture verifies TLS using its supplied CA without reading the system keychain. The credential-store tests use synthetic entries. Run the managed fixtures with `WIPPEN_TEST_SANDBOX=1 python -m unittest discover -s tests -p test_managed_shell.py -v`.
+
+This qualifies the hosted Linux bubblewrap and macOS Seatbelt backends used by CI. Native Windows has no backend. WSL 2 was qualified separately on 2026-12-06; see [WSL 2](#wsl-2). Managed outbound approvals are available for an interactive confined shell. One-shot confined shell commands use only preapproved destinations.
 
 ## macOS
 
@@ -10,7 +16,9 @@ Local measurements on 2026-12-03 used Apple Silicon, macOS 27.2.1 build 26B131 a
 - A read-only reference directory containing the working directory left the project writable. A nested read-only directory refused a write. A direct read of the physical credential behind a symlinked configuration directory failed. An environment template remained readable.
 - An unrestricted connection reached a live loopback listener. The same connection failed inside confinement.
 - Git staged and committed in regular and linked checkouts. The linked checkout used its registered Git administration and common directories automatically. Hooks, config and the previously absent config.worktree refused writes. The suite also retains the independent regression that the file tools refuse all writes inside .git.
-- A timed-out command and an ordinary background child with redirected output left no late write. These fixtures qualify process-group cleanup. A reviewer observed a descendant launched with `posix_spawn` and `setsid=True` write a workspace marker after the call returned. It remained confined.
+- A timed-out command and an ordinary background child with redirected output left no late write. These fixtures qualify process-group cleanup. A reviewer observed a descendant launched with `posix_spawn` and `setsid=True` write a workspace marker after the call returned. It remained confined. The same applies to a confined stdio MCP server, whose descendant can outlive the server.
+- The profile refuses the `setsid` and `setpgid` system calls. On 2026-12-06, with Python 3.13 under the confined shell, `subprocess.Popen(start_new_session=True)` raised `PermissionError` (`Operation not permitted`). A model-free MCP trial at master `0c99b3e` found that `mcp-server-fetch` could not simplify HTML for this reason, while its `raw=true` mode worked. Python tools that start children this way do not work confined on macOS.
+- Node.js 26.8.2 reached a preapproved loopback destination through the broker only with `--use-env-proxy` or `NODE_USE_ENV_PROXY=1`, checked on 2026-12-06. A plain `fetch` failed with `EPERM`. The same trial found that `npx -y` and `uvx` write caches outside the granted roots and ask for the package registry on every start, so a confined MCP server should be installed beforehand.
 
 The native credential-store check on the disposable macOS runner passed on 2026-12-03. It saved a unique synthetic item in a temporary Keychain. The same Python keyring reader, given the same service and account, retrieved the fixture outside Seatbelt and reported `KeyringError` inside it. The fixture permitted access without prompting. The run used no provider credentials. [Job and output](https://github.com/Sumire-no-kai/Wippen/actions/runs/47041409559/job/144030377332)
 
@@ -37,6 +45,30 @@ The Linux filter supports native x86-64 and AArch64 instruction sets. A host or 
 The author compared ordinary Git operations with a missing pointer and with a self pointer in Git 2.55.0. Status, add, commit, log, stash, branches, worktree operations, gc, fsck and hook execution agreed. During the lease, `git rev-parse --git-common-dir` at the regular repository root and `git config --show-origin` for its local config display absolute paths. [Author's measurements](https://github.com/Sumire-no-kai/Wippen/pull/176#issuecomment-7369020015)
 
 The Linux regression holds a real bubblewrap command open while the host checks status in the regular checkout and an initialized submodule, creates a commit, lists linked worktrees, and checks both forms of path output. Only the writable administration directory receives a temporary pointer because the submodule administration directory is already read-only. On exit the temporary pointer disappears and the existing linked pointer retains its inode and contents. The empty-pointer control runs independently of bubblewrap. [Regression tests](../tests/test_offline_shell.py)
+
+## WSL 2
+
+**Measured on 2026-12-06** on the author's Windows x64 computer.
+
+**Environment.**
+- Ubuntu 26.04.1 LTS under WSL 2, kernel `6.6.87.2-microsoft-standard-WSL2`, x86_64.
+- bubblewrap 0.11.1. No AppArmor restriction on unprivileged user namespaces.
+- System Python 3.14.4, with a virtual environment built by uv 0.13.10 because the distribution lacked `python3-venv`.
+- Wippen master `d1c2596`.
+- The checkout lived on the distribution's ext4 filesystem, not on a Windows drive under `/mnt`.
+
+**Results.** All runs set `WIPPEN_TEST_SANDBOX=1`.
+
+| Suite | Result | Skipped tests |
+| --- | --- | --- |
+| `test_offline_shell.py` | 41 tests, 3 skipped | Seatbelt only; a disposable native keyring; passwordless sudo, which this WSL account did not have |
+| `test_managed_shell.py` | 18 tests, 1 skipped | A Darwin-only zombie-group case |
+| `test_child_execution.py -k test_native` | 4 tests, none skipped | — |
+| Full suite | 635 tests, 24 skipped by platform | — |
+
+The first `test_managed_shell.py` run failed `test_https_git_refs_and_package_install`. The Git reference query through the broker succeeded, but the uv-built environment had no `pip` module. After `pip` was installed into the environment, the suite passed.
+
+**Not covered.** Projects on Windows drives under `/mnt/c` (DrvFs) were not exercised, and WSL 1 has no supported backend.
 
 ## Reading order
 

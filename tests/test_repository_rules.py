@@ -99,13 +99,18 @@ class EventDocumentationTests(unittest.TestCase):
     def appended_events(self) -> set[str]:
         events = set()
         for path in python_modules("wippen"):
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            # A log class such as EventLog writes its own events through self.append(...).
+            inside_log_class = {id(node) for cls in ast.walk(tree) if isinstance(cls, ast.ClassDef) and cls.name.endswith("Log")
+                                for node in ast.walk(cls)}
+            for node in ast.walk(tree):
                 if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                         and node.func.attr == "append" and node.args):
                     continue
                 receiver = ast.unparse(node.func.value).rsplit(".", 1)[-1]
+                writes_log = receiver.endswith("log") or receiver == "self" and id(node) in inside_log_class
                 event = node.args[0]
-                if (receiver.endswith("log") and isinstance(event, ast.Constant) and isinstance(event.value, str)
+                if (writes_log and isinstance(event, ast.Constant) and isinstance(event.value, str)
                         and re.fullmatch(r"[a-z_]+\.[a-z_]+", event.value)):
                     events.add(event.value)
         return events
@@ -120,6 +125,19 @@ class EventDocumentationTests(unittest.TestCase):
         self.assertGreater(len(events), 10, "the event writer changed; update this test")
         self.assertEqual(sorted(events - documented), [], "events missing from docs/session-format.md")
         self.assertEqual(sorted(documented - events), [], "documented events the code no longer writes")
+
+
+    def test_log_versions_section_names_every_promotion(self):
+        from wippen.core.events import event_log_version
+
+        text = (ROOT / "docs" / "session-format.md").read_text(encoding="utf-8")
+        section = text.split("\n### Log versions and resume\n", 1)[1].split("\n#", 1)[0]
+        events = self.appended_events()
+        promoting = sorted(event for event in events if event_log_version(1, event, False) > 1)
+        self.assertEqual([event for event in promoting if f"`{event}`" not in section], [],
+                         "promoting events missing from the log version section")
+        newest = max(event_log_version(1, event, True) for event in events)
+        self.assertIn(f"accept v1 through v{newest}", section)
 
 
 class RepositoryTextTests(unittest.TestCase):

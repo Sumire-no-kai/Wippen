@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>wippen</code> · said <em>WIP-en</em> · <a href="docs/plan.md">Plan</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/brand/">Brand</a>
+  <code>wippen</code> · said <em>WIP-en</em> · <a href="https://wippen.sumirenokai.com">Website</a> · <a href="docs/plan.md">Plan</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/brand/">Brand</a>
 </p>
 
 ---
@@ -25,9 +25,20 @@
 
 Wippen is an open-source Python harness for running a coding agent locally from the terminal. It sends the task and available tool definitions to a language model, runs the tools the model requests, and feeds their results back into the conversation. The project aims to make each step inspectable, so you can see what the agent tried, resume a session, replay a run, and measure what happened.
 
-The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, compatible Chat Completions endpoints and Gemini Interactions. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck. Later stages cover permission rules, approval hooks and sandboxing, plus MCP, skills, subagents, multiple working directories, attachments, and memory.
+The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, compatible Chat Completions endpoints and Gemini Interactions. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck.
 
-**In development · Stage 2.** The `wippen` package runs tasks through four protocols, with optional approval for edits and shell commands. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
+**In development · Stage 4.** Stage 3, safety, reached its milestone on 2026-12-06. The `wippen` package runs tasks through four protocols. By default it asks before edits and shell commands. On macOS and Linux, approved commands run in a sandbox by default and reach the network only through approved destinations. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
+
+The development checkout also includes:
+
+- Personal rules, cross-project recall, approved memory inherited by children and confirmed background dreaming.
+- Archive, restore and confirmed deletion of closed sessions and their derived logs.
+- Resumable tool results, repeated-failure stops and bounded model retry delays. [Error recovery](docs/trying-wippen.md#recover-from-tool-failures)
+- Typed draft recovery, file checkpoints and interactive `/rewind` and `/branch`.
+- Steering and queueing while a reply runs on macOS and Linux terminals, a private session inbox, and background children with completion notices. [Session messaging](docs/messaging.md)
+- Container-trusted one-shot runs and an installed Harbor agent for Terminal-Bench 4.1.
+
+[User guide](docs/trying-wippen.md) · [Benchmark runbook](bench/harbor/README.md)
 
 ## The name
 
@@ -35,33 +46,56 @@ A wippen is the lever assembly in a piano action that passes the motion of a key
 
 ## Install the PyPI beta
 
-In a Python virtual environment on macOS or Linux, install the beta and open Wippen:
+One command installs Wippen with uv and a managed Python 3.13, so Python does not need to be installed first.
+
+**macOS, Linux and WSL**
 
 ```bash
-python -m pip install wippen==0.1.0b1
+curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b5/install.sh | sh
+```
+
+**Native Windows PowerShell**
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b5/install.ps1')))
+```
+
+Run `wippen` afterward. Open a new terminal first if the executable directory was just added to `PATH`. Run the same installer again to upgrade, or set `WIPPEN_VERSION` to install an exact version. Linux and WSL need the distribution's `bubblewrap` package for the confined shell. The scripts print its install command when it is missing.
+
+`0.1.0b1` installed with pip cannot start on native Windows, so its own `wippen update` cannot run there either. Remove it with `python -m pip uninstall wippen`, then run the PowerShell installer.
+
+To install manually in a Python 3.13 or newer virtual environment, use pip. With an existing uv installation, use `uv tool install --managed-python --python 3.13 wippen` instead. uv takes a pre-release only while no stable release exists. Native Windows needs `0.1.0b2` or later.
+
+```bash
+python -m pip install wippen
 wippen --version
 wippen
 ```
 
-On first launch, Wippen opens a separate API settings screen. Choose the company that
-issued your key, paste the key into the hidden field, and save with the suggested model
-or choose another. During a conversation, open the same screen with `/settings` in the
-status bar. `wippen setup` opens it directly from the shell. Use either entry point to
-add another provider or replace a key, and choose whether to set a new default.
+Wippen has only beta releases so far, so pip installs the newest beta. After the first stable release, `python -m pip install --pre wippen` selects a beta. To install one exact release, name its version, for example `wippen==0.1.0b1`.
 
-Wippen saves keys in macOS Keychain or Linux Secret Service. If the system store is
-unavailable, the in-app settings can use the key until Wippen exits. An environment key
+On first launch, Wippen opens a separate API settings screen. Choose the company that
+issued your key and paste the key into the hidden field. Wippen then asks the provider's
+official endpoint which models the key can use. This checks the key before anything is
+saved. A key left blank is checked only if Wippen saved it; a key from the environment is
+never sent for the check, because it may belong to a custom endpoint. Choose one of the listed models; the suggested one comes first. The list shows only
+models whose context limit Wippen knows, and says how many it left out. Press Esc to
+cancel; on first launch this exits Wippen. During a conversation, open the same screen
+with `/settings` in the status bar. `wippen setup` opens it directly from the shell. Use
+either entry point to add another provider, replace a key or change the model, and choose
+whether to set a new default.
+
+Wippen saves keys in macOS Keychain, Windows Credential Manager, or Linux Secret Service.
+If the system store is unavailable, the in-app settings can use the key until Wippen exits. An environment key
 takes precedence. Saved keys are sent only to each provider's official API endpoint, so a
 custom base URL needs its key in the environment. After you save, Wippen can open a new
 conversation with the provider and model you chose. The earlier session keeps its original
 provider and model. [Provider key names](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/trying-wippen.md#what-you-need)
 
-Run `wippen update` to update an isolated pip installation from PyPI. Beta installations
-can pick up newer betas. Installs managed by pipx, uv, or a source checkout use their own
-update mechanisms. The command reports the applicable path. To pass a literal task named
+Run `wippen update` to upgrade an installation made by the Wippen scripts or by pip. A pip installation outside a virtual environment is updated in that shared Python, which can also change Wippen's dependencies, such as `anthropic` and `openai`, for other programs that use it. On native Windows the update waits for Wippen to exit before replacing its launcher and saves the result to `update.log` in Wippen's state directory. An exact version chosen with `WIPPEN_VERSION` stays pinned until you rerun the installer without it. For pipx, manual uv installs and source checkouts, the command reports the applicable update method. To pass a literal task named
 `setup` or `update`, use `wippen -- setup` or `wippen -- update`.
 
-On Windows, install inside a Linux distribution under WSL. By default, approved shell commands run with your account's permissions. See the [offline shell qualification](docs/stage-3-shell-qualification.md) for platform coverage.
+On macOS, Linux and WSL, approved shell commands use confinement by default. Native Windows uses PowerShell with your account's permissions and gives child agents no shell tool. Wippen describes the available backend at startup. See the [shell qualification](docs/stage-3-shell-qualification.md) for the tested platforms and known limits.
 
 ## Running the offline CLI
 
@@ -130,18 +164,36 @@ In a task, use `@path/to/file.py`, `@"a file with spaces.txt"`, or
 one-level listing. UTF-8 files up to 256 KB are included. Larger and media
 files remain path references.
 
-An approved shell command runs with the current user's OS permissions. Stage 2
-has no process sandbox. Commands have a timeout and their output is bounded, and
-provider API key environment variables are removed from the child environment.
+On macOS and Linux, an approved shell command runs in a sandbox by default.
+It writes only to granted directories and reaches the network only through
+approved destinations. On native Windows, approved commands run with the
+current user's permissions. Commands have a timeout and their output is bounded,
+and provider API key environment variables are removed from the child
+environment.
 
 Automatic compaction starts at 90% of usable input by default. Use
 `--compact-at 50000` for an absolute threshold or
 `--compact-after-turn 1 --max-turns 3` after the first tool batch of an input.
 Wippen estimates input growth and calls the provider's counter near the limit.
 Anthropic also
-supports `--clear-old-at 50000` for server-side tool-result clearing and
-`--anthropic-prompt-cache` for automatic prefix caching. OpenAI uses its
+supports `--clear-old-at 50000` for server-side tool-result clearing.
+Automatic prefix caching is on by default on Anthropic's own endpoint; use
+`--no-anthropic-prompt-cache` to turn it off, or `--anthropic-prompt-cache`
+to turn it on for another Messages endpoint. OpenAI uses its
 automatic cache and its native compaction window to retire older history.
+
+Wippen pins earlier user input during compaction, reserves space for the
+first request, and keeps a bounded archive of tool output in private state.
+The model can use `recall` to find exact details in the current session
+or saved sessions across projects. Interactive `/rules` commands manage
+personal instructions and enforced permission restrictions. `/memory`
+reviews candidates before they can load in a new session. Read and write
+scopes are independently configurable. [Memory and session controls](docs/trying-wippen.md#review-saved-memory)
+These layers are designed to keep more of a long session recoverable. The
+planned paid comparison measures what the model can still answer after
+compaction and the tokens used. Task success needs a separate coding
+evaluation.
+[Context management](docs/context-management.md) · [User guide](docs/trying-wippen.md)
 
 ### Gemini Interactions
 
@@ -200,12 +252,16 @@ Each message continues the same conversation and event log. Replies, tool
 calls and per-reply timings print into the terminal's scrollback; only the
 input line and the status line below it are redrawn. Press Enter to send,
 Esc then Enter or Ctrl+J for a new line, Ctrl+C to stop the current turn,
-and Ctrl+D or `/exit` to quit. `/help` lists the commands. `--max-turns`
-and `--token-budget` apply to each message when set; by default there is no
-limit.
+and Ctrl+C twice, Ctrl+D or `/exit` (also `/quit` or `/q`) to quit. `/help`
+lists the commands. Turn, token and USD limits are unset by default.
+`--max-turns` applies to each run. In the development checkout, if you set
+`--token-budget` or `--max-cost`, the task shares those limits with its
+children, corrections and automatic replies; 0.1.0b5 applies them to each
+message. A new prompt at idle or a separate task queued with Tab starts a
+fresh allowance. See [task budgets](docs/messaging.md#when-does-a-task-get-a-new-budget).
 
 The session has the same tools as a one-shot run: reading, searching,
-editing and writing files, running commands, a todo list, read-only child
+editing and writing files, running commands, a todo list, read and write child
 sessions, skills and allowed MCP servers. Edits, writes and commands ask
 before they run, unless you pass `--yes`. Type `@` to complete a workspace
 path and include that file in the message, `/add-dir PATH` to give the model
@@ -215,10 +271,10 @@ from your command directories appear as slash commands.
 
 To pick up where you left off, `--continue` opens the latest session for the
 same directory and model, `--resume` lists earlier sessions to choose from, and
-`/resume` switches sessions from inside the REPL. `/resume -` goes back to the
-previous session, and `/rename` names a session in the list. The conversation
-is rebuilt from the session's event log, and new events are appended to the
-same log.
+`/resume` switches sessions from inside the REPL. In the development checkout,
+`/resume -` goes back to the previous session, and `/rename` names a session in
+the list. The conversation is rebuilt
+from the session's event log, and new events are appended to the same log. In the development checkout, use `/rewind` to restore the conversation or recorded file changes, and `/branch` to start a session from before a selected input. [Drafts and restore points](docs/trying-wippen.md#drafts-and-restore-points)
 
 ## Layered configuration
 

@@ -11,7 +11,7 @@ from ..core.media_submission import UnreadyAttachmentInput
 from ..core.messages import ModelError, UserMessage
 from .attachments import ATTACHMENT_SUFFIXES, read_attachment
 from .search import visible_paths
-from .workspace import ReadError, Workspace
+from .workspace import ReadError, Workspace, open_text
 
 INLINE_LIMIT = 256 * 1024
 REFERENCE_LIMIT = 20
@@ -106,12 +106,12 @@ def _render(workspace: Workspace, reference: _Reference) -> str:
     if path.suffix.casefold() in ATTACHMENT_SUFFIXES:
         return f"Referenced path {label}."
     try:
-        with path.open("rb") as stream:
-            raw = stream.read(INLINE_LIMIT + 1)
+        with open_text(path, newline="") as stream:
+            raw = stream.buffer.read(INLINE_LIMIT + 1)
         if len(raw) > INLINE_LIMIT or b"\0" in raw:
             return f"Referenced path {label}."
         text = raw.decode("utf-8")
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError, ReadError):
         return f"Referenced path {label}."
     if reference.lines is not None:
         first, last = reference.lines
@@ -144,7 +144,7 @@ def _render_directory(workspace: Workspace, path: Path, label: str) -> str:
 
 
 def _label(workspace: Workspace, path: Path) -> str:
-    return str(path.relative_to(workspace.primary)) if path.is_relative_to(workspace.primary) else str(path)
+    return path.relative_to(workspace.primary).as_posix() if path.is_relative_to(workspace.primary) else str(path)
 
 
 def _git_path(path: Path) -> bool:

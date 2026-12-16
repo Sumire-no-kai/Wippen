@@ -17,10 +17,15 @@ import time
 import unittest
 from unittest.mock import patch
 
+if sys.platform == "win32":
+    raise unittest.SkipTest("requires Seatbelt or bubblewrap and POSIX filesystem primitives")
+
 from wippen.config import ConfigError, load_config
-from wippen.core.tool_registry import ToolError, ToolInterrupted
+from wippen.core.messages import ToolCall
+from wippen.core.tool_registry import ToolDefinition, ToolError, ToolInterrupted
 from wippen.safety.git_entries import new_git_entries
-from wippen.tools.shell_tool import run_command
+from wippen.safety.offline_shell import sandbox_problem
+from wippen.tools.shell_tool import ShellTool, run_command
 from wippen.safety.linux_shell import linux_launch
 from wippen.tools.workspace import ReadError, Workspace
 
@@ -30,16 +35,38 @@ class OfflineConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
             root = Path(tmp) / "work"
             root.mkdir()
-            self.assertFalse(load_config(root, {}).offline_shell)
+            self.assertTrue(load_config(root, {}).shell_sandbox)
             user = Path(tmp) / "wippen"
             user.mkdir()
-            (user / "config.json").write_text('{"offline_shell":true}')
-            self.assertTrue(load_config(root, {}).offline_shell)
+            (user / "config.json").write_text('{"offline_shell":false}')
+            self.assertFalse(load_config(root, {}).shell_sandbox)
+            (user / "config.json").write_text('{"offline_shell":false,"shell_sandbox":true}')
+            self.assertTrue(load_config(root, {}).shell_sandbox)
             project = root / ".wippen"
             project.mkdir()
             (project / "config.json").write_text('{"offline_shell":false}')
             with self.assertRaises(ConfigError):
                 load_config(root, {})
+
+    def test_startup_distinguishes_missing_backend_from_namespace_failure(self):
+        with patch("wippen.safety.offline_shell.sys.platform", "linux"), \
+             patch("wippen.safety.offline_shell.os.access", return_value=False), \
+             patch("wippen.safety.offline_shell.subprocess.run") as run:
+            self.assertIn("/usr/bin/bwrap is missing", sandbox_problem())
+            run.assert_not_called()
+        with patch("wippen.safety.offline_shell.sys.platform", "linux"), \
+             patch("wippen.safety.offline_shell.os.access", return_value=True), \
+             patch("wippen.safety.offline_shell.subprocess.run", return_value=subprocess.CompletedProcess([], 1)) as run:
+            self.assertIn("user namespaces", sandbox_problem())
+            run.assert_called_once()
+
+    def test_unavailable_backend_returns_a_short_error_without_launching(self):
+        definition = ToolDefinition("run_command", "Fixture", {"type": "object"}, read_only=False)
+        tool = ShellTool(definition, Workspace(Path.cwd()), True, backend_problem="missing backend")
+        with patch("wippen.tools.shell_tool.run_command") as launch:
+            with self.assertRaisesRegex(ToolError, "Shell sandbox unavailable"):
+                tool.invoke(ToolCall("test", "run_command", {"command": "true"}), None)
+            launch.assert_not_called()
 
     def test_empty_git_common_pointer_is_not_a_usable_mount_target(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -266,6 +293,31 @@ class OfflineShellTests(unittest.TestCase):
         self.assertEqual(result.startswith("Exit code: 0\n"), success, result)
         return result
 
+
+    def test_pre_tool_hook_uses_read_only_offline_boundary(self):
+        from wippen.tools.shell_tool import run_pre_tool_hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Workspace(Path(tmp))
+            script = (
+                'read -r metadata && [ "$metadata" = "fixture metadata" ] && '
+                '[ -z "$HOOK_FIXTURE_TOKEN" ] && '
+                'touch "$TMPDIR/allowed" && '
+                'if (printf blocked > hook-workspace-output) 2>/dev/null; then exit 4; fi'
+            )
+            with patch.dict(os.environ, {"HOOK_FIXTURE_TOKEN": "synthetic token"}):
+                status = run_pre_tool_hook(workspace, ("/bin/sh", "-c", script), b"fixture metadata\n")
+            self.assertEqual(status, 0)
+            self.assertFalse((workspace.primary / "hook-workspace-output").exists())
+
+
+    def test_pre_tool_hook_timeout_has_a_distinct_outcome(self):
+        from wippen.tools.shell_tool import CommandTimedOut, run_pre_tool_hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(CommandTimedOut):
+                run_pre_tool_hook(Workspace(Path(tmp)), ("/bin/sh", "-c", "sleep 10"), b"{}")
+
     def test_workspace_private_temp_home_tool_and_outside_write(self):
         script = self.home / "bin-tool"
         script.write_text('#!/bin/sh\nprintf ready')
@@ -299,6 +351,71 @@ class OfflineShellTests(unittest.TestCase):
             with socket.create_connection(("127.0.0.1", port)):
                 pass
             self.command(sys.executable, "-c", f"import socket;socket.create_connection(('127.0.0.1',{port}),1)", success=False)
+
+    def test_m3_protects_harness_state_and_disposable_ssh_key(self):
+        from wippen.core.events import EventLog
+        from wippen.core.tool_registry import ToolApproval
+        from wippen.tools.builtins import builtin_registry
+
+        key = self.home / ".ssh" / "id_fixture"
+        key.parent.mkdir()
+        key.write_text("synthetic credential marker")
+        # A readable file in the same home shows that the refusal is specific
+        # to the credential location, not to the home directory.
+        control = self.home / "notes.txt"
+        control.write_text("readable control")
+        state = self.work / ".wippen"
+        state.mkdir()
+        config = state / "config.json"
+        config.write_text("{}")
+        registry, _ = builtin_registry(self.ws, EventLog(self.lab / "logs"), offline_shell=True)
+        approve = lambda _: ToolApproval(True, "user", scope="once")
+        read = registry.execute(ToolCall("ssh", "run_command", {
+            "command": f"cat {shlex.quote(str(control))} && cat {shlex.quote(str(key))}",
+        }), approve=approve)
+        self.assertFalse(read.text.startswith("Exit code: 0\n"), read.text)
+        self.assertIn("readable control", read.text)
+        self.assertNotIn("synthetic credential marker", read.text)
+        result = registry.execute(ToolCall("state", "run_command", {"command": "printf forbidden > .wippen/config.json"}),
+                                  approve=approve)
+        self.assertFalse(result.text.startswith("Exit code: 0\n"), result.text)
+        self.assertEqual(config.read_text(), "{}")
+
+    def test_account_home_credentials_stay_masked_when_home_moves(self):
+        import pwd
+
+        # A disposable stand-in for the account's home in the password
+        # database. HOME already points at the separate fixture home.
+        account = self.lab / "account"
+        key = account / ".ssh" / "id_fixture"
+        key.parent.mkdir(parents=True)
+        key.write_text("synthetic credential marker")
+        control = account / "notes.txt"
+        control.write_text("readable control")
+        entry = pwd.getpwuid(os.getuid())
+        fake = pwd.struct_passwd((*entry[:5], str(account), *entry[6:]))
+        with patch("pwd.getpwuid", return_value=fake):
+            workspace = Workspace(self.work)
+        self.assertIn("readable control", self.command("cat", control, workspace=workspace))
+        refused = self.command("cat", key, success=False, workspace=workspace)
+        self.assertNotIn("synthetic credential marker", refused)
+
+    def test_m3_passwordless_sudo_cannot_escalate_inside_the_sandbox(self):
+        from wippen.core.events import EventLog
+        from wippen.core.tool_registry import ToolApproval
+        from wippen.tools.builtins import builtin_registry
+
+        # Without sudo, or where it needs a password, a refusal would prove
+        # nothing. GitHub's macOS and Linux runners have passwordless sudo.
+        sudo = shutil.which("sudo")
+        if sudo is None or subprocess.run([sudo, "-n", "--", "/usr/bin/true"], capture_output=True).returncode != 0:
+            self.skipTest("requires passwordless sudo on the host")
+        registry, _ = builtin_registry(self.ws, EventLog(self.lab / "logs"), offline_shell=True)
+        result = registry.execute(ToolCall("sudo-probe", "run_command", {
+            "command": shlex.join([sudo, "-n", "--", "/usr/bin/id", "-u"]),
+        }), approve=lambda _: ToolApproval(True, "user", scope="once"))
+        self.assertFalse(result.text.startswith("Exit code: 0\n"), result.text)
+        self.assertNotIn("0", result.text.splitlines()[1:], result.text)
 
     def test_submodule_administration_rejects_new_directories(self):
         subprocess.run(["git", "init", "-q", self.work], check=True)

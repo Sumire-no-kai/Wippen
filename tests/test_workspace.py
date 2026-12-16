@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +22,25 @@ class WorkspaceTests(unittest.TestCase):
             path.mkdir()
             (path / "data.txt").write_text(path.name)
 
+    @unittest.skipUnless(os.name == "posix", "uses the POSIX password database")
+    def test_credentials_stay_private_under_the_account_home_when_home_moves(self):
+        import pwd
+        from unittest.mock import patch
+
+        account = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        with patch.dict(os.environ, {"HOME": str(self.outside)}):
+            setup = Workspace(self.primary)
+        for home in (self.outside, account):
+            with self.subTest(home=home):
+                self.assertIn(home / ".ssh", setup.private_paths)
+                with self.assertRaisesRegex(ReadError, "Credential paths are private"):
+                    setup.check_private(home / ".ssh" / "id_fixture")
+                # The shell backends take their masks from the same list.
+                self.assertIn((home / ".aws").resolve(), setup.shell_scope().private)
+        # With HOME at the account's own home, each location is listed once.
+        with patch.dict(os.environ, {"HOME": str(account)}):
+            self.assertEqual(len(Workspace(self.primary).private_paths), 8)
+
     def test_resolves_primary_and_explicitly_added_roots(self):
         setup = Workspace(self.primary, [self.extra])
         self.assertEqual(read_text(setup, "data.txt"), "project")
@@ -32,6 +52,12 @@ class WorkspaceTests(unittest.TestCase):
         (self.primary / "link").symlink_to(self.extra / "data.txt")
         (self.extra / "outside").symlink_to(self.outside / "data.txt")
         setup = Workspace(self.primary, [self.extra])
+        if os.name == "nt":
+            with self.assertRaisesRegex(ReadError, "reparse point"):
+                read_text(setup, "link")
+            with self.assertRaisesRegex(ReadError, "reparse point"):
+                read_text(setup, str(self.extra / "outside"))
+            return
         self.assertEqual(read_text(setup, "link"), "library")
         with self.assertRaisesRegex(ReadError, "outside"):
             read_text(setup, str(self.extra / "outside"))
@@ -42,7 +68,7 @@ class WorkspaceTests(unittest.TestCase):
         (self.primary / "link").symlink_to(secret)
         setup = Workspace(self.primary, [self.extra])
         for path in (secret, self.primary / "link"):
-            with self.subTest(path=path), self.assertRaisesRegex(ReadError, "private"):
+            with self.subTest(path=path), self.assertRaisesRegex(ReadError, "private|reparse point"):
                 read_text(setup, str(path))
 
     def test_additional_config_is_opt_in(self):
@@ -73,7 +99,7 @@ class WorkspaceTests(unittest.TestCase):
         (template_directory / "settings").write_text("fixture")
         setup = Workspace(self.primary)
         for path in (".env.example", ".env.sample/settings"):
-            with self.subTest(path=path), self.assertRaisesRegex(ReadError, "private"):
+            with self.subTest(path=path), self.assertRaisesRegex(ReadError, "private|reparse point"):
                 read_text(setup, path)
 
     def test_read_only_nested_root_cannot_be_written_through_the_primary_root(self):
@@ -83,6 +109,24 @@ class WorkspaceTests(unittest.TestCase):
         setup.add_root(WorkspaceRoot.from_path(nested, read_only=True))
         with self.assertRaisesRegex(ReadError, "read-only"):
             setup.resolve("reference/new.txt", allow_missing=True, write=True)
+
+    def test_roots_inside_the_state_directory_are_refused_before_logging(self):
+        state = self.directory / "state"
+        (state / "inside").mkdir(parents=True)
+        setup = Workspace(self.primary)
+        setup.state_directory = state.resolve()
+        conversation = Conversation.start("Use the project")
+        with EventLog(self.directory / "logs") as log:
+            for path in (state, state / "inside"):
+                with self.assertRaisesRegex(ReadError, "session state are protected"):
+                    append_directory(setup, conversation, log, path)
+                with self.assertRaisesRegex(ReadError, "session state are protected"):
+                    setup.add_root(WorkspaceRoot.from_path(path))
+            # A root that contains the state directory is still allowed.
+            append_directory(setup, conversation, log, self.directory)
+        self.assertEqual([root.path for root in setup.roots], [self.primary.resolve(), self.directory.resolve()])
+        records = [json.loads(line) for line in log.path.read_text().splitlines()]
+        self.assertEqual([record["data"]["root"]["path"] for record in records], [str(self.directory.resolve())])
 
     def test_command_appends_history_and_logs_the_added_root(self):
         setup = Workspace(self.primary)
@@ -94,7 +138,7 @@ class WorkspaceTests(unittest.TestCase):
         record, = [json.loads(line) for line in log.path.read_text().splitlines()]
         self.assertEqual(updated.messages[:-1], conversation.messages)
         self.assertIsInstance(updated.messages[-1], UserMessage)
-        self.assertIn(str(self.extra.resolve()), updated.messages[-1].text)
+        self.assertIn(json.dumps(str(self.extra.resolve()), ensure_ascii=False), updated.messages[-1].text)
         self.assertEqual(record["event"], "workspace.directory_added")
         self.assertEqual(record["data"]["root"], setup.roots[-1].record())
         self.assertEqual(record["data"]["message"]["text"], updated.messages[-1].text)

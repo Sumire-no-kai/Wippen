@@ -14,6 +14,7 @@ import httpx2
 from openai import OpenAI
 
 from catalog_fixture import cli_main
+from stream_fixture import cut
 from wippen import cli
 from wippen.tools.builtins import SessionTodos
 from wippen.core.messages import FINAL_TURN
@@ -84,7 +85,7 @@ class ChatCompletionsTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            root.joinpath("scores.csv").write_text("name,score\na,78.75\n", encoding="utf-8")
+            root.joinpath("scores.csv").write_text("name,score\na,78.75\n", encoding="utf-8", newline="\n")
             client = OpenAI(
                 api_key="test-key", base_url=base_url, max_retries=0,
                 http_client=httpx2.Client(transport=httpx2.MockTransport(handle)),
@@ -113,7 +114,7 @@ class ChatCompletionsTests(unittest.TestCase):
         self.assertEqual((code, output["answer"], output["stop_reason"], output["tokens"]), (0, "78.75", "max_turns", 90))
         self.assertEqual(output["cost"], events[-1]["data"]["cost"])
         self.assertIsNone(output["cost"]["total_usd"])
-        self.assertEqual(displayed, "78.75\n")
+        self.assertTrue(displayed.endswith("78.75\n"), displayed)
         self.assertTrue(all(event["version"] == 1 for event in events))
         self.assertEqual([event["sequence"] for event in events], list(range(1, len(events) + 1)))
         self.assertEqual([event["event"] for event in events], [
@@ -161,9 +162,25 @@ class ChatCompletionsTests(unittest.TestCase):
                 self.assertEqual(requests[0]["stream_options"], {"include_usage": True})
 
     def test_incomplete_stream_never_dispatches(self):
-        code, output, events, requests, _ = self.run_cli(tool_stream(finish=None))
-        self.assertEqual((code, output["stop_reason"], len(requests)), (1, "error", 1))
+        with patch("wippen.core.retries.sleep"):
+            code, output, events, requests, _ = self.run_cli(*(tool_stream(finish=None) for _ in range(2)))
+        self.assertEqual((code, output["stop_reason"], len(requests)), (1, "error", 2))
         self.assertFalse(any(event["event"] == "tool.started" for event in events))
+
+    def test_interrupted_reasoning_or_call_recovers_once_but_shown_text_does_not(self):
+        done = stream(chunk({"content": "Done."}, finish="stop"), chunk(usage=USAGE))
+        call = tool_stream(finish=None, include_usage=False)
+        for label, interrupted, expected in (
+            ("ended call", call, 2), ("dropped call", cut(call), 2),
+            ("dropped reasoning", cut(stream(chunk({"reasoning_content": "Plan."}))), 2),
+            ("dropped text", cut(stream(chunk({"reasoning_content": "Plan."}), chunk({"content": "Do"}))), 1),
+            ("dropped refusal", cut(stream(chunk({"refusal": "No"}))), 1),
+        ):
+            with self.subTest(label), patch("wippen.core.retries.sleep"):
+                _, output, events, requests, _ = self.run_cli(interrupted, done)
+                self.assertEqual((output["stop_reason"], len(requests)), ("end_turn" if expected == 2 else "error", expected))
+                self.assertEqual(requests, [requests[0]] * expected)
+                self.assertFalse(any(event["event"] == "tool.started" for event in events))
 
     def test_malformed_tool_arguments_return_a_paired_error_and_valid_siblings_run(self):
         calls = [
@@ -252,6 +269,7 @@ class ChatCompletionsTests(unittest.TestCase):
                 self.assertLess(approval["sequence"], finished["sequence"])
                 self.assertEqual(approval["data"], {
                     "turn": 1, "call_id": "read-1", "approved": granted, "by": "--yes" if granted else "policy",
+                    "name": "write_fixture", "source": "mode_default",
                 })
                 self.assertEqual(finished["data"]["is_error"], not granted)
                 self.assertEqual(requests[1]["messages"][-2]["tool_call_id"], "read-1")
@@ -277,6 +295,7 @@ class ChatCompletionsTests(unittest.TestCase):
             ("first", "z"), ("second", "a"),
         ])
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_builtin_search_read_edit_and_test_chain(self):
         def invoke(name, arguments):
             call = {"index": 0, "id": name, "type": "function",

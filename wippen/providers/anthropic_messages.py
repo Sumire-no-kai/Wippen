@@ -15,6 +15,8 @@ from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, Pre
 from .retries import http_retry, stream_retry, transport_retry
 from .media import MESSAGES_INPUTS, SessionMedia, WireMedia
 from .media_rejection import classify_messages_media_rejection
+from .reasoning import OPENROUTER_BENCHMARK_MODELS, OPENROUTER_MESSAGES_URL
+from ..core.output_masking import MIN_MASK_TOKENS, PROTECTED_TOOLS, protected_tool_uses
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError,
     ModelReply, NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
@@ -28,6 +30,21 @@ CLEAR_BETA = "context-management-2025-06-27"
 COMPACTION_BETA = "compact-2026-09-04"
 INLINE_TOOLS_BETA = "inline-tools-2026-09-15"
 INLINE_TOOL_MODELS = {"claude-haiku-5-5"}
+# Models that accept `output_config.effort`, all of which accept `low`, its
+# lowest level. Other models return an error for the field.
+# https://platform.claude.com/docs/en/build-with-claude/effort (checked 2026-12-08)
+EFFORT_MODELS = frozenset({
+    "claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-1", "claude-mythos-5-1", "claude-fable-5",
+    "claude-mythos-5", "claude-mythos-preview", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5",
+    "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+    "claude-sonnet-4-6", "claude-opus-4-5-20251101",
+})
+OPENROUTER_REASONING_OPTIONS = {
+    "thinking": {"type": "adaptive", "display": "updates"},
+    "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+}
+OPENROUTER_REASONING_BETAS = ("interleaved-thinking-2025-05-14", CLEAR_BETA, "effort-2025-11-24",
+                             "thinking-display-updates-2026-08-18")
 
 
 class AnthropicSession(SessionMedia):
@@ -47,9 +64,9 @@ class AnthropicSession(SessionMedia):
     def __init__(
         self, client: anthropic.Anthropic, model: str, system: str,
         output_tokens: int = DEFAULT_OUTPUT_TOKENS, *,
-        clear_old_at: int | None = None, prompt_cache: bool = False,
+        clear_old_at: int | None = None, prompt_cache: bool = False, protect_clear_tools: bool = False,
         tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS,
-        final_turn_prompt: str = FINAL_TURN,
+        final_turn_prompt: str = FINAL_TURN, request_options: dict | None = None,
     ):
         """Fix the client, model, system prompt and provider options for the run."""
         endpoint = str(getattr(client, "base_url", "")).rstrip("/")
@@ -60,7 +77,16 @@ class AnthropicSession(SessionMedia):
         self._output_tokens = output_tokens
         self._final_turn_prompt = final_turn_prompt
         self._clear_old_at = clear_old_at
+        self._protect_clear_tools = protect_clear_tools
         self._prompt_cache = prompt_cache
+        options = request_options or {}
+        output_config = options.get("output_config")
+        self._output_config = {"output_config": output_config} if output_config else {}
+        self._openrouter = endpoint == OPENROUTER_MESSAGES_URL and model in OPENROUTER_BENCHMARK_MODELS
+        self._openrouter_reasoning = {key: options[key] for key in OPENROUTER_REASONING_OPTIONS if key in options}
+        if self._openrouter:
+            # Use the local count estimate and the built-in handoff for this gateway.
+            self.compact_window = None
         self.tool_loading = ToolLoading(
             tools, enabled=model in INLINE_TOOL_MODELS
             and str(getattr(client, "base_url", "")).rstrip("/") == "https://api.anthropic.com",
@@ -92,23 +118,58 @@ class AnthropicSession(SessionMedia):
 
         request = {
             "model": self._model, "system": self._system, "tools": list(self.tools),
-            "tool_choice": {"type": "auto" if allow_tools else "none"}, "messages": messages,
+            "tool_choice": {"type": "auto" if allow_tools else "none"}, "messages": messages, **self._output_config,
         }
+        if not self.tools and not self.tool_loading.active:
+            # A request without tools leaves both fields out. `none` is the
+            # documented default when no tools are provided (Define tools,
+            # https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools,
+            # checked 2026-12-08). Requests with tools are unchanged.
+            del request["tools"], request["tool_choice"]
         # A signed summary must retain its beta header during both count and
         # generation. Service-side clearing preserves the original call inputs.
         betas = [COMPACTION_BETA] if conversation.checkpoint is not None else []
+        if self._openrouter and self._openrouter_reasoning:
+            request.update(self._openrouter_reasoning)
+            betas.extend(OPENROUTER_REASONING_BETAS)
         if self.tool_loading.active:
             # Fix the capability header at startup, before any inline schema
             # appears, and send it to both generation and token counting.
             betas.append(INLINE_TOOLS_BETA)
         if self._clear_old_at is not None and results:
             betas.append(CLEAR_BETA)
-            request["context_management"] = {"edits": [{
+            edit = {
                 "type": "clear_tool_uses_20250919",
                 "trigger": {"type": "input_tokens", "value": self._clear_old_at},
                 "keep": {"type": "tool_uses", "value": max(1, len(results))},
                 "clear_tool_inputs": False,
-            }]}
+            }
+            if self._protect_clear_tools:
+                media_calls = {
+                    result.call_id for message in conversation.messages if isinstance(message, ToolMessage)
+                    for result in message.results if result.content_blocks
+                }
+                # `exclude_tools` works on names, not calls, so protecting a
+                # media result also keeps every text result of the same tool.
+                # Whether to accept that or let media be cleared is an open
+                # author decision; this keeps the conservative choice.
+                media_tools = {
+                    call.name for message in conversation.messages if isinstance(message, AssistantMessage)
+                    for call in message.calls if call.id in media_calls
+                }
+                # The context editing guide (checked 2026-12-06) does not say
+                # whether names this request does not declare are accepted, so
+                # list only the startup tools and definitions loaded inline.
+                declared = {tool["name"] for tool in self.tools} | {
+                    definition.name for definition in conversation.loaded_tool_definitions()
+                }
+                edit.update(
+                    keep={"type": "tool_uses", "value": max(1, protected_tool_uses(conversation))},
+                    clear_at_least={"type": "input_tokens", "value": MIN_MASK_TOKENS},
+                )
+                if excluded := sorted((PROTECTED_TOOLS | media_tools) & declared):
+                    edit["exclude_tools"] = excluded
+            request["context_management"] = {"edits": [edit]}
         if betas:
             request["betas"] = betas
         if self._prompt_cache:
@@ -121,9 +182,9 @@ class AnthropicSession(SessionMedia):
         """Bind all context operations to the same ordered Messages payload."""
         return PreparedTurn(
             self._output_tokens,
-            partial(self._count_input, request, media),
+            None if self._openrouter else partial(self._count_input, request, media),
             partial(self._send, request, media),
-            partial(self._compact, request, source) if source is not None else None,
+            partial(self._compact, request, source) if source is not None and not self._openrouter else None,
             send_at_limit=lambda limit, mark, show: self._send(request, media, mark, show, output_tokens=limit),
         )
 
@@ -144,14 +205,14 @@ class AnthropicSession(SessionMedia):
             rejection = classify_messages_media_rejection(exc, request, media.locations)
             raise (retry or rejection or _status_error(exc, "token count").rejected_http()) from exc
         except anthropic.APIConnectionError as exc:
-            raise transport_retry(timeout=isinstance(exc, anthropic.APITimeoutError)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, anthropic.APITimeoutError)) from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic token count failed ({type(exc).__name__}).") from exc
 
     def _compact(self, request: dict, conversation: Conversation) -> CompactedTurn[ModelReply]:
         """Request a signed summary at a complete tool boundary and prepare its continuation."""
         history = request["messages"]
-        closing = history[-1:] if request["tool_choice"]["type"] == "none" else []
+        closing = history[-1:] if request.get("tool_choice", {"type": "none"})["type"] == "none" else []
         boundary = len(history) - len(closing)
         tail = Conversation(conversation.task, conversation.messages[-2:])
         retained = _encode_messages(tail, WireMedia(self), inline_tools=self.tool_loading.active)
@@ -159,7 +220,7 @@ class AnthropicSession(SessionMedia):
         # On-demand compaction is a separate native request. The model's
         # latest tool call and its result stay together after the summary.
         # Preserve the exact adjacent suffix so signed thinking stays valid.
-        block, usage, tokens, stop_reason = self._summarize(source, request["tools"])
+        block, usage, tokens, stop_reason = self._summarize(source, request.get("tools", []))
         latest = conversation.latest_input()
         replacement = Conversation(
             conversation.task,
@@ -206,13 +267,13 @@ class AnthropicSession(SessionMedia):
                 model=self._model, max_tokens=self._output_tokens,
                 system=self._system, tools=tools, messages=messages,
                 betas=[COMPACTION_BETA, *([INLINE_TOOLS_BETA] if self.tool_loading.active else [])],
-                compaction={"type": "summarize"},
+                compaction={"type": "summarize"}, **self._output_config,
             )
         except anthropic.APIStatusError as exc:
             retry = http_retry(exc.status_code, exc.response.headers, operation="compaction")
             raise (retry or _status_error(exc, "compaction").rejected_http()) from exc
         except anthropic.APIConnectionError as exc:
-            raise transport_retry(timeout=isinstance(exc, anthropic.APITimeoutError)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, anthropic.APITimeoutError)) from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic compaction failed ({type(exc).__name__}).") from exc
         usage = reply.usage.to_dict()
@@ -235,6 +296,8 @@ class AnthropicSession(SessionMedia):
     ) -> ModelReply:
         """Read a terminal SDK response before committing any assistant blocks."""
         tool_input_fragments: dict[int, list[str]] = {}
+        # Thinking and calls to local tools can be replayed until the message ends.
+        provisional = True
         try:
             with self._messages_api(request).stream(max_tokens=output_tokens or self._output_tokens, **request) as stream:
                 for event in stream:
@@ -251,21 +314,27 @@ class AnthropicSession(SessionMedia):
                             tool_input_fragments.setdefault(event.index, []).append(event.delta.partial_json)
                     elif event.type == "content_block_start":
                         on_output()
+                        provisional = provisional and event.content_block.type in {"thinking", "redacted_thinking", "tool_use"}
                 else:
-                    raise transport_retry(timeout=False, message="Anthropic stream ended before message_stop.")
+                    raise transport_retry(timeout=False, message="Anthropic stream ended before message_stop.",
+                                          provisional_output=provisional)
         except anthropic.APIStatusError as exc:
             if 200 <= exc.status_code < 300:
                 body = exc.body.get("error", exc.body) if isinstance(exc.body, dict) else {}
                 code = body.get("type") if isinstance(body, dict) else None
                 retry = stream_retry(code if isinstance(code, str) else None)
+                if retry is not None:
+                    retry.provisional_output = provisional
                 raise (retry or ModelError("Anthropic returned an error in the message stream.")) from exc
             retry = http_retry(exc.status_code, exc.response.headers)
             rejection = classify_messages_media_rejection(exc, request, media.locations)
             raise (retry or rejection or _status_error(exc, "generation").rejected_http()) from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
-            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException),
+                                  provisional_output=provisional) from exc
         except anthropic.APIConnectionError as exc:
-            raise transport_retry(timeout=isinstance(exc, anthropic.APITimeoutError)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, anthropic.APITimeoutError),
+                                  provisional_output=provisional) from exc
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic request failed ({type(exc).__name__}).") from exc
         except (ValueError, IndexError) as exc:
@@ -346,48 +415,67 @@ def _encode_tool(tool: ToolDefinition) -> dict:
     return {"name": tool.name, "description": tool.description, "input_schema": deepcopy(tool.parameters)}
 
 
+def tool_addition_position(messages: Sequence, batch_index: int) -> int:
+    """Place an addition after new user input without crossing an assistant reply.
+
+    A tool-result reminder alone is folded into its tool-result group. A
+    new input starts another user message, so a system tool declaration
+    must follow that message rather than precede it.
+    """
+    position = batch_index
+    for index in range(batch_index + 1, len(messages)):
+        message = messages[index]
+        if not isinstance(message, UserMessage) or message.kind == "final_turn":
+            break
+        if message.kind == "input" or position != batch_index:
+            position = index
+    return position
+
+
 def _encode_messages(conversation: Conversation, media: WireMedia, *, inline_tools: bool = False) -> list[dict]:
     """Encode each core message without rebuilding signed assistant blocks."""
     messages = []
     checkpoint = conversation.checkpoint
     if checkpoint is not None:
         messages.append({"role": "assistant", "content": list(checkpoint.for_protocol("anthropic"))})
+    additions = {}
+    tool_group = None
     for index, message in enumerate(conversation.messages):
         if isinstance(message, AssistantMessage):
+            tool_group = None
             if message.native is None:
                 raise ModelError("Anthropic assistant message is missing its native blocks.")
             messages.append({"role": "assistant", "content": list(message.native.for_protocol("anthropic"))})
         elif isinstance(message, ToolMessage):
-            messages.append({
-                "role": "user",
-                "content": [
-                    {
-                        "type": "tool_result", "tool_use_id": result.call_id,
-                        "content": media.tool(result, index), "is_error": result.is_error,
-                    }
-                    for result in message.results
-                ],
-            })
+            results = [
+                {
+                    "type": "tool_result", "tool_use_id": result.call_id,
+                    "content": media.tool(result, index), "is_error": result.is_error,
+                }
+                for result in message.results
+            ]
+            messages.append({"role": "user", "content": results})
+            tool_group = results if message.loaded_tools else None
             if message.loaded_tools:
                 if not inline_tools:
                     raise ModelError("This Messages session cannot replay inline tool definitions.")
-                messages.append({"role": "system", "content": [
+                position = tool_addition_position(conversation.messages, index)
+                additions[position] = {"role": "system", "content": [
                     {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": _encode_tool(tool)}}
                     for tool in message.loaded_tools
-                ]})
+                ]}
         elif message.kind == "final_turn":
-            # Same encoding as the note `prepare` appends to the last request.
+            tool_group = None
             messages.append({"role": "system", "content": message.text})
+        elif message.kind == "compaction_resume" and tool_group is not None:
+            # Keep the existing wire representation of a retained batch's
+            # reminder, even if a later new input defers the declaration.
+            tool_group.append({"type": "text", "text": message.text})
         else:
-            if (
-                message.kind == "compaction_resume" and messages and messages[-1]["role"] == "system"
-            ):
-                # The loading message must be followed by an assistant turn.
-                # Fold the unsent recovery reminder into the user tool result
-                # group immediately before that loading message.
-                messages[-2]["content"].append({"type": "text", "text": message.text})
-            else:
-                messages.append({"role": "user", "content": media.user(message, index)})
+            tool_group = None
+            messages.append({"role": "user", "content": media.user(message, index)})
+        if addition := additions.pop(index, None):
+            messages.append(addition)
     return messages
 
 

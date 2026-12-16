@@ -2,7 +2,7 @@ import io
 import json
 import os
 import unittest
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -58,8 +58,9 @@ class ConfigTests(unittest.TestCase):
         present.mkdir()
         deleted = self.workdir / "deleted"
         self.write_layer(self.project, {"workspace_dirs": ["../allowed", "../deleted"]})
-        _, saved, stderr = self.run_cli("--provider", "anthropic", "--allow-project-folder", os.path.relpath(present))
-        self.assertIn(str(deleted), stderr)
+        with chdir(self.workdir.parent):
+            _, saved, stderr = self.run_cli("--provider", "anthropic", "--allow-project-folder", os.path.relpath(present))
+        self.assertIn(repr(str(deleted)), stderr)
         self.assertEqual([root["path"] for root in saved["workspace_roots"]], [str(self.workdir), str(present)])
         self.assertEqual([entry["source"] for entry in saved["configuration"]["workspace_dirs"]], ["project", "project"])
 
@@ -93,6 +94,17 @@ class ConfigTests(unittest.TestCase):
         events = [json.loads(line) for line in path.read_text().splitlines()]
         self.assertEqual([event["event"] for event in events], ["session.started", "session.finished"])
         return client, events[0]["data"], stderr.getvalue()
+
+    def test_anthropic_prompt_cache_defaults_on_only_for_the_official_endpoint(self):
+        for flags, expected in (
+            (("--provider", "anthropic"), True),
+            (("--provider", "anthropic", "--no-anthropic-prompt-cache"), False),
+            (("--provider", "anthropic", "--base-url", "https://proxy.invalid"), False),
+            (("--provider", "anthropic", "--base-url", "https://proxy.invalid", "--anthropic-prompt-cache"), True),
+        ):
+            with self.subTest(flags=flags):
+                _, data, _ = self.run_cli(*flags)
+                self.assertIs(data["prompt_cache"], expected)
 
     def test_catalog_output_default_preserves_explicit_overrides_and_small_windows(self):
         for flags, expected in (
@@ -331,4 +343,9 @@ class ConfigTests(unittest.TestCase):
         client.assert_called_once_with(base_url="http://localhost:8080/v1", max_retries=0, timeout=60)
         self.assertEqual(started["configuration"]["endpoint_origin"], "http://localhost:8080")
         self.assertEqual(started["configuration"]["sources"]["base_url"], "cli")
-        self.assertEqual(stderr, "")
+        expected_notice = (
+            "wippen: Native Windows runs approved PowerShell commands with your account's permissions. "
+            "Child agents have no shell tool. "
+            'The "shell_sandbox" setting applies only on macOS, Linux and WSL.\n'
+        ) if os.name == "nt" else ""
+        self.assertEqual(stderr, expected_notice)

@@ -13,6 +13,7 @@ from time import time
 from urllib.request import Request, urlopen
 
 from ..core.context import ContextLimits
+from ..paths import user_directory
 
 SOURCE = "https://models.dev/api.json"
 CACHE_SECONDS = 24 * 60 * 60
@@ -107,8 +108,7 @@ def packaged_catalog() -> Catalog:
 def open_catalog(*, refresh: bool = True, root: Path | None = None) -> Catalog:
     """Use the disk cache immediately. A daemon refresh serves the next invocation."""
     if root is None:
-        configured = Path(os.getenv("XDG_CACHE_HOME") or ".")
-        root = (configured if configured.is_absolute() else Path.home() / ".cache") / "wippen"
+        root = user_directory("cache")
     cache = root / "models-dev.json"
     failure = _failure_path(cache)
     try:

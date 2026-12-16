@@ -19,6 +19,8 @@ def add_directory(workspace: Workspace, log: EventLog, root: WorkspaceRoot) -> U
     """Grant file access to a root, log it, and return the message that tells the model."""
     if any(entry.path == root.path for entry in workspace.roots):
         raise ReadError("That directory is already in the workspace.")
+    # Refuse before logging, so the log never grants a root that was not added.
+    workspace.check_root(root)
     message = directory_message(root)
     log.append("workspace.directory_added", root=root.record(), message=message_record(message))
     workspace.add_root(root)

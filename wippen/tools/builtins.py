@@ -3,16 +3,25 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
+from pathlib import Path
+import sys
+import time
 
 from ..core.events import EventLog
 from ..core.messages import ToolCall
 from ..core.session_open import CurrentLog
-from .file_tools import FileTools, read_file_tool
+from .file_tools import FileTools, VersionedFileTool, read_file_tool
 from .search import search
-from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, run_command
-from ..core.tool_registry import Capability, ResourceUnavailable, Tool, ToolDefinition, ToolError, ToolRegistry
+from .child_limits import ChildTree, WorkspaceWrite
+from .hooks import pre_tool_check
+from .shell_tool import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, ShellTool
+from ..core.tool_registry import (
+    Capability, ReadOnlyResource, ResourceUnavailable, Tool, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry,
+)
 from ..safety.policy import EDIT_ACTIONS, PermissionPolicy, Resource
-from .workspace import MissingPathError, ReadError, Workspace
+from .recall import Recall
+from .saved_output import ReadSavedOutput
+from .workspace import MissingPathError, ReadOnlyPath, ReadError, Workspace
 
 
 @dataclass(frozen=True)
@@ -21,6 +30,41 @@ class Todo:
 
     text: str
     status: str
+
+
+class Wait:
+    """Pause one foreground turn without tying up a shell or polling the model."""
+
+    parallel_safe = False
+    definition = ToolDefinition(
+        "wait",
+        "Pause for a known delay in seconds instead of repeating shell sleeps. "
+        "May return early for messages or background children. Check the outcome separately.",
+        {"type": "object", "properties": {"seconds": {"type": "integer", "minimum": 1, "maximum": 3600}},
+         "required": ["seconds"], "additionalProperties": False},
+    )
+
+    def invoke(self, call: ToolCall, context: ToolContext | None) -> str:
+        if context is None:
+            raise ToolError("Waiting requires a live session.")
+        seconds = call.arguments["seconds"]
+        deadline = time.monotonic() + seconds
+        while True:
+            if context.cancelled():
+                raise ToolInterrupted("Wait cancelled.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return f"Waited {seconds} seconds. No external status was checked."
+            if context.agents is not None:
+                # The session collects results and asks for approvals between
+                # tool batches, so a child would otherwise wait for this delay.
+                if context.agents.needs_owner():
+                    return "Wait ended early. A background child has finished or needs approval."
+                inbox = context.agents.log.inbox
+                if any(row.kind != "queue" and (row.kind != "steer" or row.target == inbox.receipts.instructions.task)
+                       for row in inbox.pending()):
+                    return "Wait ended early for pending input."
+            time.sleep(min(remaining, 0.25))
 
 
 class SessionTodos:
@@ -43,8 +87,13 @@ class SessionTodos:
         """Replace the list only after its new value is recorded."""
         items = tuple(Todo(item["text"], item["status"]) for item in arguments["items"])
         self._log.append("todo.updated", items=[{"text": item.text, "status": item.status} for item in items])
+        changed = items != self._items
         self._items = items
-        return f"Updated the session todo list with {len(items)} entries."
+        result = f"Updated the session todo list with {len(items)} entries."
+        if changed and items and all(item.status == "completed" for item in items):
+            result += (" Before reporting completion, compare the evidence with each requested outcome "
+                       "under the requested conditions. Identify any failed, proxy-only or missing checks.")
+        return result
 
 
 def workspace_read_tools(workspace: Workspace, *, bound_paths: bool = False) -> tuple[Tool, Tool]:
@@ -68,12 +117,16 @@ def workspace_read_tools(workspace: Workspace, *, bound_paths: bool = False) -> 
         {"pattern": {"type": "string", "minLength": 1}, "mode": {"type": "string", "enum": ["glob", "regex"]}},
         ["pattern", "mode"],
     )
-    return Tool(read, FileTools(workspace, bound_paths=bound_paths).read), Tool(find, partial(search, workspace))
+    return VersionedFileTool(read, FileTools(workspace, bound_paths=bound_paths).read), Tool(find, partial(search, workspace))
 
 
 def builtin_registry(
     workspace: Workspace, log: EventLog | CurrentLog, *, extra_tools: Iterable[Capability] = (),
-    policy: PermissionPolicy = PermissionPolicy(), offline_shell: bool = False,
+    policy: PermissionPolicy | Callable[[], PermissionPolicy] = PermissionPolicy(), offline_shell: bool = False,
+    network=None, shell_notice=None, tree: ChildTree | None = None, backend_problem=None,
+    child_shell: bool = False, hooks=(), recall_scope: str = "off",
+    container_trusted: bool = False,
+    memory_secrets: tuple[str, ...] = (),
     resolve_skill: Callable[[str], Resource] | None = None,
     wrap_read_tool: Callable[[Tool], tuple[Tool, ...]] | None = None,
 ) -> tuple[ToolRegistry, SessionTodos]:
@@ -83,7 +136,7 @@ def builtin_registry(
     path = {"type": "string", "minLength": 1, "description": "Workspace-relative or approved absolute path"}
     text = {"type": "string"}
     edit = _definition(
-        "edit_file", "Replace one occurrence in a UTF-8 file. Match equivalent line endings and preserve the file's BOM.",
+        "edit_file", "Replace one occurrence in a UTF-8 file up to 16 MiB. Match equivalent line endings and preserve the file's BOM.",
         {"path": path, "old_text": {**text, "minLength": 1}, "new_text": text},
         ["path", "old_text", "new_text"], read_only=False,
     )
@@ -93,7 +146,10 @@ def builtin_registry(
     )
     shell = _definition(
         "run_command",
-        f"Run a shell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout.",
+        (f"Run a Windows PowerShell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout."
+         if sys.platform == "win32" else
+         f"Run a shell command in a workspace directory with a {DEFAULT_TIMEOUT_SECONDS}-second default timeout.")
+        + (" The child shell is confined and offline." if child_shell and offline_shell else ""),
         {
             "command": {**text, "minLength": 1},
             "cwd": {"type": ["string", "null"], "description": "Defaults to the primary workspace"},
@@ -119,20 +175,30 @@ def builtin_registry(
     )
     reader, search_tool = workspace_read_tools(workspace, bound_paths=True)
     readers = (reader,) if wrap_read_tool is None else wrap_read_tool(reader)
+    writes = (
+        VersionedFileTool(edit, files.edit),
+        VersionedFileTool(write, files.write),
+        ShellTool(shell, workspace, offline_shell, network, shell_notice, backend_problem=backend_problem),
+    )
+    if tree is not None:
+        writes = tuple(WorkspaceWrite(tool, tree) for tool in writes)
     return workspace_registry(workspace, (
         *readers,
         search_tool,
-        Tool(edit, files.edit),
-        Tool(write, files.write),
-        Tool(shell, partial(run_command, workspace, offline=offline_shell)),
+        ReadSavedOutput(),
+        Wait(),
+        Recall(recall_scope, memory_secrets),
+        *writes,
         Tool(todo, todos.update, parallel_safe=False),
         *extra_tools,
-    ), policy, resolve_skill=resolve_skill if any(tool.definition.name == "use_skill" for tool in readers) else None), todos
+    ), policy, resolve_skill=resolve_skill if any(tool.definition.name == "use_skill" for tool in readers) else None,
+       pre_tool=pre_tool_check(workspace, hooks, backend_problem), container_trusted=container_trusted), todos
 
 
 def workspace_registry(
-    workspace: Workspace, tools: Iterable[Capability], policy: PermissionPolicy, *,
+    workspace: Workspace, tools: Iterable[Capability], policy: PermissionPolicy | Callable[[], PermissionPolicy], *,
     resolve_skill: Callable[[str], Resource] | None = None,
+    pre_tool=None, container_trusted: bool = False,
 ) -> ToolRegistry:
     """Bind parent or child admission to the same workspace used by its handlers."""
     files = FileTools(workspace)
@@ -150,12 +216,14 @@ def workspace_registry(
                     skill = resolve_skill(args[key])
                     workspace.check_private(skill.path)
                     return skill
-                target = workspace.resolve(args[key])
+                target, _ = files.read_target(args[key])
             elif call.name == "run_command":
                 target = workspace.resolve(args.get(key) or ".", write=True)
             else:
                 return None
             return Resource.capture(key, target, str(target))
+        except ReadOnlyPath as exc:
+            raise ReadOnlyResource(str(exc), str(exc.path)) from exc
         except MissingPathError as exc:
             raise ResourceUnavailable(str(exc)) from exc
         except ReadError as exc:
@@ -163,7 +231,14 @@ def workspace_registry(
         except (OSError, RuntimeError, ValueError) as exc:
             raise ToolError("The tool resource could not be verified.") from exc
 
-    return ToolRegistry(tools, policy=policy, bind_resource=bind_resource, scope_snapshot=lambda: workspace.roots)
+    def private_output_directory(directory: Path) -> bool:
+        return directory in workspace.private_paths and all(
+            not directory.is_relative_to(root.path) and not root.path.is_relative_to(directory)
+            for root in workspace.roots
+        )
+
+    return ToolRegistry(tools, policy=policy, bind_resource=bind_resource, scope_snapshot=lambda: workspace.roots,
+                        pre_tool=pre_tool, output_directory_allowed=private_output_directory, container_trusted=container_trusted)
 
 
 def _definition(

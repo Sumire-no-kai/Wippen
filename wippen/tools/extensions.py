@@ -5,8 +5,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from ..core.file_versions import FileTracking
 from ..core.tool_registry import Tool, ToolDefinition, ToolError
 from ..safety.policy import Resource
+from .file_tools import record_read_version
 from .workspace import TEXT_LIMIT, ReadError, is_environment_path, open_text, read_text
 
 _SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -141,14 +143,16 @@ class SkillCatalog:
             description=reader.definition.description + " Skill resources use skill:<name>/<path>.",
         )
 
-        def read(arguments: dict) -> str:
+        def read(arguments: dict, *, tracking: FileTracking | None = None) -> str:
             path = arguments["path"]
             if path.startswith(_RESOURCE_PREFIX):
                 offset = arguments.get("offset")
-                return self._resource(path.removeprefix(_RESOURCE_PREFIX), 0 if offset is None else offset)
-            return reader.handler(arguments)
+                return self._resource(
+                    path.removeprefix(_RESOURCE_PREFIX), 0 if offset is None else offset, tracking,
+                )
+            return reader.handler(arguments, tracking=tracking) if tracking is not None else reader.handler(arguments)
 
-        return Tool(reader_definition, read), Tool(load_definition, self._activate)
+        return replace(reader, definition=reader_definition, handler=read), Tool(load_definition, self._activate)
 
     def _activate(self, arguments: dict) -> str:
         """Turn one bundle's instruction page into an ordinary tool result."""
@@ -179,7 +183,7 @@ class SkillCatalog:
         relative = target.relative_to(bundle).as_posix()
         return Resource.capture("path", target, f"{_RESOURCE_PREFIX}{name}/{relative}")
 
-    def _resource(self, path: str, offset: int) -> str:
+    def _resource(self, path: str, offset: int, tracking: FileTracking | None) -> str:
         """Use the same bundle reader for direct and policy-admitted resource reads."""
         uri = _RESOURCE_PREFIX + path
         binding = self.bind_resource(uri)
@@ -187,9 +191,16 @@ class SkillCatalog:
             raise ToolError("The skill resource changed after admission. Check the path and retry.")
         name, _, relative = path.partition("/")
         try:
-            return read_text(self._entries[name].bundle, relative, offset, expected=binding.path)
+            initial = binding.path.stat() if tracking is not None else None
+            text = read_text(self._entries[name].bundle, relative, offset, expected=binding.path)
+            if initial is not None:
+                # Resource URIs and workspace paths must observe the same file version.
+                record_read_version(binding.path, initial, tracking)
         except ReadError as exc:
             raise ToolError(str(exc)) from exc
+        except OSError as exc:
+            raise ToolError("Unable to read this skill resource.") from exc
+        return text
 
 
 class CommandCatalog:

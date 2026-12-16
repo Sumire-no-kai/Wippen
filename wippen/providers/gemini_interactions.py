@@ -22,13 +22,22 @@ from .media import SessionMedia, WireMedia
 from .presets import InputCapabilities
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError, ModelReply,
-    NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
+    NativeContent, RetryableModelError, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from ..tools.tool_loading import ToolLoading
 from ..core.tool_registry import ToolDefinition
 from ..tools.file_tools import DEFAULT_TOOL_DEFINITIONS
 
 REQUEST_OPTIONS = {"store": False, "stream": True}
+# The lowest `thinking_level` each model documents. Models that do not think by
+# default, or that are not listed, are left at their default.
+# https://ai.google.dev/gemini-api/docs/thinking#thinking-levels (checked 2026-12-08)
+LOWEST_THINKING_LEVELS = {
+    "gemini-4-carbon": "low", "gemini-4-argon": "low", "gemini-4-neon": "low", "gemini-4-hydrogen": "low",
+    "gemini-3.8-flash": "low", "gemini-3.6-flash": "minimal", "gemini-3.5-flash-lite": "minimal",
+    "gemini-3.1-pro-preview": "low", "gemini-3.1-flash-lite": "minimal", "gemini-3.1-flash-lite-image": "minimal",
+    "gemini-3-flash-preview": "minimal", "gemini-3-pro-preview": "low", "gemini-robotics-er-2-preview": "minimal",
+}
 _LOG = logging.getLogger(__name__)
 
 
@@ -61,6 +70,7 @@ class GeminiSession(SessionMedia):
     def __init__(
         self, client: httpx2.Client, model: str, system: str, output_tokens: int = DEFAULT_OUTPUT_TOKENS,
         *, tools: Sequence[ToolDefinition] = DEFAULT_TOOL_DEFINITIONS, final_turn_prompt: str = FINAL_TURN,
+        request_options: dict | None = None,
     ):
         endpoint = str(client.base_url).rstrip("/")
         official_flash = endpoint == "https://generativelanguage.googleapis.com/v1beta" and model == "gemini-3.8-flash"
@@ -70,6 +80,8 @@ class GeminiSession(SessionMedia):
         self._system = system
         self._output_tokens = output_tokens
         self._final_turn_prompt = final_turn_prompt
+        generation = (request_options or {}).get("generation_config", {})
+        self._thinking_config = {"thinking_level": generation["thinking_level"]} if "thinking_level" in generation else {}
         self.tool_loading = ToolLoading(tools, enabled=False)
         self.tools = tuple({
             "type": "function", "name": tool.name, "description": tool.description,
@@ -116,8 +128,15 @@ class GeminiSession(SessionMedia):
             "input": steps, "tools": self.tools,
             "generation_config": {
                 "max_output_tokens": self._output_tokens, "tool_choice": "auto" if allow_tools else "none",
+                **self._thinking_config,
             },
         }
+        if not self.tools:
+            # A request without tools leaves out `tools` and the tool choice.
+            # Both are optional in the Interactions reference
+            # (https://ai.google.dev/api/interactions-api, checked 2026-12-08).
+            # Requests with tools are unchanged.
+            del request["tools"], request["generation_config"]["tool_choice"]
         return PreparedTurn(
             self._output_tokens, None, partial(self._send, request),
             send_at_limit=lambda limit, mark, show: self._send(
@@ -159,7 +178,10 @@ class GeminiSession(SessionMedia):
                     if kind in ("interaction.created", "interaction.status_update"):
                         continue
                     if kind == "error":
-                        raise _provider_error(payload.get("error"))
+                        error = _provider_error(payload.get("error"))
+                        if isinstance(error, RetryableModelError):
+                            error.provisional_output = _provisional(steps)
+                        raise error
                     if kind == "interaction.completed":
                         interaction = payload.get("interaction")
                         if isinstance(interaction, dict) and interaction.get("status") == "failed" and interaction.get("error"):
@@ -191,10 +213,12 @@ class GeminiSession(SessionMedia):
                         # Decode at completion, when we know whether truncation is expected.
                         steps[index].closed = True
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
-            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException),
+                                  provisional_output=_provisional(steps)) from exc
         except httpx2.HTTPError as exc:
             raise ModelError(f"Gemini request failed ({type(exc).__name__}).") from exc
-        raise transport_retry(timeout=False, message="Gemini stream ended before the completion event.")
+        raise transport_retry(timeout=False, message="Gemini stream ended before the completion event.",
+                              provisional_output=_provisional(steps))
 
 
 def _user_input(content: str | list[dict]) -> dict:
@@ -331,6 +355,11 @@ def _finish(steps: dict[int, _Step], interaction: object) -> ModelReply:
         service_tier=tier,
         input_tokens=usage.get("total_input_tokens") if usage is not None else None,
     )
+
+
+def _provisional(steps: dict[int, _Step]) -> bool:
+    """Whether the stream held only thoughts and unfinished calls, which can be replayed."""
+    return all(step.item["type"] != "model_output" for step in steps.values())
 
 
 def _error_code(value: object) -> str | None:

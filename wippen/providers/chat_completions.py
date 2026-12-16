@@ -127,6 +127,16 @@ class ChatCompletionsSession(SessionMedia):
             "model": self._model, "max_tokens": self._output_tokens,
             "messages": messages, "tools": list(self.tools), "tool_choice": "auto" if allow_tools else "none",
         }
+        if not self.tools and not self.tool_loading.active:
+            # A request without tools leaves both fields out. `none` is the
+            # documented default when no tools are present
+            # (https://platform.openai.com/docs/api-reference/chat/create,
+            # checked 2026-12-08). Requests with tools are unchanged.
+            del request["tools"], request["tool_choice"]
+        # Provider-specific fields, such as DeepSeek's `thinking` switch, are not
+        # SDK arguments. The SDK merges `extra_body` into the JSON request.
+        if "extra_body" in self._request_options:
+            request["extra_body"] = self._request_options["extra_body"]
         return PreparedTurn(
             self._output_tokens, None, partial(self._send, request, media),
             send_at_limit=lambda limit, mark, show: self._send(request | {"max_tokens": limit}, media, mark, show),
@@ -188,16 +198,20 @@ class ChatCompletionsSession(SessionMedia):
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"Chat Completions returned HTTP {exc.status_code}.")).rejected_http() from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
-            raise transport_retry(timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException),
+                                  provisional_output=not content and not refusals) from exc
         except openai.APIConnectionError as exc:
-            raise transport_retry(timeout=isinstance(exc, openai.APITimeoutError)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, openai.APITimeoutError),
+                                  provisional_output=not content and not refusals) from exc
         except openai.APIError as exc:
             raise ModelError(f"Chat Completions request failed ({type(exc).__name__}).") from exc
         except (TypeError, ValueError) as exc:
             raise ModelError("Chat Completions returned an invalid stream.") from exc
 
         if finish_reason is None:
-            raise transport_retry(timeout=False, message="Chat Completions stream ended without a finish reason.")
+            # Reasoning and unfinished calls can be replayed. Text and refusals cannot.
+            raise transport_retry(timeout=False, message="Chat Completions stream ended without a finish reason.",
+                                  provisional_output=not content and not refusals)
         text = "".join(content)
         native = {"role": "assistant", "content": text if content else None}
         if reasoning:

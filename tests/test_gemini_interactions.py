@@ -13,6 +13,7 @@ from unittest.mock import patch
 import httpx2
 
 from catalog_fixture import cli_main
+from stream_fixture import cut
 from wippen import cli
 from wippen.core.attachments import ImageBlock, PdfBlock, TextBlock
 from wippen.core.events import EventLog
@@ -110,16 +111,39 @@ class GeminiInteractionsTests(unittest.TestCase):
         self.assertEqual((code, json.loads(raw)["answer"]), (0, "Done."))
         self.assertEqual(self.requests[0]["generation_config"]["max_output_tokens"], 65_536)
 
+    def test_leaderboard_effort_is_sent_and_recorded(self):
+        for model, effort in (
+            ("gemini-4-carbon", "high"), ("gemini-4-hydrogen", "high"),
+            ("gemini-4-argon", "high"), ("gemini-4-neon", "xhigh"),
+        ):
+            with self.subTest(model=model):
+                self.responses.append(answer("Done."))
+                code, raw = self.run_cli(
+                    "--model", model, "--context-window", "128000", "--reasoning-effort", effort, "Check the fixture.",
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(self.requests[-1]["generation_config"]["thinking_level"], effort)
+                event_log = Path(json.loads(raw)["event_log"])
+                first = json.loads(event_log.read_text(encoding="utf-8").splitlines()[0])
+                self.assertEqual(first["data"]["request_options"]["generation_config"], {"thinking_level": effort})
+
+    def test_cli_rejects_an_unverified_gemini_effort_before_sending(self):
+        with self.assertRaises(SystemExit) as failure:
+            self.run_cli("--model", "gemini-4-carbon", "--reasoning-effort", "xhigh", "Check the fixture.")
+        self.assertEqual(failure.exception.code, 2)
+        self.assertEqual(self.requests, [])
+
     def test_transient_stream_error_retries_and_handoff_omits_final_turn_note(self):
         self.responses.extend([
             stream(event("error", error={"code": "resource_exhausted"})),
             answer("Done."),
         ])
-        with patch("wippen.core.loop.sleep") as wait:
+        with patch("wippen.core.retries.sleep") as wait:
             code, raw = self.run_cli("Check the fixture.")
         self.assertEqual((code, json.loads(raw)["answer"]), (0, "Done."))
         self.assertEqual(self.requests[0], self.requests[1])
-        wait.assert_called_once_with(1.0)
+        wait.assert_called_once()
+        self.assertTrue(1.0 <= wait.call_args.args[0] <= 1.25)
 
         self.responses.append(answer("Summary."))
         with CLIENT(base_url=BASE_URL, transport=httpx2.MockTransport(self.handle)) as client:
@@ -128,6 +152,23 @@ class GeminiInteractionsTests(unittest.TestCase):
         sent = self.requests[-1]
         self.assertEqual(sent["generation_config"]["tool_choice"], "none")
         self.assertEqual(len(sent["input"]), 1)
+
+    def test_interrupted_thought_or_call_recovers_once_but_shown_text_does_not(self):
+        thought = (start(0, "thought"), delta(0, "thought_signature", signature=SIGNATURE), stop(0))
+        call = (*thought, start(1, "function_call", id="read-a", name="read_file", arguments={}))
+        text = (*thought, start(1, "model_output"), delta(1, "text", text="Do"))
+        error = event("error", error={"code": "unavailable"})
+        for label, interrupted, expected in (
+            ("ended thought", stream(*thought), 2), ("dropped thought", cut(stream(*thought)), 2),
+            ("dropped call", cut(stream(*call)), 2), ("failed call", stream(*call, error), 2),
+            ("dropped text", cut(stream(*text)), 1), ("failed text", stream(*text, error), 1),
+        ):
+            with self.subTest(label), patch("wippen.core.retries.sleep"):
+                self.requests.clear()
+                self.responses[:] = [interrupted, answer("Done.")]
+                _, raw = self.run_cli("Check the fixture.")
+                self.assertEqual((json.loads(raw)["stop_reason"], len(self.requests)),
+                                 ("end_turn" if expected == 2 else "error", expected))
 
     def run_cli(self, *args):
         def local_client(**options):

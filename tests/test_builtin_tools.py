@@ -3,7 +3,7 @@ import os
 import shlex
 import sys
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -12,7 +12,7 @@ from wippen.tools.builtins import builtin_registry, workspace_read_tools
 from wippen.core.events import EventLog
 from wippen.core.messages import ToolCall
 from wippen.core.tool_registry import ToolApproval, ToolRegistry
-from wippen.tools.workspace import TEXT_LIMIT, Workspace
+from wippen.tools.workspace import TEXT_LIMIT, Workspace, open_text
 
 
 class BuiltinToolsTests(unittest.TestCase):
@@ -60,6 +60,46 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertFalse(result.is_error)
         self.assertEqual(path.read_bytes(), b"before\r\ndone\r\nafter\r\n")
 
+    def test_line_range_preserves_line_boundaries_and_continuation_offsets(self):
+        path = self.project / "long.txt"
+        for separator in ("\r\n", "\r", "\n"):
+            with self.subTest(separator=separator):
+                skipped = "é" * (TEXT_LIMIT - 1) + separator
+                line = "x" * (TEXT_LIMIT + 2)
+                path.write_bytes((skipped + line + "\r\nlast").encode())
+                result = self.call("read_file", {"path": "long.txt", "start_line": 2, "end_line": 2})
+                self.assertTrue(result.text.startswith("x" * TEXT_LIMIT + "\n"), result.text[:20])
+                self.assertIn(f"offset={len(skipped) + TEXT_LIMIT}", result.text)
+                self.assertEqual(self.call("read_file", {"path": "long.txt", "start_line": 3}).text, "last")
+
+    def test_edit_refuses_a_file_above_its_byte_budget_before_replacing_it(self):
+        path = self.project / "sample.txt"
+        original = "old ééé".encode()
+        path.write_bytes(original)
+        with patch("wippen.tools.file_tools._EDIT_BYTE_LIMIT", len(original) - 1, create=True):
+            result = self.call("edit_file", {"path": "sample.txt", "old_text": "old", "new_text": "new"})
+        self.assertTrue(result.is_error)
+        self.assertIn("size limit", result.text)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_edit_sizes_the_read_to_the_open_file(self):
+        path = self.project / "sample.txt"
+        original = b"old\n"
+        path.write_bytes(original)
+
+        @contextmanager
+        def observe_read(*args, **kwargs):
+            with open_text(*args, **kwargs) as stream:
+                with patch.object(stream.buffer, "read", wraps=stream.buffer.read) as read:
+                    yield stream
+                    read.assert_called_once_with(len(original) + 1)
+
+        with patch("wippen.tools.file_tools.open_text", observe_read):
+            result = self.call("edit_file", {"path": path.name, "old_text": "old", "new_text": "new"})
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual(path.read_bytes(), b"new\n")
+
+    @unittest.skipIf(os.name == "nt", "tests the POSIX descriptor open path")
     def test_edit_validates_the_open_file_before_reading(self):
         path = self.project / "sample.txt"
         path.write_text("before")
@@ -127,6 +167,7 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertIn("write_file", result.text)
         self.assertEqual(path.read_bytes(), b"a\r\nb\r\n")
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires a POSIX FIFO")
     def test_edit_rejects_a_fifo_before_opening_it(self):
         path = self.project / "pipe"
         os.mkfifo(path)
@@ -176,12 +217,15 @@ class BuiltinToolsTests(unittest.TestCase):
         blocked = self.call("write_file", {"path": str(self.root / "outside.txt"), "text": "bad"})
         self.assertTrue(blocked.is_error)
         self.assertFalse((self.root / "outside.txt").exists())
-        with patch("wippen.tools.file_tools.os.replace", side_effect=OSError("simulated rename failure")):
+        rename = ("wippen.safety.windows_paths._nt_set_file" if os.name == "nt"
+                  else "wippen.tools.file_tools.os.replace")
+        with patch(rename, side_effect=OSError("simulated rename failure")):
             failed = self.call("write_file", {**args, "text": "replacement"})
         self.assertTrue(failed.is_error)
         self.assertEqual(path.read_text(), "complete")
         self.assertEqual(list(self.extra.iterdir()), [path])
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_reports_exit_code_and_does_not_inherit_api_keys(self):
         interpreter = shlex.quote(sys.executable)
         script = shlex.quote("import os; print('key present', bool(os.getenv('WIPPEN_CHAT_API_KEY'))); raise SystemExit(7)")
@@ -195,6 +239,7 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertTrue(timed_out.is_error)
         self.assertIn("timed out", timed_out.text)
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_keeps_the_head_and_final_stderr_at_the_output_limit(self):
         script = shlex.quote(f"import os; os.write(1, b'start\\n' + b'x' * {TEXT_LIMIT}); os.write(2, b'\\nfinal')")
         result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
@@ -204,11 +249,13 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertEqual(head, "start\n" + "x" * (TEXT_LIMIT // 2 - 6))
         self.assertEqual(tail, "x" * (TEXT_LIMIT - TEXT_LIMIT // 2 - 6) + "\nfinal")
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_does_not_split_utf8_in_untruncated_output(self):
         script = shlex.quote(f"print('x' * {TEXT_LIMIT // 2 - 1} + '\u00e9')")
         result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
         self.assertEqual(result.text, "Exit code: 0\n" + "x" * (TEXT_LIMIT // 2 - 1) + "\u00e9\n")
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_counts_partial_utf8_characters_as_omitted_at_both_cuts(self):
         script = shlex.quote(r"import os; os.write(1, b'>' + b'\xe2\x82\xac' * 4000 + b'<')")
         result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
@@ -220,6 +267,7 @@ class BuiltinToolsTests(unittest.TestCase):
             + "\u20ac" * 1666 + "<",
         )
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_keeps_a_binary_tail_made_of_continuation_bytes(self):
         script = shlex.quote(f"import os; os.write(1, b'a' * {TEXT_LIMIT} + bytes([0x80]) * {TEXT_LIMIT})")
         result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
@@ -228,7 +276,7 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertEqual(tail, "\ufffd" * (TEXT_LIMIT - TEXT_LIMIT // 2 - 3))
 
     def test_search_respects_nested_gitignores_workspace_boundaries_and_limits(self):
-        (self.project / ".gitignore").write_text("*.txt\nprivate/\n")
+        (self.project / ".gitignore").write_bytes(b"# comment \xff\n*.txt\nprivate/\n")
         for relative in ("visible", "private", ".git", "ignored"):
             (self.project / relative).mkdir()
         (self.project / "visible" / ".gitignore").write_text("!keep.txt\n")
@@ -240,13 +288,39 @@ class BuiltinToolsTests(unittest.TestCase):
         (self.extra / ".ENV").write_text("match hidden")
         glob = self.call("search_files", {"mode": "glob", "pattern": "*.txt"})
         self.assertIn("visible/keep.txt", glob.text)
-        self.assertIn(str(self.extra / "data.txt"), glob.text)
+        self.assertIn(json.dumps(str(self.extra / "data.txt"), ensure_ascii=False), glob.text)
         self.assertNotIn("other.txt", glob.text)
         with patch("wippen.tools.search.SEARCH_LIMIT", 1):
             regex = self.call("search_files", {"mode": "regex", "pattern": "match"})
         self.assertIn("match-1", regex.text)
         self.assertIn("1 more matches", regex.text)
         self.assertTrue(self.call("search_files", {"mode": "regex", "pattern": "["}).is_error)
+
+    def test_invalid_gitignore_patterns_are_skipped_like_git(self):
+        # Git 2.55.0 matched nothing with these two patterns and still
+        # applied the file's other lines (observed 2026-12-08).
+        (self.project / ".gitignore").write_text("[z-a]\nfoo\\\n*.log\n")
+        (self.project / "notes.txt").write_text("needle")
+        (self.project / "debug.log").write_text("needle")
+        listed = self.call("search_files", {"mode": "glob", "pattern": "*"})
+        self.assertFalse(listed.is_error)
+        self.assertIn("notes.txt", listed.text)
+        self.assertNotIn("debug.log", listed.text)
+        self.assertIn("notes.txt", self.call("search_files", {"mode": "regex", "pattern": "needle"}).text)
+
+    def test_regex_skips_long_lines_and_reports_exhausted_scan_budget(self):
+        (self.project / "a.txt").write_text("needle " + "a" * 100 + "\nneedle\n")
+        (self.project / "b.txt").write_text("needle\n")
+        with patch("wippen.tools.search.LINE_SCAN_LIMIT", 16):
+            result = self.call("search_files", {"mode": "regex", "pattern": "needle"})
+            self.assertIn('"a.txt":2: needle', result.text)
+            self.assertNotIn('"a.txt":1:', result.text)
+            self.assertIn("Skipped 1 lines", result.text)
+            with patch("wippen.tools.search.TEXT_SCAN_LIMIT", 64):
+                result = self.call("search_files", {"mode": "regex", "pattern": "needle"})
+            self.assertIn("No matches in scanned text.", result.text)
+            self.assertIn("Results may be incomplete", result.text)
+            self.assertNotIn("b.txt", result.text)
 
     def test_todo_list_is_logged_and_schema_checked(self):
         items = [{"text": "Read the source", "status": "in_progress"}]
@@ -257,6 +331,17 @@ class BuiltinToolsTests(unittest.TestCase):
         record, = [json.loads(line) for line in self.log.path.read_text().splitlines()]
         self.assertEqual(record["event"], "todo.updated")
         self.assertEqual(record["data"], {"items": items})
+
+    def test_completion_check_only_on_a_changed_nonempty_finished_list(self):
+        def update(*states):
+            items = [{"text": str(i), "status": state} for i, state in enumerate(states)]
+            return self.call("update_todos", {"items": items}, approve=False).text
+
+        self.assertNotIn("proxy-only", update("completed", "pending"))
+        self.assertIn("proxy-only", update("completed", "completed"))
+        self.assertNotIn("proxy-only", update("completed", "completed"))
+        self.assertNotIn("proxy-only", update())
+        self.assertIn("proxy-only", update("completed"))
 
     def test_read_only_child_registry_exposes_only_read_and_search(self):
         (self.project / "fixture.txt").write_text("initial")

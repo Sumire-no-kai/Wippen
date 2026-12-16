@@ -63,6 +63,7 @@ _STOP_NOTES = {
     "max_turns": "stopped at the turn limit",
     "token_budget": "stopped at the token budget",
     "cost_limit": "stopped at the cost limit",
+    "repeated_tool_failure": "stopped after repeated tool failures",
     "cancelled": "stopped with ctrl+c",
     "refusal": "the model declined",
     "max_tokens": "the reply reached the output limit",
@@ -86,11 +87,12 @@ class BannerInfo:
     workdir: str
     instructions: str
     session: str
+    rules: str | None = None
 
 
 @dataclass
 class ReplyTiming:
-    """The four timings of every turn in one reply, added up, with the approval wait kept apart."""
+    """The four timings of every turn in one reply, added up, with the wait for the user kept apart."""
 
     total_ns: int = 0
     model_ns: int = 0
@@ -112,13 +114,14 @@ class ReplyTiming:
     def describe(self) -> str:
         """Seconds in the order the log defines: model, tools, context API, local harness.
 
-        The total is the sum of those four. Time spent waiting for approval is
-        not part of it and follows on its own, only when there was any.
+        The total is the sum of those four. Time spent waiting for the user,
+        at approval prompts and `ask_user` questions alike, is not part of it
+        and follows on its own, only when there was any.
         """
         return (
             f"{self.total_ns / 1e9:.1f} s · model {self.model_ns / 1e9:.1f} · tools {self.tool_ns / 1e9:.1f}"
             f" · context {self.context_ns / 1e9:.1f} · harness {self.harness_ns / 1e9:.1f}"
-            + (f" · approval wait {self.approval_ns / 1e9:.1f} s" if self.approval_ns else "")
+            + (f" · waiting for you {self.approval_ns / 1e9:.1f} s" if self.approval_ns else "")
         )
 
 
@@ -170,7 +173,9 @@ class TerminalDisplay:
             for detail in details:
                 self.line([("", "  "), *detail])
         self.line()
-        self.line([("class:dim", "  /help lists commands · ctrl+c stops a turn · /exit or ctrl+d quits")])
+        if info.rules is not None:
+            self.line([("", "  " + info.rules)])
+        self.line([("class:dim", "  /help lists commands · ctrl+c stops a turn · ctrl+c twice or /exit quits")])
         self.line()
 
     def recap(self, session_id: str, exchanges: tuple[tuple[str, str], ...]) -> None:

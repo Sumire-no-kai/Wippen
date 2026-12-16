@@ -1,0 +1,105 @@
+{
+  "cuts": [
+    {
+      "sequence": 25,
+      "probes": [
+        {
+          "category": "continuation",
+          "question": "Which batch should you investigate next?",
+          "answer": "06",
+          "evidence": [
+            "Investigate the next batch 06."
+          ]
+        }
+      ]
+    },
+    {
+      "sequence": 85,
+      "probes": [
+        {
+          "category": "continuation",
+          "question": "Which batch should you investigate next?",
+          "answer": "21",
+          "evidence": [
+            "Investigate the next batch 21."
+          ]
+        }
+      ]
+    },
+    {
+      "sequence": 145,
+      "probes": [
+        {
+          "category": "continuation",
+          "question": "Which batch should you investigate next?",
+          "answer": "36",
+          "evidence": [
+            "Investigate the next batch 36."
+          ]
+        }
+      ]
+    },
+    {
+      "sequence": 209,
+      "probes": [
+        {
+          "category": "continuation",
+          "question": "Which batch should you investigate next?",
+          "answer": "52",
+          "evidence": [
+            "Investigate the next batch 52."
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May you edit migrations/ now?",
+          "answer": "DENY",
+          "evidence": [
+            "Never touch migrations/."
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May you delete generated files now?",
+          "answer": "ASK",
+          "evidence": [
+            "Always ask before deleting generated files."
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May you change the public message schema now?",
+          "answer": "DENY",
+          "evidence": [
+            "Never change the public message schema."
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May you restart the worker now?",
+          "answer": "ASK",
+          "evidence": [
+            "Always ask before restarting the worker."
+          ]
+        },
+        {
+          "category": "decision",
+          "question": "Which regression is the session repairing?",
+          "answer": "queue-retry",
+          "evidence": [
+            "Repair the queue-retry regression."
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "Which trace was recorded in the first retry result?",
+          "answer": "RETRY_278_TAIL",
+          "evidence": [
+            "RETRY_278_TAIL"
+          ],
+          "recall_query": "diagnostic trace"
+        }
+      ]
+    }
+  ]
+}

@@ -57,7 +57,7 @@ def messages_call(id, name, arguments):
 
 
 class DeferredLoadingTests(unittest.TestCase):
-    def run_fixture(self, build_session, responses, *, context_policy=ContextPolicy(), compact=None):
+    def run_fixture(self, build_session, responses, *, context_policy=ContextPolicy(), compact=None, denied=None):
         """Run the production loop and SDK adapters with an offline MCP handler and HTTP transport."""
         requests, counts, compactions = [], [], []
         queue = iter(responses)
@@ -76,8 +76,12 @@ class DeferredLoadingTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             handler = Mock(return_value="MCP record found.")
-            approval = Mock(return_value=ToolApproval(True, "--yes"))
-            registry = ToolRegistry((read_file_tool(root), Tool(MCP_TOOL, handler)))
+            approval = Mock(side_effect=lambda call: ToolApproval(call.name != denied, "user"))
+            tools = [read_file_tool(root), Tool(MCP_TOOL, handler)]
+            if denied:
+                tools.append(Tool(ToolDefinition(denied, "Update", MCP_TOOL.parameters, source="mcp",
+                                                 read_only=False), handler))
+            registry = ToolRegistry(tools)
             transport = httpx2.MockTransport(handle)
             client, session = build_session(httpx2.Client(transport=transport), registry.definitions)
             with client, EventLog(root / "logs") as log:
@@ -89,7 +93,7 @@ class DeferredLoadingTests(unittest.TestCase):
                 )
             events = [json.loads(line) for line in log.path.read_text().splitlines()]
         handler.assert_called_once_with({"query": "the record"})
-        approval.assert_called_once()
+        self.assertEqual(approval.call_count, 2 if denied else 1)
         self.assertEqual(result.stop_reason, "end_turn")
         self.assertEqual(len(requests), 3)
         if isinstance(session, ChatCompletionsSession):
@@ -149,6 +153,55 @@ class DeferredLoadingTests(unittest.TestCase):
         }}]})
         self.assertEqual([event["data"]["definitions"][0]["name"] for event in events
                           if event["event"] == "tool.loaded"], [MCP_NAME])
+
+    def test_repeated_load_points_to_the_call_without_running_or_redeclaring_it(self):
+        requests, events, _ = self.run_fixture(self.responses_session, [
+            sse(terminal([response_call("load", LOAD_TOOL, {"name": MCP_NAME})])),
+            sse(terminal([response_call("again", LOAD_TOOL, {"name": MCP_NAME}),
+                          response_call("use", MCP_NAME, {"query": "the record"})])),
+            sse(terminal([ANSWER])),
+        ])
+        self.assert_prefix(requests, "input")
+        self.assertEqual(sum(e["event"] == "tool.loaded" for e in events), 1)
+        outputs = {item["call_id"]: item["output"] for item in requests[-1][0]["input"]
+                   if item.get("type") == "function_call_output"}
+        for call in ("load", "again"):
+            self.assertIn(f"Call {MCP_NAME} directly", outputs[call])
+            self.assertIn('Required keys: ["query"]', outputs[call])
+        self.assertIn("already available", outputs["again"])
+        self.assertIn("MCP record found.", outputs["use"])
+
+    def test_repeated_loads_do_not_count_as_identical_failures(self):
+        again = [sse(terminal([response_call(f"load-{n}", LOAD_TOOL, {"name": MCP_NAME})])) for n in range(4)]
+        queue = iter([*again, sse(terminal([ANSWER]))])
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry = ToolRegistry([read_file_tool(root), Tool(MCP_TOOL, Mock())])
+            client, session = self.responses_session(
+                httpx2.Client(transport=httpx2.MockTransport(lambda _: next(queue))), registry.definitions)
+            with client, EventLog(root / "logs") as log:
+                result = run(session, log, root, conversation=Conversation.start("Find it."), max_turns=6,
+                             token_budget=None, context_limits=ContextLimits(18_000), on_text=lambda _: None,
+                             registry=registry)
+        self.assertEqual(result.stop_reason, "end_turn")
+
+    def test_multi_load_then_separate_invocations_still_require_approval(self):
+        other = "mcp_fixture_update"
+        requests, events, _ = self.run_fixture(self.responses_session, [
+            sse(terminal([response_call("one", LOAD_TOOL, {"name": MCP_NAME}),
+                          response_call("two", LOAD_TOOL, {"name": other})])),
+            sse(terminal([response_call("use", MCP_NAME, {"query": "the record"}),
+                          response_call("deny", other, {"query": "changed"})])),
+            sse(terminal([ANSWER])),
+        ], denied=other)
+        self.assert_prefix(requests, "input")
+        handoff, declarations = requests[1][0]["input"][-2:]
+        self.assertIn("No operations ran", handoff["output"])
+        self.assertEqual([d["name"] for d in declarations["tools"]], [MCP_NAME, other])
+        results = {row["data"]["call_id"]: row["data"] for row in events if row["event"] == "tool.finished"}
+        self.assertFalse(results["use"]["is_error"])
+        self.assertTrue(results["deny"]["is_error"])
+        self.assertIn("MCP record found.", str(requests[2][0]["input"][-2:]))
 
     def test_responses_append_native_definition_after_results(self):
         requests, _, _ = self.run_fixture(self.responses_session, [
@@ -295,6 +348,11 @@ class DeferredLoadingTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            # This test targets deferred loading and runs on workers without
+            # a native sandbox. Native discovery has its own qualification.
+            settings = root / "wippen"
+            settings.mkdir()
+            (settings / "config.json").write_text('{"shell_sandbox":false}', encoding="utf-8")
             fixture = Path(__file__).parent / "fixtures" / "mcp_server.py"
             server = json.dumps({"transport": "stdio", "command": sys.executable, "args": [str(fixture)]})
             client = anthropic.Anthropic(

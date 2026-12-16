@@ -2,6 +2,35 @@
 
 The core holds the current conversation. The adapter takes the same conversation snapshot, encodes one request for the turn, and binds token counting, compaction and generation to it. The event log appends a record of what has already happened. The interface, statistics and future resume logic can all use this record.
 
+## Memory and session visibility
+
+New sessions record any loaded approved memory IDs in
+`session.started.data.memory_loaded` and the temporary flag in
+`session.started.data.memory_temporary` when applicable. `memory_context`
+records the exact loaded memory block separately so new children can inherit
+their parent's saved selection without opening the memory store. On a b5
+parent log the block can be read from its original system prompt when the
+header is unambiguous. The recorded system prompt contains
+the actual instructions that were sent. On resume, Wippen uses that prompt
+and the original tool declarations verbatim. Older logs can omit the memory
+fields. Editing or removing an approved item takes effect at a new start.
+
+`memory.proposed` links a candidate ID to the source tool call's start
+sequence. The approval queue and approved items live outside the log in the
+user's memory database. Native model events retain their original arguments
+for replay. Apply the same retention policy to those events as to other
+private transcript data.
+
+Dreaming uses a separate log with `session.started.data.memory_dream`, source
+IDs and a preflight quote. Its `memory.dreamed` record contains the outcome,
+source and candidate IDs, and recorded cost. Derived recall records can be
+rebuilt from the source JSONL. Private archive and deletion markers live
+beside the log directory entries and apply to the original session ID.
+The archive command leaves the JSONL unchanged.
+
+See the [memory design](stage-4-memory.md) and
+[session lifecycle commands](trying-wippen.md#archive-or-delete-a-session).
+
 ## Fields seen in the stage 1 scores.csv logs
 
 This section checks one v0 run log from Anthropic Messages and one from OpenAI Responses. Both logs contain two model calls with one read of `scores.csv` between them. The table lists the fields and types actually observed and omits the literal values in the logs.
@@ -37,39 +66,86 @@ The outer fields are `version: 1`, `session_id`, `sequence`, `event`, UTC `time`
 
 | Event | Data and meaning | Replay effect |
 |---|---|---|
-| `session.started` | `task`, working directory, protocol, platform preset, model, stable instructions, tools and budget. The initial `UserMessage` is restored from `task`. In an interactive session `task` is `null`, and `interactive: true` is recorded as well. `configuration` records the settings sources, the API origin, the extension directories, and each MCP server's name, source, transport and launch eligibility. `configuration.workspace_dirs` lists configured folder paths and their sources. A child records its optional deadline in `session_timeout_seconds`. `workspace_instructions` records the initial workspace instructions. `workspace_roots` records `path`, `load_config` and `read_only` for the main directory first, then for each additional directory in order. `git_branch` records the branch checked out in the working directory, read from Git's `HEAD` file without running Git. It is absent when the directory is not on a branch, for example with a detached `HEAD` | Initialize the user task, stable request prefix and session state. Restore additional roots from `workspace_roots` before applying later `workspace.directory_added` records. |
-| `user.message` | Only in interactive sessions: `turn` (the turn this message starts) and `text`. `text` is the content actually sent to the model, after `@` references and custom commands are expanded; when it differs from the input, `typed` is recorded as well. Each message starts one run | Append an input and open its replay boundary. |
+| `session.started` | `task`, working directory, protocol, platform preset, model, stable instructions, tools and budget. The initial `UserMessage` is restored from `task`. In an interactive session `task` is `null`, and `interactive: true` is recorded as well. `configuration` records the settings sources, the API origin, the extension directories, and each MCP server's name, source, transport and launch eligibility. `configuration.workspace_dirs` lists configured folder paths and their sources. `configuration.shell_sandbox` records the startup shell choice. A branch start has `forked_from_session_id`, `forked_from_sequence` and `forked_input`. The last object records the selected input’s typed draft and explicitly staged media using the same fields as `user.message`. Optional `forked_unread_files` lists the source's tracked paths that have no read record at the cut, such as paths it read or wrote only after the cut. The branch treats them as unread, so the file tools require a fresh read before changing them. Optional `container_trusted` identifies the accepted runtime marker on a one-shot or inherited child start. This is audit data and conveys no authority on resume. Earlier logs used `configuration.offline_shell`. `configuration.network_allow`, when present, lists effective preapproved destinations for audit. Resume checks current settings and consent. A child records its optional deadline in `session_timeout_seconds`, its `child_depth` and whether it received file-write capability in `child_workspace_write`. `child_limits` records the configured tree bounds. Older records omit these fields. `workspace_instructions` records the initial workspace instructions. Optional `memory_loaded` lists the approved item IDs included in the saved `system` prompt. Resume reuses that prompt. Optional `memory_temporary: true` prevents cross-session memory on resume and on branches of this session. Optional `rules` maps `all` and `project` to the loaded item IDs (`ids`) and SHA-256 file digest (`digest`, null for a missing file). Resume compares the last recorded digests with the current stores and admits tools under the current restrictions. A rule-bearing start uses v6. An explicit generation effort is retained in `request_options.reasoning.effort`, `request_options.output_config.effort`, or `request_options.generation_config.thinking_level` according to the protocol. The OpenRouter benchmark route also records `request_options.thinking` and `request_options.context_management`. Replay passes the saved request options to the adapter. A child may also record inherited conversation items in `chat_rules`. `project_identity`, when present, is the resolved Git common directory or the start directory outside Git. Past-session lookup uses it to scope results. `workspace_roots` records `path`, `load_config` and `read_only` for the main directory first, then for each additional directory in order. `git_branch` records the branch checked out in the working directory, read from Git's `HEAD` file without running Git. It is absent when the directory is not on a branch, for example with a detached `HEAD` | Initialize the user task, stable request prefix and session state. In a branch restore the draft at the end of the copied prefix. Restore additional roots from `workspace_roots` before applying later `workspace.directory_added` records. |
+| `user.message` | Only in interactive sessions: `turn` (the turn this message starts) and `text`. `text` is the content actually sent to the model, after `@` references and custom commands are expanded; `typed` records the original input. Historical events can omit it. Each message starts one run | Append an input and open its replay boundary. |
 | `workspace.directory_added` | After a directory is added successfully mid-session, records `root` and the `message` appended to the conversation. Log replay can restore the added path and the message the model was given at the time | Append the recorded announcement unchanged. Restore the directory using the stricter of its recorded access and the current write grant. |
 | `workspace.instructions_updated` (v3) | The latest AGENTS.md text is saved in `instructions`. An empty string records removal. | Append the change notice and remember which instructions were last applied. |
+| `rules.changed` (v6) | The current file-scope snapshot in `rules`, the active file instruction items of each scope in `file_instructions`, the exact user message in `message`, and optionally the current conversation item list in `chat_rules`. Older records omit `file_instructions`. | Remember the digests, replace the conversation item list when supplied, and append the message at this boundary. Keep the recorded system prompt and preceding messages byte for byte. |
 | `turn.started` | `turn`, `allow_tools`. Only marks entry into a turn | Set the turn number and final-turn policy. |
 | `context.checked` | Counting conditions, source, effective input size, output reserve and admission result. `reserved_output_tokens` is the small allowance kept at admission; `max_output_tokens` is the output limit the request will ask for after fitting it to the input. The `source` is `estimate` for the local meter and `provider` for a preflight count. A request without a count endpoint uses the local estimate and reserves a safety margin. A media rejection while counting records `status: "error"`, elapsed time and a sanitized reason. The check alone changes no messages | Ignore for replay. |
 | `context.compaction_started` | `turn`, `trigger` and `attempt`. Written before every native compaction or same-model handoff attempt. An unmatched start contributes an unknown charge on resume. | Open a possible billing attempt. |
 | `context.compacted` | Trigger (`user`, `manual`, `automatic` or `overflow`), attempt, turns covered by the summary, counts before and after, usage and duration. The window can end with the unsent user input when older messages were compacted to make room. A successful response adds `window`, where `checkpoint` carries the protocol and native items and `messages` holds the remaining unified messages. Whether generation actually happened can be judged together with the later `model.started`. In an interactive session, the record that `/compact` writes has `trigger` set to `user` and also records `kept_messages`; it belongs to no run, so its `tokens` are not included in `reply.finished`. Includes optional `service_tier` and the per-call `cost` for submitted attempts. Responses compaction records `service_tier: "unknown"` when the provider supplies a non-null value that is not a string. That attempt remains unpriced. A failed attempt records `billing` as in `model.finished`. `input_tokens_after_source` says whether `input_tokens_after` is a provider count or a local estimate. A failed preflight emits no compaction call event. Readers still accept historical `request_sent: false` rows. | On success replace the active window and anchor the meter to `input_tokens_after` when present. Restore its charge and known usage. |
+| `context.outputs_masked` (v5) | Before summary compaction, one batch of text-only replacements for `turn`. Each item of `masks` records zero-based `message_index` and `result_index`, the original `call_id`, and exact placeholder `text`. A result is replaced only when its saved output is present with the recorded size and digest. Counts include `messages_changed`, `input_tokens_before`, and `input_tokens_after` (local estimates). A mask does not call a model. The first record promotes the log to v5. | Apply each replacement to the indicated matching tool result, retaining its reference and other metadata. Observe the new size without changing the summary cooldown. A recovery point after a completed batch, including the one kept after a media replacement, includes the replacements. Older readers would reconstruct the wrong window. |
 | `model.started` | `turn`, `attempt`, which starts at one for that turn, and `max_output_tokens`, the output limit of this request. Written before generation is requested, so the attempt can still be located if the process is interrupted | Open a possible billing attempt. |
-| `context.retry` | Operation, turn, next attempt, error class and delay for token counting or compaction. | Ignore for replay. |
-| `model.retry` | `turn`, the next `attempt`, classified `error_class` and scheduled `delay_seconds`. Written after the failed attempt is closed and before waiting. Retry waits are included in the turn's model time. | Ignore for replay. |
-| `model.finished` | The attempt number, the protocol's own `stop_reason`, the core's `normalized_stop_reason`, the raw `usage`, known tokens, duration and `message`. If the stream did not complete, `message` is `null` and the visible text already received is in `partial_text`. Includes `input_tokens`, per-call `cost` and optional `service_tier`. A rejected reply has a null `message`. `billing: "http_rejected"` records a zero-cost HTTP rejection before output. `billing: "unknown"` records an unpriced failure. | Append the complete reply and any preceding final-turn prompt. Restore charge and known usage. |
+| `context.retry` | `operation` (`token_count` or `compaction`), `turn`, next `attempt`, `error_class` and the elapsed `delay_seconds`. Written after the wait. `interrupted: true` records a partial wait that did not lead to another attempt. Older rows give the scheduled delay. | Ignore for replay. |
+| `model.retry` | `turn`, the next `attempt`, classified `error_class` and elapsed `delay_seconds`. Written after the failed attempt is closed and the wait ends. `interrupted: true` records a partial wait. A run already cancelled before waiting stops without this record. Retry waits are included in the turn's model time. Older rows give the scheduled delay. | Ignore for replay. |
+| `model.finished` | The attempt number, the protocol's own `stop_reason`, the core's `normalized_stop_reason`, the raw `usage`, known tokens, duration and `message`. If the stream did not complete, `message` is `null` and the visible text already received is in `partial_text`. Includes `input_tokens`, per-call `cost` and optional `service_tier`. A rejected reply has a null `message`. So does a complete reply the adapter cannot send back, such as a Responses reply with incomplete or invalid function calls; its visible text is in `partial_text`. `billing: "http_rejected"` records a zero-cost HTTP rejection before output. `billing: "unknown"` records an unpriced failure. | Append the complete reply and any preceding final-turn prompt. Restore charge and known usage. |
 | `tool.started` | ID, name and arguments. | Remember the dispatched call ID for crash recovery. |
-| `tool.finished` | ID, status, result, error flag and execution time. | Collect the result by call ID in the current batch. |
+| `memory.proposed` | Optional candidate ID, proposed scope, source `tool.started` sequence, and `queued` or `duplicate` status. Candidate text lives in the private approval queue. | Audit only. Replay does not queue the proposal again. |
+| `memory.dreamed` | The dreaming `status`, source session IDs, candidate IDs, `dropped_candidates` (the reply's invalid or surplus items, which were left out one by one) and the recorded cost. The status is `completed` (the reply was read and its candidates queued), `cancelled` (Wippen exited before the request was sent, so none was), `abandoned` (the user quit without waiting for the request, so its charge is unknown) or `error` (the request failed, the reply was not a final answer holding a JSON list, or a local write failed). The dream log starts with `memory_dream: true`, the quoted cost in `dream_quote`, and `dream_sources`. | Audit only. Dream logs record usage and do not open as conversations or enter recall. |
+| `inbox.discarded` (v8) | Completion ID and sequence dismissed by the user. | Prevent reconciliation from recreating this notice. |
+| `inbox.paused` (v8) | The interactive run was interrupted outside normal reply completion, or Ctrl+C cleared unsent text at the idle prompt while messages were waiting. Also written before a cancelled `reply.finished` in a log below v8 whose spool exists, and on reopening a log whose input was left open, such as after a closed terminal or a kill, when the session has used messaging. | Hold automatic delivery across resume, just as for a cancelled `reply.finished` at v8. A cancelled reply below v8, from a writer without an inbox, holds nothing. |
+| `inbox.resumed` (v8) | The user requested `/tasks resume`. | Release the hold without resetting the wake count or usage. A direct user input also releases it. |
+| `subagent.background_started` (v8) | Parent call, turn, child session, input revision, remaining deadline, write scope and unique background run ID. | Reserve a completion until delivery or dismissal. Recover unresolved runs from child journals without restarting tools. |
+| `inbox.delivered` (v8) | Recipient turn, ordered `inbox` entries, rendered text and `wake`. `wake` is true when a child that had finished its reply resumes for this mail. Each entry carries a host ID, recipient sequence, sender, kind, text and trust flag. A steer also carries `target`, the journal sequence of the task it corrects (zero for a one-shot task). | Verify receipts, order and attribution, append the exact text after the paired batch and retain this boundary across an interruption. A `wake` delivery of agent notices consumes an automatic wake. |
+| `conversation.rewound` (v7) | `input_sequence` points to an earlier user input. Append it after the user chooses to rewind the conversation, with or without file restoration. | Use the conversation, pending messages, last answer, context meter, draft, workspace instructions, rules, roots, todos and file read records at the selected input boundary. A path first read or written after it becomes unread, so the file tools require a fresh read before changing it. Retain cumulative usage, the turn sequence and the sticky untrusted marker. |
+| `files.rewind_started` | `input_sequence` identifies the restoration target. The event's own sequence serves as the input sequence for the inverse copies and post-write digests. | No change to the model window. An undo uses the writes in this operation, even if the process stops partway through it. |
+| `file.before_write` | `input_sequence`, canonical `path`, and `state`: `absent`, `copied` (with `sha256` and `size_bytes`), `too_large`, `unreadable` (a write-only file that `write_file` replaces without a copy), `session_limit`, or `archive_unavailable`. The event reaches disk before the first built-in write to the path for this input. An unsuccessful attempt can leave a copy without a matching write. | Index the pre-write state for file restoration. No change to the model window. |
+| `file.written` | `input_sequence`, `path`, post-write `sha256` (null for a rewind that removes a created file), and `before_sequence` pointing to the copy record for that path. Logged immediately after a successful change and before the tool result. Subsequent writes at the same input reuse the first committed copy. | Advance the last agent-written hash and associate the copy with a completed write. A pre-write record without this confirmation alone does not establish that a write took place. No change to the model window. |
+| `tool.finished` | ID, status, result, error flag and execution time. An optional audit `failure` and `name` distinguish `policy_denied`, `user_denied`, `approval_unavailable`, `hook_denied`, `sandbox_startup_failed`, `command_timeout`, `command_failed` and `permission_denied`. `permission_denied` is a confined command that exited nonzero with an OS permission error in its output ("Operation not permitted", "Permission denied" or "Read-only file system" as whole phrases, in any case). It shows the likely sandbox refusal without naming a rule. Earlier writers recorded these commands as `command_failed`. These fields do not change the reconstructed tool result. An optional `outcome: "unknown"` marks an MCP call that may have taken effect without Wippen learning the result: it failed after its request was sent, or it was interrupted. A `recall` result uses the same tool call and result records. | Collect the result by call ID in the current batch. With `outcome: "unknown"`, add the call's tool name and canonical arguments to the session's unknown outcomes (see below). |
+| `tool.repeat_failure` | `turn`, `call_id`, `name`, consecutive `failures` and the `decision` (`continue` or `stop`) made by the `source` (`user` or `unattended`). `error` names the exception type when the prompt failed; the decision is then `stop`. The record precedes the `skipped` results of the remaining calls in the batch, which a stop writes. When a settled background child reaches the limit, `call_id` and `name` are those of its launch call from an earlier turn, and a stop skips the whole next batch. | Use the original and skipped tool results already recorded in order. The decision stays in the journal and replay neither dispatches the calls nor opens the prompt again. |
 | `input.tool_progress_retained` (v3) | `turn` identifies the last fully paired tool batch in an interrupted interactive input. | Restore the active window at that boundary, including any later completed compaction, and close the input with its known usage. A historical cancellation or resume without this marker keeps its original replay behavior. |
-| `tool.batch_recovered` (v3) | `turn` and synthesized `results` for a batch left open by an interrupted process. Existing results stay in their original tool events. Replaying the event uses each stored result’s text and error flag. | Append the ordered tool results and close the interrupted input while retaining its usage. |
+| `tool.batch_recovered` (v3) | `turn` and synthesized `results` for a batch left open by an interrupted process. Existing results stay in their original tool events. Replaying the event uses each stored result’s text and error flag. | Append the ordered tool results and close the interrupted input while retaining its usage. Each MCP call in the batch that started without a result has an unknown outcome. |
 | `tool.result_replaced` (v2) | `turn`, `tool_sequence` pointing to the original `tool.finished`, and the complete corrected `result` with its call ID. Replace that result in the active batch in place. Preserve its siblings, call order and loaded tool definitions. The durable replacement is a recovery boundary even if the process stops before the retry | Replace the identified result and retain this completed batch across interruption. |
-| `tool.loaded` | `turn`, and the `definitions` persisted in declaration order. Recorded only after every `tool.finished` of the same batch; on continuation, native tool declarations are appended from this position. `session.started.tools` keeps the native tool list of the first turn, and `tool_loading: "inline"` means deferred loading is enabled | Collect declarations to append at the end of the batch. |
+| `tool.loaded` | `turn`, and the `definitions` persisted in declaration order. Recorded only after every `tool.finished` of the same batch; on continuation, native tool declarations are appended from this position. `session.started.tools` keeps the native tool list of the first turn, and `tool_loading: "inline"` means deferred loading is enabled | Collect declarations for the batch. Messages encodes an unconsumed addition after the last contiguous new user input before the next assistant turn. The original batch and logged native messages stay unchanged. |
 | `todo.updated` | The new list `items` accepted by the session todo tool. Each item has `text` and `status`. The log appends the full list each time, and an empty list means the list was cleared | Replace the restored todo list. |
 | `mcp.server` | Server name, transport and status. Connection events are `starting`, `ready` and `failed`; a failed request uses `request_failed`; shutdown uses `exited` or `exit_failed` | Ignore for replay. |
-| `tool.approval` | Records approval decisions for side-effecting tools and policy-restricted reads on the session writer. A call whose file, parent directory or working directory does not exist returns a tool error without this record. Contains `turn`, `call_id`, `approved` and `by`; the source is `--yes`, `user`, or `policy` for an automatic admission or denial. Interactive grants record `scope` as `once`, `session` or `remembered_session`. Older records, denials, policy decisions and `--yes` omit `scope`. `reason` is present when a user or the policy supplies a denial reason. `error` is present only when the approval prompt itself failed, by raising or by returning an invalid decision; the call is then denied by `policy`, and the error names only the exception or returned type | Ignore for replay. Session grants are requested again. |
-| `subagent.linked` | The parent session records `turn`, `call_id`, `child_session_id` and the reported `tokens` (`null` if unknown). The `cost` object contains the child’s reported subtotal and any unknown charges. | Restore the child charge and known usage. |
-| `turn.finished` | `total_ns = model_ns + tool_ns + context_ns + harness_ns`, where `context_ns = count_ns + compact_ns`. `approval_ns` is the time spent waiting for approval prompts. It is recorded on its own and is not part of `total_ns`, so the turn's wall-clock time is `total_ns + approval_ns`. Logs written before `approval_ns` existed count that wait inside `tool_ns` and `total_ns`. A `tool.finished` that waited for approval records the wait as `approval_ns`, and its `elapsed_ns` leaves it out | Append the ordered results and loaded tool definitions of a complete batch. |
+| `network.connection` | Records a confined command's normalized `host`, numeric `port` and connection `outcome`, linked by `call_id`. Modern records include `by` (`preapproved`, `user`, `policy` or `broker`) and optional interactive grant `scope`. An allowed connection has one record: closing or resetting it later adds none, though expiry of its grant is still recorded as `expired`. Earlier writers could add `cancelled` or `upstream_failed` for that teardown. Records exclude URLs, proxy credentials, headers and payloads. | Ignore for replay. Live destination grants are requested again. |
+| `tool.approval` | Records approval decisions for side-effecting tools and policy-restricted reads on the session writer. A call whose file, parent directory or working directory does not exist returns a tool error without this record. Contains `turn`, `call_id`, `approved` and `by`; the actor is `--yes`, `container_trusted`, `user`, or `policy` for an automatic admission or denial, or `hook` for a pre-tool veto. New records include the tool `name`, optional canonical `resource`, and `source` indicating the triggering admission decision (`hard_boundary`, `deny_rule`, `plan_mode`, `mandatory_human`, `ask_rule`, `allow_rule`, `mode_default`, `untrusted_context`, `destructive_command` or `unknown_outcome`), or `hook` when a pre-tool hook declined the call. `by` names who made the final decision. For a destructive command, `operation` names the matched command family without operands. An applicable `rule` gives its action, effect and optional resource. Interactive grants record `scope` as `once`, `session` or `remembered_session`. Older records, denials, policy decisions and `--yes` omit `scope`. `reason` is present when a user or the policy supplies a denial reason. `error` is present only when the approval prompt itself failed, by raising or by returning an invalid decision; the call is then denied by `policy`, and the error names only the exception or returned type | Ignore for replay. Session grants are requested again. |
+| `hook.finished` | `turn`, `call_id`, `name`, `outcome` (`allowed` or `denied`), `elapsed_ns`, and an optional safe `failure` (`veto`, `timeout`, `process_failed`, `sandbox_startup_failed` or `sandbox_unavailable`). `sandbox_startup_failed` means the launcher failed before the hook ran. Never records the hook command, its stdin, which carries the tool arguments, or its output. | Ignore for replay. |
+| `security.context_marked` (v4) | The first result that makes the context untrusted: its `call_id` and `source` (`mcp`, `shell_network`, `child`, `parent` or `recall`). Written once per session, before that call's `tool.finished`, or when a child starts from a marked parent. Promotes the log to v4 | Keep the session marked until it ends. A second marker or an unknown source raises `ResumeError`. A log without this record is marked from the first completed call that was an MCP call with no refused `tool.approval`, or that has an allowed `network.connection` with its `call_id`. |
+| `subagent.linked` | The parent session records `turn`, `call_id`, `child_session_id` and the reported `tokens` (`null` if unknown). A background settlement adds `tokens_unknown: true` when part of the child's usage has no token report, such as an interrupted request or a child log that is missing on recovery. `tokens` then counts only the reported part. The `cost` object contains the child’s reported subtotal and any unknown charges. | Restore the child charge and known usage. Like `null` tokens, `tokens_unknown` leaves the current task's token balance unknown. |
+| `turn.finished` | `total_ns = model_ns + tool_ns + context_ns + harness_ns`, where `context_ns = count_ns + compact_ns`. `approval_ns` is the time spent waiting for the user, at approval prompts and `ask_user` questions. It is recorded on its own and is not part of `total_ns`, so the turn's wall-clock time is `total_ns + approval_ns`. Logs written before `approval_ns` existed count that wait inside `tool_ns` and `total_ns`. A `tool.finished` that waited for the user records the wait as `approval_ns`, and its `elapsed_ns` leaves it out | Append the ordered results and loaded tool definitions of a complete batch. |
 | `reply.finished` | Only in interactive sessions: the answer, stop reason and tokens of the run when the run for one message ends. If an interruption falls outside what the loop handles, `answer` and `tokens` are `null`. Replay the old rollback unless a historical tool-result replacement kept its batch. A rolled-back input still adds its known tokens to the total, as its calls add to the cost. In v2, `stop_reason: "input_refused"` and `input_disposition: "withdrawn"` identify the rejected `user.message` by `input_sequence`. Restore the prefix from before that input, retain its known token usage and offer its text as an editable draft | Close the input. Restore the known total for the reply. Apply a withdrawal or interruption when recorded. |
 | `session.finished` | Final answer, stop reason and known cumulative tokens. The CLI writes it at the end of the session: non-interactive mode has only one run; in an interactive session the stop reason is `exit` and the tokens are the total for the whole session. A one-shot v2 withdrawal has the same stop reason, disposition and `input_sequence` pointing to `session.started`. Replay leaves no active task. The `cost` object summarizes the full session. | Close a one-shot input and restore its total, answer or withdrawal. An interactive exit is a summary. |
-| `session.resumed` | Only when a session is resumed: `after_sequence` (the last record read at resume) and the configuration in effect for this process, with the same fields as `session.started`. It is appended to the original log and may follow `session.finished`. Apply the same recovery as at the end of the log before replaying records from the new process. This discards an abandoned interactive input or restores a completed tool batch retained across interruption | Close any prior unaudited input and carry forward known usage before reading new events. |
+| `session.resumed` | Only when a session is resumed: `after_sequence` (the last record read at resume) and the configuration in effect for this process, with the same fields as `session.started`. The event is appended to the original log and may follow `session.finished`. | Close any prior unaudited input and carry forward known usage before reading new events. This can discard an abandoned interactive input or retain a completed tool batch across interruption. |
 | `session.renamed` | `name`, the label given with `/rename`, with runs of whitespace collapsed to one space and at most 100 characters. Nothing is sent to the model | None for the conversation. The latest name labels the session in the resume list. |
 
 A `scores.csv` session that completes normally has two `model.started`, two `model.finished` and one pair of tool records. If the run is cancelled during the model stream, the current turn keeps the text already shown, an empty complete message and `cancelled`, and the turn's unfinished calls are not dispatched. If the run is cancelled during a tool batch, calls already started are written as `interrupted` and the rest as `skipped`.
 
+After three consecutive failures of the same call (tool name and canonical arguments) in one input, the run stops or asks. A failure is an error result from a call that ran or was rejected before it could run: an unknown tool, invalid arguments, a missing file, an error the tool raised or an MCP server reported, a command timeout or a launch failure. Automatic refusals count too: a permission rule, plan mode or a workspace boundary, a hook, or no one able to approve the call. A person's own denial does not count. A shell command that exits nonzero is an ordinary result, not a failure. Any result that is not a failure resets the count. A one-shot run then exits with status 1 and `stop_reason: "repeated_tool_failure"`. A child session stops with the same reason, also inside an interactive session, and returns it to its parent as a tool error. The partial answer, usage and paired tool results are retained. An interactive reply records the same reason when the user chooses Stop. Continue starts a fresh count within that input. A background child counts when it settles, as the outcome of its launch call: a failed or timed-out child is a failure, a completed one resets the count and a cancelled one does neither. The next tool batch counts these settlements before it dispatches anything. A successful launch and a successful `wait_agents` call leave the count unchanged.
+
+On an early stream end, a dropped connection, a read timeout or a transient stream error, `model.finished` may record `provisional_output: true`
+when the adapter observed only reasoning and calls to Wippen's own tools and the loop accepted a
+single recovery. The first signal retains its latency. The attempt has unknown
+billing and no replayable assistant message. Only a later terminal response
+can supply a tool call. The optional marker is for audit only.
+
+For stream errors, `model.finished` may carry an audit-only `stream_error`.
+Its `phase` is `before_output`, `provisional`, `visible` or `other` (output
+that cannot be replayed, such as a message item or a hosted tool call). `visible_text` records whether text was emitted.
+`code` and `type` are allowlisted labels, `unknown` for unrecognized values
+and null for absent fields. The Responses adapter includes `request_id` only
+for an HTTP request ID matching `req_` followed by 32 hexadecimal digits.
+The diagnostic excludes error messages, raw headers and response bodies.
+
+On a provider transport exception, `model.finished` and any corresponding
+`model.retry` can carry an optional `transport_cause`. Its `exception`
+names the transport exception class, or the SDK class when the transport
+class is unavailable. If the wrapped exceptions expose a recognized OS
+or resolver code, `os_error` gives the platform's symbolic name, such as
+`ECONNREFUSED` (or `WSAECONNREFUSED` on Windows) or `EAI_NONAME`.
+For example, `{"exception":"ReadTimeout"}` identifies a read
+timeout. The writer uses class names and numeric error codes only. The
+field is audit data. A missing field is valid, and replay ignores it.
+
+`protect_clear_tools` is an optional start and resume field for the existing service-side clearing option. Its presence selects a minimum clearing batch and protects the named tools and media-producing tools that the request declares. Old start records omit the field and keep the original service-side clearing rules.
+
 `configuration` is an optional field added in v1. The API origin keeps only the scheme, host and port. The commands, arguments and full URLs in MCP definitions stay in the local configuration; `eligible` in the log means the configuration passed the launch approval gate. The effective model, budget and request options still use the existing fields.
 
-`mcp.server` is an optional v1 event. Connection states are written after `session.started`, and `ready` also carries the negotiated protocol version and the number of tools discovered. On failure, only the classified `reason` is recorded. If a stdio server disconnects before the local side closes it, the event is `exit_failed` with reason `connection_closed`. Each MCP tool request still has its own tool approval and result events. MCP cleanup events are written before `session.finished`. Interactive servers stay connected across `/new` and `/resume`. When the REPL exits, the final active session records each server’s shutdown outcome before closing its log.
+`mcp.server` is an optional v1 event. Connection states are written after `session.started`, and `ready` also carries the negotiated protocol version and the number of tools discovered. On failure, only the classified `reason` is recorded. The stderr tail that a confined server's failed startup shows on the terminal is not. If a stdio server disconnects before the local side closes it, the event is `exit_failed` with reason `connection_closed`. Each MCP tool request still has its own tool approval and result events. MCP cleanup events are written before `session.finished`. Confined interactive stdio servers restart on a session switch or workspace scope change. Their broker events carry the `call_id` of the MCP tool call in progress, and `mcp:SERVER` during discovery or outside a call. Earlier writers used `mcp:SERVER` for all of them. An interactive grant `scope` of `once` on such a route covers one tool call, or discovery. Host-mode stdio servers can remain connected across session switches. A remote server reuses its approved route between exchanges. Connection events describe server sessions, so socket reuse and idle event streams do not produce additional records. A remote server is closed on a session switch or workspace scope change and discovered again only after destination admission. On resume, Wippen restores the saved roots before discovery. Interactive approval is requested again in the new session. If the destination was never approved, the first server event is `failed` with reason `destination_not_approved`, and no discovery request is made. When the REPL exits, the final active session records each server’s shutdown outcome before closing its log.
+
+Resume claims the target log before discovering remote tools. If the log cannot be claimed, discovery and startup events belong only to the fresh session that opens in its place. Remote MCP JSON responses rejected before parsing can record `response_too_large` or `unsupported_response_encoding` as the `mcp.server` failure reason.
 
 v0 logs keep their original files and version number. The v0 fields `model.finished.data.text`, `calls` and `continuation` are merged into `message` in v1. The final JSON of the non-interactive command keeps its original interface. Readers of older logs choose fields by the record's version; the readers for session resume and forking are planned for stage 4.
 
@@ -89,9 +165,9 @@ Each `model.finished` and submitted `context.compacted` event carries a `cost` o
 | `priced_calls`, `unpriced_calls` | Counts of priced calls and gaps, including an unfinished attempt or child whose final cost is unavailable |
 | `status` | `complete`, `partial` (some charges known) or `unknown` (no charge could be priced) |
 
-The optional startup field `max_cost` is the per-message USD limit as a decimal string. A bounded message uses the difference between its current recorded cost and the cost when it started. On reaching the amount it ends with `cost_limit`; earlier messages keep their charges in the session summary.
+The optional startup field `max_cost` is the USD limit for one task, as a decimal string. A task begins with a prompt sent at idle or an item queued with Tab; its corrections, agent mail and automatic replies share the same limit. A bounded task uses the difference between its current recorded cost and the cost when it started. On reaching the amount it ends with `cost_limit`; earlier tasks keep their charges in the session summary.
 
-`subagent.linked.cost` records the child's contribution once. `session.finished.cost` and the one-shot final JSON report the cumulative estimate. Resume sums the individual events, including native compaction and linked children, and ignores session and reply summaries to prevent double counting. Earlier logs without cost fields can use the selected catalog when their origin, model and metering are known. A generation or compaction start without a completion contributes one billing gap. Terminal views round to six decimal places. JSON and JSONL keep decimal amounts without terminal rounding.
+`subagent.linked.cost` records the workload of one originating child call. A follow-up links the same `child_session_id` with a new `call_id` and only that follow-up's usage and cost. The child appends `session.resumed`, the new `user.message`, `reply.finished` and `session.finished` to its own log. `session.finished.cost` and the one-shot final JSON report the cumulative estimate. Resume sums the individual events, including native compaction and linked children, and ignores session and reply summaries to prevent double counting. Earlier logs without cost fields can use the selected catalog when their origin, model and metering are known. A generation or compaction start without a completion contributes one billing gap. Terminal views round to six decimal places. JSON and JSONL keep decimal amounts without terminal rounding.
 
 The models.dev API and schema were checked on 2026-12-02. Wippen maps the Anthropic and Responses adapters to `anthropic` and `openai`, Gemini Interactions to `google`, and the official DeepSeek and Kimi Chat endpoints to `deepseek` and `moonshotai`. Compatible proxies, custom endpoints and unreported rates stay unpriced. The same catalog provides published context, input and output limits. [Catalog API](https://models.dev/api.json) · [Source and MIT license](https://github.com/anomalyco/models.dev) · [Schema](https://github.com/anomalyco/models.dev/blob/dev/packages/core/src/schema-v2.ts) · [Gemini usage fields](https://aistudio.google.com/api-reference/interactions-api)
 
@@ -101,14 +177,30 @@ Known usage from an interrupted input is counted even when replay rolls back its
 
 ## How an interactive session continues
 
-For an interactive grant, `tool.approval.scope` identifies how the call was authorized. A fresh prompt records `once` for this call or `session` for this tool in the current workspace scope: the canonical path for `edit_file` and `write_file`, and the canonical arguments for other tools. Reusing a session grant records `remembered_session`. Older v1 records have no scope. Denials, policy decisions and `--yes` omit this field.
+A child records tool decisions in its own log, including decisions answered in the primary session. For an interactive grant, `tool.approval.scope` identifies how the call was authorized. A fresh prompt records `once` for this call or `session` for this tool in the current workspace scope: the canonical path for `edit_file` and `write_file`, and the canonical arguments for other tools. Reusing a session grant records `remembered_session`. Older v1 records have no scope. Denials, policy decisions, `--yes`, and container-trusted grants omit this field.
 
-In an interactive session, each message starts a run on the same `Conversation`, and turn numbers continue from the previous run, so `turn` never repeats within one log. `max_turns` and `token_budget` apply per message. Both are optional and unset by default, in which case `session.started` records them as `null` and a run continues until the model stops, the user interrupts, or the context window is exhausted.
+In an interactive session, each message starts a run on the same `Conversation`.
+Turn numbers continue across runs. `max_turns` applies to each run.
+`token_budget` and `max_cost` apply across a [user task](messaging.md#when-does-a-task-get-a-new-budget).
+All three limits default to `null`.
+
+For a bounded interactive resume, capture session tokens and cost just before
+the latest direct `user.message` or one with a `queue` entry. A `steer`, mail,
+completion, `inbox.delivered` or `session.resumed` preserves this baseline.
+Add usage from `context.compacted` with `trigger: "user"` to the baseline
+to exclude manual compaction. Leave child settlements in the task delta,
+including settlements recovered on startup. A missing usage report or an
+unfinished call can leave the corresponding balance unknown. Reuse the
+existing records and the limits selected for the current invocation.
 
 The next request must start with exactly the previous request plus its response, so before it continues, the conversation must meet two conditions:
 
 - **The final-turn prompt stays in the conversation.** When the turn limit is reached, the adapter appends the final-turn prompt to the end of the request. After the response arrives, the core places this prompt before the response as `UserMessage(kind="final_turn")`, and each adapter encodes it as it was sent (`system` for Anthropic, `developer` for Responses, `user` for Chat Completions and a `user_input` step for Gemini).
 - **Every tool call has a result.** In a tool batch, an interrupted call is recorded as `Run cancelled during tool execution.` and a call that never got its turn as `Run cancelled before execution.`; a call not run because of the budget or the turn limit is recorded as `Tool skipped: <stop reason>.`. All of these go into the conversation as error results, so that the protocol accepts the next message.
+
+A built-in file read, edit or write may include `file_version` on its `tool.finished` event. The object contains the canonical absolute `path` and `sha256`, a lowercase SHA-256 of the complete file even after a partial read. A read that finds the path absent returns an ordinary tool error and records `"sha256": null`. This observation allows a later write to create the file if it is still absent. Other tool errors leave the last observation intact. The fields stay out of provider tool results. Replay applies the latest observation for each path in that session, including operations that finished before an interruption. The path uses the filesystem spelling, with a shared spelling for ASCII case variants on an insensitive directory. Historical records without an observation keep the unread-file behavior.
+
+The `ask_user` tool stores submitted answers as its ordinary paired text result. It writes no approval event and no grant. Time spent waiting for answers is recorded in the same `approval_ns` fields as approval prompts, so it stays out of tool execution time. Esc or Ctrl+C at a question stops the turn as at an approval prompt: the call's `tool.finished` records `status` `interrupted` with an error result that keeps the submitted answers and identifies the unanswered questions by their one-based positions and headers. A question left with no result at all, for example after a crash, is recovered with the same missing-result handling as any other pending tool call.
 
 ## Resuming a session
 
@@ -117,7 +209,7 @@ The next request must start with exactly the previous request plus its response,
 - `user.message` appends an input; the `message` of `model.finished` appends the reply, and if `allow_tools` is false for that turn, the `final_turn` prompt is added first;
 - the turn's `tool.finished` records form one batch of results in the original call order, which is added at `turn.finished` together with the definitions from `tool.loaded`;
 - `tool.result_replaced` applies the uniquely identified fallback to an unaccepted result. When a reply is interrupted, keep the conversation through the last recovered complete batch and include known usage recorded later in that reply;
-- a terminal withdrawal marker excludes exactly the new user input from the next conversation. The original log record and referenced blobs remain available for verification. Resubmitting the unchanged draft sends its text. Editing it re-enables normal input expansion, and slash commands run as usual;
+- a terminal withdrawal marker excludes exactly the new user input from the next conversation. The original log record and referenced blobs remain available for verification. Resubmitting the typed draft uses normal expansion and slash command dispatch;
 - a successful `context.compacted` replaces the current window with the checkpoint, messages and restored tool definitions in `window`;
 - when both `answer` and `tokens` of `reply.finished` are `null`, the conversation goes back to how it was before that message unless a historical tool-result replacement retained a batch. An explicit v3 marker can retain newer tool progress and its known usage. Replaying historical rollback uses the same boundary at later `session.resumed` boundaries. Billing still counts the recorded calls;
 - `workspace.directory_added` adds the message the model was given to the conversation; one recorded before the first input waits and starts the conversation together with the first input; its directory is added back to the workspace on resume;
@@ -128,11 +220,27 @@ Resume requires the original working directory, provider, preset and model. A re
 
 When AGENTS.md changes, append its latest instructions once, after the saved history. Keep the original system prompt and preceding messages in their original order. Limits on turns and total tokens and the context policy come from the current invocation.
 
-If a process stopped during a recorded tool batch, resume writes one `tool.batch_recovered` event. It keeps the input and the results already in the log. An unmatched start receives the error `Interrupted: this call may or may not have run. Check before repeating it.` Unresolved siblings get an error too, so the full batch can be replayed. No tool or provider request runs on resume itself. Known tokens still count if an interrupted input was rolled back. Unknown events and additional fields are ignored. A malformed field consumed by replay names the sequence number, and an incomplete final line or a gap in record numbers prevents resume.
+If a process stopped during a recorded tool batch, resume writes one `tool.batch_recovered` event. It keeps the input and the results already in the log. An unmatched start receives the error `Interrupted: this call may or may not have run. Check before repeating it.` Unresolved siblings get an error too, so the full batch can be replayed. No tool or provider request runs on resume itself. Known tokens still count if an interrupted input was rolled back. Without a one-shot summary, resume uses the complete events to recover the answer and known token count. Unknown events and additional fields are ignored. A malformed complete record or a gap in record numbers prevents resume. An unterminated final write is ignored during replay. A writer that claims the unchanged log removes it together with its first new record, usually `tool.batch_recovered`, `input.tool_progress_retained` or `session.resumed`, which records the removed length in `discarded_tail_bytes`. A writer that stops before appending leaves the bytes in place.
+
+An MCP call that fails after its request was sent, by a timeout, a lost
+connection or another transport error, is a paired `tool.finished` error
+whose text says the outcome is unknown, with `outcome: "unknown"`. Replay
+carries that error as written. A continuation can request a read-only
+service lookup using the original operation ID when the service supports it.
+
+Resume rebuilds the session's unknown outcomes from the log alone: results
+with `outcome: "unknown"` and MCP calls that started in an interrupted
+batch. Wippen keeps no MCP read-only annotations, so every MCP tool counts. A
+later call with the same tool name and canonical arguments needs a person's
+approval for that one invocation, whatever the mode, rule or `--yes`; with
+nobody to approve, it is refused with a tool error and `source:
+"unknown_outcome"` on its `tool.approval`. The set never changes the replayed
+window or the next request. Logs written before the field record no unknown
+outcome for a completed result.
 
 Each session log holds an exclusive lock (`flock`) while it is being written, so a session has only one writer at a time. A session that another process is writing does not appear in the list, and forcing a resume raises an error. On reopening, the file length is also checked, and resume is refused if it differs from the length at read time. Child sessions (whose `session.started` has `parent_session_id`) do not appear in the list.
 
-The list is read from the logs without replaying them. A row shows the latest `session.renamed` name, or else the first line of the first input. Its age is the time of the last record other than a rename. It also shows the number of inputs, the recorded cost, the `git_branch` of the latest `session.started` or `session.resumed`, and `interrupted` when that last process wrote no `session.finished`. Calls in older logs that carry no `cost` field show as unknown in the list, though resume can still price them. Sessions in the same directory that need another provider, preset or model are shown dimmed with the route they started with, and they cannot be chosen. `--continue` and `--resume ID` select only sessions that match.
+The list is read from the logs without replaying them. A row shows the latest `session.renamed` name, or else the first line of the first input. Its age is the time of the last record other than a rename. It also shows the number of inputs, the recorded cost, the `git_branch` of the latest `session.started` or `session.resumed`, and `interrupted` when that last process wrote no `session.finished`. In a branch, only records after the copied prefix count for `interrupted`. The cost includes the copied calls, as it does after resume. Calls in older logs that carry no `cost` field show as unknown in the list, though resume can still price them. Sessions in the same directory that need another provider, preset or model are shown dimmed with the route they started with, and they cannot be chosen. `--continue` and `--resume ID` select only sessions that match.
 
 ## Chat Completions compatibility scope
 
@@ -172,7 +280,29 @@ The attachment contract was approved in #21. All four adapters use the same core
 
 A text-only session uses `version: 1`. The **first committed record that references media** uses `version: 2`, as does every subsequent record, including after compaction or resume. For a non-interactive task with an initial attachment, that record is `session.started`. An interactive session can start on v1 and switch at a later `user.message` or `tool.finished`. The session ID and sequence continue across the transition. An attachment rejected before commit, or a tool result reduced entirely to text before commit, does not trigger the switch.
 
-The first `tool.batch_recovered`, `workspace.instructions_updated` or `input.tool_progress_retained` record promotes the log to v3 because older readers would reconstruct a different conversation. Later records stay on v3, including when they first reference media. New readers accept v1 through v3 and reopen at the version of the last record. A version downgrade, unknown version or missing required promotion raises `ResumeError`. Earlier readers check each record and fail at a version they cannot replay. [Session reader](../wippen/core/sessions.py)
+The first `tool.batch_recovered`, `workspace.instructions_updated` or `input.tool_progress_retained` record promotes the log to v3 because older readers would reconstruct a different conversation. Later records stay on v3, including when they first reference media. New readers accept v1 through v8 and reopen at the version of the last record. A version downgrade, unknown version or missing required promotion raises `ResumeError`. The first `security.context_marked` record promotes the log to v4. It has a `call_id` and `source` (`mcp`, `shell_network`, `child`, `parent` or `recall`). A reader recreates the marked state at that boundary and keeps it for the rest of the session. Earlier versions would continue without applying its mandatory outbound checks. The first `context.outputs_masked` record promotes the log to v5, because an older reader would rebuild the window without the replacements. Later records stay on v5. The first `rules.changed` promotes the log to v6. A session starting with file rules starts at v6 so older readers cannot resume without enforcing restrictions. The first `conversation.rewound` and a branch’s `session.started` use v7 so older readers cannot continue with an abandoned window or miss a branch draft. Earlier readers check each record and fail at a version they cannot replay. [Session reader](../wippen/core/sessions.py)
+
+The first `inbox.delivered`, `inbox.discarded`, `inbox.paused`, `inbox.resumed`, `subagent.background_started`,
+`user.message` containing `inbox` or record containing `background_run_id` promotes to v8.
+A delivered user correction takes its revision from the journal sequence,
+separate from the inbox sequence. A steer carries a stable `target` equal to
+the journal sequence of its direct or queued task (zero for one-shot input).
+Accept earlier receipts without this field as historical evidence. Hold
+untargeted pending steers for inspection. Reject mismatched targets on delivery.
+Child starts with corrections record
+`parent_input_revision` and the ordered `parent_steers` inbox sequences.
+Rewind restores the instruction view alongside the model window. Delivery
+receipts and settled charges remain outside that view.
+A background `subagent.linked` settles that run exactly once. Its status, notice,
+trust and charge are authoritative for receipt recovery. Forked history conveys
+neither a live route nor authority to re-create the original notices.
+A `user.message` containing `inbox` atomically starts a new input with its receipts. A trust marker
+precedes delivery of marked text. Keep receipts independent of rewind. A
+branch copies the retained text and starts with its own empty spool.
+A new input made entirely of agent notices, or a child's `wake` delivery
+made entirely of them, consumes an automatic wake. A direct input, or any
+delivery that includes user input, resets the count. Other deliveries after
+a paired batch leave it unchanged.
 
 Before reopening the log or sending a model request, validate **every recorded attachment reference**, including those in interrupted inputs and history covered by compaction. Each must resolve to a regular file in the session's attachment store with the recorded byte length and SHA-256 digest. For an unknown block type, invalid path, missing file, or size or digest mismatch, raise `ResumeError` with the source event's sequence number. Once validation succeeds, rebuild the in-memory blocks from those bytes and apply the existing rules for unfinished inputs and compaction windows.
 
@@ -187,6 +317,7 @@ Use explicit serializers for `message_record`, tool completion and compaction wi
 | Location | Block list | Text projection |
 |---|---|---|
 | First non-interactive task | `session.started.data.task_blocks` | `session.started.data.task` |
+| Branch draft | `session.started.data.forked_input.content_blocks` | `session.started.data.forked_input.text` |
 | Interactive input | `user.message.data.content_blocks` | `user.message.data.text`. The interactive `session.started.data.task` stays `null`. |
 | Tool completion | `tool.finished.data.content_blocks` | `tool.finished.data.text` |
 | Compaction window | `content_blocks` on the user message or on each individual tool result in `context.compacted.data.window.messages` | The corresponding message's or result's `text` |
@@ -247,17 +378,34 @@ DeepSeek Flash enforces an 8192-pixel maximum edge for fewer than 15 images, and
 
 ### Withdrawing a provider-refused input
 
+In v8, a queued user input or late steer recorded as `user.message` can
+also be withdrawn on an initial context refusal. Restore the prior instruction
+revision and conversation, keep the incurred usage and leave the delivery ID
+consumed. An `inbox.delivered` event inside an open exchange retains that
+exchange on interruption. The session picker follows these same boundaries.
+
+Writers deliver nothing with a new input's first request, so a refusal there
+withdraws only that input and pending messages stay in the spool. Replay still
+accepts an `inbox.delivered` directly after `user.message` from the first v8
+writer.
+
+An `inbox.delivered` message may immediately follow the pending tool batch.
+Live recovery and replay can replace a refused part in that batch while keeping
+the delivery in place. The refusal must identify the exact message, call and
+part. Replay checks the original tool sequence and normalized fallback. Neither
+path searches older batches for a match.
+
 On 2026-12-02, a first-party Messages HTTP 400 named the image in a leading path of the form `messages.0.content.2.image.source.base64:`, followed by the reason. Wippen resolves that path against the encoded request and requires an exact match to a tracked image. OpenAI Responses and Chat endpoints can instead identify a part through a documented image or file error code and a structured `param` path. The same rules apply at preflight and generation. Unrecognized diagnostics, including Gemini validation errors without a usable locator, remain unattributed. [Messages error shapes](https://platform.claude.com/docs/en/api/errors) · [Gemini multimodal function results](https://aistudio.google.com/docs/function-calling#multimodal)
 
 Automatically withdraw input only when the first submission is definitively rejected because of new media, before any assistant output is accepted or any tool runs. For a sanitized but unattributed HTTP 400, 413, 415 or 422 at that point, the REPL offers to drop the new media. Accepting records the withdrawal and offers the exact text projection as a draft. Declining keeps the input. When an image in the retained conversation could have caused the rejection, the REPL offers a fresh session. It suggests handoff only when the local compaction plan would discard every possible rejected image. Timeouts, disconnections, rate limits, 5xx responses, authentication errors, context-window errors, malformed streams and unclassified errors retain the input and follow the existing error path. A refusal delivered as a normal model answer also stays in the conversation.
 
 Before appending `user.message`, save the active conversation, pending startup messages, previous answer and visible exchange boundary. On a qualifying rejection, finish logging the failed attempt and append one terminal `reply.finished` with `input_disposition: "withdrawn"`, `input_sequence` pointing to that open `user.message`, and `stop_reason: "input_refused"`. Record the actual known usage and timing of the attempt by the usual rules. The explicit disposition distinguishes withdrawal from the existing interrupted-reply convention. The same boundary uses `stop_reason: "context_limit"` for an unaccepted input that still cannot fit after the overflow recovery attempt. Completed tool steps remain committed. After the marker is durable, restore the saved conversation (including an empty first session), pending messages and prior answer, and remove that exchange from the active transcript. Keep sequence and turn counters monotonic and retain incurred usage. Restore applies the same rollback when it reads the marker. It rejects a marker pointing to another or already closed input. A truncated run before the marker follows the existing unfinished-input recovery rule. On a one-shot refusal, exit with a failed final JSON and mark `session.finished` with the same disposition and the initial `session.started` sequence. Restore treats that task as withdrawn, with no active conversation or exchange.
 
-The original input event, failed attempt and blob remain in the private archive. The log stays v2 even when its only media reference belongs to a withdrawn input. Resume validates that reference for audit but excludes it from the next request. Show a sanitized provider reason, tell the user the message was not added, and offer its **text projection** in the input editor for explicit resubmission without attachments. An unchanged draft is sent as text. Edited input uses normal expansion, and slash commands are always dispatched as commands. Do not resubmit automatically. The editable text survives reopening the session.
+The original input event, failed attempt and blob remain in the private archive. Resume validates the blob reference and excludes the withdrawn input from the next request. The editable draft uses the recorded `typed` value. Submitting it uses current reference contents and custom command templates. `draft_attachment_count` on `user.message` or one-shot `session.started` counts the trailing media blocks explicitly staged by the user, including pasted images. Writers record it, including zero, with every `typed` value. Replay puts those blocks back in the draft and expands reference media again on submission. A missing `typed` means the exact draft is unknown. The editor stays empty and the REPL displays a notice. A `typed` value without the count comes from an older writer, which cannot tell staged media from referenced media. When that input has media, the REPL restores the typed text without any attachments and says so. Neither field changes the request history.
 
 A refused **tool result** is a different boundary. Keep the assistant call and every result in its batch. If the provider explicitly identifies newly submitted tool media as unacceptable before accepting that continuation, replace the affected block with the documented tool fallback, set `is_error`, and append `tool.result_replaced` with `turn`, `tool_sequence` naming the original `tool.finished` sequence, and `result` containing the complete normalized result (including the same call ID). Apply that record to the active batch during replay, preserving sibling results, ordering and loaded definitions. Resume must retain a durably recorded replacement and its paired calls even if the process stopped before the subsequent generation or `reply.finished`; that completed tool batch is the recovery boundary. Retry the corrected continuation without rerunning any tool. Each rejected submission and its retry have distinct audit turn numbers. A validation failure produces no model decision, so its retry keeps the same logical turn and final-turn tool policy. Each correction removes one newly submitted media part. An ambiguous error ends the run even when other media remains. Only replace a block on a definitive rejection of the first request carrying that result, with no accepted output. For an ambiguous failure or an already accepted result, retain the batch and surface the error.
 
-Implementation tests must cover each adapter's definitive media rejection and a transient failure, first and later interactive inputs, pending messages, a one-shot refusal, and removal followed by a successful text-only retry. Compare the next request before and after resume. Check the disposition, turn numbers, audit history, retained blob and a v2 session whose only media was withdrawn. Refuse one tool image in a batch with multiple calls and verify the replacement survives interruption and resume, preserves call pairing, and never repeats tool execution.
+Implementation tests must cover each adapter's definitive media rejection and a transient failure, first and later interactive inputs, pending messages, a one-shot refusal, and resubmission after editing the draft. Compare the next request before and after resume. Check the disposition, turn numbers, audit history, retained blob and a v2 session whose only media was withdrawn. Refuse one tool image in a batch with multiple calls and verify the replacement survives interruption and resume, preserves call pairing, and never repeats tool execution.
 
 ### Adapter encoding
 
@@ -271,6 +419,23 @@ Protocol references were checked on 2026-12-01. For PDF inputs on Responses and 
 | Gemini Interactions | A mixed `user_input.content` contains ordered text, image and document parts. Inline images and PDFs use their MIME type and base64 data. | A mixed `function_result.result` holds ordered parts, with `name`, `call_id` and `is_error` on the step. Gemini 3.8 Flash accepts PNG, JPEG, WebP and PDF here. Text-only results keep their original string. [Interactions schema](https://aistudio.google.com/api-reference/interactions-api#Resource:FunctionResultStep) · [Gemini 3.8 Flash inputs](https://aistudio.google.com/docs/models/gemini-3.8-flash) · [Multimodal function results](https://aistudio.google.com/docs/function-calling#multimodal) |
 
 Checked 2026-12-01. OpenAI's API reference documents `auto` as the default image detail and the installed OpenAI 3.60.0 SDK declares the field required. Wippen always encodes that value for user and tool images. The archive stores the original bytes. [Responses create reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+
+Tool addition ordering was checked on 2026-12-07. Messages requires system
+tool additions after the newest user message before an assistant reply. For
+a batch followed by an input after interruption or a retained unsent input,
+the encoder emits the addition after that input. A reminder alone keeps its
+existing location inside the tool-result group. Replay reads the same
+`tool.loaded` records and preserves earlier native assistant content.
+[Claude tool and instruction changes](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions)
+
+Responses places `additional_tools` in its ordered item array and replays the
+item in that position. Gemini Interactions uses the request's tools and
+system instruction plus paired function-result steps, with no late inline
+declarations in Wippen. Chat Completions pairs tools by call ID, with no
+documented Messages-style adjacency constraint in the reviewed reference.
+[Responses prefix rules](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged) ·
+[Gemini Interactions](https://aistudio.google.com/docs/interactions-overview) ·
+[Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
 
 ### Compaction and old images
 
@@ -290,7 +455,97 @@ Store the final binary bytes next to the session log at `<session_id>.attachment
 
 Omit `name` by default. File intake records a safe basename when available. Clipboard and screenshot intake use fixed display names. MCP image results omit the name. The original user text or tool arguments can still contain paths. When a parent adopts media from a subagent or MCP tool, copy those bytes into the parent's own store before recording the parent reference. Resuming the parent then requires only its own log and store.
 
-Attachment metadata contains references to the bytes. Native signatures, encrypted reasoning and checkpoints are stored verbatim. A Responses checkpoint may retain inline media, so the JSONL itself may contain base64. Treat the log and store as one unit of private session data for retention and migration. To delete a closed session, take its exclusive lock, delete its JSONL first, then delete its attachment directory. An interruption can leave an unreferenced directory. Compaction and placeholders do not delete individual blobs.
+Attachment metadata contains references to the bytes. Native signatures, encrypted reasoning and checkpoints are stored verbatim. A Responses checkpoint may retain inline media, so the JSONL itself may contain base64. Resume validates and replays one record at a time, and records the byte position at the end of that read for the writer's consistency check. A compacted window can discard historical attachments in memory while the original blobs remain available on disk. Treat the log and store as one unit of private session data for retention and migration. Deletion covers every log in the deletion plan: the session, its child and descendant logs, and the dreaming logs that quoted any of them. While holding the session's exclusive lock, after checking one at a time that no other log in the plan has a writer, it writes a visibility marker for each log, flushed to disk. Then, for each log, it removes the log's text from the derived recall index, including free pages and copies from earlier index revisions, removes the artifact directories, then deletes the JSONL. If interrupted before the JSONLs are removed, the command can retry the cleanup while the logs stay hidden. Compaction and placeholders do not delete individual blobs.
+
+### Branch lineage
+
+A branch writes a new private log. It copies the retained records through `forked_from_sequence - 1` under its own session ID, preserving their sequence numbers, native messages and original timestamps. Branching before a one-shot task keeps the startup settings with `task: null` and the selected draft. The selected input itself is outside the retained conversation. Later resumes can recover its draft until a new input replaces it. The branch copies media, saved outputs and file copies referenced by its retained records, and publishes the new log after its blobs. The branch replays inherited rules and context trust. Live approvals start afresh.
+
+Copied child links remain historical. The children still belong to the source session. Choosing file restoration during branching reads the source lineage and journals the changes in the branch. In the branch’s `files.rewind_started`, optional `source_session_id` identifies the original log whose input sequence was selected.
+
+## File copy storage
+
+Each session owns `<log stem>.file-copies/sha256/` beside its private log. An archive must be separate from every workspace root. The store keeps exact bytes and deduplicates by digest within a session. The provisional cap is 64 MiB per session and the per-file cap is 16 MiB. An unavailable copy is recorded with a reason. A child writes to its own store. Copies have the same retention as their JSONL. Historical logs can have file version observations without any copies.
+
+On file restoration, Wippen starts a new file operation after the user chooses a restore point. It reads linked child logs for child sessions that started at or after that point. For each modified path the first confirmed write in scope supplies the copy. The current digest is compared to the latest recorded write, and a mismatch requires a separate decision. If the current file cannot be copied to support undo, the operation skips it. The same records cover restoring prior bytes and removing files created by the agent. Replay tracks the resulting digest without repeating the mutation.
+
+Shell results report no file paths changed. The measurement script counts unique paths whose digest drift is observed after an executed shell command in the same input. It cannot attribute those changes to the shell with certainty or count unobserved paths.
+
+## User context after compaction
+
+A successful `context.compacted` window can end in a `compaction_resume` note
+that includes verbatim excerpts of prior user inputs and a bounded list of
+validated user quotations. Each quotation is a whole sentence, paragraph,
+standalone list item, or recorded user input, compared with whitespace
+collapsed. A list with governing prose is quoted with its source input. The optional
+`window.constraints` field carries
+that list into later compactions. The added text is already in
+`window.messages`, so replay sends the recorded bytes even when the old
+reader ignores the list. Historical windows without the field restore an
+empty list. One-shot startup records include the original command-line input as `typed`.
+Those written before 0.1.0b4 lack it. Their `task` can hold a custom
+command template or referenced file content that cannot be told apart
+from typed text, so they supply no excerpts or quotations. Interactive excerpts use `user.message.typed` when present. For older
+records, plain input falls back to `text`. An older untyped resend matching
+the preceding withdrawn text preserves that input’s recorded typed text,
+or contributes no excerpt when a withdrawn startup record lacked it. The
+selection ignores requests the parent model sent to a child and every input
+that replay rolls back: a withdrawn input, an interrupted input whose
+`reply.finished` has neither an answer nor tokens, and an input still open
+when a later `session.resumed` was written. An input kept by a media
+replacement or a retained tool batch still counts. The pending input is sent in its original
+position after the note.
+
+### Artifact context after compaction
+
+Successful file writes can include an optional `file_version.operation` of
+`created` or `wrote` on `tool.finished`. The digest replay is unchanged.
+Historical writes without this field are listed as writes, with creation
+unknown. The optional `session.started.compaction_artifacts` field enables
+artifact context for a new session. Historical sessions preserve the
+original behavior unless file rereads are explicitly enabled. A successful
+compaction stores its bounded artifact note in
+`window.messages`. The note is derived from the session's own event log. It
+can also include a changed workspace instruction set and opt-in file
+excerpts. Replay uses the exact note, without rebuilding the index or
+rereading files. The index lives in the private session log and requires no
+separate file or retention policy.
+
+### Saved text output
+
+A completed shell, MCP or shortened child result can carry a `saved_output` object in
+`tool.finished` and when the result appears in a compacted window. Its fields
+are `id` (32 lowercase hex digits), `size_bytes`, `sha256` (64 lowercase hex
+digits), and `capped` (whether more output arrived than could be archived).
+Replay preserves the reference in the result. It does not read or validate the
+file on resume, so the bounded result and older logs still work independently.
+The first untrusted-context marker continues to apply to subsequently retrieved
+bytes. Text output never makes a previously marked session trusted.
+
+The saved bytes live at `<session_id>.outputs/<id>`, using the same private
+permissions and anchored paths as attachments. Wippen writes a private staging
+file from the redacted text and publishes it before the tool result is logged.
+The store permits at most 2 MiB per output and 64 MiB per session. An
+interrupted staging file or a file published before a crash counts toward
+retention. Wippen enables capture only when the state directory is explicitly
+protected from shell reads and separate from the workspace roots. It refuses an
+added workspace root inside the state directory, at startup or with `/add-dir`.
+Native host-shell operation still relies on the user's approval.
+
+`read_saved_output` reads only a reference written to the caller's own log,
+with a bounded byte range. Page boundaries preserve intact UTF-8 characters.
+If the requested length is shorter than the first character, it returns
+that character to keep the next byte offset advancing. It reports a missing or damaged file as a tool
+error. Partial captures contain the saved prefix. MCP media follows the
+existing attachment rules. Live shell bytes pass through credential redaction
+before Wippen writes them or chooses the preview. A child answer is redacted
+with its configured API credential before it reaches the parent's preview
+or archive. The child link and context marker retain their existing replay
+effects. Concurrent child completions share the parent session's archive quota.
+
+To delete a closed session, take its exclusive lock, delete its JSONL first,
+then delete its attachment and output directories. Archiving retains both
+directories alongside the log.
 
 ### Acceptance criteria for the implementation
 
@@ -298,3 +553,5 @@ Attachment metadata contains references to the bytes. Native signatures, encrypt
 - For all four adapters, test mixed input, request N+1 preserving the previous prefix, and agreement between the logged and sent result after fallback. Cover unnamed PDFs, unknown Chat endpoints, and attach-time rejection of images and PDFs on known text-only models.
 - Simulate success, failure and a native compaction response that retains media. Check placeholder locations, archive retention and exact replay of signed summaries or checkpoints. Live media verification requires the author's approval.
 - Check owner-only permissions and verify that a parent still resumes with its own media after the child session is deleted.
+
+Active conversation instructions are included in the recorded compaction note inside `window.messages`, with the file instructions added since `session.started` (from the latest `file_instructions`) and the IDs of items removed since then, because the system prompt still shows the file instructions of the start. Replay uses that note unchanged. The active item list continues to come from the latest `chat_rules` snapshot.

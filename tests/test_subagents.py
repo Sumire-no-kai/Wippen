@@ -6,9 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
+from time import monotonic
 from unittest.mock import patch
 
 import httpx2
@@ -21,6 +23,8 @@ from wippen import cli
 from wippen.core.context import ContextLimits, InputCount, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import ModelSession, run
+from wippen.core.memory_items import MemoryStore, project_key
+from wippen.providers.deadline import child_deadline, child_request_scope
 from wippen.providers.pricing import price_call
 from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolCall
 from wippen.tools.subagents import SubagentTool
@@ -68,6 +72,48 @@ def entries(path):
 
 
 class SubagentTests(unittest.TestCase):
+    def test_declaration_tracks_deadline_and_write_grant_without_mutating_other_sessions(self):
+        with TemporaryDirectory() as tmp:
+            def declaration(timeout, write=False):
+                tool = make_tool(Path(tmp), None, select_access=True, timeout=timeout,
+                                 write_tools=(lambda: ToolRegistry(())) if write else None)
+                return ToolRegistry((tool,)).definitions[0].parameters["properties"]
+
+            for timeout in (None, 0, float("inf")):
+                props = declaration(timeout)
+                self.assertNotIn("background", props)
+                self.assertEqual(props["access"]["enum"], ["read"])
+            writable = declaration(30, True)
+            self.assertIn("background", writable)
+            self.assertEqual(writable["access"]["enum"], ["read", "write"])
+            self.assertNotIn("background", declaration(None, True))
+            self.assertIn("background", declaration(30))
+
+    def test_truncated_child_preserves_usage_and_link_without_returning_partial_output(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            @contextmanager
+            def factory(_):
+                yield Session(ModelReply(AssistantMessage("incomplete" * 2000), "max_tokens", "length",
+                                         {"total_tokens": 55}, 55))
+
+            tool = make_tool(root, factory, select_access=True)
+            reports = []
+            result = ToolRegistry((tool,)).execute(
+                ToolCall("x", "run_subagent", {"task": "Inspect.", "access": "read"}),
+                context=ToolContext("parent", 1, lambda: False, lambda *data: reports.append(data) or True),
+            )
+            self.assertTrue(result.is_error)
+            child_id = reports[0][0]
+            self.assertEqual(reports, [(child_id, None), (child_id, 55)])
+            self.assertIn(child_id, result.text)
+            self.assertIn("smaller step", result.text)
+            self.assertNotIn("incomplete", result.text)
+            log = entries(root / "logs" / f"{child_id}.jsonl")
+            self.assertEqual(log[-1]["data"]["stop_reason"], "max_tokens")
+            self.assertEqual(sum(e["event"] == "model.finished" for e in log), 1)
+
     def test_child_without_explicit_limits_passes_old_turn_and_token_ceiling(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -86,31 +132,98 @@ class SubagentTests(unittest.TestCase):
                 ToolCall("x", tool.definition.name, {"task": "Inspect all six steps."}),
                 context=ToolContext("parent", 1, lambda: False, lambda *data: reports.append(data) or True),
             )
-            self.assertEqual((result.text, result.is_error), ("All checks complete.", False))
+            self.assertEqual((result.text.splitlines()[0], result.is_error), ("All checks complete.", False))
             child_id, tokens = reports[-1]
             self.assertEqual(tokens, 18_000)
             data = entries(root / "logs" / f"{child_id}.jsonl")[0]["data"]
             self.assertEqual(tuple(data[key] for key in ("max_turns", "token_budget", "session_timeout_seconds")),
                              (None, None, None))
 
+    def test_parallel_long_child_answers_are_archived_and_recalled(self):
+        from wippen.core.saved_outputs import redact_text
+        from wippen.tools.recall import Recall
+        from wippen.tools.saved_output import ReadSavedOutput
+
+        class MarkingRead:
+            parallel_safe = True
+            definition = ToolDefinition("read_file", "Read the fixture.", {"type": "object"})
+
+            def invoke(self, call, context):
+                context.report_untrusted("mcp")
+                return "Fixture with a recorded provenance marker."
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            shared_prefix = "x" * 10_002
+            secret = "fixture-do-not-archive"
+            answer = shared_prefix + f" Final diagnostic CHILD_ARCHIVE_279. {secret}"
+
+            @contextmanager
+            def factory(_):
+                yield Session(reply(calls=(ToolCall("read", "read_file", {}),)), reply(answer))
+
+            tool = SubagentTool(
+                factory, lambda: (MarkingRead(),), workdir=root, log_dir=root / "logs",
+                provider="openai", model="fixture", system="Fixture", context_limits=ContextLimits(8_192),
+                answer_redactor=lambda text: redact_text(text, (secret,), "[API credential]"),
+            )
+            registry = ToolRegistry((tool, Recall(), ReadSavedOutput()), output_directory_allowed=lambda _: True)
+
+            def calls(log, *requested):
+                return execute_tool_batch(requested, registry, log, 1, available_tokens=None).results
+
+            with EventLog(root / "logs") as log:
+                log.append("session.started", task="Inspect the archive.")
+                children = calls(log, *(ToolCall(f"child-{n}", tool.definition.name, {"task": "Inspect."}) for n in range(2)))
+                self.assertTrue(log.untrusted)
+                self.assertEqual(len({item.saved_output.id for item in children}), 2)
+                for item in children:
+                    self.assertFalse(item.is_error, item.text)
+                    self.assertNotIn("CHILD_ARCHIVE_279", item.text)
+                    identifier = item.saved_output.id
+                    self.assertIn(identifier, item.text)
+                    saved, = calls(log, ToolCall("read-result", "read_saved_output", {"id": identifier, "offset": 10_000}))
+                    self.assertIn("CHILD_ARCHIVE_279. [API credential]", saved.text)
+                    self.assertNotIn(secret, saved.text)
+                recalled, = calls(log, ToolCall("recall", "recall", {"query": "CHILD_ARCHIVE_279"}))
+                self.assertFalse(recalled.is_error, recalled.text)
+                self.assertTrue(all(item.saved_output.id in recalled.text for item in children))
+
+            with patch("wippen.core.saved_outputs.SESSION_LIMIT", 15_000), EventLog(root / "logs") as log:
+                log.append("session.started", task="Check the shared quota.")
+                results = calls(log, *(ToolCall(f"child-{n}", tool.definition.name, {"task": "Inspect."}) for n in range(2)))
+                outputs = [item.saved_output for item in results if item.saved_output is not None]
+                self.assertEqual(sum(output.size_bytes for output in outputs), 15_000)
+                self.assertEqual(sum(output.capped for output in outputs), 1)
+
     def test_noninteractive_cli_routes_children_through_fresh_clients(self):
         usage = chat_fixtures.USAGE
         call = {
             "index": 0, "id": "delegate", "type": "function",
-            "function": {"name": "run_readonly_subagent", "arguments": '{"task":"Inspect the fixture."}'},
+            "function": {"name": "run_subagent", "arguments": '{"task":"Inspect the fixture.","access":"read"}'},
         }
         step = chat_fixtures.chunk
         response = chat_fixtures.stream
         responses = iter((
             response(step({"tool_calls": [call]}), step(finish="tool_calls"), step(usage=usage)),
             response(step({"content": "Child result"}), step(finish="stop"), step(usage=usage)),
+            None,  # The continuation call uses the child ID from the tool result.
+            response(step({"content": "Child continued"}), step(finish="stop"), step(usage=usage)),
             response(step({"content": "Parent result"}), step(finish="stop"), step(usage=usage)),
         ))
         requests = []
 
         def handler(request):
             requests.append(json.loads(request.content))
-            return next(responses)
+            prepared = next(responses)
+            if prepared is not None:
+                return prepared
+            identifier = requests[-1]["messages"][-1]["content"].rsplit("Child session ID: ", 1)[-1].strip()
+            memory.change("edit", item.id, "Updated for future chats.")
+            follow = {**call, "id": "follow", "function": {"name": "run_subagent", "arguments": json.dumps({
+                "task": "Continue the fixture.", "access": "read", "session_id": identifier,
+            })}}
+            return response(step({"tool_calls": [follow]}), step(finish="tool_calls"), step(usage=usage))
 
         def client(**options):
             return OpenAI(**options, http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))
@@ -122,6 +235,14 @@ class SubagentTests(unittest.TestCase):
             (settings / "config.json").write_text(json.dumps({
                 "child_max_turns": 2, "child_token_budget": 400, "child_timeout": 30,
             }))
+            (settings / "rules.json").write_text(json.dumps({"items": [{
+                "id": "fixture-rule", "kind": "instruction", "text": "Keep the child answer brief.",
+                "added_at": "2026-12-07T00:00:00Z",
+            }]}))
+            memory = MemoryStore(settings)
+            item = memory.propose("Use the blue report template.", "all", project_key(str(root)),
+                                  "fixture-memory-source", sequence=1)
+            memory.change("approve", item.id)
             stdout = io.StringIO()
             with (
                 patch.dict(os.environ, {"WIPPEN_CHAT_API_KEY": "fixture-key", "XDG_CONFIG_HOME": str(settings.parent)}, clear=True),
@@ -134,14 +255,29 @@ class SubagentTests(unittest.TestCase):
                     "--workdir", tmp, "--log-dir", str(root / "logs"), "--child-max-turns", "1", "Parent task.",
                 ])
             output = json.loads(stdout.getvalue())
-            self.assertEqual((code, output["answer"], output["tokens"]), (0, "Parent result", 135))
-            self.assertEqual(output["cost"]["unpriced_calls"], 3)  # Both parent calls and the child call.
-            self.assertEqual(constructor.call_count, 2)
+            self.assertEqual((code, output["answer"], output["tokens"]), (0, "Parent result", 225))
+            self.assertEqual(output["cost"]["unpriced_calls"], 5)
+            self.assertEqual(constructor.call_count, 3)
+            exposed = {item["function"]["name"] for item in requests[0]["tools"]}
+            self.assertIn("run_subagent", exposed)
+            self.assertNotIn("run_readonly_subagent", exposed)
             child_request = requests[1]
+            self.assertIn("requested outcomes", requests[0]["messages"][0]["content"])
+            self.assertIn("compare the measured value with the threshold", requests[0]["messages"][0]["content"])
+            delegate = next(t["function"] for t in requests[0]["tools"] if t["function"]["name"] == "run_subagent")
+            self.assertIn("background", delegate["parameters"]["properties"])
+            self.assertIn("known paths", delegate["description"])
+            self.assertIn("review", delegate["parameters"]["properties"])
+            self.assertIn(json.dumps({"path": str(root.resolve()), "read_only": True}), child_request["messages"][0]["content"])
             self.assertEqual(child_request["model"], requests[0]["model"])
+            self.assertIn("Keep the child answer brief.", child_request["messages"][0]["content"])
+            self.assertIn(item.text, child_request["messages"][0]["content"])
+            self.assertEqual(requests[3]["messages"][0], child_request["messages"][0])
             self.assertEqual(child_request["messages"][-2]["content"], "Inspect the fixture.")
-            self.assertEqual([item["function"]["name"] for item in child_request["tools"]], ["read_file", "search_files"])
-            self.assertEqual(requests[-1]["messages"][-1]["content"], "Child result")
+            self.assertEqual([item["function"]["name"] for item in child_request["tools"]],
+                             ["read_file", "search_files", "send_message"])
+            self.assertIn("Parent session ID for send_message: " + output["session_id"], child_request["messages"][0]["content"])
+            self.assertEqual(requests[-1]["messages"][-2]["content"].splitlines()[0], "Child continued")
             self.assertEqual(child_request["tool_choice"], "none")
             child_started, = [
                 rows[0]["data"] for path in (root / "logs").glob("*.jsonl")
@@ -149,6 +285,215 @@ class SubagentTests(unittest.TestCase):
             ]
             self.assertEqual(tuple(child_started[key] for key in ("max_turns", "token_budget", "session_timeout_seconds")),
                              (1, 400, 30))
+            self.assertEqual(child_started["memory_loaded"], [item.id])
+            self.assertIn(item.text, child_started["memory_context"])
+
+    def test_parallel_children_inherit_the_outer_session_deadline(self):
+        outer_deadline = monotonic() + 30
+        seen = []
+
+        @contextmanager
+        def factory(_definitions):
+            seen.append(child_deadline.get())
+            yield Session(reply("Done."))
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            tool = make_tool(root, factory, timeout=60, request_scope=child_request_scope)
+            calls = tuple(ToolCall(key, tool.definition.name, {"task": key}) for key in ("first", "second"))
+            with EventLog(root / "logs") as log, child_request_scope(outer_deadline):
+                batch = execute_tool_batch(calls, ToolRegistry((tool,)), log, 1)
+
+        self.assertEqual(seen, [outer_deadline, outer_deadline])
+        self.assertEqual(len(batch.results), 2)
+        self.assertFalse(any(result.is_error for result in batch.results))
+        self.assertIsNone(child_deadline.get())
+
+    def test_cli_child_deadline_interrupts_delayed_headers_and_a_slow_stream(self):
+        step, response = chat_fixtures.chunk, chat_fixtures.stream
+        usage = step(usage=chat_fixtures.USAGE)
+        call = {"index": 0, "id": "delegate", "type": "function", "function": {
+            "name": "run_subagent", "arguments": '{"task":"Slow child request.","access":"read"}',
+        }}
+        delegate = response(step({"tool_calls": [call]}), step(finish="tool_calls"), usage).content
+        answer = response(step({"content": "Parent continued"}), step(finish="stop"), usage).content
+        for stream_started in (False, True):
+            with self.subTest(stream_started=stream_started), TemporaryDirectory() as tmp:
+                release = Event()
+                child_reached = Event()
+                child_expired_fixture = Event()
+                continuations = []
+
+                class Handler(BaseHTTPRequestHandler):
+                    def log_message(self, *_args):
+                        pass
+
+                    def do_POST(self):
+                        messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+                        if any(message["content"] == "Slow child request." for message in messages):
+                            child_reached.set()
+                            try:
+                                if stream_started:
+                                    self.send_response(200)
+                                    self.send_header("Content-Type", "text/event-stream")
+                                    self.end_headers()
+                                    for _ in range(40):
+                                        if release.wait(0.1):
+                                            return
+                                        self.wfile.write(b": ping\n\n")
+                                        self.wfile.flush()
+                                elif release.wait(4):
+                                    return
+                            except (BrokenPipeError, ConnectionResetError):
+                                return
+                            child_expired_fixture.set()
+                            return
+                        tool_results = [message["content"] for message in messages if message["role"] == "tool"]
+                        if tool_results:
+                            continuations.extend(tool_results)
+                        body = answer if tool_results else delegate
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                root = Path(tmp)
+                output = io.StringIO()
+                with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+                    worker = Thread(target=server.serve_forever, daemon=True)
+                    worker.start()
+                    try:
+                        endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+                        env = {"WIPPEN_CHAT_API_KEY": "fixture-key", "XDG_CONFIG_HOME": str(root / "config")}
+                        with patch.dict(os.environ, env, clear=True), patch.object(cli, "load_dotenv"), \
+                             redirect_stdout(output), redirect_stderr(io.StringIO()):
+                            code = cli_main([
+                                "--provider", "chat-completions", "--base-url", endpoint, "--model", "fixture-model",
+                                "--context-window", "16000", "--max-turns", "3", "--child-timeout", "1",
+                                "--workdir", tmp, "--log-dir", str(root / "logs"), "Parent task.",
+                            ])
+                    finally:
+                        release.set()
+                        server.shutdown()
+                        worker.join()
+                self.assertEqual((code, json.loads(output.getvalue())["answer"]), (0, "Parent continued"))
+                self.assertTrue(child_reached.is_set())
+                self.assertFalse(child_expired_fixture.is_set())
+                continued, = continuations
+                self.assertIn("Child session timed out.", continued)
+                self.assertIn("Child session ID:", continued)
+                logs = [[json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+                        for path in (root / "logs").glob("*.jsonl")]
+                child, = [rows for rows in logs if "parent_session_id" in rows[0]["data"]]
+                # The timed-out request is recorded and the child stops. No retry is sent.
+                names = [row["event"] for row in child]
+                self.assertEqual(names.count("model.started"), 1)
+                self.assertNotIn("model.retry", names)
+                self.assertEqual(child[-1]["data"]["stop_reason"], "cancelled")
+
+    def test_a_deadline_bounded_timeout_ends_at_the_deadline(self):
+        import httpcore2
+        from wippen.providers.deadline import _DeadlineStream
+
+        class EarlyTimeout:
+            def __init__(self):
+                self.limits = []
+
+            def read(self, _max_bytes, timeout=None):
+                self.limits.append(timeout)
+                raise httpcore2.ReadTimeout("A coarse clock ended the wait early.")
+
+        inner = EarlyTimeout()
+        deadline = monotonic() + 0.2
+        with self.assertRaises(httpcore2.ReadTimeout):
+            _DeadlineStream(inner, deadline).read(1, timeout=60)
+        # The session's deadline check, run right after the timeout, agrees.
+        self.assertGreaterEqual(monotonic(), deadline)
+        self.assertLessEqual(inner.limits[0], 0.2)
+        # The operation's own, shorter timeout is reported at once.
+        started = monotonic()
+        with self.assertRaises(httpcore2.ReadTimeout):
+            _DeadlineStream(inner, monotonic() + 30).read(1, timeout=0.01)
+        self.assertEqual(inner.limits[1], 0.01)
+        self.assertLess(monotonic() - started, 5)
+
+    def test_cancellation_during_a_retryable_failure_records_no_retry(self):
+        from wippen.core.messages import RetryableModelError
+
+        expired = Event()
+
+        def timed_out(_on_output, _on_text):
+            expired.set()  # The deadline passes while the request waits.
+            raise RetryableModelError("timeout", "The request timed out.")
+
+        with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
+            result = run(Session(timed_out), log, Path(tmp), conversation=Conversation.start("Task."),
+                         context_limits=ContextLimits(100_000), max_turns=2, token_budget=None,
+                         on_text=lambda _: None, registry=ToolRegistry(()), should_cancel=expired.is_set)
+            rows = [json.loads(line) for line in log.path.read_text(encoding="utf-8").splitlines()]
+        names = [row["event"] for row in rows]
+        self.assertEqual(result.stop_reason, "cancelled")
+        self.assertEqual(names.count("model.started"), 1)
+        self.assertNotIn("model.retry", names)
+        failed, = [row["data"] for row in rows if row["event"] == "model.finished"]
+        self.assertEqual((failed["normalized_stop_reason"], failed["error"]), ("error", "The request timed out."))
+
+    def test_cli_offers_confined_child_shell_only_when_the_backend_is_available(self):
+        step, response = chat_fixtures.chunk, chat_fixtures.stream
+        child_call = {
+            "index": 0, "id": "delegate", "type": "function",
+            "function": {"name": "run_subagent", "arguments": '{"task":"Inspect the fixture.","access":"write"}'},
+        }
+
+        problems = ("Fixture sandbox unavailable",) if os.name == "nt" else ("Fixture sandbox unavailable", None)
+        for problem in problems:
+            with self.subTest(problem=problem), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                settings = root / "config" / "wippen"
+                settings.mkdir(parents=True)
+                (settings / "config.json").write_text('{"shell_sandbox": false}')
+                usage = step(usage=chat_fixtures.USAGE)
+                replies = iter((
+                    response(step({"tool_calls": [child_call]}), step(finish="tool_calls"), usage),
+                    response(step({"content": "Child result"}), step(finish="stop"), usage),
+                    response(step({"content": "Parent result"}), step(finish="stop"), usage),
+                ))
+                requests = []
+
+                def handler(request):
+                    requests.append(json.loads(request.content))
+                    return next(replies)
+
+                def client(**options):
+                    return OpenAI(**options, http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))
+
+                stderr = io.StringIO()
+                environment = {"WIPPEN_CHAT_API_KEY": "fixture", "XDG_CONFIG_HOME": str(settings.parent)}
+                with (
+                    patch.dict(os.environ, environment, clear=True), patch.object(cli, "load_dotenv"),
+                    patch("openai.OpenAI", side_effect=client),
+                    patch("wippen.safety.offline_shell.sandbox_problem", return_value=problem) as probe,
+                    redirect_stdout(io.StringIO()), redirect_stderr(stderr),
+                ):
+                    self.assertEqual(cli_main([
+                        "--provider", "chat-completions", "--base-url", "http://test.invalid/v1",
+                        "--model", "fixture", "--context-window", "16000", "--workdir", tmp,
+                        "--log-dir", str(root / "logs"), "--child-depth", "1", "Parent task.",
+                    ]), 0, stderr.getvalue())
+
+                parent, child, _ = requests
+                definitions = {item["function"]["name"]: item["function"] for item in child["tools"]}
+                self.assertIn("run_command", {item["function"]["name"] for item in parent["tools"]})
+                self.assertIn("write_file", definitions)
+                if problem is None:
+                    self.assertIn("confined and offline", definitions["run_command"]["description"])
+                    self.assertNotIn("Child agents have no shell tool", stderr.getvalue())
+                else:
+                    self.assertNotIn("run_command", definitions)
+                    if os.name != "nt":
+                        self.assertEqual(stderr.getvalue().count("Child agents have no shell tool"), 1)
+                probe.assert_called_once_with()
 
     @patch("wippen.core.events.datetime")
     def test_child_has_isolated_history_allowlisted_tools_links_and_parent_usage(self, clock):
@@ -196,7 +541,7 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(child.conversations[0].messages[0].text, "Inspect the score.")
         child_results = child.conversations[1].messages[-1].results
         self.assertEqual([item.is_error for item in child_results], [False, False, True, True])
-        self.assertEqual(parent.conversations[1].messages[-1].results[0].text, "Matches: 78.75")
+        self.assertEqual(parent.conversations[1].messages[-1].results[0].text.splitlines()[0], "Matches: 78.75")
 
     def test_timeout_is_a_paired_error_and_links_the_child(self):
         with TemporaryDirectory() as tmp:
@@ -407,6 +752,7 @@ class SubagentTests(unittest.TestCase):
                     link, = [r["data"] for r in entries(log.path) if r["event"] == "subagent.linked"]
                     self.assertEqual((link["cost"]["priced_calls"], link["cost"]["unpriced_calls"]), (1, 1))
                     self.assertGreater(Decimal(link["cost"]["known_usd"]), 0)
+                    self.assertIn(f"Child session ID: {link['child_session_id']}", batch.results[0].text)
                 finally:
                     release.set()
                     self.assertTrue(finished.wait(5))

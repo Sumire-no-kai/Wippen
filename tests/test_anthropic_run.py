@@ -1,19 +1,28 @@
+import errno
 import io
 import json
 import os
+import socket
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import anthropic
 import httpx2
+from PIL import Image
 
 from catalog_fixture import cli_main
+from stream_fixture import cut
 from wippen import cli
+from wippen.core.attachments import ImageBlock, TextBlock
+from wippen.core.tool_registry import ToolDefinition
 from wippen.providers.anthropic_messages import CLEAR_BETA, COMPACTION_BETA, AnthropicSession
-from wippen.core.messages import Conversation, ToolMessage, ToolResult
+from wippen.core.messages import (
+    AssistantMessage, Conversation, NativeContent, ToolCall, ToolMessage, ToolResult, text_projection,
+)
 
 
 def stream(block, stop_reason, *, finished=True, path="scores.csv", partial_json=None):
@@ -52,36 +61,124 @@ def stream(block, stop_reason, *, finished=True, path="scores.csv", partial_json
 
 
 class AnthropicRunTests(unittest.TestCase):
+    def test_one_shot_stops_after_three_identical_tool_failures(self):
+        replies = [stream({"type": "tool_use", "id": f"read-{number}", "name": "read_file", "input": {}},
+                          "tool_use", path="missing.txt") for number in range(1, 4)]
+        code, output, requests, events, _ = self.run_cli(replies, max_turns=4)
+        self.assertEqual((code, output["stop_reason"], len(requests)), (1, "repeated_tool_failure", 3))
+        failures = [row["data"] for row in events if row["event"] == "tool.finished"]
+        self.assertEqual([row["is_error"] for row in failures], [True] * 3)
+        decision, = [row["data"] for row in events if row["event"] == "tool.repeat_failure"]
+        self.assertEqual((decision["failures"], decision["decision"], decision["source"]), (3, "stop", "unattended"))
+        self.assertGreater(output["tokens"], 0)
+
     def test_transient_errors_reuse_the_exact_request_and_record_each_retry(self):
         failures = [
             httpx2.Response(429, headers={"Retry-After": "3"}, json={"error": {"message": "Throttled"}}),
             httpx2.Response(503, json={"error": {"message": "Unavailable"}}),
         ]
         success = stream({"type": "text", "text": ""}, "end_turn")
-        with patch("wippen.core.loop.sleep") as sleep:
+        elapsed = 0.0
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (
+            patch("wippen.core.retries.sleep", side_effect=wait) as sleep,
+            patch("wippen.core.retries.monotonic", side_effect=lambda: elapsed),
+            patch("wippen.core.retries.uniform", side_effect=Random(275).uniform),
+        ):
             code, output, requests, events, _ = self.run_cli([*failures, success])
         self.assertEqual((code, output["answer"]), (0, "78.75"))
         self.assertEqual(requests, [requests[0]] * 3)
-        self.assertEqual([call.args for call in sleep.call_args_list], [(3.0,), (2,)])
+        waits = [call.args[0] for call in sleep.call_args_list]
+        self.assertTrue(3.0 < waits[0] <= 3.75)
+        self.assertTrue(2.0 < waits[1] <= 2.5)
         retries = [row["data"] for row in events if row["event"] == "model.retry"]
-        self.assertEqual([(r["attempt"], r["error_class"], r["delay_seconds"]) for r in retries],
-                         [(2, "rate_limit", 3.0), (3, "server_error", 2)])
+        self.assertEqual([(r["attempt"], r["error_class"]) for r in retries], [(2, "rate_limit"), (3, "server_error")])
+        for retry, seconds in zip(retries, waits):
+            self.assertAlmostEqual(retry["delay_seconds"], seconds)
         for name in ("model.started", "model.finished"):
             self.assertEqual([row["data"]["attempt"] for row in events if row["event"] == name], [1, 2, 3])
 
     def test_four_retries_is_the_limit_and_partial_output_is_never_retried(self):
         failures = [httpx2.Response(503, json={"error": {"message": "Unavailable"}}) for _ in range(5)]
-        with patch("wippen.core.loop.sleep") as sleep:
+        with patch("wippen.core.retries.sleep") as sleep:
             code, _, requests, _, _ = self.run_cli(failures)
         self.assertEqual((code, len(requests), sleep.call_count), (1, 5, 4))
         incomplete = stream({"type": "text", "text": ""}, "end_turn", finished=False)
-        with patch("wippen.core.loop.sleep") as sleep:
+        with patch("wippen.core.retries.sleep") as sleep:
             code, _, requests, _, _ = self.run_cli([incomplete])
         self.assertEqual((code, len(requests), sleep.call_count), (1, 1, 0))
 
+    def test_interrupted_thinking_or_call_recovers_once_but_shown_text_does_not(self):
+        call = stream({"type": "tool_use", "id": "read-1", "name": "read_file", "input": {}}, "tool_use", finished=False)
+        text = stream({"type": "text", "text": ""}, "end_turn", finished=False)
+        overloaded = 'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Busy"}}\n\n'
+
+        def failed(response):
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=response.text + overloaded)
+
+        opened = stream({"type": "thinking", "thinking": "", "signature": ""}, "end_turn").text
+        # The fixture's delta is text, so keep only the start of the block.
+        thinking = httpx2.Response(200, text=opened.partition("event: content_block_delta")[0])
+        for label, interrupted, budget, expected in (
+            ("ended call", call, None, 2), ("dropped call", cut(call), None, 2), ("overloaded call", failed(call), None, 2),
+            ("dropped thinking", cut(thinking), None, 2), ("dropped call, token limit", cut(call), 100_000, 1),
+            ("dropped text", cut(text), None, 1), ("overloaded text", failed(text), None, 1),
+        ):
+            with self.subTest(label), patch("wippen.core.retries.sleep"):
+                _, output, requests, events, _ = self.run_cli(
+                    [interrupted, stream({"type": "text", "text": ""}, "end_turn")], token_budget=budget)
+                self.assertEqual((output["stop_reason"], len(requests)), ("end_turn" if expected == 2 else "error", expected))
+                self.assertEqual(requests, [requests[0]] * expected)
+                self.assertFalse(any(row["event"] == "tool.started" for row in events))
+
+    def test_transport_cause_distinguishes_refusal_dns_and_read_timeout_without_request_data(self):
+        private = "https://fixture:private-password@example.test/ private-header private-body"
+        refused = httpx2.ConnectError(private)
+        refused.__cause__ = ConnectionRefusedError(errno.ECONNREFUSED, private)
+        dns = httpx2.ConnectError(private)
+        dns.__cause__ = socket.gaierror(socket.EAI_NONAME, private)
+        timed_out = httpx2.ReadTimeout(private)
+        success = stream({"type": "text", "text": ""}, "end_turn")
+
+        with patch("wippen.core.retries.sleep"):
+            code, output, requests, events, stderr = self.run_cli([refused, dns, timed_out, success])
+        self.assertEqual((code, output["stop_reason"], len(requests)), (0, "end_turn", 4))
+        expected = [
+            {"exception": "ConnectError", "os_error": errno.errorcode[errno.ECONNREFUSED]},
+            {"exception": "ConnectError", "os_error": "EAI_NONAME"},
+            {"exception": "ReadTimeout"},
+        ]
+        attempts = [row["data"] for row in events if row["event"] == "model.finished"]
+        retries = [row["data"] for row in events if row["event"] == "model.retry"]
+        self.assertEqual([row.get("transport_cause") for row in attempts], expected + [None])
+        self.assertEqual([row.get("transport_cause") for row in retries], expected)
+        for secret in ("private-password", "example.test", "private-header", "private-body"):
+            self.assertNotIn(secret, json.dumps(events) + stderr)
+
+    def test_exhausted_transport_retries_keep_terminal_cause(self):
+        failures = [httpx2.ReadTimeout("fixture request body")] * 5
+        with patch("wippen.core.retries.sleep"):
+            code, output, requests, events, stderr = self.run_cli(failures)
+        self.assertEqual((code, output["stop_reason"], len(requests)), (1, "error", 5))
+        attempts = [row["data"] for row in events if row["event"] == "model.finished"]
+        self.assertEqual(attempts[-1].get("transport_cause"), {"exception": "ReadTimeout"})
+        self.assertNotIn("fixture request body", json.dumps(events) + stderr)
+
+    def test_connection_error_stderr_uses_one_final_period(self):
+        failures = [httpx2.ReadTimeout("fixture")] * 5
+        with patch("wippen.core.retries.sleep"):
+            code, _, _, _, stderr = self.run_cli(failures)
+        self.assertEqual(code, 1)
+        self.assertIn("The provider connection timed out. See ", stderr)
+        self.assertNotIn("timed out..", stderr)
+
     def test_long_retry_after_fails_immediately_and_http_rejection_costs_zero(self):
         rejection = httpx2.Response(429, headers={"Retry-After": "121"}, json={"error": {"message": "retry later"}})
-        with patch("wippen.core.loop.sleep") as wait:
+        with patch("wippen.core.retries.sleep") as wait:
             code, output, requests, events, _ = self.run_cli([rejection])
         self.assertEqual((code, len(requests), output["cost"]["total_usd"]), (1, 1, "0"))
         wait.assert_not_called()
@@ -92,11 +189,12 @@ class AnthropicRunTests(unittest.TestCase):
         body = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"omitted"}}\n\n'
         failed = httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
         success = stream({"type": "text", "text": "ok"}, "end_turn")
-        with patch("wippen.core.loop.sleep") as wait:
+        with patch("wippen.core.retries.sleep") as wait:
             code, output, requests, events, _ = self.run_cli([failed, success])
         self.assertEqual((code, len(requests), output["answer"]), (0, 2, "ok78.75"))
         self.assertEqual(requests[0], requests[1])
-        wait.assert_called_once_with(1.0)
+        wait.assert_called_once()
+        self.assertTrue(1.0 <= wait.call_args.args[0] <= 1.25)
         first = next(event["data"] for event in events if event["event"] == "model.finished")
         self.assertEqual(first["billing"], "unknown")
 
@@ -135,7 +233,10 @@ class AnthropicRunTests(unittest.TestCase):
                 return httpx2.Response(200, json={"input_tokens": counted_tokens})
             self.assertEqual(str(request.url), "http://tapedeck.test/v1/messages")
             requests.append(json.loads(request.content))
-            return next(queue)
+            response = next(queue)
+            if isinstance(response, Exception):
+                raise response
+            return response
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -163,7 +264,8 @@ class AnthropicRunTests(unittest.TestCase):
                 code = cli_main([
                     "--provider", "anthropic", "--base-url", "http://tapedeck.test",
                     "--workdir", str(workdir), "--log-dir", str(root / "logs"),
-                    "--max-turns", str(max_turns), "--token-budget", str(token_budget),
+                    "--max-turns", str(max_turns),
+                    *(() if token_budget is None else ("--token-budget", str(token_budget))),
                     "--context-window", str(context_window), *flags, task,
                 ])
             constructor.assert_called_once_with(
@@ -192,7 +294,7 @@ class AnthropicRunTests(unittest.TestCase):
             self.tool_request(), stream({"type": "text", "text": ""}, "end_turn"),
         ])
         self.assertEqual((code, output["answer"], output["stop_reason"], output["tokens"]), (0, "78.75", "max_turns", 70))
-        self.assertEqual(stderr, "78.75\n")
+        self.assertTrue(stderr.endswith("78.75\n"), stderr)
         first, last = requests
         self.assertIn("Focus on scores.csv.", last["system"])
         self.assertEqual(first["system"], last["system"])
@@ -240,7 +342,7 @@ class AnthropicRunTests(unittest.TestCase):
                     first, final = requests
                     self.assertEqual(first["system"], final["system"])
                     self.assertEqual(first["tools"], final["tools"])
-                    self.assertIn(str(root), first["system"])
+                    self.assertIn(json.dumps(str(root), ensure_ascii=False), first["system"])
                     self.assertEqual("Instructions unique to this fixture." in first["system"], opt_in)
                     self.assertEqual(final["messages"][2]["content"][0]["content"], data.read_text())
                     self.assertEqual(events[0]["data"]["workspace_roots"][1], {
@@ -279,6 +381,47 @@ class AnthropicRunTests(unittest.TestCase):
                 code, output, _, events, _ = self.run_cli([stream(block, "tool_use", partial_json=arguments)])
                 self.assertEqual((code, output["stop_reason"]), (1, "error"))
                 self.assertFalse(any(event["event"] == "tool.started" for event in events))
+
+    def test_protected_clearing_excludes_only_tools_the_request_declares(self):
+        counted = []
+
+        def handle(request):
+            counted.append(json.loads(request.content))
+            return httpx2.Response(200, json={"input_tokens": 100})
+
+        def call(name, call_id):
+            block = {"type": "tool_use", "id": call_id, "name": name, "input": {}}
+            return AssistantMessage("", (ToolCall(call_id, name, {}),), NativeContent("anthropic", (block,)))
+
+        with Image.new("RGB", (2, 2)) as picture, io.BytesIO() as stream:
+            picture.save(stream, format="PNG")
+            blocks = (TextBlock("A chart."), ImageBlock(stream.getvalue(), "image/png"))
+        lookup = ToolDefinition("mcp__catalog__lookup", "Look up a record.", {"type": "object"}, source="mcp")
+        todos = ToolDefinition("update_todos", "Replace the todo list.", {"type": "object"})
+        with anthropic.Anthropic(
+            api_key="test-key", base_url="https://api.anthropic.com", max_retries=0,
+            http_client=httpx2.Client(transport=httpx2.MockTransport(handle)),
+        ) as client:
+            # No protected tool is declared and no result holds media.
+            session = AnthropicSession(client, cli.DEFAULT_MODEL, "Stable", clear_old_at=100,
+                                       protect_clear_tools=True, tools=(lookup,))
+            loaded = Conversation.start("The task").append(call("load_tool", "load")).append(
+                ToolMessage((ToolResult("load", "Loaded."),), (lookup,)),
+            )
+            session.prepare(loaded, allow_tools=True).count_input()
+            # The todo tool is declared at startup and the media-producing
+            # tool only through its inline definition.
+            session = AnthropicSession(client, cli.DEFAULT_MODEL, "Stable", clear_old_at=100,
+                                       protect_clear_tools=True, tools=(todos, lookup))
+            conversation = loaded.append(call("update_todos", "todo")).append(ToolMessage((ToolResult("todo", "Saved."),)))
+            conversation = conversation.append(call(lookup.name, "chart")).append(ToolMessage((
+                ToolResult("chart", text_projection(blocks), content_blocks=blocks),
+            )))
+            session.prepare(conversation, allow_tools=True).count_input()
+
+        without, protected = (data["context_management"]["edits"][0] for data in counted)
+        self.assertNotIn("exclude_tools", without)
+        self.assertEqual(protected["exclude_tools"], [lookup.name, "update_todos"])
 
     def test_signed_compaction_replays_recent_batch_and_keeps_clearing_enabled(self):
         requests = []
@@ -346,7 +489,8 @@ class AnthropicRunTests(unittest.TestCase):
         self.assertTrue(skipped["is_error"])
 
     def test_environment_file_and_external_symlink_are_rejected(self):
-        for path, message in ((".env", "private"), ("outside-link", "outside the working directory")):
+        alias_error = "reparse point" if os.name == "nt" else "outside the working directory"
+        for path, message in ((".env", "private"), ("outside-link", alias_error)):
             with self.subTest(path=path):
                 result = self.run_cli([
                     self.tool_request(path=path), stream({"type": "text", "text": ""}, "end_turn"),

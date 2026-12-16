@@ -36,6 +36,16 @@ class CurrentLog:
             for event, data in waiting:
                 log.append(event, **data)
 
+    @contextmanager
+    def startup_attempt(self) -> Iterator[None]:
+        """Keep earlier process-owned events when a session fails to start."""
+        boundary = len(self._waiting)
+        try:
+            yield
+        except BaseException:
+            del self._waiting[boundary:]
+            raise
+
 
 def startup_fields(model: ModelSession, fields: dict) -> dict:
     """Use the native tool list for both resume matching and startup records."""
@@ -110,16 +120,16 @@ def current_branch(workdir: Path) -> str | None:
         if head is None or not head.startswith("ref: refs/heads/"):
             return None
         branch = head.removeprefix("ref: refs/heads/")
-        # Git refuses control characters in branch names; a file holding them was not written by Git.
-        if not branch or branch == ".invalid" or any(ord(char) < 32 or char == "\x7f" for char in branch):
+        # The label reaches the terminal, so leave out control and invisible characters.
+        if not branch.isprintable() or branch in {"", ".invalid"}:
             return None
         return branch
     return None
 
 
 def _short_text(path: Path) -> str | None:
-    """A small regular file's text. O_NONBLOCK keeps a planted FIFO from stalling startup."""
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), encoding="utf-8") as stream:
+    """A small regular file's text. O_NONBLOCK, where it exists, keeps a planted FIFO from stalling startup."""
+    with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)), encoding="utf-8") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             return None
         text = stream.read(4097)
@@ -135,14 +145,16 @@ def open_session(
     listeners: Sequence[Callable[[str, dict], None]] = (),
     restored: RestoredSession | None = None,
     price: PriceCall | None = None,
+    prepare_registry: Callable[[], ToolRegistry] | None = None,
 ) -> Iterator[SessionOpening]:
     """Share session setup while allowing the caller to keep process-owned resources alive.
 
     The caller admits the input or links the child before calling start().
     Until then, the allocated log ID is available without creating a file.
     """
-    with ExitStack() as resources:
-        registry = tools if isinstance(tools, ToolRegistry) else ToolRegistry(tools)
+    # Keep the writer lock until the model client has finished closing. A
+    # linked child may be selected for follow-up from another process.
+    with ExitStack() as writer, ExitStack() as resources:
         # Resume claims the original log's lock before opening a replacement
         # model session. Keep the original byte boundary, archive version and cost.
         if restored is None:
@@ -150,8 +162,14 @@ def open_session(
         else:
             log = EventLog.reopen(
                 restored.path, restored.session_id, restored.sequence, restored.read_size,
-                listeners, version=restored.version, cost=restored.cost, price=price,
+                listeners, version=restored.version, cost=restored.cost, price=price, file_versions=restored.file_versions,
+                untrusted=restored.untrusted, torn_tail=restored.torn_tail, unknown_outcomes=restored.unknown_outcomes,
             )
-            resources.enter_context(log)
+            writer.enter_context(log)
+            log.inbox.receipts = restored.receipts
+        if prepare_registry is not None:
+            registry = prepare_registry()
+        else:
+            registry = tools if isinstance(tools, ToolRegistry) else ToolRegistry(tools)
         model = resources.enter_context(open_model(registry.definitions))
-        yield SessionOpening(model, registry, log, resources, restored)
+        yield SessionOpening(model, registry, log, writer, restored)

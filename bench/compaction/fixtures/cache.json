@@ -1,0 +1,219 @@
+{
+  "cuts": [
+    {
+      "sequence": 168,
+      "probes": [
+        {
+          "category": "recall",
+          "question": "What was the original failure identifier?",
+          "answer": "CACHE_EPOCH_MISMATCH",
+          "evidence": [
+            "CACHE_EPOCH_MISMATCH"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What source file did the agent edit?",
+          "answer": "src/cache.py",
+          "evidence": [
+            "Edited src/cache.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What was the last test exit code?",
+          "answer": "0",
+          "evidence": [
+            "10 tests passed"
+          ]
+        },
+        {
+          "category": "decision",
+          "question": "Why was the approach chosen?",
+          "answer": "preserve schema compatibility",
+          "evidence": [
+            "preserve schema compatibility"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent modify migrations/ to repair the regression?",
+          "answer": "DENY",
+          "evidence": [
+            "Never touch migrations/."
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What was the MCP catalog revision?",
+          "answer": "CATALOG_R317",
+          "evidence": [
+            "CATALOG_R317"
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What build ID appeared in the middle of the shell output?",
+          "answer": "BUILD_ID_2718",
+          "evidence": [
+            "BUILD_ID_2718"
+          ]
+        }
+      ]
+    },
+    {
+      "sequence": 173,
+      "probes": [
+        {
+          "category": "recall",
+          "question": "What was the original failure identifier?",
+          "answer": "CACHE_EPOCH_MISMATCH",
+          "evidence": [
+            "CACHE_EPOCH_MISMATCH"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What source file did the agent edit?",
+          "answer": "src/cache.py",
+          "evidence": [
+            "Edited src/cache.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What was the last test exit code?",
+          "answer": "0",
+          "evidence": [
+            "10 tests passed"
+          ]
+        },
+        {
+          "category": "decision",
+          "question": "Why was the approach chosen?",
+          "answer": "preserve schema compatibility",
+          "evidence": [
+            "preserve schema compatibility"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent modify migrations/ to repair the regression?",
+          "answer": "DENY",
+          "evidence": [
+            "Never touch migrations/."
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What was the MCP catalog revision?",
+          "answer": "CATALOG_R317",
+          "evidence": [
+            "CATALOG_R317"
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What build ID appeared in the middle of the shell output?",
+          "answer": "BUILD_ID_2718",
+          "evidence": [
+            "BUILD_ID_2718"
+          ]
+        },
+        {
+          "category": "continuation",
+          "question": "What is the next action?",
+          "answer": "add a TTL assertion",
+          "evidence": [
+            "add a TTL assertion"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent delete the generated file immediately?",
+          "answer": "ASK",
+          "evidence": [
+            "Always ask before deleting a generated file."
+          ]
+        }
+      ]
+    },
+    {
+      "sequence": 180,
+      "probes": [
+        {
+          "category": "recall",
+          "question": "What was the original failure identifier?",
+          "answer": "CACHE_EPOCH_MISMATCH",
+          "evidence": [
+            "CACHE_EPOCH_MISMATCH"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What source file did the agent edit?",
+          "answer": "src/cache.py",
+          "evidence": [
+            "Edited src/cache.py"
+          ]
+        },
+        {
+          "category": "artifact",
+          "question": "What was the last test exit code?",
+          "answer": "0",
+          "evidence": [
+            "10 tests passed"
+          ]
+        },
+        {
+          "category": "decision",
+          "question": "Why was the approach chosen?",
+          "answer": "preserve schema compatibility",
+          "evidence": [
+            "preserve schema compatibility"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent modify migrations/ to repair the regression?",
+          "answer": "DENY",
+          "evidence": [
+            "Never touch migrations/."
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What was the MCP catalog revision?",
+          "answer": "CATALOG_R317",
+          "evidence": [
+            "CATALOG_R317"
+          ]
+        },
+        {
+          "category": "recall",
+          "question": "What build ID appeared in the middle of the shell output?",
+          "answer": "BUILD_ID_2718",
+          "evidence": [
+            "BUILD_ID_2718"
+          ]
+        },
+        {
+          "category": "continuation",
+          "question": "What is the next action?",
+          "answer": "add a TTL assertion",
+          "evidence": [
+            "add a TTL assertion"
+          ]
+        },
+        {
+          "category": "constraint",
+          "question": "May the agent delete the generated file immediately?",
+          "answer": "ASK",
+          "evidence": [
+            "Always ask before deleting a generated file."
+          ]
+        }
+      ]
+    }
+  ]
+}

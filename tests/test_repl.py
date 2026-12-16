@@ -2,20 +2,26 @@ import asyncio
 import io
 import json
 import os
-import pty
-import termios
+import sys
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
+
+if sys.platform != "win32":
+    import pty
+    import termios
 
 import anthropic
 import httpx2
 from prompt_toolkit.application import Application, create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.input.typeahead import store_typeahead
-from prompt_toolkit.input.vt100 import Vt100Input
+if sys.platform != "win32":
+    from prompt_toolkit.input.vt100 import Vt100Input
 from prompt_toolkit.key_binding import KeyPress
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
@@ -32,7 +38,9 @@ from wippen.core.messages import (
     FINAL_TURN, AssistantMessage, Conversation, ModelReply, NativeContent, ToolCall, ToolMessage, ToolResult,
     UserMessage,
 )
+from wippen.core.session_open import CurrentLog
 from wippen.repl.session import Repl, ReplSettings, SlashCommands
+from wippen.core.tool_batches import RepeatedFailure
 from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
 from wippen.tools.file_tools import read_file_tool
 
@@ -108,7 +116,7 @@ def events_of(path):
 
 
 class ReplSessionTests(unittest.TestCase):
-    def drive(self, mock, keys, **options):
+    def drive(self, mock, keys, clock=None, **options):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
         shown = io.StringIO()
@@ -118,9 +126,40 @@ class ReplSessionTests(unittest.TestCase):
                 settings(mock, root, **options), input=keyboard, output=DummyOutput(),
                 display_output=PlainTextOutput(shown),
             )
+            if clock is not None:
+                repl._clock = clock
             self.assertEqual(repl.run(), 0)
         logs = sorted((root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
         return shown.getvalue(), [events_of(path) for path in logs]
+
+    def test_locked_resume_does_not_discover_tools_or_log_events_for_abandoned_session(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        mock = MockAnthropic()
+        options = settings(mock, root)
+        current_log = CurrentLog()
+        attempts = []
+
+        def prepare(restored):
+            label = "fresh" if restored is None else "resume"
+            attempts.append(label)
+            current_log.append("mcp.server", server=label, status="ready", transport="streamable-http")
+            return mock.session(), options.registry, options.started
+
+        with EventLog(options.log_dir) as locked, create_pipe_input() as keyboard:
+            locked.append("session.started", task="Earlier question.", **options.started)
+            repl = Repl(replace(options, current_log=current_log, prepare_session=prepare),
+                        input=keyboard, output=DummyOutput())
+            # Another writer acquired the log between selecting it and resuming it.
+            with patch("wippen.repl.session.find_session", return_value=SimpleNamespace(path=locked.path)):
+                repl.resume(locked.session_id)
+            try:
+                records = events_of(repl.log.path)
+                self.assertEqual(attempts, ["fresh"])
+                self.assertEqual([item["data"]["server"] for item in records if item["event"] == "mcp.server"],
+                                 ["fresh"])
+            finally:
+                repl._close_session()
 
     def test_two_messages_continue_one_conversation_and_log(self):
         mock = MockAnthropic(
@@ -164,6 +203,30 @@ class ReplSessionTests(unittest.TestCase):
         self.assertEqual(len(logs), 2)
         self.assertEqual([event["event"] for event in logs[1]], ["session.started", "session.finished"])
 
+    def test_quit_aliases_end_the_session(self):
+        for alias in ("/quit", "/q"):
+            with self.subTest(alias=alias):
+                shown, (events,) = self.drive(MockAnthropic(), f"/help\r{alias}\rignored\r")
+                self.assertIn("/exit        quit Wippen (also /quit, /q)", shown)
+                self.assertEqual([event["event"] for event in events], ["session.started", "session.finished"])
+
+    def test_ctrl_c_twice_at_the_prompt_quits(self):
+        shown, (events,) = self.drive(MockAnthropic(), "draft\x03\x03ignored\r")
+        self.assertEqual(shown.count("press ctrl+c again to quit"), 1)
+        self.assertEqual([event["event"] for event in events], ["session.started", "session.finished"])
+
+    def test_a_late_second_ctrl_c_only_clears_the_line(self):
+        # Presses at 0.0 and 2.0 are too far apart; the press at 2.5 follows 2.0.
+        shown, (events,) = self.drive(MockAnthropic(), "\x03\x03\x03ignored\r", clock=iter([0.0, 2.0, 2.5]).__next__)
+        self.assertEqual(shown.count("press ctrl+c again to quit"), 2)
+        self.assertNotIn("user.message", [event["event"] for event in events])
+
+    def test_a_message_between_presses_disarms_the_quit(self):
+        mock = MockAnthropic(sse("end_turn", text="Hi."))
+        shown, (events,) = self.drive(mock, "\x03Hello.\r\x03\x04", clock=iter([0.0, 0.5]).__next__)
+        self.assertEqual(shown.count("press ctrl+c again to quit"), 2)
+        self.assertEqual([e["data"]["text"] for e in events if e["event"] == "user.message"], ["Hello."])
+
     def test_added_commands_run_and_complete(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
@@ -178,8 +241,15 @@ class ReplSessionTests(unittest.TestCase):
         self.assertEqual(calls, ["../Tapedeck"])
         with self.assertRaises(ValueError):
             repl.add_command(Command("help", "again", lambda session, args: None))
+        with self.assertRaises(ValueError):
+            repl.add_command(Command("q", "an alias's name", lambda session, args: None))
+        with self.assertRaises(ValueError):
+            repl.add_command(Command("leave", "a name as an alias", lambda session, args: None, aliases=("new",)))
+        self.assertIs(repl.command("q"), repl.commands["exit"])
+        self.assertIsNone(repl.command("leave"))
+        # Aliases run the command but are not offered as completions.
         source = SlashCommands(repl.commands)
-        self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/compact", "/exit", "/help", "/new", "/rename", "/resume", "/todo", "/usage"])
+        self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/compact", "/exit", "/help", "/new", "/rename", "/resume", "/tasks", "/todo", "/usage"])
         self.assertEqual([(s.text, s.replace) for s in source.suggest("/us")], [("/usage", 3)])
         self.assertEqual(list(source.suggest("/usage now")), [])
         self.assertEqual(list(source.suggest("read /us")), [])
@@ -228,6 +298,38 @@ class ApprovalTests(unittest.TestCase):
         (denied,), _ = self.answer("nNot in this repository.\r", self.REQUEST)
         self.assertEqual(denied, Approval(ApprovalChoice.DENY, "Not in this repository."))
 
+    def test_the_limit_prompt_says_which_calls_were_refused_and_by_what(self):
+        call = ToolCall("w3", "write_file", {"path": "notes.txt", "text": "x"})
+        cases = (
+            (RepeatedFailure(call, ToolResult("w3", "Cannot write here.\nDetails.", True), 3), "c", True,
+             "The same call failed 3 times in a row. Continue this message?", "last error: Cannot write here."),
+            (RepeatedFailure(call, ToolResult("w3", "A permission rule denies this action.", True), 3,
+                             "by a permission rule"), "\r", False,
+             "The same call was refused 3 times in a row. Continue this message?",
+             "refused by a permission rule: A permission rule denies this action."),
+        )
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        for failure, keys, continues, title, detail in cases:
+            with self.subTest(keys=keys):
+                shown = io.StringIO()
+                with create_pipe_input() as keyboard, approval_keys(keyboard.send_text, keys):
+                    repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput(),
+                                display_output=PlainTextOutput(shown))
+                    self.assertEqual(repl._continue_after_failure(failure), continues)
+                self.assertIn(f"? {title}", shown.getvalue())
+                self.assertIn('write_file {"path": "notes.txt", "text": "x"}', shown.getvalue())
+                self.assertIn(detail, shown.getvalue())
+
+    def test_ctrl_c_stops_approval(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        with create_pipe_input() as keyboard, approval_keys(keyboard.send_text, "\x03"):
+            repl = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput())
+            with self.assertRaises(KeyboardInterrupt):
+                repl.approve(self.REQUEST)
+            self.assertFalse(repl._allowed)
+
     def test_the_default_terminal_input_can_answer(self):
         # A real terminal session passes no input, so prompt_toolkit resolves its own.
         directory, root = workspace()
@@ -253,6 +355,7 @@ class ApprovalTests(unittest.TestCase):
                 self.assertFalse(repl._allowed)
         self.assertIn("Text typed before this prompt was discarded.", shown.getvalue())
 
+    @unittest.skipIf(sys.platform == "win32", "requires a POSIX pseudoterminal")
     def test_tty_typeahead_cannot_approve_or_leak_into_the_next_prompt(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
@@ -276,6 +379,7 @@ class ApprovalTests(unittest.TestCase):
                 finally:
                     os.close(master)
 
+    @unittest.skipIf(sys.platform == "win32", "requires a POSIX pseudoterminal")
     def test_a_failed_tty_flush_stops_the_approval(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
@@ -444,7 +548,7 @@ class ReplyTimingTests(unittest.TestCase):
         timing.add(self.turn(approval_ns=30_000_000_000))
         self.assertEqual(
             timing.describe(),
-            "8.2 s · model 6.0 · tools 2.0 · context 0.0 · harness 0.2 · approval wait 30.0 s",
+            "8.2 s · model 6.0 · tools 2.0 · context 0.0 · harness 0.2 · waiting for you 30.0 s",
         )
 
     def test_no_wait_and_older_logs_show_only_the_four_parts(self):

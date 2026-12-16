@@ -2,12 +2,17 @@
 
 import os
 import stat
+import sys
 from contextlib import ExitStack, contextmanager
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..safety.policy import within
+from ..paths import home_directory
+
+if sys.platform == "win32":
+    from ..safety import windows_paths
 
 ENV_TEMPLATES = (".env.example", ".env.sample", ".env.template", ".env.dist")
 TEXT_LIMIT = 10_000
@@ -34,6 +39,14 @@ class ReadError(Exception):
     """A workspace operation failed in a way the model can act on."""
 
 
+class ReadOnlyPath(ReadError):
+    """A known canonical destination inside a read-only grant."""
+
+    def __init__(self, path: Path):
+        super().__init__("Path is in a read-only workspace directory.")
+        self.path = path
+
+
 class MissingPathError(ReadError):
     """The requested path does not exist. This is a tool error, not a permission decision."""
 
@@ -52,7 +65,9 @@ class WorkspaceRoot:
     ) -> "WorkspaceRoot":
         """Validate a directory before adding it to the workspace."""
         try:
-            canonical = path.expanduser().resolve(strict=True)
+            expanded = path.expanduser()
+            canonical = (windows_paths.resolve(expanded, allow_missing=False) if sys.platform == "win32"
+                         else expanded.resolve(strict=True))
             if not canonical.is_dir():
                 raise ReadError("Workspace paths must name existing directories.")
         except (OSError, ValueError, RuntimeError) as exc:
@@ -85,8 +100,9 @@ class Workspace:
     ):
         self._roots = [WorkspaceRoot.from_path(primary, load_config=True, read_only=False)]
         self.protected_write: tuple[Path, ...] = ()
-        home = Path.home()
-        self.private_paths = tuple(home / name for name in (
+        # Wippen's session logs and saved outputs. See check_root().
+        self.state_directory: Path | None = None
+        self.private_paths = tuple(home / name for home in _credential_homes() for name in (
             ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config/gh/hosts.yml",
             "Library/Keychains", ".local/share/keyrings",
         ))
@@ -119,7 +135,18 @@ class Workspace:
         """Register a validated root without changing existing root permissions."""
         if any(entry.path == root.path for entry in self._roots):
             raise ReadError("That directory is already in the workspace.")
+        self.check_root(root)
         self._roots.append(root)
+
+    def check_root(self, root: WorkspaceRoot) -> None:
+        """Refuse a root inside the state directory.
+
+        Session logs and saved outputs, including those of earlier runs, must
+        stay hidden from confined commands. The CLI can hide the state
+        directory only when no root lies inside it.
+        """
+        if self.state_directory is not None and within(root.path, self.state_directory, restrictive=True):
+            raise ReadError("Wippen configuration and session state are protected.")
 
     def reset_additional_roots(self, roots: Iterable[WorkspaceRoot]) -> None:
         """Switch the file tools to the new session's directory grants in one step."""
@@ -127,9 +154,10 @@ class Workspace:
         self._roots = [self._roots[0], *additional.values()]
 
     def snapshot(self) -> "Workspace":
-        """Give a child read tools whose paths remain fixed if the parent switches."""
+        """Keep a child workspace fixed if the parent switches sessions."""
         workspace = Workspace(self.primary)
         workspace.protected_write = self.protected_write
+        workspace.state_directory = self.state_directory
         workspace.private_paths = self.private_paths
         workspace._read_only_ceiling = self._read_only_ceiling
         workspace.reset_additional_roots(self.roots[1:])
@@ -140,15 +168,23 @@ class Workspace:
         if not name:
             raise ReadError("Give a path inside the working directory.")
         requested = Path(name)
+        if sys.platform == "win32":
+            try:
+                windows_paths.check_spelling(requested)
+            except ValueError as exc:
+                raise ReadError(str(exc)) from exc
         path = self.primary / requested
         if is_environment_path(path):
             raise ReadError("Environment files are private.")
         self.check_private(path)
         try:
-            target = path.resolve(strict=not allow_missing)
+            target = (windows_paths.resolve(path, allow_missing=allow_missing) if sys.platform == "win32"
+                      else path.resolve(strict=not allow_missing))
         except FileNotFoundError as exc:
             raise MissingPathError("File does not exist. Check the relative path.") from exc
         except (OSError, ValueError, RuntimeError) as exc:
+            if sys.platform == "win32":
+                raise ReadError("Windows could not verify this path without following a reparse point.") from exc
             raise ReadError("Unable to read this path.") from exc
         owners = [root for root in self._roots if within(target, root.path, restrictive=root.read_only and write)]
         if not owners:
@@ -167,7 +203,7 @@ class Workspace:
                 raise ReadError("Git hooks and configuration are protected.")
         if write:
             if self._read_only_at(target):
-                raise ReadError("Path is in a read-only workspace directory.")
+                raise ReadOnlyPath(target)
         return target
 
     def _read_only_at(self, target: Path) -> bool:
@@ -358,6 +394,27 @@ def _physical_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
     return tuple(sorted({entry for path in paths for entry in (path, path.resolve())}))
 
 
+def _credential_homes() -> tuple[Path, ...]:
+    """Home directories whose credential locations are private.
+
+    Tools follow `$HOME`, but Wippen can run with it pointing elsewhere. The
+    account's own home from the password database keeps its credentials
+    masked then too.
+    """
+    homes = [home_directory()]
+    if os.name == "posix":
+        import pwd
+
+        try:
+            account = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        except KeyError:
+            # An account without a password database entry has only $HOME.
+            account = None
+        if account is not None and account.is_absolute() and account not in homes:
+            homes.append(account)
+    return tuple(homes)
+
+
 def is_git_control_file(target: Path) -> bool:
     """Recognize regular, linked, submodule and bare Git administrative directories.
 
@@ -400,11 +457,16 @@ def open_parent(target: Path):
 
 
 @contextmanager
-def open_text(target: Path, *, newline=None):
+def open_text(target: Path, *, newline=None, errors="strict"):
     """Open a checked file by its directory handle and inspect the opened object before reading."""
+    if sys.platform == "win32":
+        with windows_paths.open_directory(target.parent) as parent:
+            with os.fdopen(parent.open_file(target.name), encoding="utf-8", newline=newline, errors=errors) as stream:
+                yield stream
+        return
     with open_parent(target) as parent:
         descriptor = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with os.fdopen(descriptor, encoding="utf-8", newline=newline) as stream:
+        with os.fdopen(descriptor, encoding="utf-8", newline=newline, errors=errors) as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ReadError("Path must name a regular file.")
             yield stream

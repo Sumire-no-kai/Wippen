@@ -1,7 +1,6 @@
 """Resolve user, project, and command-line settings for a session."""
 
 import json
-import os
 import re
 import stat
 from collections.abc import Mapping, Sequence
@@ -11,7 +10,10 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from .paths import user_directory
 from .providers.presets import CHAT_PRESETS
+from .safety.hook_settings import PreToolHook
+from .safety.outbound_policy import Destination
 from .safety.policy import MODES, PATH_ACTIONS, PermissionPolicy, Rule
 from .tools.workspace import is_environment_path
 
@@ -28,13 +30,17 @@ _RUN_DEFAULTS: dict[str, object] = {
     "child_max_turns": None,
     "child_token_budget": None,
     "child_timeout": None,
+    "child_depth": 1,
+    "child_concurrency": 6,
     "max_cost": None,
     "max_output_tokens": None,
     "context_window": None,
     "compact_after_turn": None,
     "compact_at": None,
     "clear_old_at": None,
-    "anthropic_prompt_cache": False,
+    # None caches on Anthropic's own endpoint and leaves other Messages
+    # endpoints, which may reject the field, to an explicit choice.
+    "anthropic_prompt_cache": None,
     "model_catalog_refresh": True,
 }
 _NAME = re.compile(r"[A-Za-z0-9_-]+")
@@ -58,6 +64,14 @@ class MCPServerConfig:
 
 
 @dataclass(frozen=True)
+class MemorySettings:
+    """Independent opt-outs or project limits for cross-session memory."""
+
+    read: Literal["off", "project", "all"] = "all"
+    write: Literal["off", "project", "all"] = "all"
+
+
+@dataclass(frozen=True)
 class RuntimeConfig:
     """Resolved run settings and the inputs available to extension discovery."""
 
@@ -70,7 +84,13 @@ class RuntimeConfig:
     workspace_dirs: tuple[tuple[Path, Source], ...] = ()
     policy: PermissionPolicy = PermissionPolicy()
     private_paths: tuple[Path, ...] = ()
-    offline_shell: bool = False
+    shell_sandbox: bool = True
+    network_allow: tuple[Destination, ...] = ()
+    project_network_allow: tuple[tuple[Path, tuple[Destination, ...]], ...] = ()
+
+    user_hooks: tuple[PreToolHook, ...] = ()
+    project_hooks: tuple[PreToolHook, ...] = ()
+    memory: MemorySettings = MemorySettings()
 
     def allowed_mcp_servers(self, allowed_project: Sequence[str]) -> tuple[MCPServerConfig, ...]:
         """Return servers eligible to start. Project definitions require per-run consent."""
@@ -84,7 +104,7 @@ class RuntimeConfig:
         allowed = {server.name for server in self.allowed_mcp_servers(allowed_project)}
         return {
             "sources": self.sources,
-            "offline_shell": self.offline_shell,
+            "shell_sandbox": self.shell_sandbox,
             "endpoint_origin": endpoint_origin(endpoint),
             "skill_dirs": [str(directory) for directory in self.skill_dirs],
             "command_dirs": [str(directory) for directory in self.command_dirs],
@@ -219,6 +239,8 @@ def _validate_run_options(layer: Mapping[str, object]) -> None:
             parse_cost_limit(value)
         elif type(value) is not int:
             raise ConfigError(f"{key} must be an integer.")
+        elif key in {"child_depth", "child_concurrency"} and value < 1:
+            raise ConfigError(f"{key} must be at least 1.")
         elif key == "child_max_turns" and value < 1:
             raise ConfigError("child_max_turns (--child-max-turns) must be at least 1.")
 
@@ -235,11 +257,29 @@ def parse_cost_limit(value: object) -> Decimal:
 
 
 def _user_directory() -> Path:
-    """Use the XDG config path when it is absolute, with a home directory fallback."""
-    xdg = os.getenv("XDG_CONFIG_HOME")
-    root = Path(xdg) if xdg else None
-    directory = root if root is not None and root.is_absolute() else Path.home() / ".config"
-    return directory / "wippen"
+    return user_directory("config")
+
+
+def _pre_tool_hooks(value: object) -> tuple[PreToolHook, ...]:
+    """Parse a complete hook list without putting its values in diagnostics."""
+    if not isinstance(value, dict) or set(value) != {"pre_tool"} or not isinstance(value["pre_tool"], list):
+        raise ConfigError("hooks must contain a pre_tool list.")
+    hooks = []
+    for item in value["pre_tool"]:
+        if not isinstance(item, dict) or set(item) - {"name", "tool", "argv"} or not {"tool", "argv"} <= item.keys():
+            raise ConfigError("Each pre-tool hook needs a tool and an argv list.")
+        tool, argv = item["tool"], item["argv"]
+        if not isinstance(tool, str) or (tool != "*" and not _NAME.fullmatch(tool)):
+            raise ConfigError("Use an exact tool name or * for each pre-tool hook.")
+        if (not isinstance(argv, list) or not argv
+                or not all(isinstance(part, str) and "\0" not in part for part in argv)
+                or not argv[0].strip() or argv[0].startswith("-")):
+            raise ConfigError("Each hook argv needs an executable followed by string arguments.")
+        name = item.get("name")
+        if name is not None and (not isinstance(name, str) or len(name) > 64 or not _NAME.fullmatch(name)):
+            raise ConfigError("A hook name must be 1–64 letters, digits, underscores or hyphens.")
+        hooks.append(PreToolHook(tool, tuple(argv), name))
+    return tuple(hooks)
 
 
 def load_config(
@@ -261,10 +301,14 @@ def load_config(
     attached_dirs: dict[str, list[Path]] = {key: [] for key in _EXTENSION_FOLDERS}
     user_base_url = None
     workspace_dirs: list[tuple[Path, Source]] = []
-    offline_shell = False
+    shell_sandbox = True
     mode = "default"
     rules: list[Rule] = []
     private_paths: list[Path] = []
+    network_allow = ()
+    project_network_allow = []
+    user_hooks, project_hooks = (), ()
+    memory = MemorySettings()
     user_layer = _read_layer(user / "config.json")
     layers: list[tuple[Source, Path, Mapping[str, object]]] = [("user", user, user_layer)]
     attached = dict.fromkeys(_directory(str(root), Path.cwd()) for root in additional_roots)
@@ -281,7 +325,7 @@ def load_config(
     layers.append(("cli", workdir, overrides))
     for source, directory, layer in layers:
         extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {
-            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "offline_shell",
+            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "shell_sandbox", "offline_shell", "network_allow", "hooks", "memory",
         }
         if extra:
             raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
@@ -292,12 +336,41 @@ def load_config(
                 user_base_url = base_url
         for key, value in layer.items():
             if key in _RUN_DEFAULTS:
+                if source == "project" and key in {"child_depth", "child_concurrency"}:
+                    raise ConfigError(f"Set {key} in user configuration or on the command line.")
                 options[key] = parse_cost_limit(value) if key == "max_cost" else value
                 sources[key] = source
-            elif key == "offline_shell":
+            elif key in {"shell_sandbox", "offline_shell"}:
                 if source != "user" or type(value) is not bool:
-                    raise ConfigError("Set offline_shell to true or false in the user configuration.")
-                offline_shell = value
+                    raise ConfigError("Set shell_sandbox to true or false in the user configuration.")
+                if key == "shell_sandbox" or "shell_sandbox" not in layer:
+                    shell_sandbox = value
+            elif key == "memory":
+                if (source != "user" or not isinstance(value, dict)
+                        or value.keys() - {"recall_past_sessions", "read", "write"}
+                        or type(value.get("recall_past_sessions", False)) is not bool
+                        or any(value.get(name, "all") not in ("off", "project", "all") for name in ("read", "write"))):
+                    raise ConfigError("Set memory.read and memory.write to off, project or all in user configuration.")
+                default_scope = "all" if value.get("recall_past_sessions", True) else "off"
+                memory = MemorySettings(value.get("read", default_scope), value.get("write", default_scope))
+            elif key == "hooks":
+                if source == "user":
+                    user_hooks = _pre_tool_hooks(value)
+                elif source == "project" and directory == project:
+                    project_hooks = _pre_tool_hooks(value)
+            elif key == "network_allow":
+                try:
+                    destinations = tuple(dict.fromkeys(
+                        Destination.from_authority(item) for item in _string_list(value, key)
+                    ))
+                except ValueError as exc:
+                    raise ConfigError("network_allow requires exact host:port entries.") from exc
+                if source == "user":
+                    network_allow = destinations
+                elif source == "project":
+                    project_network_allow.append((directory.parent.resolve(), destinations))
+                else:
+                    raise ConfigError("Set network_allow in user or project configuration.")
             elif key == "private_paths":
                 private_paths.extend(_directory(name, directory) for name in _string_list(value, key))
             elif key == "permission_mode":
@@ -363,7 +436,8 @@ def load_config(
 
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
-        extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths), offline_shell,
+        extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths), shell_sandbox,
+        network_allow, tuple(project_network_allow), user_hooks, project_hooks, memory,
     )
 
 

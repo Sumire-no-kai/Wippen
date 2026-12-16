@@ -16,10 +16,13 @@ from test_compaction import ScriptedSession as CompactingSession
 from test_repl import MockAnthropic, ScriptedSession, calling, events_of, settings, sse, workspace
 from catalog_fixture import cli_main
 from wippen import cli
+from wippen.core import sessions
+from wippen.core.attachments import PdfBlock
 from wippen.core.context import ContextLimits, ContextPolicy
 from wippen.core.events import EventLog, LogUnavailable
 from wippen.core.loop import run
-from wippen.core.messages import FINAL_TURN, AssistantMessage, Conversation, ToolCall, ToolMessage, ToolResult, message_record
+from wippen.core.messages import FINAL_TURN, AssistantMessage, Conversation, ToolCall, ToolMessage, ToolResult, UserMessage, message_record
+from wippen.core.session_lifecycle import archive
 from wippen.core.session_open import current_branch
 from wippen.repl.session import Repl, _age
 from wippen.core.sessions import ResumeError, find_session, list_sessions, restore
@@ -88,6 +91,27 @@ class ResumeTests(unittest.TestCase):
     def logs(self):
         return sorted((self.root / "logs").glob("*.jsonl"), key=lambda path: events_of(path)[0]["time"])
 
+    def test_streaming_restore_keeps_the_current_window_and_writer_boundary(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Read the report.", **STARTED)
+            attachment = UserMessage.from_blocks((PdfBlock(b"%PDF-1.5\nfixture"),))
+            for message in (attachment, AssistantMessage("Final summary")):
+                log.append("context.compacted", status="ok", window={
+                    "checkpoint": None, "messages": [message_record(message, log.attachments)],
+                })
+            log.append("session.finished", answer="Final summary", tokens=6)
+
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("A session should be read one record at a time.")):
+            self.assertEqual(list_sessions(log.path.parent, STARTED)[0].session_id, log.session_id)
+            resumed = restore(log.path, STARTED, require_finished=True)
+        self.assertEqual(resumed.conversation.messages, (AssistantMessage("Final summary"),))
+        self.assertEqual(resumed.read_size, log.path.stat().st_size)
+        self.assertEqual(resumed.sequence, log.sequence)
+        with EventLog.reopen(log.path, resumed.session_id, resumed.sequence, resumed.read_size,
+                             version=resumed.version) as writer:
+            writer.append("future.audit")
+        self.assertEqual(restore(log.path, STARTED).conversation, resumed.conversation)
+
     def test_continue_rebuilds_the_exact_conversation_and_prefix(self):
         first = MockAnthropic(
             sse("tool_use", tool=("call_read", {"path": "scores.csv"})),
@@ -149,7 +173,7 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual([e["event"] for e in events_of(b)][-1], "session.finished")
         self.assertEqual(mock.requests[2]["messages"][0], {"role": "user", "content": "First topic."})
 
-    def test_busy_changed_and_incomplete_logs_are_not_resumed(self):
+    def test_busy_or_changed_logs_fail_and_an_unchanged_torn_tail_recovers(self):
         original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
         (path,) = self.logs()
         restored = restore(path, original.settings.started)
@@ -157,13 +181,114 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(list_sessions(self.root / "logs", original.settings.started), [])
             with self.assertRaisesRegex(LogUnavailable, "another Wippen process"):
                 EventLog.reopen(path, restored.session_id, restored.sequence, restored.read_size).__enter__()
+        prefix = path.read_bytes()
         with path.open("a") as log:
             log.write('{"version": 1')
         with self.assertRaisesRegex(LogUnavailable, "changed after it was read"):
             EventLog.reopen(path, restored.session_id, restored.sequence, restored.read_size).__enter__()
-        with self.assertRaisesRegex(ResumeError, "incomplete record"):
-            restore(path, original.settings.started)
-        self.assertEqual(list_sessions(self.root / "logs", original.settings.started), [])
+        recovered = restore(path, original.settings.started)
+        self.assertEqual(recovered.conversation, restored.conversation)
+        self.assertEqual(path.read_bytes(), prefix + b'{"version": 1')
+        self.assertEqual(list_sessions(self.root / "logs", original.settings.started)[0].path, path)
+        path.write_bytes(prefix + b'{"version": 2')
+        changed = path.stat()
+        os.utime(path, ns=(changed.st_atime_ns, changed.st_mtime_ns + 2_000_000_000))
+        with self.assertRaisesRegex(LogUnavailable, "changed after it was read"):
+            with EventLog.reopen(path, recovered.session_id, recovered.sequence, recovered.read_size,
+                                 version=recovered.version, torn_tail=recovered.torn_tail):
+                self.fail("The reopened log must reject a changed tail.")
+        self.repl(MockAnthropic(), "/exit\r", resume="latest")
+        self.assertEqual(self.logs(), [path])
+        self.assertTrue(path.read_bytes().startswith(prefix))
+        self.assertIsNone(restore(path, original.settings.started).torn_tail)
+        resumed, = [event["data"] for event in events_of(path) if event["event"] == "session.resumed"]
+        self.assertEqual(resumed["discarded_tail_bytes"], len(b'{"version": 2'))
+
+    def test_torn_tail_is_removed_only_with_the_record_that_reports_it(self):
+        from contextlib import nullcontext
+        from wippen.core.session_open import open_session
+
+        call = ToolCall("c1", "read_file", {"path": "a"})
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Hello", **STARTED)
+            log.append("turn.started", turn=1, allow_tools=True)
+            log.append("model.finished", message=message_record(AssistantMessage("", (call,))), tokens=3)
+        complete = log.path.read_bytes()
+        torn = b'{"version": 1, "sess'
+        with log.path.open("ab") as stream:
+            stream.write(torn)
+
+        def failing_model(_definitions):
+            raise RuntimeError("The model client could not be built.")
+
+        # Opening claims the log, but a failure before the first record
+        # must leave the torn bytes for a later writer to report.
+        with self.assertRaisesRegex(RuntimeError, "could not be built"):
+            with open_session(log.path.parent, (), failing_model, restored=restore(log.path, STARTED)):
+                self.fail("The model factory should have failed.")
+        self.assertEqual(log.path.read_bytes(), complete + torn)
+        with open_session(log.path.parent, (), lambda _: nullcontext(object()),
+                          restored=restore(log.path, STARTED)) as opening:
+            opening.start({"tools": []})
+        rows = events_of(log.path)
+        self.assertTrue(log.path.read_bytes().startswith(complete + b"{"))
+        self.assertEqual([row["event"] for row in rows[3:]], ["tool.batch_recovered", "session.resumed"])
+        self.assertEqual(rows[3]["data"]["discarded_tail_bytes"], len(torn))
+        self.assertNotIn("discarded_tail_bytes", rows[4]["data"])
+        self.assertIsNone(restore(log.path, STARTED).torn_tail)
+
+    def test_picker_matches_resume_and_full_id_reads_only_one_log(self):
+        directory = self.root / "logs"
+        (directory / "archive.jsonl").mkdir(parents=True)
+        with EventLog(directory) as other:
+            other.append("session.started", task="Other", **STARTED)
+        with EventLog(directory) as log:
+            log.append("session.started", task=None, **STARTED)
+            log.append("user.message", text="Cancelled")
+            log.append("reply.finished", answer=None, tokens=None)
+            log.append("user.message", text="Kept expansion", typed="Kept")
+            log.append("reply.finished", answer="Done.", tokens=1)
+            log.append("user.message", text="Abandoned")
+        with patch.object(sessions, "_records", wraps=sessions._records) as records:
+            summary = find_session(directory, STARTED, log.session_id)
+            self.assertEqual(records.call_count, 1)
+        rebuilt = restore(log.path, STARTED)
+        self.assertEqual((summary.title, summary.inputs), (rebuilt.exchanges[0][0], len(rebuilt.exchanges)))
+        self.assertEqual({row.path for row in list_sessions(directory, STARTED)}, {log.path, other.path})
+
+    def test_missing_one_shot_summary_restores_answer_and_tokens_after_repeated_resume(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Hello", **STARTED)
+            log.append("turn.started", turn=1, allow_tools=True)
+            log.append("model.finished", message=message_record(AssistantMessage("Done.")), tokens=380)
+        for _ in range(3):
+            restored = restore(log.path, STARTED)
+            self.assertEqual((restored.tokens, restored.answer, restored.exchanges), (
+                380, "Done.", (("Hello", "Done."),),
+            ))
+            with EventLog.reopen(log.path, restored.session_id, restored.sequence, restored.read_size,
+                                 version=restored.version) as reopened:
+                reopened.append("session.resumed", after_sequence=restored.sequence)
+
+    def test_missing_one_shot_summary_keeps_the_last_complete_answer_after_a_failed_stream(self):
+        from test_subagents import Session, reply
+        from wippen.core.messages import ModelError
+
+        def failed_stream(_on_output, show):
+            show("Partial text of a failed stream")
+            raise ModelError("The stream ended early.")
+
+        call = ToolCall("c1", "check", {})
+        model = Session(reply("Checked the file.", (call,)), failed_stream)
+        tool = Tool(ToolDefinition("check", "Check", {"type": "object"}), lambda _: "ok")
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Hello", **STARTED)
+            result = run(model, log, self.root, conversation=Conversation.start("Hello"),
+                         context_limits=ContextLimits(100_000), max_turns=3, token_budget=None,
+                         on_text=lambda _: None, registry=ToolRegistry((tool,)))
+        # The process stopped before the one-shot summary was written.
+        self.assertEqual((result.stop_reason, result.answer), ("error", "Checked the file."))
+        self.assertEqual(restore(log.path, STARTED).answer, result.answer)
 
     def test_resume_rejects_a_changed_endpoint_without_echoing_either_origin(self):
         with EventLog(self.root / "logs") as log:
@@ -415,6 +540,36 @@ class ResumeTests(unittest.TestCase):
         # Older readers replay past the rename.
         self.assertEqual(restore(named.path, STARTED).answer, "Done.")
 
+    def test_a_malformed_name_does_not_hide_the_session(self):
+        with EventLog(self.root / "logs") as log:
+            log.append("session.started", task="Keep me", **STARTED)
+            log.append("session.renamed", name=7)
+        summary, = list_sessions(self.root / "logs", STARTED)
+        self.assertEqual(summary.label, "Keep me")
+
+    def test_sessions_for_other_models_do_not_crowd_out_the_ones_that_can_continue(self):
+        original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Still here.\r/exit\r")
+        for number in range(25):
+            with EventLog(self.root / "logs") as other:
+                other.append("session.started", task=f"Other {number}.", **{**original.settings.started, "model": "other-model"})
+        repl, shown = self.repl(MockAnthropic(), "/resume\r1\r/exit\r")
+        self.assertEqual(shown.count("started with anthropic/other-model"), 10)
+        self.assertRegex(shown, r"1  just now\s+Still here\.")
+        self.assertEqual(repl.conversation.messages[0].text, "Still here.")
+
+    def test_resume_dash_explains_an_archived_previous_session(self):
+        mock = MockAnthropic(sse("end_turn", text="A."), sse("end_turn", text="B."))
+        new_session = Repl.new_session
+
+        def archive_the_first(repl):
+            first = repl.log.path
+            new_session(repl)
+            archive(first)
+
+        with patch.object(Repl, "new_session", archive_the_first):
+            _, shown = self.repl(mock, "First.\r/new\rSecond.\r/resume -\r/exit\r")
+        self.assertIn("was archived or deleted", " ".join(shown.split()))
+
     def test_picker_rows_rename_and_branch_from_real_sessions(self):
         git = self.root / "work" / ".git"
         git.mkdir()
@@ -466,7 +621,8 @@ class ResumeTests(unittest.TestCase):
             "/resume -\rBack in second.\r/exit\r"
         ))
         self.assertIn("There is no previous session to return to.", shown)
-        self.assertIn("The previous session cannot be resumed: it has no messages, or another process has it open.", shown)
+        self.assertIn("The previous session cannot be resumed: it has no messages, was archived or deleted, "
+                      "or another process has it open.", " ".join(shown.split()))
         texts = {
             tuple(e["data"]["text"] for e in events_of(path) if e["event"] == "user.message") for path in self.logs()
         }
@@ -499,14 +655,15 @@ class CurrentBranchTests(unittest.TestCase):
     def test_detached_reftable_malformed_and_special_heads_give_none(self):
         work = self.root / "repo"
         for text in ("0123456789abcdef0123456789abcdef01234567\n", "ref: refs/heads/.invalid\n",
-                     "ref: refs/heads/a\x1b[31mb\n", "ref: refs/heads/\n", "ref: refs/tags/v1\n", "x" * 5000):
+                     "ref: refs/heads/a\x1b[31mb\n", "ref: refs/heads/a\u202eb\n", "ref: refs/heads/\n", "ref: refs/tags/v1\n", "x" * 5000):
             with self.subTest(text=text[:40]):
                 self.head(work / ".git", text)
                 self.assertIsNone(current_branch(work))
-        (work / ".git" / "HEAD").unlink()
-        os.mkfifo(work / ".git" / "HEAD")
-        # A FIFO would block a plain open() until a writer appears.
-        self.assertIsNone(current_branch(work))
+        if hasattr(os, "mkfifo"):
+            (work / ".git" / "HEAD").unlink()
+            os.mkfifo(work / ".git" / "HEAD")
+            # A FIFO would block a plain open() until a writer appears.
+            self.assertIsNone(current_branch(work))
         (self.root / "bad").mkdir()
         (self.root / "bad" / ".git").write_text("not a pointer\n", encoding="utf-8")
         self.assertIsNone(current_branch(self.root / "bad"))

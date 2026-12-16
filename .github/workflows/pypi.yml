@@ -5,7 +5,9 @@ on:
     paths:
       - '.github/workflows/pypi.yml'
       - 'README.md'
+      - 'docs/trying-wippen.md'
       - 'pyproject.toml'
+      - 'requirements.txt'
       - 'tests/**'
       - 'wippen/**'
   push:
@@ -27,6 +29,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - name: Install the Linux sandbox backend
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
       - name: Verify release tag
         if: github.ref_type == 'tag'
         run: |
@@ -50,6 +57,20 @@ jobs:
           wippen setup --help
           wippen update --help
           wippen --fake "hello"
+      - name: Verify an installed confined command
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from wippen.tools.shell_tool import run_command
+          from wippen.tools.workspace import Workspace
+
+          with TemporaryDirectory() as directory:
+              result = run_command(Workspace(Path(directory)), {"command": "printf beta-smoke"}, offline=True)
+              if result != "Exit code: 0\nbeta-smoke":
+                  raise SystemExit(result)
+          PY
       - name: Run offline tests
         run: python -m unittest discover -s tests
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

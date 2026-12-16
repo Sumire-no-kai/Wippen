@@ -57,6 +57,34 @@ class SessionCost:
         return amount + (" + unknown" if self.unpriced_calls else "")
 
 
+def tokens_unknown(data: dict) -> bool:
+    """Whether a charge leaves token usage unknown.
+
+    A call without a token report does, unless the provider rejected it
+    before billing. A child settlement can also report a known part in
+    `tokens` and say that the rest is unknown.
+    """
+    return (data.get("tokens") is None and data.get("billing") != "http_rejected") or data.get("tokens_unknown") is True
+
+
+@dataclass(frozen=True)
+class TaskBaseline:
+    """Session totals excluded from the current task. A missing token report invalidates the delta."""
+
+    tokens: int | None = 0
+    cost: SessionCost = SessionCost()
+
+    def after_charge(self, event: str, data: dict, charge: SessionCost | None = None) -> "TaskBaseline":
+        if event == "context.compacted" and data.get("trigger") == "user":
+            # /compact between replies has its own allowance. Automatic compaction
+            # remains part of the task, as do all child settlements.
+            tokens = self.tokens + (data.get("tokens") or 0) if self.tokens is not None else None
+            return TaskBaseline(tokens, self.cost.plus(charge or SessionCost.from_record(data.get("cost"))))
+        if tokens_unknown(data):
+            return replace(self, tokens=None)
+        return self
+
+
 class SharedCostAllowance:
     """Reserve a caller's remaining USD allowance while a child is using it."""
 
