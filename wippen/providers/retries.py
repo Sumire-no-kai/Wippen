@@ -39,11 +39,12 @@ def stream_retry(code: str | None) -> RetryableModelError | None:
     return None
 
 
-def transport_retry(exc: Exception | None = None, *, timeout: bool, message: str | None = None) -> RetryableModelError:
+def transport_retry(exc: Exception | None = None, *, timeout: bool, message: str | None = None,
+                    provisional_output: bool = False) -> RetryableModelError:
     cause = _transport_cause(exc) if exc is not None else None
-    if timeout:
-        return RetryableModelError("timeout", message or "The provider connection timed out.", transport_cause=cause)
-    return RetryableModelError("connection", message or "The provider connection failed.", transport_cause=cause)
+    kind, default = (("timeout", "The provider connection timed out.") if timeout
+                     else ("connection", "The provider connection failed."))
+    return RetryableModelError(kind, message or default, transport_cause=cause, provisional_output=provisional_output)
 
 
 def _transport_cause(exc: Exception) -> dict[str, str]:

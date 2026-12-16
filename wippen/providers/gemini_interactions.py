@@ -22,7 +22,7 @@ from .media import SessionMedia, WireMedia
 from .presets import InputCapabilities
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, ContextWindowError, Conversation, ModelError, ModelReply,
-    NativeContent, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
+    NativeContent, RetryableModelError, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from ..tools.tool_loading import ToolLoading
 from ..core.tool_registry import ToolDefinition
@@ -178,7 +178,10 @@ class GeminiSession(SessionMedia):
                     if kind in ("interaction.created", "interaction.status_update"):
                         continue
                     if kind == "error":
-                        raise _provider_error(payload.get("error"))
+                        error = _provider_error(payload.get("error"))
+                        if isinstance(error, RetryableModelError):
+                            error.provisional_output = _provisional(steps)
+                        raise error
                     if kind == "interaction.completed":
                         interaction = payload.get("interaction")
                         if isinstance(interaction, dict) and interaction.get("status") == "failed" and interaction.get("error"):
@@ -210,10 +213,12 @@ class GeminiSession(SessionMedia):
                         # Decode at completion, when we know whether truncation is expected.
                         steps[index].closed = True
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
-            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException),
+                                  provisional_output=_provisional(steps)) from exc
         except httpx2.HTTPError as exc:
             raise ModelError(f"Gemini request failed ({type(exc).__name__}).") from exc
-        raise transport_retry(timeout=False, message="Gemini stream ended before the completion event.")
+        raise transport_retry(timeout=False, message="Gemini stream ended before the completion event.",
+                              provisional_output=_provisional(steps))
 
 
 def _user_input(content: str | list[dict]) -> dict:
@@ -350,6 +355,11 @@ def _finish(steps: dict[int, _Step], interaction: object) -> ModelReply:
         service_tier=tier,
         input_tokens=usage.get("total_input_tokens") if usage is not None else None,
     )
+
+
+def _provisional(steps: dict[int, _Step]) -> bool:
+    """Whether the stream held only thoughts and unfinished calls, which can be replayed."""
+    return all(step.item["type"] != "model_output" for step in steps.values())
 
 
 def _error_code(value: object) -> str | None:

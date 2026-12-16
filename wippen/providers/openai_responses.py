@@ -16,7 +16,7 @@ from .media import RESPONSES_INPUTS, SessionMedia, WireMedia, inline_url, pdf_na
 from .media_rejection import classify_media_rejection
 from ..core.messages import (
     FINAL_TURN, AssistantMessage, CompactionError, ContextWindowError, Conversation, ModelError, ModelReply, NativeContent,
-    RetryableModelError, ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
+    ToolCall, ToolMessage, UserMessage, validate_tool_arguments,
 )
 from ..tools.tool_loading import ToolLoading
 from ..core.tool_registry import ToolDefinition
@@ -31,6 +31,14 @@ REQUEST_OPTIONS = {
 INLINE_TOOL_MODELS = {"gpt-6.2-sol"}
 TERMINAL_EVENTS = {"response.completed", "response.incomplete", "response.failed"}
 STREAM_EOF = "OpenAI stream ended before a terminal response event."
+# Generation that no one has seen and no tool has acted on.
+PROVISIONAL_ITEMS = frozenset({"reasoning", "function_call"})
+PROVISIONAL_EVENTS = frozenset({
+    "response.reasoning_text.delta", "response.reasoning_text.done",
+    "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
+    "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+    "response.function_call_arguments.delta", "response.function_call_arguments.done",
+})
 PERMANENT_ERRORS = frozenset({
     "invalid_request_error", "invalid_request", "authentication_error", "permission_denied",
     "insufficient_quota", "billing_hard_limit_reached", "context_length_exceeded", "model_not_found",
@@ -44,6 +52,22 @@ def _stream_label(value: object) -> str | None:
     if isinstance(value, str) and (value in PERMANENT_ERRORS or value in TRANSIENT_STREAM_CODES):
         return value
     return "unknown"
+
+
+def _next_phase(phase: str, event: object) -> str:
+    """Track whether everything generated so far could still be replayed.
+
+    An event that carries no output, including a type this SDK does not know,
+    leaves the phase alone. A delta or an item of another kind ends it.
+    """
+    kind = event.type
+    if phase not in {"before_output", "provisional"}:
+        return phase
+    if kind in PROVISIONAL_EVENTS:
+        return "provisional"
+    if kind in {"response.output_item.added", "response.output_item.done"}:
+        return "provisional" if getattr(event.item, "type", None) in PROVISIONAL_ITEMS else "other"
+    return "other" if kind.endswith(".delta") or kind.startswith("response.content_part.") else phase
 
 
 def _stream_error(code: object, kind: object, request_id: str | None, phase: str, local_only: bool) -> ModelError:
@@ -316,13 +340,7 @@ class ResponsesSession(SessionMedia):
                         break
                     if event.type == "error":
                         raise _stream_error(getattr(event, "code", None), None, request_id, phase, local_only)
-                    if event.type in {"response.created", "response.in_progress", "response.queued"}:
-                        continue
-                    if phase in {"before_output", "provisional"}:
-                        item_type = getattr(getattr(event, "item", None), "type", None)
-                        local_item = event.type == "response.output_item.added" and item_type in ("reasoning", "function_call")
-                        delta = event.type in {"response.reasoning_text.delta", "response.function_call_arguments.delta"}
-                        phase = "provisional" if local_item or delta else "other"
+                    phase = _next_phase(phase, event)
                     if event.type == "response.output_text.delta":
                         if event.delta:
                             phase = "visible"
@@ -332,7 +350,7 @@ class ResponsesSession(SessionMedia):
                 else:
                     if not local_only or phase not in {"before_output", "provisional"}:
                         raise ModelError(STREAM_EOF)
-                    raise RetryableModelError("connection", STREAM_EOF, provisional_output=phase == "provisional")
+                    raise transport_retry(timeout=False, message=STREAM_EOF, provisional_output=phase == "provisional")
         except openai.APIStatusError as exc:
             retry = http_retry(exc.status_code, exc.response.headers)
             if retry is not None:
@@ -342,9 +360,11 @@ class ResponsesSession(SessionMedia):
             rejection = classify_media_rejection(exc, request, media.locations)
             raise (rejection or ModelError(f"OpenAI returned HTTP {exc.status_code}.")).rejected_http() from exc
         except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
-            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, httpx2.TimeoutException),
+                                  provisional_output=local_only and phase == "provisional") from exc
         except openai.APIConnectionError as exc:
-            raise transport_retry(exc, timeout=isinstance(exc, openai.APITimeoutError)) from exc
+            raise transport_retry(exc, timeout=isinstance(exc, openai.APITimeoutError),
+                                  provisional_output=local_only and phase == "provisional") from exc
         except openai.APIError as exc:
             # The SDK raises a plain APIError for a nested SSE error before yielding the event.
             if stream is not None and type(exc) is openai.APIError:

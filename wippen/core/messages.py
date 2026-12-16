@@ -88,7 +88,12 @@ class ContextWindowError(ModelError):
 
 
 class RetryableModelError(ModelError):
-    """Only the adapter can certify a truncated stream as wholly provisional."""
+    """A transient failure. The loop retries it before any output.
+
+    An adapter sets `provisional_output` when a cut stream held only reasoning
+    and calls to Wippen's own tools. Nothing was shown or run, so the loop may
+    then replay the request once.
+    """
 
     def __init__(self, kind: str, message: str, retry_after: float | None = None, *,
                  transport_cause: dict[str, str] | None = None, provisional_output: bool = False):

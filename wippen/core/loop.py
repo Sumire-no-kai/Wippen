@@ -404,7 +404,9 @@ def run(
                     provisional = exc.provisional_output and first_output_ns is not None and first_text_ns is None
                     if delay is None or recovered_output or (first_output_ns is not None and not provisional):
                         raise
-                    if provisional and (attempt != 1 or max_cost is not None):
+                    # The lost attempt reports no usage, so a token or USD
+                    # limit could not count what it spent.
+                    if provisional and (attempt != 1 or token_budget is not None or max_cost is not None):
                         raise
                     log.append(
                         "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason="error",
