@@ -25,7 +25,7 @@ from .input_draft import InputDraft, input_draft
 from .media_submission import pending_tool_batch, replace_batch_result
 from .inbox import Instructions, Receipts, decode, rendered, starts_task
 from .events import UNTRUSTED_SOURCES, EventLog, LOG_VERSION, TornLogTail, block_locations, event_log_version, log_in_use
-from .session_visibility import is_hidden
+from .session_visibility import deletion_marker, is_archived, is_hidden
 from .file_versions import UNREAD_VERSION, FileVersion, earlier_file_versions
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
@@ -227,17 +227,24 @@ def _other_route(first: dict, started: dict | None) -> str | None:
     return "started with " + "/".join(str(first[field]) for field in ("provider", "preset", "model") if first.get(field))
 
 
+def archived_summary(path: Path, started: dict, exclude: str | None) -> SessionSummary | None:
+    """Only for the archive view. Never resolve a resume reference here."""
+    return _session_summary(path, started, exclude, other_routes=True, archived=True)
+
+
 def _session_summary(path: Path, started: dict | None, exclude: str | None,
-                     reference: str = "", *, other_routes: bool = False) -> SessionSummary | None:
+                     reference: str = "", *, other_routes: bool = False, archived: bool = False) -> SessionSummary | None:
     """Read what a list row shows, without replaying the conversation or decoding stored media."""
     try:
-        if not path.is_file() or is_hidden(path):
+        if not path.is_file() or (not archived and is_hidden(path)):
             return None
         with path.open("rb") as stream:
             records = _records(_complete_lines(stream))
             opening = next(records, None)
             if (opening is None or opening["event"] != "session.started" or opening["session_id"] == exclude
-                    or is_hidden(path, opening["session_id"])
+                    or (not archived and is_hidden(path, opening["session_id"]))
+                    or (archived and (opening["session_id"] != path.stem or not is_archived(path)
+                                      or os.path.lexists(deletion_marker(path))))
                     or not opening["session_id"].startswith(reference)):
                 return None
             first = opening["data"]

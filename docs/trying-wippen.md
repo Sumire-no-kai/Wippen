@@ -74,6 +74,8 @@ wippen --provider anthropic --workdir ~/code/my-project --resume 3f2a
 
 `--continue` opens the latest session for the same directory, protocol and model. `--resume` lists up to ten earlier sessions for the current directory, with each session's name, age, number of messages, cost and Git branch, and marks a session whose process stopped without closing it as interrupted. Sessions there that need another provider, preset or model are listed dimmed with the reason, and cannot be chosen. `--resume ID` finds the ID across directories in the selected log store and starts in the saved directory. Inside a session, `/resume` stays in the current directory. Wippen rebuilds the conversation from the log and keeps writing to that log. One-shot runs can be continued too.
 
+In a terminal, type to filter all matches by name, first message or branch. Use ↑ and ↓ to move, Ctrl+P to toggle a preview of the latest exchange and Enter to open the selection. Enter on an untouched prompt cancels. Type a number to select a row, or prefix a numeric search with `/`. Ctrl+G switches between active and archived sessions. Selecting an archived row restores it before resuming. With piped input, enter a listed number as before.
+
 An explicit ID restores its saved directory, provider, preset and model unless you supply an explicit route or model that differs, which produces an error. A matching prefix in the current directory wins if it identifies one session there. Resume restores the recorded system prompt and tool definitions. Use the original endpoint and log directory. At startup a refused resume opens a new session. A session that another Wippen process has open is not listed.
 
 ### Recover from tool failures

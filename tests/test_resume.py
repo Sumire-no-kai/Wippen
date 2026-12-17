@@ -24,7 +24,8 @@ from wippen.core.loop import run
 from wippen.core.messages import FINAL_TURN, AssistantMessage, Conversation, ToolCall, ToolMessage, ToolResult, UserMessage, message_record
 from wippen.core.session_lifecycle import archive
 from wippen.core.session_open import current_branch
-from wippen.repl.session import Repl, _age
+from wippen.repl.session import Repl
+from wippen.repl.session_picker import _age
 from wippen.core.sessions import ResumeError, find_session, list_sessions, restore
 from wippen.tools.file_tools import read_file_tool
 from wippen.core.tool_registry import Tool, ToolDefinition, ToolRegistry
@@ -611,6 +612,46 @@ class ResumeTests(unittest.TestCase):
         self.assertRegex(rows[2], r"^\s+2  just now\s+Login fix\s+· 1 message · unknown · feature/login$")
         resumed = [e["data"] for e in events_of(login) if e["event"] == "session.resumed"]
         self.assertEqual([data["git_branch"] for data in resumed], ["main"])
+
+    def test_terminal_picker_filters_previews_and_restores(self):
+        git = self.root / "work" / ".git"
+        git.mkdir()
+        (git / "HEAD").write_text("ref: refs/heads/topic-search\n", encoding="utf-8")
+        self.repl(MockAnthropic(sse("end_turn", text="First"), sse("end_turn", text="Last\x1b[31m\nreply")),
+                  "Original query\r/rename Short name\rNext question\r/exit\r")
+        selected, = self.logs()
+        (git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+        def pick(keys):
+            self.repl(MockAnthropic(sse("end_turn", text="Other")), "Unrelated\r/exit\r")
+            with patch("wippen.repl.session_picker.terminal_input", return_value=True):
+                return self.repl(MockAnthropic(), "/resume\r" + keys + "\r/exit\r")[0]
+
+        for query in ("topic-search", "SHORT", "Original", "2", "\x1b[B"):
+            with self.subTest(query=query):
+                self.assertEqual(pick(query).conversation.messages[0].text, "Original query")
+        from wippen.repl.session_picker import preview
+        with patch("wippen.repl.session_picker.preview", wraps=preview) as read:
+            pick("short\x10")
+            read.assert_called_once()
+            shown = preview(*read.call_args.args)
+            self.assertIn("Next question", shown)
+            self.assertIn("Last", shown)
+            self.assertNotIn("\x1b", shown)
+            self.assertNotIn("Original query", shown)
+        archive(selected)
+        self.assertIsNone(pick("short").conversation)
+        with patch("wippen.repl.session_picker.archive", wraps=archive) as unhide:
+            self.assertEqual(pick("\x07short").conversation.messages[0].text, "Original query")
+            unhide.assert_called_once_with(selected, restore=True)
+
+    def test_terminal_picker_cannot_choose_a_different_model(self):
+        original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
+        with EventLog(self.root / "logs") as other:
+            other.append("session.started", task="Incompatible", **{**original.settings.started, "model": "other"})
+        with patch("wippen.repl.session_picker.terminal_input", return_value=True):
+            repl, _ = self.repl(MockAnthropic(), "/resume\rIncompatible\r/exit\r")
+            self.assertIsNone(repl.conversation)
 
     def test_picker_refuses_answers_that_are_not_row_numbers(self):
         self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
