@@ -211,10 +211,9 @@ and the two studies of archived trials are done. The optional review now
 receives the original request of the task
 ([#436](https://github.com/Sumire-no-kai/Wippen/pull/436)). The
 [isolation experiment](../bench/writer_isolation.md) for parallel writers is
-done, and Wippen keeps one writer at a time. The next steps are:
-
-1. Build [task ownership and handoff](stage-4-teams.md) for teams.
-2. Collect the [M4 evidence](m4-acceptance.md).
+done, and Wippen keeps one writer at a time. [Task ownership and handoff](stage-4-teams.md)
+is opt-in with `--teams`. The [M4 evidence](m4-acceptance.md) is ready for
+the author to review. M4 remains open pending that review.
 
 The [one-shot answer schema](https://github.com/Sumire-no-kai/Wippen/issues/437)
 is put off.
@@ -223,7 +222,7 @@ The priorities below order the MiniMax Code items among themselves.
 
 | Priority | Where it fits | What to do first |
 |---|---|---|
-| P0 | [Stage 4 reliability](minimax-code-follow-ups.md#stage-4-reliability) | Keep Messaging recovery tests passing. Add team claims and review the exact delivered revision as described in [task ownership and handoff](stage-4-teams.md). If parallel writers are scheduled later, isolate each one and verify integration against the recorded base. |
+| P0 | [Stage 4 reliability](minimax-code-follow-ups.md#stage-4-reliability) | Keep Messaging recovery tests passing. Check team claims and review the exact delivered revision as described in [task ownership and handoff](stage-4-teams.md). If parallel writers are scheduled later, isolate each one and verify integration against the recorded base. |
 | P1 | [Checkpoint follow-up](minimax-code-follow-ups.md#rewind-preview) and [stage 5](minimax-code-follow-ups.md#stage-5-tools-and-evaluation) | The rewind preview ([#429](https://github.com/Sumire-no-kai/Wippen/pull/429)), the startup baseline ([#425](https://github.com/Sumire-no-kai/Wippen/pull/425)), the cost breakdown ([#421](https://github.com/Sumire-no-kai/Wippen/pull/421)) and the request prefix check ([#432](https://github.com/Sumire-no-kai/Wippen/pull/432)) are merged. Use them when comparing tool catalogs and result previews. Keep the existing one-shot JSON interface usable without a schema. |
 | P2 | [Experiments](minimax-code-follow-ups.md#experiments-before-changing-defaults) | Test one change at a time, including retrieval after compaction, bounded read-only tool programs and different models for different roles. Keep these trials separate from the leaderboard comparison. |
 
