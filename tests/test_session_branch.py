@@ -88,6 +88,9 @@ class BranchTests(unittest.TestCase):
             self.assertEqual(FileCopyStore(branch).get(copied["sha256"], copied["size_bytes"]), b"before")
             durable = restore(branch, repl.settings.started)
             self.assertEqual(durable.conversation, prefix)
+            self.assertEqual(durable.cost.record()["breakdown"], repl.log.cost.record()["breakdown"])
+            self.assertEqual(dict(durable.cost.parts)["primary"].unpriced_calls,
+                             sum(row["event"] == "model.finished" for row in events_of(branch)))
             self.assertEqual(durable.draft, repl._draft)
         finally:
             repl._close_session()
@@ -95,6 +98,17 @@ class BranchTests(unittest.TestCase):
         self.assertEqual(summaries[branch.stem].forked_from, source.stem)
         self.assertEqual(summaries[source.stem].inputs, 2)
         self.assertEqual(summaries[branch.stem].inputs, 1)
+        # The list agrees with resume on the cost, and the source's open input
+        # does not mark the closed branch as interrupted.
+        self.assertEqual(summaries[branch.stem].cost, durable.cost)
+        self.assertFalse(summaries[branch.stem].interrupted)
+        lines = branch.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.assertIn('"session.finished"', lines[-1])
+        for kept, interrupted in ((len(lines) - 1, True), (second["sequence"] - 1, False)):
+            branch.write_text("".join(lines[:kept]), encoding="utf-8")
+            row, = [item for item in list_sessions(self.directory, repl.settings.started) if item.path == branch]
+            self.assertEqual(row.interrupted, interrupted)
+        branch.write_text("".join(lines), encoding="utf-8")
         probe = EventLog(self.directory)
         with probe:
             probe.append("session.started", task="Look back", **repl.settings.started)
@@ -110,7 +124,9 @@ class BranchTests(unittest.TestCase):
             source = repl.log.path
             repl.send("Second input")
             repl.log.mark_untrusted("after-prefix", "parent")
-            self.branch(repl, "2", "yes")
+            with patch.object(repl.display, "notice") as notice:
+                self.branch(repl, "2", "yes")
+            self.assertTrue(any("restore ·" in c.args[0] for c in notice.call_args_list))
             self.assertNotEqual(repl.log.path, source)
             self.assertEqual(self.path.read_bytes(), b"before")
             self.assertFalse(repl.log.untrusted)

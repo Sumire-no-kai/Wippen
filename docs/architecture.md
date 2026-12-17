@@ -287,7 +287,7 @@ The REPL archives the text it sends, the text the user typed and the count of ex
 
 The built-in file tools capture the first pre-image per path and input while holding the workspace writer. The file copy archive uses content-addressed bytes, private permissions and atomic publication. The writer syncs the pre-write record before replacement and records the resulting hash immediately afterwards. A child uses its own archive. Shell commands supply no complete file-change list. [File checkpoint code](../wippen/core/file_checkpoints.py) · [Storage and replay](session-format.md#file-copy-storage)
 
-`/rewind` appends a replay boundary for the conversation and restores the window as of the selected input. Compaction and masking records in the retained prefix apply as usual. The file read records go back to that input too, and files first seen later become unread, so the stale-file check asks for a fresh read before an edit. File restore is independently selectable. It chooses the first confirmed pre-image and compares the current file to the last recorded write, then writes an inverse copy for undo. `/branch` publishes a new log and its referenced blobs in the private state directory, preserving the retained protocol payloads. Resuming the fork reconstructs its own conversation and draft. [Checkpoint decisions](stage-4-checkpoints.md)
+`/rewind` appends a replay boundary for the conversation and restores the window as of the selected input. Compaction and masking records in the retained prefix apply as usual. The file read records go back to that input too, and files first seen later become unread, so the stale-file check asks for a fresh read before an edit. File restore is independently selectable. Both commands preview a single file restore plan before confirmation. Only paths eligible in that preview are considered again at write time. The restore chooses the first confirmed pre-image and compares the current file to the last recorded write, then writes an inverse copy for undo. `/branch` publishes a new log and its referenced blobs in the private state directory, preserving the retained protocol payloads. Resuming the fork reconstructs its own conversation and draft. [Checkpoint decisions](stage-4-checkpoints.md)
 
 ## Interactive interface
 
@@ -311,7 +311,7 @@ Other features plug in through the types in `wippen/repl/interaction.py` and do 
 
 | Interface | Usage |
 |---|---|
-| `repl.add_command(Command(name, summary, run))` | Registers a slash command. `run(repl, args)` gets the session and the text after the command name. A duplicate name raises an error. Built in: `/help`, `/new`, `/usage`, `/todo` |
+| `repl.add_command(Command(name, summary, run))` | Registers a slash command. `run(repl, args)` gets the session and the text after the command name. A duplicate name raises an error. Built in: `/compact`, `/exit`, `/help`, `/new`, `/rename`, `/resume`, `/tasks`, `/todo`, `/usage` |
 | `repl.completion_sources.append(source)` | A completion source that implements `suggest(before_cursor) -> Iterable[Suggestion]`. `Suggestion(text, replace, display, meta)` replaces the `replace` characters before the cursor with `text`. `@` file completion plugs in here |
 | `repl.approve(ApprovalRequest(call_id, tool, title, subject, effect)) -> Approval` | Asks before a tool with side effects runs. Returns `ALLOW_ONCE`, `ALLOW_SESSION` (no more asking for the same tool and the same `subject` in this session) or `DENY` (optionally with a reason from the user). When the user presses esc or Ctrl+C, it raises `KeyboardInterrupt`, and the turn is handled as an interruption. Interactive sessions connect it to the approval callback of the tool registry, and `--yes` skips asking. The registry records an optional denial reason in the approval event and includes it in the error result sent to the model |
 | `repl.todos = source` | The todo list source, which returns a list of `TodoItem(text, status)`. The status line shows how many are done, and `/todo` lists them all |
@@ -327,7 +327,7 @@ Other features plug in through the types in `wippen/repl/interaction.py` and do 
 
 Compaction usage counts toward the session's cumulative tokens, and the `trigger` of `context.compacted` is recorded as `user`.
 
-The status line displays the session cost estimated from the current models.dev catalog, including known child and compaction charges. Pasting images waits for the attachment implementation.
+The status line displays the session cost estimated from the current models.dev catalog, including known child and compaction charges. The ledger attributes each attempt to [one activity](session-format.md) and carries only the new segment of a resumed child into its parent. Pasting images waits for the attachment implementation.
 
 ## Where tools, safety and multiple agents plug in
 

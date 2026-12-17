@@ -21,6 +21,7 @@ def job_spend(agent_results: Iterable[dict | None]) -> dict:
     total = SessionCost()
     complete = SessionCost()
     invalid = 0
+    attributed = True
     for result in agent_results:
         metadata = result.get("metadata") if isinstance(result, dict) else None
         record = metadata.get("wippen_cost") if isinstance(metadata, dict) else None
@@ -28,6 +29,9 @@ def job_spend(agent_results: Iterable[dict | None]) -> dict:
         if not isinstance(record, dict) or any(k not in record or record[k] != v for k, v in cost.record().items()):
             invalid += 1
             continue
+        cost = SessionCost.with_breakdown(record)
+        if not cost.parts and (cost.priced_calls or cost.unpriced_calls):
+            attributed = False  # A legacy trial cannot be split reliably.
         total = total.plus(cost)
         if not cost.unpriced_calls:
             complete = complete.plus(cost)
@@ -42,6 +46,7 @@ def job_spend(agent_results: Iterable[dict | None]) -> dict:
         "total_usd": None if invalid or total.unpriced_calls else format(total.known_usd, "f"),
         "unpriced_calls": total.unpriced_calls,
         "invalid_trials": invalid,
+        **({"breakdown": total.record()["breakdown"]} if attributed and total.parts and not invalid else {}),
     }
 
 

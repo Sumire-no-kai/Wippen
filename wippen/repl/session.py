@@ -37,6 +37,7 @@ from ..core.attachments import MediaBlock, TextBlock
 from ..core.compaction import compact_context, without_trailing_reminder
 from ..core.cost import PriceCall, TaskBaseline
 from ..core.context import ContextLimits, ContextMeter, ContextPolicy
+from .session_picker import pick
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
 from .composer import Composer
 from ..core.inbox import MAX_WAKES, Entry, InboxError, rendered, starts_task
@@ -56,7 +57,10 @@ from ..core.rule_items import RuleError, SessionRules
 from ..core.branching import fork_session
 from ..core.input_draft import InputDraft, input_draft
 from ..core.file_versions import UNREAD_VERSION, earlier_file_versions
-from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore, restore_before_input
+from ..core.sessions import (
+    ResumeError, RestoredSession, SessionNotFound, SessionSummary, find_session, instructions_message,
+    restore, restore_before_input,
+)
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolError, ToolRegistry
 from ..core.tool_batches import RepeatedFailure
 from ..safety.policy import EDIT_ACTIONS
@@ -114,6 +118,7 @@ class ReplSettings:
     rules: SessionRules | None = None
     on_session_open: Callable[["Repl"], None] | None = None
     on_start: Callable[["Repl"], None] | None = None
+    startup_selection: SessionSummary | None = None
 
     @property
     def has_task_budget(self) -> bool:
@@ -202,6 +207,8 @@ class Repl:
         self._attachments: list[MediaBlock] = []
         self._typed_command: str | None = None
         self._refused_turn: int | None = None
+        # The session left by the last switch, for `/resume -`.
+        self._previous_session: str | None = None
         self._completion_notices: list[str] = []
         self._task_baseline: TaskBaseline | None = None
         bindings = KeyBindings()
@@ -838,10 +845,12 @@ class Repl:
         self._exit_status = 0
 
     def resume(self, reference: str | None = None) -> None:
-        """Switch to an earlier session: by ID prefix, or chosen from a list."""
+        """Switch to an earlier session: by ID prefix, `-` for the previous one, or chosen from a list."""
         current = self._log.session_id if self._log is not None else None
         try:
-            if reference:
+            if reference == "-":
+                summary = self._previous(current)
+            elif reference:
                 summary = find_session(self.settings.log_dir, self.settings.started, reference, exclude=current)
             else:
                 summary = self._pick("enter keeps this session", exclude=current)
@@ -878,6 +887,30 @@ class Repl:
         self.display.recap(restored.session_id, restored.exchanges)
         self._session_notices()
         return True
+
+    def _previous(self, current: str | None) -> SessionSummary:
+        if self._previous_session is None:
+            raise ResumeError("There is no previous session to return to.")
+        try:
+            return find_session(self.settings.log_dir, self.settings.started, self._previous_session, exclude=current)
+        except SessionNotFound as exc:
+            raise ResumeError(
+                "The previous session cannot be resumed: it has no messages, was archived or deleted, "
+                "or another process has it open."
+            ) from exc
+
+    def rename(self, name: str) -> None:
+        """Label this session in the picker. Nothing is sent to the model."""
+        name = " ".join(name.split())
+        if not name:
+            self.display.error("Give the session a name: /rename NAME")
+            return
+        if len(name) > 100:
+            self.display.error("A session name can have at most 100 characters.")
+            return
+        self.log.append("session.renamed", name=name)
+        self.display.notice(f"renamed · {name}")
+        self.display.line()
 
     def _manual_compaction_budget(self) -> tuple[int, int]:
         prepared = self._model.prepare(self.conversation, allow_tools=True)
@@ -1181,9 +1214,16 @@ class Repl:
             if (change := rules.change_message(restored.rules)) is not None:
                 self.log.append("rules.changed", **rules.change_fields(), message=change)
                 self.add_message(UserMessage(change))
+
     def _restore_at_start(self, resume: str) -> RestoredSession | None:
         """Find and rebuild the session to continue, or explain why a new one starts."""
         try:
+            # Replay validates the route and workspace. The writer still
+            # rechecks visibility and the byte boundary under its lock.
+            selected = self.settings.startup_selection
+            if (selected is not None and selected.session_id == resume
+                    and selected.path.parent == self.settings.log_dir and selected.still_selectable()):
+                return self._restore(selected.path)
             if resume == "pick":
                 summary = self._pick("enter starts a new session")
                 if summary is None:
@@ -1215,38 +1255,13 @@ class Repl:
                 ) from exc
 
     def _pick(self, cancel: str, *, exclude: str | None = None) -> SessionSummary | None:
-        """List up to ten earlier sessions and read the number of one."""
-        sessions = list_sessions(self.settings.log_dir, self.settings.started, exclude=exclude)[:10]
-        if not sessions:
-            self.display.notice("No earlier sessions for this directory and model.")
-            return None
-        for number, session in enumerate(sessions, 1):
-            title = session.title.strip().splitlines()[0] if session.title.strip() else "(empty)"
-            count = f"{session.inputs} message" + ("" if session.inputs == 1 else "s")
-            if session.forked_from:
-                count += f" · branch of {session.forked_from[:8]}"
-            self.display.line([
-                ("", f"    {number:>2}  {session.updated:%m-%d %H:%M}  {_fit(title, 48)}"),
-                ("class:dim", "  · "), ("", count),
-            ])
-        try:
-            answer = PromptSession(input=self._input, output=self._output).prompt(
-                FormattedText([("", f"    number to resume ({cancel}): ")]), style=STYLE,
-                include_default_pygments_style=False,
-            ).strip()
-        except (KeyboardInterrupt, EOFError):
-            return None
-        if not answer:
-            return None
-        if not answer.isdigit() or not 1 <= int(answer) <= len(sessions):
-            self.display.error("No session with that number.")
-            return None
-        return sessions[int(answer) - 1]
+        return pick(self, cancel, exclude)
 
     def _close_session(self) -> None:
         if self._log is None:
             return
         log, self._log = self._log, None
+        self._previous_session = log.session_id
         try:
             if self.settings.close_session_extensions is not None:
                 self.settings.close_session_extensions()
@@ -1432,6 +1447,10 @@ def _resume(repl: Repl, args: str) -> None:
     repl.resume(args or None)
 
 
+def _rename(repl: Repl, args: str) -> None:
+    repl.rename(args)
+
+
 def _new(repl: Repl, args: str) -> None:
     repl.new_session()
 
@@ -1439,6 +1458,8 @@ def _new(repl: Repl, args: str) -> None:
 def _usage(repl: Repl, args: str) -> None:
     repl.display.notice(f"session    {repl.tokens:,} tokens over {repl.turn} model turns")
     repl.display.notice(f"cost       {repl._log.cost.display()}")
+    for name, charge in repl._log.cost.parts:
+        repl.display.notice(f"  {name:<12} {charge.display()}")
     if repl.context is not None:
         used, window = repl.context
         repl.display.notice(f"context    {used:,} of {window:,} tokens in the last request")
@@ -1507,7 +1528,8 @@ BUILTIN_COMMANDS = (
     Command("exit", "quit Wippen", _exit, aliases=("quit", "q")),
     Command("help", "list commands and keys", _help),
     Command("new", "start a new session with an empty conversation", _new),
-    Command("resume", "continue an earlier session in this directory", _resume),
+    Command("rename", "name this session in the resume list", _rename),
+    Command("resume", "continue an earlier session in this directory; - returns to the previous one", _resume),
     Command("usage", "tokens, context and the last reply's timings", _usage),
     Command("todo", "show the task list", _todo),
 )

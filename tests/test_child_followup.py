@@ -64,6 +64,7 @@ class ChildFollowupTests(unittest.TestCase):
                 path = log.path.parent / f"{reports[0][0]}.jsonl"
                 restored = restore(path, started(root), require_finished=True)
                 self.assertEqual(restored.conversation.messages[0].text, task)
+                self.assertEqual(dict(restored.cost.parts)["review"].known_usd, Decimal("0.01"))
 
     def test_followup_after_parent_resume_restores_child_and_charges_only_new_work(self):
         with TemporaryDirectory() as tmp:

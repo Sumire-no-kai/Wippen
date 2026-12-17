@@ -72,7 +72,9 @@ wippen --provider anthropic --workdir ~/code/my-project --resume
 wippen --provider anthropic --workdir ~/code/my-project --resume 3f2a
 ```
 
-`--continue` opens the latest session for the same directory, protocol and model. `--resume` lists up to ten earlier sessions for the current directory. `--resume ID` finds the ID across directories in the selected log store and starts in the saved directory. Inside a session, `/resume` stays in the current directory. Wippen rebuilds the conversation from the log and keeps writing to that log. One-shot runs can be continued too.
+`--continue` opens the latest session for the same directory, protocol and model. `--resume` lists up to ten earlier sessions for the current directory, with each session's name, age, number of messages, cost and Git branch, and marks a session whose process stopped without closing it as interrupted. Sessions there that need another provider, preset or model are listed dimmed with the reason, and cannot be chosen. `--resume ID` finds the ID across directories in the selected log store and starts in the saved directory. Inside a session, `/resume` stays in the current directory. Wippen rebuilds the conversation from the log and keeps writing to that log. One-shot runs can be continued too.
+
+In a terminal, type to filter all matches by name, first message or branch. Use ↑ and ↓ to move, Ctrl+P to toggle a preview of the latest exchange and Enter to open the selection. Enter on an untouched prompt cancels. Type a number to select a row, or prefix a numeric search with `/`. Ctrl+G switches between active and archived sessions. Selecting an archived row restores it before resuming. With piped input, enter a listed number as before.
 
 An explicit ID restores its saved directory, provider, preset and model unless you supply an explicit route or model that differs, which produces an error. A matching prefix in the current directory wins if it identifies one session there. Resume restores the recorded system prompt and tool definitions. Use the original endpoint and log directory. At startup a refused resume opens a new session. A session that another Wippen process has open is not listed.
 
@@ -194,6 +196,8 @@ Wippen still applies explicit deny rules, hook vetoes and its built-in file, con
 | `/help` | List commands and keys |
 | `/new` | Start a new session with an empty conversation and a new log |
 | `/resume [ID]` | Switch to an earlier session for this directory and model |
+| `/resume -` | Return to the session you were in before the last `/resume` or `/new` |
+| `/rename NAME` | Name this session in the resume list. Until then the first message labels it |
 | `/rewind` | Restore the conversation, recorded file changes, or both to before an input |
 | `/branch` | Start a new session from before an input |
 | `/compact` | Summarize the conversation so far to free context |
@@ -203,7 +207,7 @@ Wippen still applies explicit deny rules, hook vetoes and its built-in file, con
 | Enter while running | On an interactive macOS or Linux terminal, steer before the next model request. If the answer is already complete, the correction starts the next reply, before queued input and while unsent text stays in the editor. |
 | Tab while running | On an interactive macOS or Linux terminal, send the text as a separate input after this answer. Running input is literal, so `@` references are neither completed nor expanded; Tab right after an unfinished one queues nothing and says so. While idle, Tab still completes. |
 | `/rules` | List active personal rules and their remaining instruction space |
-| `/usage` | Session tokens, context use, the last reply's timings and the log path |
+| `/usage` | Session tokens, cost by activity (including unpriced work), context use, the last reply's timings and the log path |
 | `/<name> text` | Run a custom command |
 
 `@` accepts `@src/app.py`, `@"notes with spaces.md"` and `@src/app.py#20-45` for a line range. A UTF-8 text file up to 256 KB is included in full, and a directory adds a one-level listing. Larger text files are passed by path only. PNG, JPEG, GIF, WebP and PDF references attach the file instead.
@@ -228,7 +232,7 @@ Read-only children also have no extra turn, token or session deadline by default
 
 When Wippen withdraws a rejected input, it puts your typed text back in the editor and keeps explicitly staged attachments. Sending it again rereads `@path` and uses the current custom command template. The draft survives reopening the session. If an older log has no recorded typed text, the editor stays empty and Wippen displays a notice. If it has the typed text but not which attachments you staged, Wippen restores the text without attachments and says so.
 
-Run `/rewind`, pick a user input, and choose which state to restore. The list also shows inputs that an earlier conversation rewind left behind, marked `(abandoned)`. Choosing one returns to the history it was sent on. The `/branch` list marks them the same way.
+Run `/rewind`, pick a user input, and choose which state to restore. Check the conversation boundary and any file operations before confirming. Enter cancels the entire rewind. Both commands preview file changes and recheck each eligible path after confirmation. Declining the optional file restore in `/branch` keeps the new session. The list also shows inputs that an earlier conversation rewind left behind, marked `(abandoned)`. Choosing one returns to the history it was sent on. The `/branch` list marks them the same way.
 
 - **Conversation** rebuilds the window from immediately before the selected input, including the compaction and output masks active at that point. It puts that input back as a draft. Files the agent read or changed after that input must be read again before the file tools change them. The session keeps its incurred usage and untrusted marker.
 - **Files** uses the copy from before the first recorded write to each eligible file from that point onward. This includes linked children that started during that part of the session. A file changed since the last recorded write shows a diff or byte comparison and asks before overwriting. To undo a file restoration, open `/rewind` again and select its undo entry.

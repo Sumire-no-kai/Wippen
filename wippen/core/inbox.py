@@ -282,7 +282,7 @@ class Inbox:
         with self._locked():
             return self._read()[1]
 
-    def select(self, *, idle: bool, byte_limit: int, allow_wake: bool = True,
+    def select(self, *, idle: bool, byte_limit: int,
                steers_only: bool = False, queued_only: bool = False) -> list[Entry]:
         """Select an eligible prefix. A queued input always gets its own run."""
         task = self.receipts.instructions.task
@@ -301,7 +301,7 @@ class Inbox:
                 explicit = next((row for row in rows if row.user), None)
             if explicit is not None:
                 rows = [explicit]
-            elif not allow_wake or self.receipts.wakes >= MAX_WAKES:
+            elif self.receipts.wakes >= MAX_WAKES:
                 return []
         else:
             rows = [row for row in rows if row.kind != "queue"]

@@ -3,7 +3,6 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, get_ident
-from time import sleep
 from unittest.mock import patch
 
 from wippen.core.context import ContextLimits, InputCount, PreparedTurn
@@ -32,30 +31,34 @@ class ToolSchedulingContractTests(unittest.TestCase):
         for flags, expected in cases:
             with self.subTest(flags=flags):
                 calls = tuple(ToolCall(str(i), "fixture", {}) for i in range(len(flags)))
-                try:
-                    actual = plan_tool_groups(calls, flags)
-                except NotImplementedError:
-                    self.skipTest("Author-owned grouping hook is pending.")
+                actual = plan_tool_groups(calls, flags)
                 self.assertEqual(actual, expected)
 
 
 class ApprovalTimingTests(unittest.TestCase):
     """Waiting for the user's approval is not tool time (issue #44)."""
 
+    def setUp(self):
+        # Time passes only where a test spends it, so a slow machine changes nothing.
+        self.now = 0
+        for module in ("loop", "tool_batches"):
+            self.enterContext(patch(f"wippen.core.{module}.monotonic_ns", lambda: self.now))
+
+    def spend(self, milliseconds, result):
+        self.now += milliseconds * 1_000_000
+        return result
+
     def test_the_approval_wait_is_reported_apart_from_the_tool(self):
         def approve(call):
-            sleep(0.05)
-            return ToolApproval(True, "user")
+            return self.spend(50, ToolApproval(True, "user"))
 
         with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
-            registry = ToolRegistry((tool("write", lambda arguments: "written", read_only=False),))
+            registry = ToolRegistry((tool("write", lambda arguments: self.spend(7, "written"), read_only=False),))
             result = execute_tool_batch([ToolCall("w", "write", {})], registry, log, 1, approve=approve)
             finished, = [json.loads(line)["data"] for line in log.path.read_text().splitlines()
                          if json.loads(line)["event"] == "tool.finished"]
-        self.assertGreaterEqual(result.approval_ns, 50_000_000)
-        self.assertLess(result.elapsed_ns, 50_000_000)
-        self.assertEqual(finished["approval_ns"], result.approval_ns)
-        self.assertLess(finished["elapsed_ns"], 50_000_000)
+        self.assertEqual((result.approval_ns, result.elapsed_ns), (50_000_000, 7_000_000))
+        self.assertEqual((finished["approval_ns"], finished["elapsed_ns"]), (50_000_000, 7_000_000))
 
     def test_a_failed_approval_prompt_is_logged_with_its_cause(self):
         def approve(call):
@@ -81,28 +84,27 @@ class ApprovalTimingTests(unittest.TestCase):
 
             def prepare(self, conversation, *, allow_tools):
                 reply = next(replies)
-                return PreparedTurn(100, lambda: InputCount(10), lambda on_output, on_text: reply)
+                return PreparedTurn(100, lambda: InputCount(10), lambda on_output, on_text: spend(3, reply))
+
+        spend = self.spend
 
         def approve(call):
-            sleep(0.05)
-            return ToolApproval(True, "user")
+            return spend(50, ToolApproval(True, "user"))
 
         with TemporaryDirectory() as tmp, EventLog(Path(tmp)) as log:
             run(
                 Session(), log, Path(tmp), conversation=Conversation.start("Write."), context_limits=ContextLimits(10_000),
                 max_turns=3, token_budget=1_000, on_text=lambda _: None,
-                registry=ToolRegistry((tool("write", lambda arguments: "written", read_only=False),)), approve_tool=approve,
+                registry=ToolRegistry((tool("write", lambda arguments: spend(7, "written"), read_only=False),)),
+                approve_tool=approve,
             )
             turns = [json.loads(line)["data"] for line in log.path.read_text().splitlines()
                      if json.loads(line)["event"] == "turn.finished"]
         first = turns[0]
-        self.assertGreaterEqual(first["approval_ns"], 50_000_000)
-        self.assertLess(first["tool_ns"], 50_000_000)
         # The approval wait stays out of the four parts and out of the total.
-        parts = ("model_ns", "tool_ns", "context_ns", "harness_ns")
-        self.assertEqual(first["total_ns"], sum(first[part] for part in parts))
-        self.assertLess(first["total_ns"], first["approval_ns"])
-        self.assertGreaterEqual(first["harness_ns"], 0)
+        self.assertEqual(first["approval_ns"], 50_000_000)
+        self.assertEqual([first[part] for part in ("model_ns", "tool_ns", "context_ns", "harness_ns", "total_ns")],
+                         [3_000_000, 7_000_000, 0, 0, 10_000_000])
 
 
 class ToolBatchTests(unittest.TestCase):

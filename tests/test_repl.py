@@ -196,6 +196,7 @@ class ReplSessionTests(unittest.TestCase):
         shown, logs = self.drive(mock, "Hello.\r/usage\r/todo\r/nope\r/help\r/new\r/exit\rignored\r")
         self.assertIn("session    25 tokens over 1 model turns", shown)
         self.assertIn("cost       unknown", shown)
+        self.assertIn("primary      unknown", shown)
         self.assertIn("No todo list yet.", shown)
         self.assertIn("Unknown command /nope.", shown)
         self.assertIn("/usage", shown)
@@ -249,7 +250,7 @@ class ReplSessionTests(unittest.TestCase):
         self.assertIsNone(repl.command("leave"))
         # Aliases run the command but are not offered as completions.
         source = SlashCommands(repl.commands)
-        self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/compact", "/exit", "/help", "/new", "/resume", "/tasks", "/todo", "/usage"])
+        self.assertEqual([s.text for s in source.suggest("/")], ["/add-dir", "/compact", "/exit", "/help", "/new", "/rename", "/resume", "/tasks", "/todo", "/usage"])
         self.assertEqual([(s.text, s.replace) for s in source.suggest("/us")], [("/usage", 3)])
         self.assertEqual(list(source.suggest("/usage now")), [])
         self.assertEqual(list(source.suggest("read /us")), [])
