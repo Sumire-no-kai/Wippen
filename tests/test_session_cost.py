@@ -75,6 +75,8 @@ class SessionCostTests(unittest.TestCase):
                          dict(primary="3", children="5", compaction="4", review="1", failed="2"))
         self.assertEqual(parts["failed"]["unpriced_calls"], 1)
         self.assertIsNone(parts["failed"]["total_usd"])
+        # The failed attempt came first, but every view lists the same order.
+        self.assertEqual(list(parts), ["primary", "children", "review", "compaction", "failed"])
 
     def test_legacy_and_inconsistent_links_preserve_the_authoritative_charge(self):
         record = SessionCost(Decimal("1"), 1).record()

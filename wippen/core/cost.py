@@ -40,7 +40,9 @@ class SessionCost:
         parts = dict(self.parts or (("children", self),))
         for name, charge in other.parts or (("children", other),):
             parts[name] = parts.get(name, SessionCost())._combine(charge, sign)
-        return replace(totals, parts=tuple((name, value) for name, value in parts.items() if value != SessionCost()))
+        # A fixed order, whichever kind of work came first.
+        return replace(totals, parts=tuple((name, parts[name]) for name in CATEGORIES
+                                           if parts.get(name, SessionCost()) != SessionCost()))
 
     def plus(self, other: "SessionCost") -> "SessionCost":
         return self._combine(other, 1)
