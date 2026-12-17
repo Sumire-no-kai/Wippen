@@ -14,7 +14,7 @@ from typing import TextIO
 from uuid import uuid4
 
 from .attachments import AttachmentStore
-from .session_visibility import is_hidden
+from .session_visibility import SESSION_ID, is_hidden
 from .cost import CostLedger, PriceCall, SessionCost
 from .saved_outputs import OutputStore
 
@@ -119,14 +119,16 @@ class EventLog:
 
     def __init__(
         self, directory: Path, listeners: Sequence[Callable[[str, dict], None]] = (), *,
-        price: PriceCall | None = None,
+        price: PriceCall | None = None, fresh_id: str | None = None,
     ):
         """Allocate an independent session ID without touching the filesystem.
 
         Each listener receives every event after it is written, which is how
         an interface shows a run without reaching into the loop.
         """
-        self.session_id = uuid4().hex
+        if fresh_id is not None and not SESSION_ID.fullmatch(fresh_id):
+            raise ValueError("Invalid new session ID.")
+        self.session_id = fresh_id or uuid4().hex
         self.path = directory / f"{self.session_id}.jsonl"
         self.version = LOG_VERSION
         self._costs = CostLedger(price=price)

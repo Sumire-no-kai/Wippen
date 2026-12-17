@@ -3,6 +3,7 @@
 import json
 from dataclasses import dataclass
 
+from .team_tasks import DECISION, decide, extended
 from ..core.tool_registry import ToolContext, ToolDefinition, ToolError
 
 _TARGET = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
@@ -22,6 +23,10 @@ class AgentTool:
             sequence = agents.send(args["target"], args["text"])
             return f"Queued message #{sequence}. Delivery is pending."
         if self.definition.name == "wait_agents":
+            if "decision" in args:
+                if args["targets"] or args["timeout"]:
+                    raise ToolError("Use targets=[] and timeout=0 for a task decision.")
+                return decide(args["decision"], context)
             return json.dumps(agents.wait(args["targets"], args["timeout"], context.cancelled))
         agents.interrupt(args["target"])
         return "Stop requested. Check the final status with wait_agents."
@@ -43,3 +48,10 @@ AGENT_TOOLS = (
     _tool("interrupt_agent", "Request cooperative cancellation of one direct background child.", target=_TARGET),
 )
 AGENT_NAMES = frozenset(tool.definition.name for tool in AGENT_TOOLS)
+
+
+def lead_tools(teams):
+    if not teams:
+        return AGENT_TOOLS
+    send, wait, stop = AGENT_TOOLS
+    return send, AgentTool(extended(wait.definition, "decision", DECISION)), stop

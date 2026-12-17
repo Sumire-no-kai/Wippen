@@ -107,7 +107,7 @@ def _can_overlap(registry: ToolRegistry, call: ToolCall) -> bool:
     # A foreground writer can hold the shared lease throughout a shell command.
     # Background admission also belongs to the session writer.
     if registry.is_child_call(call.name) and isinstance(call.arguments, dict):
-        if call.arguments.get("background") or call.arguments.get("access") == "write":
+        if "assignment" in call.arguments or call.arguments.get("background") or call.arguments.get("access") == "write":
             return False
     return registry.can_run_concurrently(call.name)
 
