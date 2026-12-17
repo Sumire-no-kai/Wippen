@@ -32,8 +32,14 @@ A hit inside a truncated line was insufficient. In valid JSON the alternative
 can summarize the live error even without storage. The summary is explicitly
 incomplete and carries no retrieval claim for missing bytes.
 
+The sizes are not a like-for-like saving. The current preview spends its bytes
+on the first 84 ordinary rows, which a model can use directly. The alternative
+shows none of them, so a caller that needs the rows must read the archive.
+
 Keep the current default. This experiment measures presentation size on a
 known fixture. It parses the entire text in memory, assumes a single diagnostic
 on its own line and does not test arbitrary inputs, actual model retrieval,
-secret detection or latency. A production version would need bounded parsing,
-redaction before inspection and safe fallback for compact or deeply nested JSON.
+secret detection or latency. The same data as compact JSON is one long line,
+where the prototype's line check cannot confirm a read-back. A production
+version would need bounded parsing, redaction before inspection and safe
+fallback for compact or deeply nested JSON.
