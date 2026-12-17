@@ -30,7 +30,8 @@ def lines(log, columns, clock=time):
         if task.effects:
             state = "waiting for a person"
         elif task.outcome:
-            state = "settled (stale after correction)" if task.stale else "settled"
+            state = ("dropped" if task.dropped else
+                     "settled (stale after correction)" if task.stale else "settled")
         elif task.waiting_slot:
             state = 'waiting for an execution slot (explicit assignment required)'
         elif claim:

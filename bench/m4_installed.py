@@ -62,17 +62,22 @@ def other_stream(protocol):
     return "".join(f"event: {row[key]}\ndata: {json.dumps(row)}\n\n" for row in rows)
 
 
-def assignment():
+def assignment(key="member", revision=0, proposal="start", **reason):
     return chat(tool="run_subagent", arguments=dict(task="inspect fixture", access="read", assignment=dict(
-        id="member", revision=0, seconds=300, proposal="start")))
+        id=key, revision=revision, seconds=300, proposal=proposal, **reason)))
 
 
-def report(body, effects):
+def decision(action, key, revision, generation, **details):
+    return chat(tool="wait_agents", arguments=dict(targets=[], timeout=0, decision=dict(
+        id=key, action=action, revision=revision, generation=generation, proposal=f"{action}-{key}", **details)))
+
+
+def report(body, effects, artifacts=(), key="member", generation=1):
     parent = re.search(r"Send evidence to ([0-9a-f]{32})", json.dumps(body))[1]
-    evidence = dict(covered="fixture", observations="record present", artifacts=[], next="review",
+    evidence = dict(covered="fixture", observations="record present", artifacts=list(artifacts), next="review",
                     effects=effects, checks=[dict(criterion="exists", status="passed",
                                                   conditions="fixture", reason="present")])
-    message = dict(id="member", generation=1, proposal="check", evidence=evidence)
+    message = dict(id=key, generation=generation, proposal="check", evidence=evidence)
     return chat(tool="send_message", arguments=dict(target=parent, text="task-report " + json.dumps(message)))
 
 
@@ -209,20 +214,40 @@ class Installed(unittest.TestCase):
         self.assertEqual(json.loads(paired["content"]), {"is_error": True, "message": errors[0]["text"]})
 
     def test_team_settlement(self):
-        settle = chat(tool="wait_agents", arguments=dict(targets=[], timeout=0, decision=dict(
-            id="member", proposal="finish", revision=2, generation=1, action="settle", outcome="accepted")))
-        result, rows = self.run_steps(assignment(), lambda body: report(body, []), chat("ready"), settle,
-                                      chat("done"), teams=True)
+        settle = decision("settle", "member", 2, 1, outcome="accepted")
+        # The read-only owner names the file it read. It has no way to compute a digest.
+        (self.work / "fixture.txt").write_text("record", encoding="utf-8")
+        result, rows = self.run_steps(
+            assignment(), chat(tool="read_file", arguments={"path": "fixture.txt"}),
+            lambda body: report(body, [], [{"path": "fixture.txt"}]), chat("ready"), settle, chat("done"), teams=True)
         self.assertEqual(result["waiting_tasks"], {})
         self.assertEqual([r["data"]["action"] for r in rows if r["event"] == "task.changed"],
                          ["claim", "deliver", "settle"])
-        self.assertIn("task-report", json.dumps(self.server.received[3][1]))
+        self.assertIn("task-report", json.dumps(self.server.received[4][1]))
+        verified, = [r["data"]["details"]["verified"] for r in rows if r["data"].get("action") == "settle"]
+        self.assertEqual([row["path"] for row in verified], ["fixture.txt"])
 
     def test_team_hold(self):
         result, rows = self.run_steps(assignment(), lambda body: report(body, ["receipt-9"]), chat("ready"),
                                       chat("done"), teams=True)
         self.assertEqual(result["waiting_tasks"], {"member": ["receipt-9"]})
         self.assertEqual([r["data"]["action"] for r in rows if r["event"] == "task.changed"], ["claim", "deliver"])
+
+    def test_failed_member_leaves_its_sibling_and_the_task_intact(self):
+        result, rows = self.run_steps(
+            # The first member's only request is refused, so it stops without a report.
+            assignment("one", proposal="one"), 400,
+            assignment("two", proposal="two"), lambda body: report(body, [], key="two"), chat("ready"),
+            decision("retire", "one", 1, 1, reason="Its request failed before any work"),
+            assignment("one", 2, "one-again", reason="The first owner stopped"),
+            lambda body: report(body, [], key="one", generation=2), chat("ready"),
+            decision("settle", "two", 2, 1, outcome="accepted"),
+            decision("settle", "one", 4, 2, outcome="accepted"), chat("done"), teams=True)
+        self.assertEqual(result["waiting_tasks"], {})
+        changes = [(r["data"]["task_id"], r["data"]["action"]) for r in rows if r["event"] == "task.changed"]
+        self.assertEqual(changes, [
+            ("one", "claim"), ("two", "claim"), ("two", "deliver"), ("one", "retire"), ("one", "claim"),
+            ("one", "deliver"), ("two", "settle"), ("one", "settle")])
 
     def kill_and_resume(self, *steps):
         self.server.steps = steps

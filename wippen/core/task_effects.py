@@ -32,6 +32,17 @@ def _uncertain(path, lead, owner):
     return [*unknown, *pending.values()]
 
 
+def recorded_digests(path):
+    """The digest the host recorded when this owner last read or wrote each file."""
+    digests = {}
+    with path.open("rb") as stream:
+        for row in _records(_complete_lines(stream)):
+            version = row["data"].get("file_version") if row["event"] == "tool.finished" else None
+            if isinstance(version, dict):
+                digests[version.get("path")] = version.get("sha256")
+    return digests
+
+
 def check_holds(log):
     """Only the idle lead or its serial tool path may write these records."""
     log.inbox.record_reports()

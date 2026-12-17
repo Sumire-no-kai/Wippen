@@ -18,7 +18,9 @@ the recorded outcome. No claim grants workspace access or tool approval.
 | --- | --- |
 | First assignment | Record the claim, then send the task ID, generation, request and scope. A competing claim against the old revision fails. |
 | Restart | Rebuild ownership, handoffs, outstanding effects and terminal outcomes from the log. Match any pending delivery to its recorded ID. A lost acknowledgement cannot start a second attempt. |
-| Expired or replaced claim | Revoke the old generation before allowing a successor. Check for outstanding effects. Expiry alone gives no assurance that the old process stopped. |
+| Expired or replaced claim | Revoke the old generation before allowing a successor. Check for outstanding effects. Expiry alone gives no assurance that the old process stopped. An expired claim keeps its owner's report but nothing can be accepted until the lead renews it. |
+| Launch refused | Release the claim and record why. The child wrote no journal, so nothing ran and no person has to check it. |
+| Work no longer needed | Drop the task with a reason once no effect is outstanding. It is terminal, frees its place under the cap and never counts as accepted. |
 | Owner stopped without a handoff | Nothing is reassigned automatically. Give a successor the original request, the last committed evidence and a note that later work is unknown. The lead may do this only when no effect is outstanding. Otherwise a person decides. |
 | Late result | Keep its evidence with the old generation. It cannot close the task, replace current evidence or trigger a second settlement. |
 | Uncertain effect | Record that a person must reconcile the effect. Hold dispatch across restarts and expiry. Only an explicit human decision with evidence can resolve the hold. Never send the operation again automatically. |
@@ -80,22 +82,28 @@ Use `run_subagent` as usual, adding an `assignment` object with `id`,
 `revision` (initially zero), a unique `proposal` and a positive lease in
 `seconds`. The lead syncs the owner before launching the ordinary child.
 Repeated proposals return the prior record and never start another child.
-If launch fails, inspect the claim and retire it explicitly. A stopped child
+Reusing an ID for a different change is an error. A stopped child
 cannot be continued outside the ledger. Background admission, usage, child
 limits, workspace leases and approvals stay on the existing paths.
 
 The child sends a `task-report` message to its parent with the host-assigned
 generation. The lead records authenticated deliveries before acknowledging
 mail. Inspect the task with `wait_agents`, using `targets=[]`, `timeout=0`
-and a `decision` containing `id` and `action=inspect`. Changes also require
-the observed revision, generation and a unique proposal. Use `renew` with a
-duration, `retire` with a reason after checking a stopped owner, or `settle`
-with the terminal outcome. Expiry never triggers dispatch.
+and a `decision` containing `id` and `action=inspect`. Without `id` it lists the
+unsettled tasks, because compaction or a rewind can remove their IDs from the
+conversation. Changes also require the observed revision, generation and a
+unique proposal. Use `renew` with a duration, `retire` with a reason after
+checking a stopped owner, `settle` with the terminal outcome, or `drop` with a
+reason. Expiry never triggers dispatch. The lead cannot renew while it waits
+for a foreground owner, so it can also renew after the claim expired.
 
 ## Evidence format
 
 A worker sends text beginning with `task-report ` followed by one JSON object.
 The inbox supplies the sender. The lead checks the recorded owner and generation.
+The `sha256` of an artifact is optional. A read-only owner has no tool that
+computes one, so the lead falls back to the digest that the owner's journal
+recorded at its last read or write of the file.
 
 ```json
 {"id":"startup","generation":1,"proposal":"sample","evidence":{
@@ -106,7 +114,9 @@ The inbox supplies the sender. The lead checks the recorded owner and generation
 ```
 
 A lead decision names the exact task revision. New evidence changes that
-revision. A new input revision requires a fresh owner before acceptance.
+revision. A correction to the request needs an owner that has received it before
+anything is accepted. A new prompt starts another task and changes nothing here,
+so a person can settle a hold and then simply ask the lead to continue.
 The lead checks each file using the current read tool and full file digest
 without updating its own edit permissions. A denied, unreadable or changed
 file leaves a gap. Failed, unchecked and missing checks also leave gaps.

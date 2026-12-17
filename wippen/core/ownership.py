@@ -19,6 +19,8 @@ class Claim:
     expires: int
     input_revision: int
     writable: bool = False
+    # The user corrected the request after this owner received it.
+    corrected: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class Task:
     effects: tuple[str, ...] = ()
     resolutions: tuple[dict, ...] = ()
     outcome: str | None = None
+    dropped: bool = False
 
     def transition(self, action: str, now: int, data: dict) -> "Task":
         claim = self.claim
@@ -52,8 +55,10 @@ class Task:
             if not isinstance(effects, list) or not all(_text(item) for item in effects):
                 raise TaskError("Invalid outstanding effects.")
             held = tuple(dict.fromkeys((*self.effects, *effects)))
-            if not claim or generation != claim.generation or now >= claim.expires:
+            if not claim or generation != claim.generation:
                 return replace(self, late=(*self.late, data), effects=held)
+            # The lead cannot renew while it waits for a foreground owner, so
+            # an expired claim keeps the report. Accepting it needs a renewal.
             return replace(self, delivery=data["evidence"], effects=held, gaps=())
 
         if action == "hold":
@@ -84,10 +89,18 @@ class Task:
                           data.get("writable", False))
             return replace(self, claim=claim, waiting_slot=False, owners=(*self.owners, owner))
 
+        if action == "drop":
+            if not _text(data.get("reason")):
+                raise TaskError("Record why this task is no longer needed.")
+            return replace(self, claim=None, waiting_slot=False, outcome=data["reason"], dropped=True)
+
         if not claim or type(generation) is not int or generation != claim.generation:
             raise TaskError("No matching current claim.")
-        if action == "no_slot":
-            return replace(self, waiting_slot=True, claim=None)
+        if action == "release":
+            if not _text(data.get("reason")):
+                raise TaskError("Record why the owner did not start.")
+            return replace(self, claim=None, waiting_slot=data.get("slot") is True,
+                           gaps=(f"Not started: {data['reason']}",))
         gaps = data.get("gaps", [])
         if not isinstance(gaps, list) or not all(_text(item) for item in gaps):
             raise TaskError("Invalid evidence gaps.")
@@ -96,13 +109,15 @@ class Task:
                 raise TaskError("Check the stopped owner's work and record a reason.")
             evidence = {"stopped": data["reason"], "last": self.delivery, "unknown": "Later work is unknown."}
         else:
-            if now >= claim.expires:
-                raise TaskError("Claim expired. Check the owner before retiring it.")
             if action == "renew":
+                # No successor can exist while this claim is current, so the
+                # lead may also extend it after it expired.
                 expires = _expiry(now, data)
                 if expires <= claim.expires:
                     raise TaskError("Renewal must extend the claim.")
                 return replace(self, claim=replace(claim, expires=expires))
+            if now >= claim.expires:
+                raise TaskError("Claim expired. Check the owner, then renew or retire the claim.")
             if not self.delivery:
                 raise TaskError("The owner has not delivered evidence.")
             evidence = self.delivery
@@ -115,7 +130,8 @@ class Task:
                                accepted_revision=self.revision, accepted_input=claim.input_revision)
             if action != "handoff":
                 raise TaskError("Unknown task action.")
-        handoff = {"generation": generation, "evidence": evidence, "gaps": gaps}
+        handoff = {"generation": generation, "evidence": evidence, "gaps": gaps,
+                   "verified": data.get("verified", [])}
         return replace(self, claim=None, delivery=None, gaps=tuple(gaps), handoffs=(*self.handoffs, handoff))
 
 
@@ -133,7 +149,8 @@ def _expiry(now, data):
 @dataclass
 class Tasks:
     records: dict[str, Task] = field(default_factory=dict)
-    proposals: dict[str, tuple[str, Task]] = field(default_factory=dict)
+    # What each proposal changed: the task, the action and its result.
+    proposals: dict[str, tuple[str, str, Task]] = field(default_factory=dict)
 
     def advance(self, *, task_id, proposal, action, revision, now, details, commit=True) -> Task:
         """Validate before append. Publish only after the writer has synced the event."""
@@ -155,14 +172,28 @@ class Tasks:
         updated = replace(task.transition(action, now, details), revision=revision + 1)
         if commit:
             self.records[task_id] = updated
-            self.proposals[proposal] = task_id, updated
+            self.proposals[proposal] = task_id, action, updated
         return updated
 
+    def recorded(self, task_id: str, proposal: str, action: str) -> Task | None:
+        """The earlier result of a repeated proposal. An ID reused for anything else is an error."""
+        if proposal not in self.proposals:
+            return None
+        name, earlier, task = self.proposals[proposal]
+        if (name, earlier) != (task_id, action):
+            raise TaskError(f"Proposal already used to {earlier} {name}. Choose a new ID.")
+        return task
+
+    def correct(self, revision: int) -> None:
+        """A correction to input `revision` reached neither its accepted work nor its current owners."""
+        for key, task in self.records.items():
+            if task.accepted_input == revision:
+                self.records[key] = replace(task, stale=True)
+            elif task.claim and task.claim.input_revision == revision:
+                self.records[key] = replace(task, claim=replace(task.claim, corrected=True))
+
     def apply(self, log, task_id: str, proposal: str, action: str, revision: int, *, clock=None, **details) -> Task:
-        if proposal in self.proposals:
-            name, recorded = self.proposals[proposal]
-            if name != task_id:
-                raise TaskError("Proposal belongs to another task.")
+        if recorded := self.recorded(task_id, proposal, action):
             return recorded
         record = dict(task_id=task_id, proposal=proposal, action=action, revision=revision,
                       now=int((clock or time)()), details=details)

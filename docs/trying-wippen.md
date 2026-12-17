@@ -203,7 +203,7 @@ Wippen still applies explicit deny rules, hook vetoes and its built-in file, con
 | `/compact` | Summarize the conversation so far to free context |
 | `/add-dir PATH` | Add a read-only directory to the session |
 | `/todo` | Show the model's task list |
-| `/tasks` | Show the input revision and pending messages. At the idle prompt, `/tasks discard N` drops pending message N. |
+| `/tasks` | Show the input revision and pending messages, and the team tasks of a `--teams` session. At the idle prompt, `/tasks discard N` drops pending message N. |
 | Enter while running | On an interactive macOS or Linux terminal, steer before the next model request. If the answer is already complete, the correction starts the next reply, before queued input and while unsent text stays in the editor. |
 | Tab while running | On an interactive macOS or Linux terminal, send the text as a separate input after this answer. Running input is literal, so `@` references are neither completed nor expanded; Tab right after an unfinished one queues nothing and says so. While idle, Tab still completes. |
 | `/rules` | List active personal rules and their remaining instruction space |
@@ -531,6 +531,8 @@ A session can own sibling `<session_id>.attachments/`, `<session_id>.outputs/`, 
 A log holds the system prompt with `AGENTS.md` and personal instructions, every message as sent (including the full text of `@` references), tool arguments and results (file contents and command output), and the model's replies, with usage and timings. Wippen does not write API keys to it. Treat a log like the repository it came from. `/usage` prints the current log's path, and a one-shot run returns it as `event_log` in its JSON.
 
 Use `--child-depth` and `--child-concurrency`, or `child_depth` and `child_concurrency` in user configuration, to adjust the defaults of one level and six active descendants across the tree. By default, only the primary agent delegates. Set `--child-depth 2` to let children delegate too. In a single response, foreground writers run in order and independent read-only children can run together. Give independent reviewers distinct tasks. An exact duplicate within consecutive fresh foreground child reads is skipped. A child can only receive access its parent has. `run_subagent` returns the child session ID. A parent can pass that ID with another task to continue a finished child it started, including after resuming the parent. The primary agent and all children share one workspace writer. A busy lease returns a paired tool error, so the model can continue with reads or retry after the writer finishes.
+
+Start with `--teams` to let the lead track who owns a piece of work. It is off by default, and without it requests are unchanged. Each tracked child reports its checks and files, and the lead accepts the work, hands it to a successor with that evidence or drops it. When a child may have changed something outside Wippen without a confirmed result, the task waits for you: `/tasks` shows it, and `/tasks resolve ID REV NUMBER applied|not-applied EVIDENCE` records your decision at the idle prompt. See [task ownership and handoff](stage-4-teams.md).
 
 Set `--child-timeout 120` for a two-minute deadline before requesting
 `run_subagent` with `background: true`. Without a finite deadline the launch
