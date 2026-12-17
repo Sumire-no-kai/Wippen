@@ -12,7 +12,6 @@ import sys
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
-from datetime import datetime
 from decimal import Decimal
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -38,6 +37,7 @@ from ..core.attachments import MediaBlock, TextBlock
 from ..core.compaction import compact_context, without_trailing_reminder
 from ..core.cost import PriceCall, TaskBaseline
 from ..core.context import ContextLimits, ContextMeter, ContextPolicy
+from .session_picker import pick
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
 from .composer import Composer
 from ..core.inbox import MAX_WAKES, Entry, InboxError, rendered, starts_task
@@ -58,7 +58,7 @@ from ..core.branching import fork_session
 from ..core.input_draft import InputDraft, input_draft
 from ..core.file_versions import UNREAD_VERSION, earlier_file_versions
 from ..core.sessions import (
-    ResumeError, RestoredSession, SessionNotFound, SessionSummary, find_session, instructions_message, list_sessions,
+    ResumeError, RestoredSession, SessionNotFound, SessionSummary, find_session, instructions_message,
     restore, restore_before_input,
 )
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolError, ToolRegistry
@@ -1255,58 +1255,7 @@ class Repl:
                 ) from exc
 
     def _pick(self, cancel: str, *, exclude: str | None = None) -> SessionSummary | None:
-        """List the newest sessions in this directory and read the number of one.
-
-        The list stops at ten sessions that can continue here. Up to ten that
-        need another provider, preset or model are shown among them, dimmed and
-        without a number, so they do not seem lost and cannot crowd out the rest.
-        """
-        rows: list[SessionSummary] = []
-        for session in list_sessions(self.settings.log_dir, self.settings.started, exclude=exclude, other_routes=True):
-            if sum((row.unavailable is None) == (session.unavailable is None) for row in rows) < 10:
-                rows.append(session)
-            if sum(row.unavailable is None for row in rows) == 10:
-                break
-        if not rows:
-            self.display.notice("No earlier sessions in this directory.")
-            return None
-        sessions = [row for row in rows if row.unavailable is None]
-        now = datetime.now().astimezone()
-        number = 0
-        for session in rows:
-            start = f"{_age(session.updated, now):<10}  {_fit(session.label, 40):<40}"
-            if session.unavailable is not None:
-                self.display.line([("class:dim", f"     ·  {start}  · {session.unavailable}")])
-                continue
-            number += 1
-            details = [f"{session.inputs} message" + ("" if session.inputs == 1 else "s"), session.cost.display()]
-            if session.git_branch is not None:
-                details.append(session.git_branch)
-            if session.forked_from:
-                details.append(f"branch of {session.forked_from[:8]}")
-            line = [("", f"    {number:>2}  {start}"), ("class:dim", "  · " + " · ".join(details))]
-            if session.interrupted:
-                # The last process wrote no session.finished: it crashed or was killed.
-                line += [("class:dim", " · "), ("class:accent", "interrupted")]
-            self.display.line(line)
-        if not sessions:
-            self.display.notice("None of these can continue with the current provider and model.")
-            return None
-        try:
-            answer = PromptSession(input=self._input, output=self._output).prompt(
-                FormattedText([("", f"    number to resume ({cancel}): ")]), style=STYLE,
-                include_default_pygments_style=False,
-            ).strip()
-        except (KeyboardInterrupt, EOFError):
-            return None
-        if not answer:
-            return None
-        # isdigit() also accepts characters such as a superscript two, which
-        # int() rejects, as it does numbers with thousands of digits.
-        if not answer.isdecimal() or len(answer) > 3 or not 1 <= int(answer) <= len(sessions):
-            self.display.error("No session with that number.")
-            return None
-        return sessions[int(answer) - 1]
+        return pick(self, cancel, exclude)
 
     def _close_session(self) -> None:
         if self._log is None:
@@ -1467,20 +1416,6 @@ def _lines(count: int) -> str:
 def _describe_call(arguments: object) -> str:
     """Show the call's arguments as one line of JSON."""
     return json.dumps(arguments, ensure_ascii=False, separators=(", ", ": "))
-
-
-def _age(when: datetime, now: datetime) -> str:
-    """How long ago, coarse enough to scan. After a week, the date."""
-    seconds = (now - when).total_seconds()
-    if seconds < 60:
-        return "just now"
-    if seconds < 3600:
-        return f"{int(seconds // 60)} min ago"
-    if seconds < 86400:
-        return f"{int(seconds // 3600)} h ago"
-    if seconds < 7 * 86400:
-        return f"{int(seconds // 86400)} d ago"
-    return f"{when:%Y-%m-%d}"
 
 
 def _fit(text: str, width: int) -> str:

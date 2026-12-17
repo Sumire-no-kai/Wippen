@@ -33,6 +33,22 @@ class SessionLifecycleTests(TestCase):
             log.append("session.started", task=task, **(self.fields | fields))
         return log
 
+    def test_archive_picker_excludes_partly_deleted_logs_and_aliases(self):
+        from wippen.core.sessions import archived_summary
+        from wippen.core.session_visibility import deletion_marker
+
+        log = self.add()
+        archive(log.path)
+        self.assertIsNotNone(archived_summary(log.path, self.fields, None))
+        marker = deletion_marker(log.path)
+        marker.parent.mkdir(exist_ok=True)
+        marker.touch()
+        self.assertIsNone(archived_summary(log.path, self.fields, None))
+        alias = log.path.with_name("a" * 32 + ".jsonl")
+        alias.write_bytes(log.path.read_bytes())
+        archive(alias)
+        self.assertIsNone(archived_summary(alias, self.fields, None))
+
     def test_archive_hides_picker_recall_and_dreaming_without_a_log_edit(self):
         source = self.add()
         current = self.add(task="Search past sessions.")
