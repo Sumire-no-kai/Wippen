@@ -1,5 +1,11 @@
 name: Offline shell qualification
-on: pull_request
+on:
+  pull_request:
+    # Documentation-only pull requests skip this job. Repository rules, which
+    # check the documentation, run for every pull request.
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
 permissions:
   contents: read
 jobs:
