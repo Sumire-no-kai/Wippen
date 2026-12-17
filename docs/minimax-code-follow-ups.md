@@ -108,6 +108,11 @@ its own allowance even when the preceding task has exhausted its budget.
 
 ### Parallel writers and team acceptance
 
+On 2026-12-17 the author put off parallel writers after the
+[isolation experiment](../bench/writer_isolation.md) and settled
+[task ownership and handoff](stage-4-teams.md), which replaces the team part of
+the earlier draft below.
+
 [Draft #369 at 2f5571a](https://github.com/Sumire-no-kai/Wippen/blob/2f5571ae05346ec29a2db9961cef599942dbf412/docs/stage-4-teams.md#L104)
 already proposes a fixed lead, dependencies, claim generations, isolated
 worktrees and three-way integration. Keep that division of work. Record
@@ -151,7 +156,7 @@ On 2026-12-17 the first three landed: offline regressions (78) in
 [#425](https://github.com/Sumire-no-kai/Wippen/pull/425), request prefix (10) in
 [#432](https://github.com/Sumire-no-kai/Wippen/pull/432) and whole-task cost (11) in
 [#421](https://github.com/Sumire-no-kai/Wippen/pull/421). The one-shot answer schema (71) has a
-[proposal](https://github.com/Sumire-no-kai/Wippen/issues/437) and waits for a decision.
+[proposal](https://github.com/Sumire-no-kai/Wippen/issues/437) and is put off for now.
 Keep [Tapedeck's CLI boundary](plan.md#design-principles) and use the
 [Harbor results reader](../bench/harbor/results.py) to cross-check accounting.
 
