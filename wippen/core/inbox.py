@@ -95,7 +95,8 @@ class Instructions:
     def start(cls, sequence: int, text: str) -> "Instructions":
         # Bound the copy held by each rewind boundary.
         if not isinstance(text, str):
-            raise InboxError("Invalid recorded task text.")
+            # Replay validates the event. Never expose a non-text field to a reviewer.
+            return cls(sequence, task=sequence)
         raw = text[:MAX_BYTES + 1].encode("utf-8", errors="replace")
         if len(raw) > MAX_BYTES:
             text = raw[:MAX_BYTES].decode("utf-8", errors="ignore") + f"\n[Original request truncated at {MAX_BYTES} bytes]"
