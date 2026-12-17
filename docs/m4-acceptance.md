@@ -37,3 +37,59 @@ fixture compares reconstructed model inputs, not transport bytes or a
 running process after a kill. It adds no stop reason. The installed checks
 below cover a separate process boundary. Milestone sign-off remains with
 the author.
+
+## Installed command
+
+The [process fixture](../bench/m4_installed.py) uses only the standard
+library. It starts the installed executable outside the checkout, with an
+empty home, isolated configuration, catalog refresh disabled and an HTTP
+server bound to loopback. The server records generation requests separately
+from token counts. It blocks at a specific request before each kill. No
+replay helper, production import or remote model is involved.
+
+| Requirement | Test and observed evidence |
+| --- | --- |
+| Resume without duplicate work | The three `test_kill_*` cases kill the process before the first answer, at the first child request after a claim, and after a report reaches the spool but before the lead acknowledges it. In each case one started call lacks a finish record. Reopening with `--resume` adds no generation request. The last case recovers one claim and one report with `receipt-9`. |
+| Bound retries | `test_retry_and_delay` sends 429 and 503 before a delayed answer. Three identical requests and two retries are recorded. The three other protocols each recover from 503 with one identical retry. A cut provisional tool call on attempt one retries once. After an HTTP retry the same cut ends in error, with no tool execution. |
+| Preserve pairing | `test_broken_arguments` sends unfinished JSON in a completed tool call. The next request contains the matching call ID and the error from the journal. The target file stays absent. |
+| Team decisions | `test_team_settlement` records one claim, delivery and settlement across five generation requests. `test_team_hold` ends normally with the unresolved receipt in `waiting_tasks` and no settlement. The cancelled-sibling test is in the replay suite. |
+
+On 2026-12-17 the 12 installed-command cases passed on both target
+platforms. The process-kill, tool and team cases use Chat Completions.
+Messages, Responses and Interactions each have an HTTP retry case.
+
+| Platform | Commit | Evidence |
+| --- | --- | --- |
+| macOS 27.3 arm64, Python 3.13.5 | `2dd8746` | Fresh wheel, dependency check and all 12 cases passed. Both full suites ran 1,086 tests, with 71 skipped in plain mode and 36 with the sandbox. |
+| Linux, Ubuntu runner, Python 3.13 | `2dd8746` | The [installed loopback step](https://github.com/Sumire-no-kai/Wippen/actions/runs/50029611852/job/154223658756#step:8:1) passed using the wheel built in that job. The full offline suite is a separate step. |
+| Native Windows, Python 3.13 | `dd31d74` | The [x64](https://github.com/Sumire-no-kai/Wippen/actions/runs/50028558177/job/154220049821) and [ARM64](https://github.com/Sumire-no-kai/Wippen/actions/runs/50028558177/job/154220050408) offline suites each ran 1,041 tests, 59 skipped. All three scripted replay cases passed. This precedes the tool-ID reuse regression test. |
+
+No native Windows process-kill qualification was attempted. The native CLI
+uses a console input path that the POSIX pipe fixture does not exercise.
+
+To reproduce in a fresh Python 3.13 virtual environment, from the repository root:
+
+    python -m pip wheel --no-deps --wheel-dir dist .
+    python -m pip install dist/wippen-*.whl
+    python -m pip check
+    python bench/m4_installed.py -v
+
+### Request compatibility
+
+A separate macOS comparison used the same temporary workspace for the
+`c74b64b` CLI, the `2dd8746` wheel and the wheel with `--teams`. For each
+protocol the loopback server captured the raw first generation body for
+`inspect`, model `fixture`, context 64,000 and output limit 512.
+The original and default bodies matched byte for byte, including the system
+prompt and tools. Teams added 1,412 bytes in each fixture. Absolute sizes
+include the temporary path and vary with the workspace and configuration.
+
+| Protocol | Original and default bytes | Enabled bytes |
+| --- | ---: | ---: |
+| Messages | 8,435 | 9,847 |
+| Chat Completions | 8,920 | 10,332 |
+| Responses | 9,035 | 10,447 |
+| Interactions | 8,749 | 10,161 |
+
+[The regression test](../tests/test_lead.py) isolates the four agent tool
+declarations. Neither comparison measures token usage or task success.
