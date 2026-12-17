@@ -158,14 +158,14 @@ class Tasks:
             self.proposals[proposal] = task_id, updated
         return updated
 
-    def apply(self, log, task_id: str, proposal: str, action: str, revision: int, *, clock=time, **details) -> Task:
+    def apply(self, log, task_id: str, proposal: str, action: str, revision: int, *, clock=None, **details) -> Task:
         if proposal in self.proposals:
             name, recorded = self.proposals[proposal]
             if name != task_id:
                 raise TaskError("Proposal belongs to another task.")
             return recorded
         record = dict(task_id=task_id, proposal=proposal, action=action, revision=revision,
-                      now=int(clock()), details=details)
+                      now=int((clock or time)()), details=details)
         self.advance(**record, commit=False)
         log.append("task.changed", **record)
         return self.records[task_id]
