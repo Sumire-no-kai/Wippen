@@ -1115,7 +1115,7 @@ def _run_provider(
     if isinstance(message, UnreadyAttachmentInput):
         print(f"wippen: {message.attachment_error}", file=sys.stderr)
         log = EventLog(directory)
-        print(_one_shot_json(log, SessionTodos(log), "", "input_refused", 0))
+        print(_one_shot_json(log, SessionTodos(log), "", "input_refused", 0, teams=args.teams))
         return 1
     displayed = False
 
@@ -1143,7 +1143,7 @@ def _run_provider(
                     validate_user_media(message, opening.model, conversation)
                 except ModelError as exc:
                     print(f"wippen: {exc}", file=sys.stderr)
-                    print(_one_shot_json(log, todos, "", "input_refused", 0))
+                    print(_one_shot_json(log, todos, "", "input_refused", 0, teams=args.teams))
                     return 1
                 draft_fields = {"typed": args.task, "draft_attachment_count": len(args.image)}
                 opening.start({**started, **draft_fields}, message=message)

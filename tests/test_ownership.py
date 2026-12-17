@@ -69,7 +69,7 @@ class OwnershipTests(TestCase):
             self.apply("resolve", 2, effect="receipt", decision="sent")
         self.apply("resolve", 2, effect="receipt", decision="sent", proof="record 3")
         with self.assertRaises(TaskError):
-            self.apply("renew", 3, generation=1, seconds=20)
+            self.apply("handoff", 3, generation=1)
         self.apply("retire", 3, generation=1, reason="checked")
         self.log.append("user.message", turn=2, text="next")
         branch = fork_session(self.log, self.log.sequence, InputDraft("next"))
@@ -81,3 +81,34 @@ class OwnershipTests(TestCase):
         with self.assertRaisesRegex(TaskError, "16"):
             self.apply("claim", 0, owner="a"*32)
         self.assertEqual(len(self.log.inbox.receipts.tasks.records), 16)
+        # Work that nobody needs any more must not keep its place for good.
+        with self.assertRaises(TaskError):
+            self.apply("drop", 1, task="0")
+        dropped = self.apply("drop", 1, task="0", reason="no longer needed")
+        self.assertTrue(dropped.dropped)
+        self.assertIsNone(dropped.accepted_revision)
+        self.apply("claim", 0, owner="a"*32)
+        with self.assertRaises(TaskError):
+            self.apply("claim", 2, task="0", owner="b"*32, reason="again")
+
+    def test_uncertain_work_cannot_be_dropped(self):
+        self.apply("claim", 0, owner="a"*32)
+        self.apply("deliver", 1, generation=1, owner="a"*32, evidence={"effects": ["receipt"]})
+        with self.assertRaisesRegex(TaskError, "human"):
+            self.apply("drop", 2, reason="give up")
+
+    def test_report_after_expiry_needs_an_explicit_renewal(self):
+        self.apply("claim", 0, owner="a"*32)
+        self.now = 500
+        late = self.apply("deliver", 1, generation=1, owner="a"*32, evidence={"observed": "all"})
+        self.assertEqual((late.delivery, late.late), ({"observed": "all"}, ()))
+        with self.assertRaisesRegex(TaskError, "renew or retire"):
+            self.apply("settle", 2, generation=1, outcome="done")
+        self.assertEqual(self.apply("renew", 2, generation=1, seconds=60).claim.expires, 560)
+        self.assertEqual(self.apply("settle", 3, generation=1, outcome="done").outcome, "done")
+
+    def test_proposal_id_names_one_action(self):
+        self.apply("claim", 0, owner="a"*32, proposal="same")
+        for action, task in (("renew", "a"), ("claim", "other")):
+            with self.assertRaisesRegex(TaskError, "already used"):
+                self.apply(action, 1, task=task, proposal="same", generation=1, seconds=90, owner="b"*32)

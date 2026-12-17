@@ -4,14 +4,17 @@ from dataclasses import replace
 
 from ..core.file_versions import FileTracking
 from ..core.messages import ToolCall
+from ..core.sessions import ResumeError
+from ..core.task_effects import recorded_digests
 
 
 def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def gaps_for(evidence, context):
-    gaps = []
+def verify(evidence, context, owner_log):
+    """Return what is missing and the files whose digest still matches."""
+    gaps, verified = [], []
     for key in ("covered", "observations", "next"):
         if not _text(evidence.get(key)):
             gaps.append(f"Missing {key}.")
@@ -29,11 +32,15 @@ def gaps_for(evidence, context):
                 gaps.append(f"Check {index} {check['status']}.")
     artifacts = evidence.get("artifacts")
     if not isinstance(artifacts, list):
-        return gaps + ["Artifact list missing."]
+        return gaps + ["Artifact list missing."], verified
+    try:
+        recorded = recorded_digests(owner_log) if artifacts else {}
+    except (OSError, ResumeError):
+        # Every artifact without its own digest then becomes a visible gap.
+        recorded = {}
     for index, artifact in enumerate(artifacts, 1):
-        if (not isinstance(artifact, dict) or not _text(artifact.get("path"))
-                or not _text(artifact.get("sha256"))):
-            gaps.append(f"Artifact {index} lacks a path or digest.")
+        if not isinstance(artifact, dict) or not _text(artifact.get("path")):
+            gaps.append(f"Artifact {index} lacks a path.")
             continue
         # Exercise policy, hooks and canonical path binding. Never treat this
         # private verification as a model-visible read that authorizes an edit.
@@ -43,6 +50,14 @@ def gaps_for(evidence, context):
         if (context.registry is None or not context.registry.is_read_only("read_file")
                 or context.registry.execute(read, context=check).is_error or not seen):
             gaps.append(f"Artifact {index} unreadable under current grants.")
-        elif seen[0].sha256 != artifact["sha256"]:
+            continue
+        # A read-only owner has no tool that computes a digest, so fall back to
+        # the one its own journal holds for the version it last saw.
+        expected = artifact.get("sha256") or recorded.get(seen[0].path)
+        if not expected:
+            gaps.append(f"Artifact {index} has no digest, and the owner's journal has no read of it.")
+        elif seen[0].sha256 != expected:
             gaps.append(f"Artifact {index} digest mismatch.")
-    return gaps
+        else:
+            verified.append({"path": artifact["path"], "sha256": expected})
+    return gaps, verified

@@ -134,7 +134,7 @@ class LeadTests(TestCase):
         box.enqueue("steer", "Check the second workspace too.")
         box.commit(box.pending(), turn=2)
         result, = self.batch(self.registry(), decision("settle", outcome="accepted"))
-        self.assertIn("Instructions changed", result.text)
+        self.assertIn("corrected the request", result.text)
         self.assertIsNone(box.receipts.tasks.records["files"].outcome)
         self.batch(self.registry(), decision("handoff", 3))
         second = Session(reply("stopped"))
@@ -173,6 +173,79 @@ class LeadTests(TestCase):
         self.assertTrue(task.stale)
         self.assertEqual(task.outcome, "ok")
         self.assertEqual(restore(self.log.path, background.STARTED).receipts.tasks.records["files"], task)
+
+    def test_a_new_prompt_does_not_block_finished_work(self):
+        box = self.log.inbox
+        self.batch(self.registry(self.worker(evidence(effects=["receipt-9"]))), assignment())
+        box.record_reports()
+        box.receipts.tasks.apply(self.log, "files", "human/1", "resolve", 2, effect="receipt-9",
+                                 decision="applied", proof="seen")
+        # The person has to type something before the lead can go on.
+        self.log.append("user.message", turn=5, text="I checked it, continue.", typed="I checked it, continue.")
+        result, = self.batch(self.registry(), decision("settle", 3, outcome="done"))
+        self.assertFalse(result.is_error, result.text)
+        box.enqueue("steer", "Amends the new prompt only")
+        box.commit(box.pending(), turn=6)
+        self.assertFalse(box.receipts.tasks.records["files"].stale)
+
+    def test_refused_launch_releases_the_claim(self):
+        from wippen.core.tool_registry import ToolApproval
+        call = ToolCall("edit", "run_subagent", dict(task="Edit", access="write", assignment={
+            "id": "files", "revision": 0, "seconds": 90, "proposal": "first"}))
+        result, = self.batch(self.registry(), call, approve=lambda _: ToolApproval(True, "user"))
+        self.assertIn("cannot grant", result.text)
+        self.log.agents.reconcile()
+        task = self.log.inbox.receipts.tasks.records["files"]
+        self.assertEqual((task.claim, task.effects, task.waiting_slot), (None, (), False))
+        self.assertIn("Not started", task.gaps[0])
+        child = self.worker(evidence())
+        self.batch(self.registry(child), assignment(revision=2, proposal="second", reason="Read instead"))
+        self.assertEqual(self.log.inbox.receipts.tasks.records["files"].claim.generation, 2)
+
+    def test_reused_proposal_is_an_error_and_unsettled_tasks_can_be_listed(self):
+        self.batch(self.registry(self.worker(evidence())), assignment())
+        result, = self.batch(self.registry(), decision("settle", proposal="first", outcome="done"))
+        self.assertTrue(result.is_error)
+        self.assertIn("Choose a new ID", result.text)
+        listing = ToolCall("list", "wait_agents", dict(targets=[], timeout=0, decision={"action": "inspect"}))
+        result, = self.batch(self.registry(), listing)
+        row, = json.loads(result.text)["unsettled"]
+        self.assertEqual((row["id"], row["revision"], row["generation"]), ("files", 2, 1))
+        drop = ToolCall("drop", "wait_agents", dict(targets=[], timeout=0, decision=dict(
+            id="files", action="drop", revision=2, proposal="drop", reason="Not needed")))
+        result, = self.batch(self.registry(), drop)
+        self.assertFalse(result.is_error, result.text)
+        result, = self.batch(self.registry(), listing)
+        self.assertEqual(json.loads(result.text)["unsettled"], [])
+
+    def test_read_only_owner_needs_no_digest_of_its_own(self):
+        from wippen.tools.builtins import builtin_registry
+        from wippen.tools.workspace import Workspace
+
+        for name in ("read", "changed", "unread"):
+            (self.root / name).write_bytes(b"first")
+        report = evidence(artifacts=[{"path": name} for name in ("read", "changed", "unread")])
+        text = "task-report " + json.dumps(dict(id="files", generation=1, proposal="item", evidence=report))
+        worker = Session(
+            reply(calls=tuple(ToolCall(name, "read_file", {"path": name}) for name in ("read", "changed"))),
+            reply(calls=(ToolCall("evidence", "send_message", dict(target=self.log.session_id, text=text)),)),
+            reply("done"))
+
+        def registry(*extra):
+            return builtin_registry(Workspace(self.root), self.log, extra_tools=extra)[0]
+
+        owner = self.subagent(worker, teams=True, read_tools=lambda: registry(*AGENT_TOOLS))
+        tools = registry(owner, *lead_tools(True))
+        self.batch(tools, assignment())
+        (self.root / "changed").write_bytes(b"second")
+        result, = self.batch(tools, decision("handoff"))
+        self.assertFalse(result.is_error, result.text)
+        task = self.log.inbox.receipts.tasks.records["files"]
+        self.assertEqual([row["path"] for row in task.handoffs[0]["verified"]], ["read"])
+        self.assertEqual(len(task.handoffs[0]["verified"][0]["sha256"]), 64)
+        changed, unread = task.gaps
+        self.assertIn("Artifact 2 digest mismatch", changed)
+        self.assertIn("Artifact 3 has no digest", unread)
 
     def test_human_hold_json_and_narrow_terminal(self):
         from types import SimpleNamespace
