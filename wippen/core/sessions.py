@@ -554,6 +554,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
     trust = HistoryTrust()
     receipts = Receipts()
     before_request = receipts.instructions
+    receipts.advance("session.started", first, 1, record["version"])
     delivered_input = False
     delivery = None
     if task is not None and 1 in targets:

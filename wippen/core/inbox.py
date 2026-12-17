@@ -89,6 +89,24 @@ class Instructions:
     corrections: tuple[Entry, ...] = ()
     # Revisions change after every steer, but the owning input stays fixed.
     task: int = 0
+    original: str = ""
+
+    @classmethod
+    def start(cls, sequence: int, text: str, typed: str | None = None) -> "Instructions":
+        """Begin a task with its request. `text` is what was sent, `typed` what the user entered."""
+        if not isinstance(text, str):
+            # Replay validates the event. Never expose a non-text field to a reviewer.
+            return cls(sequence, task=sequence)
+        # References only add file content after the typed text, and a reviewer
+        # can read those files. A custom command is typed as its name, so its
+        # expanded template is the request.
+        if isinstance(typed, str) and text.lstrip().startswith(typed.strip()):
+            text = typed
+        # Bound the copy held by each rewind boundary.
+        raw = text[:MAX_BYTES + 1].encode("utf-8", errors="replace")
+        if len(raw) > MAX_BYTES:
+            text = raw[:MAX_BYTES].decode("utf-8", errors="ignore") + f"\n[Original request truncated at {MAX_BYTES} bytes]"
+        return cls(sequence, task=sequence, original=text)
 
     def delegate(self, task: str) -> str:
         if not self.corrections:
@@ -115,7 +133,10 @@ class Receipts:
         """Apply committed records identically on the live writer and replay."""
         # Writers before v8 had no inbox. Their cancelled replies hold nothing,
         # and pausing on them would show a hint and invite a v8 record.
-        if event == "inbox.paused" or (event == "reply.finished" and data.get("stop_reason") == "cancelled"
+        if event == "session.started" and isinstance(data.get("task"), str):
+            # One-shot tasks keep their existing zero revision and steer target.
+            self.instructions = Instructions.start(0, data["task"], data.get("typed"))
+        elif event == "inbox.paused" or (event == "reply.finished" and data.get("stop_reason") == "cancelled"
                                        and version >= 8):
             self.paused = True
         elif event == "inbox.resumed":
@@ -127,7 +148,7 @@ class Receipts:
             elif event == "user.message":
                 self.wakes = 0
                 self.paused = False
-                self.instructions = Instructions(sequence, task=sequence)
+                self.instructions = Instructions.start(sequence, data.get("text"), data.get("typed"))
         elif event == "inbox.discarded":
             key, seq = data.get("id"), data.get("sequence")
             if not isinstance(key, str) or not SESSION_ID.fullmatch(key) or type(seq) is not int or seq < 1:
@@ -162,9 +183,10 @@ class Receipts:
             steers = tuple(item for item in entries if item.kind == "steer")
             if steers:
                 previous = self.instructions
-                self.instructions = Instructions(sequence, previous.revision, previous.corrections + steers, previous.task)
+                self.instructions = replace(previous, revision=sequence, amends=previous.revision,
+                                            corrections=previous.corrections + steers)
             else:
-                self.instructions = Instructions(sequence, task=sequence)
+                self.instructions = Instructions.start(sequence, entries[0].text)
         elif new_input:
             self.wakes += 1
 

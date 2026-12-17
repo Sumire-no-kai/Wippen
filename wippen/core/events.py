@@ -307,7 +307,7 @@ class EventLog:
         self._sequence += 1
         self.version = version
         self._costs = costs
-        if cancelled or event.startswith("inbox.") or event == "user.message" or "background_run_id" in data:
+        if cancelled or event.startswith("inbox.") or event in {"session.started", "user.message"} or "background_run_id" in data:
             self.inbox.receipts.advance(event, data, self._sequence, version)
         self._write_failed = False
         for listener in self._listeners:
