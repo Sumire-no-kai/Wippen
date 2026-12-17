@@ -395,7 +395,7 @@ def execute_tool_batch(
                                   report_output=invocation.report_output, tool_sequence=log.sequence,
                                   unknown_outcomes=log.unknown_outcomes,
                                   report_unknown_outcome=invocation.report_unknown_outcome,
-                                  agents=log.agents, background_approval=approve,
+                                  agents=log.agents, background_approval=approve, registry=registry,
                                   report_settlement=(failure_streak.report_later(call)
                                                      if failure_streak is not None else None))
             try:

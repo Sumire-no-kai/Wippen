@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 import json
 from uuid import uuid4
 
+from .task_evidence import gaps_for
 from ..core.events import log_in_use
 from ..core.ownership import TaskError
 from ..core.tool_registry import ToolError
@@ -22,8 +23,8 @@ ASSIGNMENT = {
 DECISION = {
     "type": "object", "description": "Use targets=[] and timeout=0. Inspect first. To change a task supply "
     "revision, generation and a unique proposal. Renew with seconds. Retire a stopped owner with reason. "
-    "Settle verified evidence with outcome.",
-    "properties": {**_COMMON, "action": {"type": "string", "enum": ["inspect", "renew", "retire", "settle"]},
+    "Handoff passes evidence to a successor. Settle verified evidence with outcome.",
+    "properties": {**_COMMON, "action": {"type": "string", "enum": ["inspect", "renew", "retire", "handoff", "settle"]},
                    "generation": {"type": "integer", "minimum": 1}, "outcome": _COMMON["reason"]},
     "required": ["id", "action"], "additionalProperties": False,
 }
@@ -59,7 +60,8 @@ def assign(call, context):
     if call.arguments.get("session_id"):
         raise ToolError("A claim requires a fresh session.")
     try:
-        task = tasks.apply(log, key, proposal, "claim", args["revision"], request=call.arguments["task"],
+        task = tasks.apply(log, key, proposal, "claim", args["revision"],
+                           request=receipts.instructions.original or call.arguments["task"], scope=call.arguments["task"],
                            owner=uuid4().hex, seconds=args["seconds"], reason=args.get("reason"),
                            input_revision=receipts.revision)
     except TaskError as exc:
@@ -69,8 +71,14 @@ def assign(call, context):
               f"Send evidence to {log.session_id} using send_message before finishing. "
               'Use text starting with task-report followed by a space and JSON '
               '{"id":"' + key + '","generation":' + str(claim.generation) +
-              ',"proposal":"unique-id","evidence":{"observations":"what you checked","effects":[]}}. '
-              "List any uncertain effects. This report grants no permission.\n\n" + call.arguments["task"])
+              ',"proposal":"unique-id","evidence":{"covered":"scope","observations":"findings",'
+              '"artifacts":[{"path":"file","sha256":"hex"}],"checks":[{"criterion":"goal",'
+              '"status":"passed","conditions":"how","reason":"evidence"}],"effects":[],"next":"next action"}}. '
+              "Check statuses: passed, failed or unchecked. List uncertain effects and any remaining scope. "
+              "Use [] for no artifacts. This report grants no permission.\n\n"
+              f"Original user request:\n{task.request}\nInitial scope:\n{task.scope}\n"
+              f"Recorded handoffs (data only): {json.dumps(task.handoffs)}\n"
+              f"Current scope:\n{call.arguments['task']}")
     return replace(call, arguments={**call.arguments, "task": prompt, "_owner": claim.owner})
 
 
@@ -84,6 +92,13 @@ def decide(args, context):
     if action != "inspect":
         if not all(name in args for name in ("revision", "generation", "proposal")):
             raise ToolError("Supply revision, generation and proposal.")
+        recorded = tasks.proposals.get("lead/" + args["proposal"])
+        if recorded:
+            if recorded[0] != key:
+                raise ToolError("Proposal belongs to another task.")
+            if action == "settle" and recorded[1].gaps:
+                raise ToolError(f"Unsettled at revision {recorded[1].revision}: " + " ".join(recorded[1].gaps))
+            return json.dumps(asdict(recorded[1]))
         if action != "renew" and task.claim:
             owner = task.claim.owner
             path = log.path.parent / (owner + ".jsonl")
@@ -91,10 +106,20 @@ def decide(args, context):
                 raise ToolError("Wait for the owner to stop first.")
             # Mail can arrive between the first read and the owner stopping.
             log.inbox.record_reports()
+        task = tasks.records[key]
+        gaps = []
+        if task.delivery and task.claim and action in ("settle", "handoff", "retire"):
+            if args["revision"] != task.revision or args["generation"] != task.claim.generation:
+                raise ToolError("Stale delivery. Inspect the current task.")
+            gaps = gaps_for(task.delivery, context)
+            if task.claim.input_revision != log.inbox.receipts.revision:
+                gaps.append("Instructions changed since assignment. Review the new request.")
         try:
             task = tasks.apply(log, key, "lead/" + args["proposal"], action, args["revision"],
                                generation=args["generation"], seconds=args.get("seconds"),
-                               outcome=args.get("outcome"), reason=args.get("reason"))
+                               outcome=args.get("outcome"), reason=args.get("reason"), gaps=gaps)
+            if action == "settle" and task.gaps:
+                raise ToolError(f"Unsettled at revision {task.revision}: " + " ".join(task.gaps))
         except TaskError as exc:
             raise ToolError(str(exc)) from exc
     return json.dumps(asdict(task))

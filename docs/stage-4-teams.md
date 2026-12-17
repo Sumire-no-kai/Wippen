@@ -91,3 +91,29 @@ and a `decision` containing `id` and `action=inspect`. Changes also require
 the observed revision, generation and a unique proposal. Use `renew` with a
 duration, `retire` with a reason after checking a stopped owner, or `settle`
 with the terminal outcome. Expiry never triggers dispatch.
+
+## Evidence format
+
+A worker sends text beginning with `task-report ` followed by one JSON object.
+The inbox supplies the sender. The lead checks the recorded owner and generation.
+
+```json
+{"id":"startup","generation":1,"proposal":"sample","evidence":{
+  "covered":"default config","observations":"fixture was empty",
+  "artifacts":[{"path":"fixture.txt","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}],
+  "checks":[{"criterion":"fresh start","conditions":"empty fixture","status":"unchecked","reason":"process stopped"}],
+  "effects":[],"next":"run the cold start check"}}
+```
+
+A lead decision names the exact task revision. New evidence changes that
+revision. A new input revision requires a fresh owner before acceptance.
+The lead checks each file using the current read tool and full file digest
+without updating its own edit permissions. A denied, unreadable or changed
+file leaves a gap. Failed, unchecked and missing checks also leave gaps.
+The lead must still compare the criteria to the request. A check marked
+passed is a worker assertion, not an independent correctness guarantee.
+
+Use `handoff` to retire a claim and record the exact report with its gaps.
+A successor receives the original request, initial scope, handoffs and current
+instructions. Even a stopped owner with no report leaves a note about unknown
+work. Each later assignment requires a reason.
