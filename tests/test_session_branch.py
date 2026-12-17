@@ -88,6 +88,9 @@ class BranchTests(unittest.TestCase):
             self.assertEqual(FileCopyStore(branch).get(copied["sha256"], copied["size_bytes"]), b"before")
             durable = restore(branch, repl.settings.started)
             self.assertEqual(durable.conversation, prefix)
+            self.assertEqual(durable.cost.record()["breakdown"], repl.log.cost.record()["breakdown"])
+            self.assertEqual(dict(durable.cost.parts)["primary"].unpriced_calls,
+                             sum(row["event"] == "model.finished" for row in events_of(branch)))
             self.assertEqual(durable.draft, repl._draft)
         finally:
             repl._close_session()

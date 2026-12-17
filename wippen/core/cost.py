@@ -15,15 +15,55 @@ class PriceCall(Protocol):
     ) -> Decimal | None: ...
 
 
+CATEGORIES = ("primary", "children", "review", "compaction", "failed")
+
+
 @dataclass(frozen=True)
 class SessionCost:
     known_usd: Decimal = Decimal(0)
     priced_calls: int = 0
     unpriced_calls: int = 0
 
+    # One level only. Equality still compares the billing totals of old and new logs.
+    parts: tuple[tuple[str, "SessionCost"], ...] = field(default=(), compare=False)
+
+    def attributed(self, name: str) -> "SessionCost":
+        return replace(self, parts=((name, replace(self, parts=())),))
+
+    def _combine(self, other: "SessionCost", sign: int) -> "SessionCost":
+        totals = SessionCost(self.known_usd + sign * other.known_usd,
+                             self.priced_calls + sign * other.priced_calls,
+                             self.unpriced_calls + sign * other.unpriced_calls)
+        if not self.parts and not other.parts:
+            return totals
+        # A child interrupted before settlement can add an unclassified gap.
+        parts = dict(self.parts or (("children", self),))
+        for name, charge in other.parts or (("children", other),):
+            parts[name] = parts.get(name, SessionCost())._combine(charge, sign)
+        return replace(totals, parts=tuple((name, value) for name, value in parts.items() if value != SessionCost()))
+
     def plus(self, other: "SessionCost") -> "SessionCost":
-        return SessionCost(self.known_usd + other.known_usd, self.priced_calls + other.priced_calls,
-                           self.unpriced_calls + other.unpriced_calls)
+        return self._combine(other, 1)
+
+    def since(self, earlier: "SessionCost") -> "SessionCost":
+        """Only the current segment of a resumed child belongs on its new link."""
+        return self._combine(earlier, -1)
+
+    @classmethod
+    def with_breakdown(cls, data: dict | None, *, child: bool = False) -> "SessionCost":
+        total = cls.from_record(data)
+        breakdown = data.get("breakdown") if isinstance(data, dict) else None
+        if isinstance(breakdown, dict) and set(breakdown) <= set(CATEGORIES):
+            result = cls()
+            for name, item in breakdown.items():
+                charge = cls.from_record(item)
+                if not isinstance(item, dict) or item != charge.record():
+                    break
+                result = result.plus(charge.attributed("children" if child and name == "primary" else name))
+            else:
+                if result == total:
+                    return result
+        return total.attributed("children") if child else total
 
     @classmethod
     def from_record(cls, data: dict | None) -> "SessionCost":
@@ -43,9 +83,12 @@ class SessionCost:
         if self.unpriced_calls:
             status = "partial" if self.priced_calls else "unknown"
         amount = format(self.known_usd, "f")
-        return {"currency": "USD", "total_usd": amount if not self.unpriced_calls else None,
-                "known_usd": amount, "priced_calls": self.priced_calls,
-                "unpriced_calls": self.unpriced_calls, "status": status}
+        result = {"currency": "USD", "total_usd": amount if not self.unpriced_calls else None,
+                  "known_usd": amount, "priced_calls": self.priced_calls,
+                  "unpriced_calls": self.unpriced_calls, "status": status}
+        if self.parts:
+            result["breakdown"] = {name: part.record() for name, part in self.parts}
+        return result
 
     def display(self) -> str:
         if self.unpriced_calls and not self.priced_calls:
@@ -122,7 +165,7 @@ class CostLedger:
     @property
     def cost(self) -> SessionCost:
         if self.began is not None:
-            return self.total.plus(SessionCost(unpriced_calls=1))
+            return self.total.plus(SessionCost(unpriced_calls=1).attributed("failed"))
         return self.total
 
     def advance(self, event: str, data: dict, when: datetime) -> tuple["CostLedger", SessionCost | None]:
@@ -135,8 +178,11 @@ class CostLedger:
             return self, self.cost
         if event not in ("model.finished", "context.compacted", "subagent.linked"):
             return self, None
-        if "cost" in data or event == "subagent.linked":
-            # A child reports its own calls. On resume prefer the prices actually recorded.
+        if event == "subagent.linked":
+            charge = SessionCost.with_breakdown(data.get("cost"), child=True)
+            return replace(self, total=self.total.plus(charge)), charge
+        if "cost" in data:
+            # On resume prefer the prices actually recorded.
             charge = SessionCost.from_record(data.get("cost"))
         elif data.get("billing") == "http_rejected":
             charge = SessionCost(Decimal(0), 1)
@@ -148,5 +194,14 @@ class CostLedger:
                 service_tier=data.get("service_tier"), compaction=event == "context.compacted",
             )
             charge = SessionCost(amount, 1) if amount is not None else SessionCost(unpriced_calls=1)
-        return replace(self, total=self.total.plus(charge),
-                       began=self.began if event == "subagent.linked" else None), charge
+        if event == "context.compacted":
+            category = "compaction"
+        elif data.get("normalized_stop_reason") in ("error", "cancelled", "context_limit") or data.get("billing"):
+            category = "failed"
+        elif self.started.get("independent_review"):
+            category = "review"
+        elif self.started.get("parent_session_id"):
+            category = "children"
+        else:
+            category = "primary"
+        return replace(self, total=self.total.plus(charge.attributed(category)), began=None), charge

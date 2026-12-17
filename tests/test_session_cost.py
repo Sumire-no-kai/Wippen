@@ -43,6 +43,36 @@ class SessionCostTests(unittest.TestCase):
             events = [json.loads(line) for line in log.path.read_text().splitlines()]
             self.assertEqual(events[6]["data"]["cost"], saved.cost.record())
 
+    def test_retry_review_and_resumed_child_reconcile(self):
+        def charge(ledger, event, amount, **fields):
+            cost = SessionCost(Decimal(amount), 1).record()
+            return ledger.advance(event, dict(fields, cost=cost), STAMP)[0]
+
+        child = CostLedger(started={"parent_session_id": "parent", "independent_review": True})
+        child = charge(child, "model.finished", "1")
+        parent = charge(CostLedger(), "model.finished", "2", normalized_stop_reason="error", attempt=1)
+        parent = charge(parent, "model.finished", "3", attempt=2)
+        parent, _ = parent.advance("subagent.linked", {"cost": child.cost.record()}, STAMP)
+        previous = child.cost
+        child, _ = child.advance("session.resumed", {"parent_session_id": "parent"}, STAMP)
+        child = charge(child, "context.compacted", "4")
+        child = charge(child, "model.finished", "5")
+        child, _ = child.advance("model.started", {}, STAMP)
+        parent, _ = parent.advance("subagent.linked", {"cost": child.cost.since(previous).record()}, STAMP)
+        parent, _ = parent.advance("session.resumed", START, STAMP)
+        self.assertEqual(parent.cost, SessionCost(Decimal("15"), 5, 1))
+        parts = parent.cost.record()["breakdown"]
+        self.assertEqual({k: v["known_usd"] for k, v in parts.items()},
+                         dict(primary="3", children="5", compaction="4", review="1", failed="2"))
+        self.assertEqual(parts["failed"]["unpriced_calls"], 1)
+        self.assertIsNone(parts["failed"]["total_usd"])
+
+    def test_legacy_and_inconsistent_links_preserve_the_authoritative_charge(self):
+        record = SessionCost(Decimal("1"), 1).record()
+        for fields in ({}, {"breakdown": {"review": SessionCost(Decimal("9"), 1).record()}}):
+            linked, _ = CostLedger().advance("subagent.linked", {"cost": {**record, **fields}}, STAMP)
+            self.assertEqual(linked.cost.record()["breakdown"], {"children": record})
+
     def test_terminal_rounding_keeps_exact_amount_in_the_record(self):
         charge = SessionCost(Decimal("0.0660253"), 1)
         self.assertEqual(charge.display(), "$0.066025")

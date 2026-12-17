@@ -1515,6 +1515,8 @@ def _new(repl: Repl, args: str) -> None:
 def _usage(repl: Repl, args: str) -> None:
     repl.display.notice(f"session    {repl.tokens:,} tokens over {repl.turn} model turns")
     repl.display.notice(f"cost       {repl._log.cost.display()}")
+    for name, charge in repl._log.cost.parts:
+        repl.display.notice(f"  {name:<12} {charge.display()}")
     if repl.context is not None:
         used, window = repl.context
         repl.display.notice(f"context    {used:,} of {window:,} tokens in the last request")

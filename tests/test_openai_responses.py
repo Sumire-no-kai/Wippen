@@ -566,5 +566,6 @@ class OpenAIResponsesTests(unittest.TestCase):
                     self.assertEqual(cost["status"], "unknown")
                     self.assertEqual(result["cost"]["status"], "partial")
                 self.assertEqual(result["cost"], rows[-1]["data"]["cost"])
+                self.assertEqual(result["cost"]["breakdown"]["compaction"], cost)
                 total = USAGE["total_tokens"] + (event["tokens"] or 0)
                 self.assertEqual((result["tokens"], rows[-1]["data"]["tokens"]), (total, total))
