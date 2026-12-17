@@ -12,7 +12,7 @@ from wippen.core.sessions import restore
 
 class OwnershipTests(TestCase):
     def setUp(self):
-        self.log = self.enterContext(EventLog(Path(self.enterContext(TemporaryDirectory()))))
+        self.log = self.enterContext(EventLog(Path(self.enterContext(TemporaryDirectory())).resolve()))
         self.log.append("session.started", task=None, interactive=True, **STARTED)
         self.now = 100
 
