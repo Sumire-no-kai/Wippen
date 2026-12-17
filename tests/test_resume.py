@@ -251,10 +251,16 @@ class ResumeTests(unittest.TestCase):
             log.append("user.message", text="Abandoned")
         with patch.object(sessions, "_records", wraps=sessions._records) as records:
             summary = find_session(directory, STARTED, log.session_id)
+            self.assertTrue(summary.still_selectable())
+            with patch("wippen.core.sessions.is_hidden", return_value=True):
+                self.assertFalse(summary.still_selectable())
             self.assertEqual(records.call_count, 1)
         rebuilt = restore(log.path, STARTED)
         self.assertEqual((summary.title, summary.inputs), (rebuilt.exchanges[0][0], len(rebuilt.exchanges)))
         self.assertEqual({row.path for row in list_sessions(directory, STARTED)}, {log.path, other.path})
+        with log.path.open("ab") as stream:
+            stream.write(b"{")
+        self.assertFalse(summary.still_selectable())
 
     def test_missing_one_shot_summary_restores_answer_and_tokens_after_repeated_resume(self):
         with EventLog(self.root / "logs") as log:
@@ -729,7 +735,10 @@ class CliTests(unittest.TestCase):
             config.mkdir()
             (config / "config.json").write_text(json.dumps({"provider": "gemini", "model": "configured-alternative"}))
             prompt.return_value.prompt.side_effect = ["Second request", "/exit"]
-            self.assertEqual(cli_main([*args, "--provider", "anthropic", "--workdir", str(root), "--resume", path.stem[:8]]), 0)
+            with patch.object(sessions, "_session_summary", wraps=sessions._session_summary) as summarize:
+                self.assertEqual(cli_main([*args, "--provider", "anthropic", "--workdir", str(root),
+                                           "--resume", path.stem[:8]]), 0)
+                self.assertEqual(summarize.call_count, 1)
             self.assertEqual(resumed.requests[0]["model"], original.requests[0]["model"])
         self.assertIn("resuming in", stderr.getvalue())
         self.assertEqual(resumed.requests[0]["messages"][:1], original.requests[0]["messages"])
