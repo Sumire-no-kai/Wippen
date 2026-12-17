@@ -207,14 +207,17 @@ for regression coverage and open work.
 The order of work [recorded on #392](https://github.com/Sumire-no-kai/Wippen/issues/392#issuecomment-7650904759)
 changed on 2026-12-17, after 0.1.0b6. The paid evaluation runs wait for their
 budget, and development continues. The small cleanups, the offline measurements
-and the two studies of archived trials are done. The next steps are:
+and the two studies of archived trials are done. The optional review now
+receives the original request of the task
+([#436](https://github.com/Sumire-no-kai/Wippen/pull/436)). The
+[isolation experiment](../bench/writer_isolation.md) for parallel writers is
+measured and recommends keeping one writer at a time. The team design in
+[#369](https://github.com/Sumire-no-kai/Wippen/pull/369) is narrowed to task
+ownership and handoff. These choices are open for the author:
 
-1. Give the optional review the original request of the task
-   ([#414](https://github.com/Sumire-no-kai/Wippen/issues/414)).
-2. Test isolation for parallel writers as an experiment. It stays off by default
-   ([#369](https://github.com/Sumire-no-kai/Wippen/pull/369)).
-3. Narrow the team design in the same draft to task ownership and handoff, and
-   settle its open details before building it.
+1. Whether to build parallel writers at all.
+2. The four details at the end of the team design, before anything is built.
+3. Whether to add the [one-shot answer schema](https://github.com/Sumire-no-kai/Wippen/issues/437).
 
 The priorities below order the MiniMax Code items among themselves.
 
