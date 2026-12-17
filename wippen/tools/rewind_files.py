@@ -1,10 +1,12 @@
 """Restore explicit file checkpoints using the built-in file write boundary."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from difflib import unified_diff
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path
+import os
 import stat
 
 from ..core.events import EventLog
@@ -40,8 +42,28 @@ def _difference(current: bytes | None, desired: bytes | None) -> str:
     return f"Current: {describe(current)}\nRestore: {describe(desired)}"
 
 
-def _restore_file(item: FileRestore, workspace: Workspace, checkpoints: FileCheckpoints,
-                  confirm: Callable[[str], bool]) -> str:
+@dataclass(frozen=True)
+class _Change:
+    path: Path
+    previous: os.stat_result | None
+    current: bytes | None
+    desired: bytes | None
+    conflict: bool
+
+    def describe(self) -> str:
+        if self.desired is None:
+            action = "remove · absent at the restore point"
+        elif self.current is None:
+            action = "create · missing from disk"
+        else:
+            action = "restore · replace with the recorded copy"
+        if self.conflict:
+            return f"conflict · changed since the recorded write, will ask before {action}"
+        return action
+
+
+def _inspect(item: FileRestore, workspace: Workspace) -> _Change | str:
+    """Read one path and return the proposed change or a reason to skip it."""
     write = item.first_write
     before = write.before
     if before is None:
@@ -69,7 +91,18 @@ def _restore_file(item: FileRestore, workspace: Workspace, checkpoints: FileChec
     if current == desired:
         return "already matches the restore point"
     actual = sha256(current).hexdigest() if current is not None else None
-    if requires_confirmation(item.last_write.sha256, actual):
+    return _Change(path, previous, current, desired, requires_confirmation(item.last_write.sha256, actual))
+
+
+def _restore_file(item: FileRestore, workspace: Workspace, checkpoints: FileCheckpoints,
+                  confirm: Callable[[str], bool]) -> str:
+    change = _inspect(item, workspace)
+    if isinstance(change, str):
+        return change
+    write = item.first_write
+    path, previous = change.path, change.previous
+    current, desired = change.current, change.desired
+    if change.conflict:
         if not confirm(f"{str(path)!r} changed since the recorded write.\n{_difference(current, desired)}"):
             return "kept the current file"
     outcome = checkpoints.capture(write.version.path, len(current) if current is not None else None, lambda: current)
@@ -84,26 +117,44 @@ def _restore_file(item: FileRestore, workspace: Workspace, checkpoints: FileChec
 
 def restore_files(log: EventLog, workspace: Workspace, point: RestorePoint, *,
                   archive_allowed: Callable[[], bool], confirm: Callable[[str], bool],
-                  notice: Callable[[str], None], source: Path | None = None) -> None:
+                  approve: Callable[[], bool], notice: Callable[[str], None], source: Path | None = None) -> bool:
     """Apply eligible file restores, with each inverse copy durable before mutation.
 
-    Apart from a log that can no longer be written, an exception means no file
-    was changed. A failure for one file is reported through `notice` instead.
+    Return whether the user accepted the plan, including any conversation
+    rewind. Keep only the eligible items, never file contents, across the prompt.
     """
     if not archive_allowed():
         raise ToolError("File restoration requires a private log directory outside the workspace.")
     plan = file_restore_plan(source or log.path, point)
+    notice("Files changed only by shell commands are not covered.")
     for message in plan.notices:
         notice(message)
     if not plan.files:
         notice("No built-in file writes were recorded for this restore point.")
-        return
+    eligible = []
+    for item in plan.files:
+        try:
+            change = _inspect(item, workspace)
+        except (OSError, ValueError, KeyError, ReadError, ToolError) as exc:
+            change = str(exc)
+        if isinstance(change, str):
+            description = f"skip · {change}"
+        else:
+            eligible.append(item)
+            description = change.describe()
+        notice(f"{item.first_write.version.path!r} · {description}")
+        del change
+    if not approve():
+        return False
+    if not eligible:
+        return True
     lineage = {"source_session_id": source.stem} if source is not None else {}
     log.append("files.rewind_started", input_sequence=point.sequence, **lineage)
     checkpoints = FileCheckpoints(log, log.sequence, archive_allowed)
-    for item in plan.files:
+    for item in eligible:
         try:
             message = _restore_file(item, workspace, checkpoints, confirm)
         except (OSError, ValueError, KeyError, ReadError, ToolError) as exc:
             message = f"could not restore the file. {exc}"
         notice(f"{item.first_write.version.path!r} · {message}")
+    return True

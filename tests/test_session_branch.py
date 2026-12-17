@@ -121,7 +121,9 @@ class BranchTests(unittest.TestCase):
             source = repl.log.path
             repl.send("Second input")
             repl.log.mark_untrusted("after-prefix", "parent")
-            self.branch(repl, "2", "yes")
+            with patch.object(repl.display, "notice") as notice:
+                self.branch(repl, "2", "yes")
+            self.assertTrue(any("restore ·" in c.args[0] for c in notice.call_args_list))
             self.assertNotEqual(repl.log.path, source)
             self.assertEqual(self.path.read_bytes(), b"before")
             self.assertFalse(repl.log.untrusted)
