@@ -1,8 +1,8 @@
 # Task ownership and handoff
 
-Design draft for [Stage 4](stage-4-research.md#order-of-work). Nothing on
-this page is implemented. The [December 17 decision](plan.md#decision-record)
-limits the first design to answering two questions. Who may finish this
+Design for [Stage 4](stage-4-research.md#order-of-work). Nothing on this
+page is implemented yet. The [December 17 decisions](plan.md#decision-record)
+limit the first version to answering two questions. Who may finish this
 task now? What evidence will the next owner receive?
 
 ## Ownership
@@ -47,24 +47,25 @@ must reconcile the receipt before any replacement can proceed.
 
 ## Later
 
-- Parallel writing, checkout integration, retention and cleanup remain an
-  [isolated experiment](https://github.com/Sumire-no-kai/Wippen/pull/435).
+- Parallel writing, checkout integration, retention and cleanup are put off
+  after the [isolation experiment](../bench/writer_isolation.md).
 - Defer dependency scheduling, automatic replacement, team creation commands,
   additional roles, shared budgets and dashboards.
 
-## Decisions for the author
+## Decisions
 
-1. **Claim count.** One claim, or a bounded automatic replacement for verified
-   repeatable work. Start with one. Every later claim needs a recorded decision
-   by the lead, after a handoff or after checking what a stopped owner left.
-   The task's existing token and cost limits bound repeated decisions.
-2. **Task cap.** A small fixed limit on unsettled tasks, or one the owner
-   configures. Start with a fixed cap of 16 and measure pressure before adding
-   configuration. The number is a starting guess, not a measurement. Creating a
-   task above the cap returns an error and ends nothing. This proposal does not
-   change child concurrency.
-3. **Expiry.** Renew by explicit lead acknowledgement or on any progress
-   message. Prefer explicit renewal so unrelated mail cannot extend a claim.
-4. **M4 evidence.** Scripted replay alone, or replay plus a run of the installed
-   command against a local server that injects faults. Prefer both, as outlined
-   in the [acceptance draft](m4-acceptance.md). Neither needs a paid call.
+The author settled these on 2026-12-17.
+
+1. **Claim count.** A task starts with one claim. Nothing replaces it
+   automatically. Every later claim needs a recorded decision by the lead,
+   after a handoff or after checking what a stopped owner left. The task's
+   existing token and cost limits bound repeated decisions.
+2. **Task cap.** At most 16 tasks can be unsettled. The number is a starting
+   guess, not a measurement, so measure pressure before adding configuration.
+   Creating a task above the cap returns an error and ends nothing. Child
+   concurrency does not change.
+3. **Expiry.** Only an explicit renewal, acknowledged by the lead, extends a
+   claim. Unrelated mail cannot.
+4. **M4 evidence.** Scripted replay, plus a run of the installed command against
+   a local server that injects faults, as described in
+   [M4 evidence](m4-acceptance.md). Neither needs a paid call.

@@ -13,9 +13,9 @@ Each step depends on the ones above it unless noted.
 3. **Error recovery for M4.** It changes the loop and the adapters, so it starts after step 1's loop changes have merged.
 4. **Rules as items, then `recall`**, designed in [rules and recall](stage-4-memory.md). Conversation rules use the re-appended block from context layer 2, and `recall` reads the saved outputs from layer 0, so this follows step 1.
 5. **Messaging:** an inbox per session, typing during a run, background children with completion notices, then messages to and from running children. Built as described in [session messaging](messaging.md).
-6. **Parallel writers** remain an [isolation experiment](https://github.com/Sumire-no-kai/Wippen/pull/435).
+6. **Parallel writers** were tried as an [isolation experiment](../bench/writer_isolation.md) and are put off.
 7. **Teams** start with [ownership and handoff](stage-4-teams.md) using the existing messaging layer.
-8. **M4 acceptance**, written like [M3's](m3-acceptance.md). See the [M4 acceptance draft](m4-acceptance.md).
+8. **M4 acceptance**, written like [M3's](m3-acceptance.md). The [planned M4 checks](m4-acceptance.md) have not run yet.
 
 ## Subagent messaging and steering
 
