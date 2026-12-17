@@ -92,11 +92,17 @@ class Instructions:
     original: str = ""
 
     @classmethod
-    def start(cls, sequence: int, text: str) -> "Instructions":
-        # Bound the copy held by each rewind boundary.
+    def start(cls, sequence: int, text: str, typed: str | None = None) -> "Instructions":
+        """Begin a task with its request. `text` is what was sent, `typed` what the user entered."""
         if not isinstance(text, str):
             # Replay validates the event. Never expose a non-text field to a reviewer.
             return cls(sequence, task=sequence)
+        # References only add file content after the typed text, and a reviewer
+        # can read those files. A custom command is typed as its name, so its
+        # expanded template is the request.
+        if isinstance(typed, str) and text.lstrip().startswith(typed.strip()):
+            text = typed
+        # Bound the copy held by each rewind boundary.
         raw = text[:MAX_BYTES + 1].encode("utf-8", errors="replace")
         if len(raw) > MAX_BYTES:
             text = raw[:MAX_BYTES].decode("utf-8", errors="ignore") + f"\n[Original request truncated at {MAX_BYTES} bytes]"
@@ -129,7 +135,7 @@ class Receipts:
         # and pausing on them would show a hint and invite a v8 record.
         if event == "session.started" and isinstance(data.get("task"), str):
             # One-shot tasks keep their existing zero revision and steer target.
-            self.instructions = Instructions.start(0, data.get("typed", data["task"]))
+            self.instructions = Instructions.start(0, data["task"], data.get("typed"))
         elif event == "inbox.paused" or (event == "reply.finished" and data.get("stop_reason") == "cancelled"
                                        and version >= 8):
             self.paused = True
@@ -142,7 +148,7 @@ class Receipts:
             elif event == "user.message":
                 self.wakes = 0
                 self.paused = False
-                self.instructions = Instructions.start(sequence, data.get("typed", data.get("text", "")))
+                self.instructions = Instructions.start(sequence, data.get("text"), data.get("typed"))
         elif event == "inbox.discarded":
             key, seq = data.get("id"), data.get("sequence")
             if not isinstance(key, str) or not SESSION_ID.fullmatch(key) or type(seq) is not int or seq < 1:

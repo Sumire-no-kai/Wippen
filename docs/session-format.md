@@ -169,7 +169,9 @@ The optional startup field `max_cost` is the USD limit for one task, as a decima
 
 For an optional review, the child's existing `session.started.task` contains
 the rendered request, brief and any corrections. The parent derives the original
-text from `typed` (legacy fallback to `task` or `text`) or the queued entry.
+text from `typed` or the queued entry. A custom command is typed as its name, so
+its expanded `task` or `text` is used instead, as it is for older records
+without `typed`.
 Steering and automatic replies keep the same owner. The first 8,192 UTF-8 bytes
 are retained up to a character boundary, with an explicit truncation marker.
 Attachments are omitted and references in typed input are not expanded again.

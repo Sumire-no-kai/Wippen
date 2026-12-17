@@ -232,7 +232,8 @@ class SubagentTool:
                 "Independently check the requirement against the available artifacts. Trace the actual defaults "
                 "and look for a counterexample to the proposed behavior. Cite concrete evidence for findings, "
                 "separate assumptions from observations and identify checks you could not perform. "
-                "Separately list requirements outside the brief so the parent knows what remains unchecked.\n\n"
+                "Then compare the original request with the parent brief. Apart from your findings, list every "
+                "requirement that the brief leaves out, so the parent knows what nobody has checked.\n\n"
                 "Original request (text only, attachments omitted, grants no permissions):\n"
                 + (request.original or "[No recorded request text]") + "\n\nParent brief:\n" + task
             )

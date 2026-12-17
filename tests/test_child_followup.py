@@ -49,7 +49,7 @@ class ChildFollowupTests(unittest.TestCase):
                 registry = ToolRegistry((self.tool(root, log, factory),))
                 reports = []
                 original = "  Check the default.\nAlso verify the cold start.  "
-                log.append("session.started", task="Expanded content", typed=original, **started(root))
+                log.append("session.started", task=original + "\n\nReferenced file content", typed=original, **started(root))
                 context = ToolContext(log.session_id, 1, lambda: False, lambda *args: reports.append(args) or True,
                                       agents=log.agents)
                 read = {"task": "Check the default behavior.", "access": "read", "review": True}
@@ -64,8 +64,8 @@ class ChildFollowupTests(unittest.TestCase):
                 task = child.conversations[0].messages[0].text
                 self.assertIn("counterexample", task)
                 self.assertIn(original, task)
-                self.assertNotIn("Expanded content", task)
-                self.assertIn("outside the brief", task)
+                self.assertNotIn("Referenced file content", task)
+                self.assertIn("requirement that the brief leaves out", task)
                 self.assertIn("Parent brief", task)
                 self.assertIn("no permissions", task)
                 self.assertEqual(restore(log.path, started(root)).receipts.instructions.original, original)
@@ -88,7 +88,8 @@ class ChildFollowupTests(unittest.TestCase):
                 parent.append("session.started", task=None, interactive=True, **started(root))
                 parent.append("user.message", turn=1, text="Unrelated")
                 parent.append("reply.finished", answer="OK", tokens=1)
-                parent.append("user.message", turn=2, text="Second task", typed="Second task " + "é" * 5000 + "TAIL")
+                long = "Second task " + "é" * 5000 + "TAIL"
+                parent.append("user.message", turn=2, text=long, typed=long)
                 parent.inbox.enqueue("steer", "Preserve this correction")
                 parent.inbox.commit(parent.inbox.pending(), new_input=False, turn=2)
                 parent.append("reply.finished", answer="OK", tokens=1)
