@@ -43,6 +43,15 @@ class SessionCostTests(unittest.TestCase):
             events = [json.loads(line) for line in log.path.read_text().splitlines()]
             self.assertEqual(events[6]["data"]["cost"], saved.cost.record())
 
+    def test_interrupted_compaction_keeps_its_category_across_resume(self):
+        ledger, _ = CostLedger().advance("context.compaction_started", {}, STAMP)
+        ledger, _ = ledger.advance("session.resumed", START, STAMP)
+        ledger, _ = ledger.advance("model.started", {}, STAMP)
+        parts = ledger.cost.record()["breakdown"]
+        self.assertEqual(parts["compaction"]["unpriced_calls"], 1)
+        self.assertEqual(parts["failed"]["unpriced_calls"], 1)
+        self.assertEqual(ledger.cost.unpriced_calls, 2)
+
     def test_retry_review_and_resumed_child_reconcile(self):
         def charge(ledger, event, amount, **fields):
             cost = SessionCost(Decimal(amount), 1).record()

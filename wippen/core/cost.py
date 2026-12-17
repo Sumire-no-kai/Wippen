@@ -161,11 +161,12 @@ class CostLedger:
     total: SessionCost = SessionCost()
     began: datetime | None = None
     price: PriceCall | None = None
+    pending_category: str = "failed"
 
     @property
     def cost(self) -> SessionCost:
         if self.began is not None:
-            return self.total.plus(SessionCost(unpriced_calls=1).attributed("failed"))
+            return self.total.plus(SessionCost(unpriced_calls=1).attributed(self.pending_category))
         return self.total
 
     def advance(self, event: str, data: dict, when: datetime) -> tuple["CostLedger", SessionCost | None]:
@@ -173,7 +174,8 @@ class CostLedger:
         if event in ("session.started", "session.resumed"):
             return replace(self, started=data, total=self.cost, began=None), None
         if event in ("model.started", "context.compaction_started"):
-            return replace(self, total=self.cost, began=when), None
+            category = "compaction" if event == "context.compaction_started" else "failed"
+            return replace(self, total=self.cost, began=when, pending_category=category), None
         if event == "session.finished":
             return self, self.cost
         if event not in ("model.finished", "context.compacted", "subagent.linked"):
