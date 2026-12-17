@@ -95,6 +95,17 @@ class BranchTests(unittest.TestCase):
         self.assertEqual(summaries[branch.stem].forked_from, source.stem)
         self.assertEqual(summaries[source.stem].inputs, 2)
         self.assertEqual(summaries[branch.stem].inputs, 1)
+        # The list agrees with resume on the cost, and the source's open input
+        # does not mark the closed branch as interrupted.
+        self.assertEqual(summaries[branch.stem].cost, durable.cost)
+        self.assertFalse(summaries[branch.stem].interrupted)
+        lines = branch.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.assertIn('"session.finished"', lines[-1])
+        for kept, interrupted in ((len(lines) - 1, True), (second["sequence"] - 1, False)):
+            branch.write_text("".join(lines[:kept]), encoding="utf-8")
+            row, = [item for item in list_sessions(self.directory, repl.settings.started) if item.path == branch]
+            self.assertEqual(row.interrupted, interrupted)
+        branch.write_text("".join(lines), encoding="utf-8")
         probe = EventLog(self.directory)
         with probe:
             probe.append("session.started", task="Look back", **repl.settings.started)

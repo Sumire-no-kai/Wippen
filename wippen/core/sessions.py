@@ -87,6 +87,21 @@ class SessionSummary:
     inputs: int
     workdir: str | None = None
     forked_from: str | None = None
+    name: str | None = None
+    git_branch: str | None = None
+    cost: SessionCost = SessionCost()
+    # The last process wrote no session.finished: it crashed or was killed.
+    interrupted: bool = False
+    # Why this session cannot continue with the current settings, or None.
+    unavailable: str | None = None
+
+    @property
+    def label(self) -> str:
+        """The name the user gave, otherwise the first line of the first message."""
+        if self.name:
+            return self.name
+        lines = self.title.strip().splitlines()
+        return lines[0] if lines else "(empty)"
 
 
 @dataclass(frozen=True)
@@ -186,45 +201,77 @@ def _rewind_targets(stream: BinaryIO, through_sequence: int | None) -> set[int]:
     return targets
 
 
-def list_sessions(log_dir: Path, started: dict | None, *, exclude: str | None = None) -> list[SessionSummary]:
+def list_sessions(
+    log_dir: Path, started: dict | None, *, exclude: str | None = None, other_routes: bool = False,
+) -> list[SessionSummary]:
     """Sessions for the same directory, provider and model, newest first.
 
     Child sessions, sessions without any input and sessions that another
-    process holds open are left out.
+    process holds open are left out. With `other_routes`, sessions in the same
+    directory that need another provider, preset or model are included too,
+    with the reason in `unavailable`, so a picker can explain why they cannot
+    be chosen instead of hiding them.
     """
     sessions = [summary for path in log_dir.glob("*.jsonl")
-                if (summary := _session_summary(path, started, exclude)) is not None]
+                if (summary := _session_summary(path, started, exclude, other_routes=other_routes)) is not None]
     return sorted(sessions, key=lambda session: session.updated, reverse=True)
 
 
+def _other_route(first: dict, started: dict | None) -> str | None:
+    """Why a log cannot continue with the current settings: "" for another directory."""
+    differing = [field for field in MATCHING_FIELDS if started is not None and first.get(field) != started.get(field)]
+    if not differing:
+        return None
+    if "workdir" in differing:
+        return ""
+    return "started with " + "/".join(str(first[field]) for field in ("provider", "preset", "model") if first.get(field))
+
+
 def _session_summary(path: Path, started: dict | None, exclude: str | None,
-                     reference: str = "") -> SessionSummary | None:
-    """Project just the first kept input and count, without decoding stored media."""
+                     reference: str = "", *, other_routes: bool = False) -> SessionSummary | None:
+    """Read what a list row shows, without replaying the conversation or decoding stored media."""
     try:
         if not path.is_file() or is_hidden(path):
             return None
         with path.open("rb") as stream:
             records = _records(_complete_lines(stream))
-            opening = last = next(records, None)
+            opening = next(records, None)
             if (opening is None or opening["event"] != "session.started" or opening["session_id"] == exclude
                     or is_hidden(path, opening["session_id"])
                     or not opening["session_id"].startswith(reference)):
                 return None
             first = opening["data"]
+            unavailable = _other_route(first, started)
             if "parent_session_id" in first or first.get("memory_dream") or (
-                    started is not None and any(first.get(field) != started.get(field) for field in MATCHING_FIELDS)):
+                    unavailable is not None and not (other_routes and unavailable)):
                 return None
             task = first.get("task")
             title, count = (task, 1) if task is not None else (None, 0)
-            forked_from, _, forked_input = _fork_record(first)
+            forked_from, fork_sequence, forked_input = _fork_record(first)
+            name, git_branch, updated = None, first.get("git_branch"), opening["time"]
+            # A branch starts with its source's records, which say nothing
+            # about how the branch's own processes ended.
+            process_open = forked_from is None
+            # Recorded charges only: a listing does not price older calls again.
+            costs, _ = CostLedger().advance("session.started", first, updated)
             before_input = {1: (None, 0)} if task is not None else {}
             pending = None
             active = 1 if task is not None else None
             withdrawn = calls = recovery = legacy = False
-            for last in records:
-                event, data = last["event"], last["data"]
+            for record in records:
+                event, data = record["event"], record["data"]
+                if event == "session.renamed":
+                    # A label does not make the session newer in the list.
+                    name = data["name"] if isinstance(data.get("name"), str) and data["name"] else name
+                    continue
+                updated = record["time"]
+                costs, _ = costs.advance(event, data, updated)
+                if event == "session.resumed":
+                    git_branch = data.get("git_branch")
+                if event in {"session.resumed", "session.finished"} and record["sequence"] >= (fork_sequence or 0):
+                    process_open = event == "session.resumed"
                 if event == "user.message":
-                    active = last["sequence"]
+                    active = record["sequence"]
                     pending = before_input[active] = (title, count)
                     title = _field(data, "typed", str, default=data["text"]) if count == 0 else title
                     count += 1
@@ -270,8 +317,10 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
     fallback = (forked_input or {}).get("typed") or (
         "[Branch]" if forked_from else "[Withdrawn input]" if withdrawn else "[Interrupted input]"
     )
-    return SessionSummary(path, opening["session_id"], last["time"].astimezone(),
-                          fallback if title is None else title, count, first.get("workdir"), forked_from)
+    return SessionSummary(path, opening["session_id"], updated.astimezone(),
+                          fallback if title is None else title, count, first.get("workdir"), forked_from,
+                          name=name, git_branch=git_branch if isinstance(git_branch, str) else None,
+                          cost=costs.cost, interrupted=process_open, unavailable=unavailable)
 
 
 def find_session(

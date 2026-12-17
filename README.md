@@ -271,7 +271,9 @@ from your command directories appear as slash commands.
 
 To pick up where you left off, `--continue` opens the latest session for the
 same directory and model, `--resume` lists earlier sessions to choose from, and
-`/resume` switches sessions from inside the REPL. The conversation is rebuilt
+`/resume` switches sessions from inside the REPL. In the development checkout,
+`/resume -` goes back to the previous session, and `/rename` names a session in
+the list. The conversation is rebuilt
 from the session's event log, and new events are appended to the same log. In the development checkout, use `/rewind` to restore the conversation or recorded file changes, and `/branch` to start a session from before a selected input. [Drafts and restore points](docs/trying-wippen.md#drafts-and-restore-points)
 
 ## Layered configuration

@@ -12,6 +12,7 @@ import sys
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from decimal import Decimal
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -56,7 +57,10 @@ from ..core.rule_items import RuleError, SessionRules
 from ..core.branching import fork_session
 from ..core.input_draft import InputDraft, input_draft
 from ..core.file_versions import UNREAD_VERSION, earlier_file_versions
-from ..core.sessions import ResumeError, RestoredSession, SessionSummary, find_session, instructions_message, list_sessions, restore, restore_before_input
+from ..core.sessions import (
+    ResumeError, RestoredSession, SessionNotFound, SessionSummary, find_session, instructions_message, list_sessions,
+    restore, restore_before_input,
+)
 from ..core.tool_registry import MandatoryApproval, ToolApproval, ToolError, ToolRegistry
 from ..core.tool_batches import RepeatedFailure
 from ..safety.policy import EDIT_ACTIONS
@@ -202,6 +206,8 @@ class Repl:
         self._attachments: list[MediaBlock] = []
         self._typed_command: str | None = None
         self._refused_turn: int | None = None
+        # The session left by the last switch, for `/resume -`.
+        self._previous_session: str | None = None
         self._completion_notices: list[str] = []
         self._task_baseline: TaskBaseline | None = None
         bindings = KeyBindings()
@@ -838,10 +844,12 @@ class Repl:
         self._exit_status = 0
 
     def resume(self, reference: str | None = None) -> None:
-        """Switch to an earlier session: by ID prefix, or chosen from a list."""
+        """Switch to an earlier session: by ID prefix, `-` for the previous one, or chosen from a list."""
         current = self._log.session_id if self._log is not None else None
         try:
-            if reference:
+            if reference == "-":
+                summary = self._previous(current)
+            elif reference:
                 summary = find_session(self.settings.log_dir, self.settings.started, reference, exclude=current)
             else:
                 summary = self._pick("enter keeps this session", exclude=current)
@@ -878,6 +886,30 @@ class Repl:
         self.display.recap(restored.session_id, restored.exchanges)
         self._session_notices()
         return True
+
+    def _previous(self, current: str | None) -> SessionSummary:
+        if self._previous_session is None:
+            raise ResumeError("There is no previous session to return to.")
+        try:
+            return find_session(self.settings.log_dir, self.settings.started, self._previous_session, exclude=current)
+        except SessionNotFound as exc:
+            raise ResumeError(
+                "The previous session cannot be resumed: it has no messages, was archived or deleted, "
+                "or another process has it open."
+            ) from exc
+
+    def rename(self, name: str) -> None:
+        """Label this session in the picker. Nothing is sent to the model."""
+        name = " ".join(name.split())
+        if not name:
+            self.display.error("Give the session a name: /rename NAME")
+            return
+        if len(name) > 100:
+            self.display.error("A session name can have at most 100 characters.")
+            return
+        self.log.append("session.renamed", name=name)
+        self.display.notice(f"renamed · {name}")
+        self.display.line()
 
     def _manual_compaction_budget(self) -> tuple[int, int]:
         prepared = self._model.prepare(self.conversation, allow_tools=True)
@@ -1215,20 +1247,43 @@ class Repl:
                 ) from exc
 
     def _pick(self, cancel: str, *, exclude: str | None = None) -> SessionSummary | None:
-        """List up to ten earlier sessions and read the number of one."""
-        sessions = list_sessions(self.settings.log_dir, self.settings.started, exclude=exclude)[:10]
-        if not sessions:
-            self.display.notice("No earlier sessions for this directory and model.")
+        """List the newest sessions in this directory and read the number of one.
+
+        The list stops at ten sessions that can continue here. Up to ten that
+        need another provider, preset or model are shown among them, dimmed and
+        without a number, so they do not seem lost and cannot crowd out the rest.
+        """
+        rows: list[SessionSummary] = []
+        for session in list_sessions(self.settings.log_dir, self.settings.started, exclude=exclude, other_routes=True):
+            if sum((row.unavailable is None) == (session.unavailable is None) for row in rows) < 10:
+                rows.append(session)
+            if sum(row.unavailable is None for row in rows) == 10:
+                break
+        if not rows:
+            self.display.notice("No earlier sessions in this directory.")
             return None
-        for number, session in enumerate(sessions, 1):
-            title = session.title.strip().splitlines()[0] if session.title.strip() else "(empty)"
-            count = f"{session.inputs} message" + ("" if session.inputs == 1 else "s")
+        sessions = [row for row in rows if row.unavailable is None]
+        now = datetime.now().astimezone()
+        number = 0
+        for session in rows:
+            start = f"{_age(session.updated, now):<10}  {_fit(session.label, 40):<40}"
+            if session.unavailable is not None:
+                self.display.line([("class:dim", f"     ·  {start}  · {session.unavailable}")])
+                continue
+            number += 1
+            details = [f"{session.inputs} message" + ("" if session.inputs == 1 else "s"), session.cost.display()]
+            if session.git_branch is not None:
+                details.append(session.git_branch)
             if session.forked_from:
-                count += f" · branch of {session.forked_from[:8]}"
-            self.display.line([
-                ("", f"    {number:>2}  {session.updated:%m-%d %H:%M}  {_fit(title, 48)}"),
-                ("class:dim", "  · "), ("", count),
-            ])
+                details.append(f"branch of {session.forked_from[:8]}")
+            line = [("", f"    {number:>2}  {start}"), ("class:dim", "  · " + " · ".join(details))]
+            if session.interrupted:
+                # The last process wrote no session.finished: it crashed or was killed.
+                line += [("class:dim", " · "), ("class:accent", "interrupted")]
+            self.display.line(line)
+        if not sessions:
+            self.display.notice("None of these can continue with the current provider and model.")
+            return None
         try:
             answer = PromptSession(input=self._input, output=self._output).prompt(
                 FormattedText([("", f"    number to resume ({cancel}): ")]), style=STYLE,
@@ -1238,7 +1293,9 @@ class Repl:
             return None
         if not answer:
             return None
-        if not answer.isdigit() or not 1 <= int(answer) <= len(sessions):
+        # isdigit() also accepts characters such as a superscript two, which
+        # int() rejects, as it does numbers with thousands of digits.
+        if not answer.isdecimal() or len(answer) > 3 or not 1 <= int(answer) <= len(sessions):
             self.display.error("No session with that number.")
             return None
         return sessions[int(answer) - 1]
@@ -1247,6 +1304,7 @@ class Repl:
         if self._log is None:
             return
         log, self._log = self._log, None
+        self._previous_session = log.session_id
         try:
             if self.settings.close_session_extensions is not None:
                 self.settings.close_session_extensions()
@@ -1403,6 +1461,20 @@ def _describe_call(arguments: object) -> str:
     return json.dumps(arguments, ensure_ascii=False, separators=(", ", ": "))
 
 
+def _age(when: datetime, now: datetime) -> str:
+    """How long ago, coarse enough to scan. After a week, the date."""
+    seconds = (now - when).total_seconds()
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{int(seconds // 60)} min ago"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)} h ago"
+    if seconds < 7 * 86400:
+        return f"{int(seconds // 86400)} d ago"
+    return f"{when:%Y-%m-%d}"
+
+
 def _fit(text: str, width: int) -> str:
     """Cut a line that does not fit, keeping its start."""
     return text if len(text) <= width else text[:max(0, width - 1)] + "…"
@@ -1430,6 +1502,10 @@ def _exit(repl: Repl, args: str) -> None:
 
 def _resume(repl: Repl, args: str) -> None:
     repl.resume(args or None)
+
+
+def _rename(repl: Repl, args: str) -> None:
+    repl.rename(args)
 
 
 def _new(repl: Repl, args: str) -> None:
@@ -1507,7 +1583,8 @@ BUILTIN_COMMANDS = (
     Command("exit", "quit Wippen", _exit, aliases=("quit", "q")),
     Command("help", "list commands and keys", _help),
     Command("new", "start a new session with an empty conversation", _new),
-    Command("resume", "continue an earlier session in this directory", _resume),
+    Command("rename", "name this session in the resume list", _rename),
+    Command("resume", "continue an earlier session in this directory; - returns to the previous one", _resume),
     Command("usage", "tokens, context and the last reply's timings", _usage),
     Command("todo", "show the task list", _todo),
 )
