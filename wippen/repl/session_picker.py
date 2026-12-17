@@ -6,6 +6,7 @@ from datetime import datetime
 from prompt_toolkit import PromptSession
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.utils import get_cwidth
 
 from ..core.session_lifecycle import LifecycleError, archive, archived_sessions, session_path
 from ..core.session_visibility import is_hidden, shorten
@@ -29,8 +30,26 @@ def preview(row: SessionSummary, started: dict) -> str:
     return f"You: {shorten(user, 160)}\nReply: {shorten(reply, 240) or '(no reply)'}"
 
 
-def row_text(row, now, number):
-    start = f"{_age(row.updated, now):<10}  {shorten(row.label, 40):<40}"
+def _fold(text, width):
+    """Split by terminal columns, where a wide character takes two."""
+    line = ""
+    for char in text:
+        if get_cwidth(line + char) > width:
+            yield line
+            line = ""
+        line += char
+    yield line
+
+
+def _column(text, width):
+    text = shorten(text, width)
+    if get_cwidth(text) > width:
+        text = next(_fold(text, width - 1)) + "…"
+    return text + " " * (width - get_cwidth(text))
+
+
+def row_text(row, now, number, width=40):
+    start = f"{_age(row.updated, now):<10}  {_column(row.label, width)}"
     if row.unavailable is not None:
         return [("class:dim", f"     ·  {start}  · {shorten(row.unavailable, 100)}")]
     details = [f"{row.inputs} message" + ("" if row.inputs == 1 else "s"), row.cost.display()]
@@ -66,10 +85,11 @@ class Picker:
     def selected(self):
         return self.available[self.index] if 0 <= self.index < len(self.available) else None
 
-    def lines(self):
+    def lines(self, columns=sys.maxsize):
         # Count compatible sessions separately so unavailable rows never crowd them out.
         start = self.index // 10 * 10 if self.selected() else 0
         number = dim = 0
+        page = []
         for row in self.matches:
             if row.unavailable:
                 if number < start or dim == 10:
@@ -79,9 +99,41 @@ class Picker:
                 number += 1
                 if number <= start:
                     continue
-            yield row, row_text(row, self.now, number)
+            page.append((row, number))
             if number == start + 10:
                 break
+        # Selectable rows share one label width, so their details line up.
+        shared = self.label_width([item for item in page if not item[0].unavailable], columns)
+        for row, number in page:
+            width = self.label_width([(row, number)], columns) if row.unavailable else shared
+            yield row, row_text(row, self.now, number, width)
+
+    def label_width(self, page, columns):
+        """The label gives way on a narrow terminal, so the rest of a row still fits after the marker."""
+        others = max((sum(get_cwidth(text) for _, text in row_text(row, self.now, number, 1)) - 1
+                      for row, number in page), default=0)
+        return min(40, max(10, columns - 2 - others))
+
+    def screen(self, view, cancel, columns):
+        """The prompt, which cuts a line that does not fit the terminal."""
+        result = FormattedText([("class:dim", f"{view} · ↑↓ move · Ctrl+P preview · Ctrl+G switch archive view\n")])
+        chosen = self.selected()
+        if self.detail and chosen is not None:
+            # A preview replaces the list, so a short terminal has room for it.
+            row = "".join(text for _, text in row_text(chosen, self.now, self.index + 1)).strip()
+            for text in (row, *self.detail.splitlines()):
+                result.extend(("", f"  {line}\n") for line in _fold(text, max(20, columns - 3)))
+        else:
+            # On a short terminal, the list scrolls to the marked row.
+            for row, line in self.lines(columns):
+                marker = ("class:accent [SetCursorPosition]", "› ") if row is chosen else ("", "  ")
+                result.extend([marker, *line, ("", "\n")])
+            if self.detail:
+                result.append(("", self.detail + "\n"))
+        if not self.available:
+            result.append(("class:dim", "No matching sessions available.\n"))
+        result.append(("", f"Filter or number ({cancel}): "))
+        return result
 
 
 def pick(repl, cancel, exclude):
@@ -129,15 +181,7 @@ def pick(repl, cancel, exclude):
 
     def prompt():
         view = "Archived · Enter restores and resumes" if archived else "Sessions"
-        result = FormattedText([("class:dim", f"{view} · ↑↓ move · Ctrl+P preview · Ctrl+G switch archive view\n")])
-        for row, line in menu.lines():
-            result.extend([("class:accent", "› " if row is menu.selected() else "  "), *line, ("", "\n")])
-        if not menu.available:
-            result.append(("class:dim", "No matching sessions available.\n"))
-        if menu.detail:
-            result.append(("", menu.detail + "\n"))
-        result.append(("", f"Filter or number ({cancel}): "))
-        return result
+        return menu.screen(view, cancel, session.output.get_size().columns)
 
     if not interactive:
         if not rows:
