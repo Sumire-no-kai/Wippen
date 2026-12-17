@@ -60,7 +60,7 @@ The table separates implemented behaviour from remaining work across the twelve 
 | Design only | 44, 54, 47, 48, 50 | The existing child limits, shared writer lease and optional review are the starting point. Isolate writes and verify integration first, then add team claims and acceptance against a particular revision. |
 
 Follow the [stage 4 order of work](stage-4-research.md#order-of-work), after
-the release and evaluation work that the [plan](plan.md#work-from-the-minimax-code-comparison) puts first.
+the cleanups and measurements that the [plan](plan.md#work-from-the-minimax-code-comparison) puts first.
 Keep the [session journal](session-format.md) authoritative for what the model
 saw. The cases below describe both regressions to prevent and checks still
 needed for M4. M4 acceptance remains open.

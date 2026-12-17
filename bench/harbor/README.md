@@ -97,6 +97,36 @@ Every one of the 32 tasks gives the agent 28,800 seconds, and the largest
 container declares 16 CPUs and 16,384 MB (`live-database-cutover`). Size the
 host and the concurrency `-n` for that, and keep each task's own limits.
 
+### Held-out tasks
+
+Several changes to Wippen were prompted by failures on the 32 tasks, so the
+`gpt-6.2-sol` comparison also runs 16 tasks that had no part in its development
+([decision of 2026-12-17](../../docs/plan.md)). Picked on 2026-12-17 from
+`task.toml` metadata alone:
+
+1. Take the 66 tasks at v4.1.0 without the 32 above. The remaining 34 are in
+   Science, ML, Hardware and Media.
+2. Leave out `fp8-rmsnorm-gemm`, `jax-speedrun-gpu` and `math-eval-grader`,
+   which ask for a GPU. That leaves 31.
+3. In each category, sort by the SHA-256 of `wippen-held-out-2026-12-17:<task>`
+   and take the first 7 of 14 in Science, 4 of 8 in ML, 3 of 5 in Hardware and
+   2 of 4 in Media.
+
+```sh
+HELD_OUT=(gsea-proteomics glycan-ms2-elucidation atrx-vep-crispr foodstuff-beta-activity
+  coq-block-bound biped-contact-dynamics protein-autointerp-disulfide
+  batched-eval-parity embedding-drift-monitor mp-checkpoint-consolidation sglang-qwen-burst
+  freecad-spring-clip freecad-platform-drawing retro-console-soc
+  satb-audio-transcription layout-config-recreation)
+echo "${#HELD_OUT[@]} tasks"  # 16
+```
+
+Each gives the agent 28,800 seconds, and the largest container declares 4
+CPUs and 8,192 MB. Until the comparison has run, nobody working on Wippen opens
+the statement, tests, solution or trial logs of any of the 34 tasks. Once a held-out
+task has prompted a change, it is no longer held out: pick a new set from
+the 15 tasks left over, by the same order.
+
 ## 2. Check the dataset version
 
 The leaderboard validates every trial against one dataset version. Confirm
@@ -367,6 +397,9 @@ run_category operations "${OPERATIONS[@]}"
 run_category security "${SECURITY[@]}"
 ```
 
+In the Sol comparison, run `run_category held-out "${HELD_OUT[@]}"` first, with the
+same release. That adds 80 trials.
+
 Each trial writes its `result.json` under `jobs/<job-name>/` when it ends.
 After an interruption, `harbor jobs resume -p jobs/<job-name>` keeps the
 finished trials and runs the rest. It refuses a changed configuration, and
@@ -399,6 +432,10 @@ trials each, and the subset's rate is the mean over all 160. Put Wippen and
 the row side by side per task, per category and over the 32 tasks, each with
 its number of trials. Publish the comparison alongside the leaderboard,
 naming the 32 tasks, and never as a Terminal-Bench 4.1 score.
+
+Report the 16 held-out tasks in their own table with their 80 trials, next to
+the row's trials of the same tasks. Do not pool them with the 32. Their categories
+differ, so a gap between the two sets is not by itself evidence of fitting.
 
 Each harness keeps its own output and compaction policies
 ([decision of 2026-12-08](../../docs/plan.md)). List the known request
