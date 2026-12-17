@@ -40,13 +40,16 @@ def approve_preview(session) -> bool:
     return checkpoint_prompt(session, "Apply these changes? [y/N] ").lower() in {"y", "yes"}
 
 
-def run_file_restore(session, workspace, point: RestorePoint, *, source: Path | None = None) -> bool:
+def run_file_restore(session, workspace, point: RestorePoint, *, source: Path | None = None,
+                     with_conversation: bool = False) -> bool:
     def confirm(message: str) -> bool:
         session.display.notice(message)
         return checkpoint_prompt(session, "Overwrite this file? [y/N] ").lower() in {"y", "yes"}
 
     return restore_files(session.log, workspace, point, archive_allowed=session.private_archive_allowed,
-                         approve=lambda: approve_preview(session), confirm=confirm,
+                         # With nothing to apply there is nothing to ask.
+                         approve=lambda changes: not (changes or with_conversation) or approve_preview(session),
+                         confirm=confirm,
                          notice=session.display.notice, source=source)
 
 
@@ -77,7 +80,7 @@ def connect_checkpoints(repl, workspace) -> None:
             if mode in {"1", "3"}:
                 started = session.log.sequence
                 try:
-                    if not run_file_restore(session, workspace, point):
+                    if not run_file_restore(session, workspace, point, with_conversation=boundary is not None):
                         return
                 except (ResumeError, OSError, ValueError, ToolError) as exc:
                     # A restore records its start before it changes any file, so

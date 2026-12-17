@@ -90,9 +90,12 @@ class RewindTests(unittest.TestCase):
                 self.command(repl, "1", "3", "")
             self.assertTrue(any("conflict ·" in c.args[0] for c in notice.call_args_list))
             self.path.write_bytes(b"before")
+            # Nothing is left to apply, so only the conversation still needs an answer.
             with patch.object(repl.display, "notice") as notice:
-                self.command(repl, "1", "3", "")
+                self.command(repl, "1", "3")
             self.assertTrue(any("skip ·" in c.args[0] for c in notice.call_args_list))
+            self.command(repl, "1", "1", "")
+            self.assertEqual(repl.conversation, conversation)
         finally:
             repl._close_session()
 

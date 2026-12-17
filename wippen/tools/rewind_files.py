@@ -117,11 +117,15 @@ def _restore_file(item: FileRestore, workspace: Workspace, checkpoints: FileChec
 
 def restore_files(log: EventLog, workspace: Workspace, point: RestorePoint, *,
                   archive_allowed: Callable[[], bool], confirm: Callable[[str], bool],
-                  approve: Callable[[], bool], notice: Callable[[str], None], source: Path | None = None) -> bool:
+                  approve: Callable[[bool], bool], notice: Callable[[str], None], source: Path | None = None) -> bool:
     """Apply eligible file restores, with each inverse copy durable before mutation.
 
     Return whether the user accepted the plan, including any conversation
-    rewind. Keep only the eligible items, never file contents, across the prompt.
+    rewind. `approve` learns whether any file would change. Keep only the
+    eligible items, never file contents, across the prompt.
+
+    Apart from a log that can no longer be written, an exception means no file
+    was changed. A failure for one file is reported through `notice` instead.
     """
     if not archive_allowed():
         raise ToolError("File restoration requires a private log directory outside the workspace.")
@@ -144,7 +148,7 @@ def restore_files(log: EventLog, workspace: Workspace, point: RestorePoint, *,
             description = change.describe()
         notice(f"{item.first_write.version.path!r} · {description}")
         del change
-    if not approve():
+    if not approve(bool(eligible)):
         return False
     if not eligible:
         return True

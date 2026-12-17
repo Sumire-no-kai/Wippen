@@ -99,7 +99,7 @@ class CheckpointTests(unittest.TestCase):
                     on_text=lambda _: None, registry=registry, approve_tool=lambda _: ToolApproval(True, "user"),
                 )
                 restore_files(log, workspace, RestorePoint(1, "Replace."), archive_allowed=lambda: True,
-                              approve=lambda: True, confirm=self.fail, notice=notices.append)
+                              approve=lambda _: True, confirm=self.fail, notice=notices.append)
             path.chmod(0o600)
             self.assertEqual(path.read_bytes(), b"replaced")
             records = [json.loads(line) for line in log.path.read_text(encoding="utf-8").splitlines()]
