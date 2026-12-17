@@ -6,6 +6,7 @@ from .sessions import ResumeError, _complete_lines, _records
 
 def _uncertain(path, lead, owner):
     pending = {}
+    unknown = []
     with path.open("rb") as stream:
         records = _records(_complete_lines(stream))
         first = next(records, None)
@@ -18,13 +19,17 @@ def _uncertain(path, lead, owner):
                 if not isinstance(name, str):
                     raise ResumeError("Invalid operation name.")
                 if name in ("run_command", "edit_file", "write_file", "run_subagent") or name.startswith("mcp__"):
-                    pending[data["call_id"]] = f"{name} at owner record {row['sequence']}"
+                    pending[data.get("turn"), data["call_id"]] = f"{name} at owner record {row['sequence']}"
             elif row["event"] == "tool.finished":
+                # A later turn can reuse a tool ID. Its result cannot resolve
+                # an earlier operation that is waiting for human evidence.
+                key = data.get("turn"), data["call_id"]
                 if data.get("outcome") == "unknown":
-                    pending[data["call_id"]] = f"Unknown result at owner record {row['sequence']}"
+                    pending.pop(key, None)
+                    unknown.append(f"Unknown result at owner record {row['sequence']}")
                 elif data["status"] == "completed":
-                    pending.pop(data["call_id"], None)
-    return list(pending.values())
+                    pending.pop(key, None)
+    return [*unknown, *pending.values()]
 
 
 def check_holds(log):
