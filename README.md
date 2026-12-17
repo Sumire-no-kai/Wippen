@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>wippen</code> · said <em>WIP-en</em> · <a href="https://wippen.sumirenokai.com">Website</a> · <a href="docs/plan.md">Plan</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/brand/">Brand</a>
+  <code>wippen</code> · said <em>WIP-en</em> · <a href="https://wippen.sumirenokai.com/">Website</a> · <a href="docs/plan.md">Plan</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/brand/">Brand</a>
 </p>
 
 ---
@@ -27,9 +27,9 @@ Wippen is an open-source Python harness for running a coding agent locally from 
 
 The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, compatible Chat Completions endpoints and Gemini Interactions. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck.
 
-**In development · Stage 4.** Stage 3, safety, reached its milestone on 2026-12-06. The `wippen` package runs tasks through four protocols. By default it asks before edits and shell commands. On macOS and Linux, approved commands run in a sandbox by default and reach the network only through approved destinations. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan ](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
+**In development · Stage 4.** Stage 3, safety, reached its milestone on 2026-12-06. The `wippen` package runs tasks through four protocols. By default it asks before edits and shell commands. On macOS and Linux, approved commands run in a sandbox by default and reach the network only through approved destinations. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
 
-The development checkout also includes:
+Wippen 0.1.0b6 also includes the following features.
 
 - Personal rules, cross-project recall, approved memory inherited by children and confirmed background dreaming.
 - Archive, restore and confirmed deletion of closed sessions and their derived logs.
@@ -51,13 +51,13 @@ One command installs Wippen with uv and a managed Python 3.13, so Python does no
 **macOS, Linux and WSL**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b5/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b6/install.sh | sh
 ```
 
 **Native Windows PowerShell**
 
 ```powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b5/install.ps1')))
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b6/install.ps1')))
 ```
 
 Run `wippen` afterward. Open a new terminal first if the executable directory was just added to `PATH`. Run the same installer again to upgrade, or set `WIPPEN_VERSION` to install an exact version. Linux and WSL need the distribution's `bubblewrap` package for the confined shell. The scripts print its install command when it is missing.
@@ -254,11 +254,10 @@ input line and the status line below it are redrawn. Press Enter to send,
 Esc then Enter or Ctrl+J for a new line, Ctrl+C to stop the current turn,
 and Ctrl+C twice, Ctrl+D or `/exit` (also `/quit` or `/q`) to quit. `/help`
 lists the commands. Turn, token and USD limits are unset by default.
-`--max-turns` applies to each run. In the development checkout, if you set
-`--token-budget` or `--max-cost`, the task shares those limits with its
-children, corrections and automatic replies; 0.1.0b5 applies them to each
-message. A new prompt at idle or a separate task queued with Tab starts a
-fresh allowance. See [task budgets](docs/messaging.md#when-does-a-task-get-a-new-budget).
+`--max-turns` applies to each run. Starting in 0.1.0b6, a task shares any
+`--token-budget` or `--max-cost` limit with its children, corrections and
+automatic replies. A new prompt at idle or a separate task queued with Tab
+starts a fresh allowance. See [task budgets](docs/messaging.md#when-does-a-task-get-a-new-budget).
 
 The session has the same tools as a one-shot run: reading, searching,
 editing and writing files, running commands, a todo list, read and write child
@@ -271,10 +270,12 @@ from your command directories appear as slash commands.
 
 To pick up where you left off, `--continue` opens the latest session for the
 same directory and model, `--resume` lists earlier sessions to choose from, and
-`/resume` switches sessions from inside the REPL. In the development checkout,
-`/resume -` goes back to the previous session, and `/rename` names a session in
-the list. The conversation is rebuilt
-from the session's event log, and new events are appended to the same log. In the development checkout, use `/rewind` to restore the conversation or recorded file changes, and `/branch` to start a session from before a selected input. [Drafts and restore points](docs/trying-wippen.md#drafts-and-restore-points)
+`/resume` switches sessions from inside the REPL. Use `/rename NAME` to give
+the current session a name in the list and `/resume -` to return to the
+previous session. Wippen rebuilds the conversation from the session's event
+log and appends new events to the same log. Use `/rewind` to restore the
+conversation or recorded file changes, and `/branch` to start a session
+from before a selected input. [Drafts and restore points](docs/trying-wippen.md#drafts-and-restore-points)
 
 ## Layered configuration
 
