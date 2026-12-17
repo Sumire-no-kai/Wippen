@@ -133,6 +133,7 @@ when implementing the corresponding feature.
 ### Rewind preview
 
 **P1, [63. File preview](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime/src/turns/diff-rewind.ts#L39)** can proceed independently of messaging.
+It landed in [#429](https://github.com/Sumire-no-kai/Wippen/pull/429) on 2026-12-17. The cases below are its regression checks.
 Reuse [rewind](../wippen/core/rewind.py) and the existing
 [checkpoint scope](stage-4-checkpoints.md#decisions). For each path, show
 restore, create, remove, conflict or skip, with the reason. Show the selected
@@ -146,6 +147,10 @@ such as changes made only by shell commands.
 ### Measurement and automation
 
 Establish the P1 baselines before changing the catalog or compaction policy.
+On 2026-12-17 the first three landed: offline regressions (78) in
+[#425](https://github.com/Sumire-no-kai/Wippen/pull/425), request prefix (10) in
+[#432](https://github.com/Sumire-no-kai/Wippen/pull/432) and whole-task cost (11) in
+[#421](https://github.com/Sumire-no-kai/Wippen/pull/421). The one-shot answer schema (71) is open.
 Keep [Tapedeck's CLI boundary](plan.md#design-principles) and use the
 [Harbor results reader](../bench/harbor/results.py) to cross-check accounting.
 
