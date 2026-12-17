@@ -167,6 +167,19 @@ Each `model.finished` and submitted `context.compacted` event carries a `cost` o
 
 The optional startup field `max_cost` is the USD limit for one task, as a decimal string. A task begins with a prompt sent at idle or an item queued with Tab; its corrections, agent mail and automatic replies share the same limit. A bounded task uses the difference between its current recorded cost and the cost when it started. On reaching the amount it ends with `cost_limit`; earlier tasks keep their charges in the session summary.
 
+The optional `cost.breakdown` on child links, session summaries, one-shot
+results and Harbor's `wippen_cost` partitions charges by activity. Each
+present entry has the same amount and count fields as the total. Omitted
+categories have no calls. Compaction attempts belong to `compaction` even
+inside a child. Interrupted or failed generation attempts, including starts
+left open, belong to `failed`. Otherwise the optional `independent_review: true`
+on a child start selects `review` for that run, other delegated calls use
+`children`, and direct calls use `primary`. An ordinary follow-up starts a
+new segment. Legacy links without a reconcilable breakdown use `children`.
+A branch includes the retained prefix once. A crash can leave work outside
+a parent's links. Harbor reads the linked logs themselves, including children
+identified by the originating tool call. Original usage stays on each attempt.
+
 `subagent.linked.cost` records the workload of one originating child call. A follow-up links the same `child_session_id` with a new `call_id` and only that follow-up's usage and cost. The child appends `session.resumed`, the new `user.message`, `reply.finished` and `session.finished` to its own log. `session.finished.cost` and the one-shot final JSON report the cumulative estimate. Resume sums the individual events, including native compaction and linked children, and ignores session and reply summaries to prevent double counting. Earlier logs without cost fields can use the selected catalog when their origin, model and metering are known. A generation or compaction start without a completion contributes one billing gap. Terminal views round to six decimal places. JSON and JSONL keep decimal amounts without terminal rounding.
 
 The models.dev API and schema were checked on 2026-12-02. Wippen maps the Anthropic and Responses adapters to `anthropic` and `openai`, Gemini Interactions to `google`, and the official DeepSeek and Kimi Chat endpoints to `deepseek` and `moonshotai`. Compatible proxies, custom endpoints and unreported rates stay unpriced. The same catalog provides published context, input and output limits. [Catalog API](https://models.dev/api.json) · [Source and MIT license](https://github.com/anomalyco/models.dev) · [Schema](https://github.com/anomalyco/models.dev/blob/dev/packages/core/src/schema-v2.ts) · [Gemini usage fields](https://aistudio.google.com/api-reference/interactions-api)

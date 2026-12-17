@@ -262,6 +262,8 @@ class SubagentTool:
             session_timeout_seconds=self._timeout, child_depth=self._depth, child_workspace_write=writable,
             **configuration,
         )
+        if call.arguments.get("review"):
+            fields["independent_review"] = True
         if request is not None and request.corrections:
             fields["parent_input_revision"] = request.revision
             fields["parent_steers"] = [row.sequence for row in request.corrections]
@@ -324,9 +326,7 @@ class SubagentTool:
                 job.follow(event, data)
             if parent.report_child_cost is None:
                 return
-            current = log.cost
-            charge = SessionCost(current.known_usd - prior.known_usd, current.priced_calls - prior.priced_calls,
-                                 current.unpriced_calls - prior.unpriced_calls)
+            charge = log.cost.since(prior)
             if event in ("model.started", "context.compaction_started", "session.finished"):
                 parent.report_child_cost(charge)
             elif event in ("model.finished", "context.compacted"):

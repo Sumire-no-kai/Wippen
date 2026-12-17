@@ -205,7 +205,7 @@ Wippen still applies explicit deny rules, hook vetoes and its built-in file, con
 | Enter while running | On an interactive macOS or Linux terminal, steer before the next model request. If the answer is already complete, the correction starts the next reply, before queued input and while unsent text stays in the editor. |
 | Tab while running | On an interactive macOS or Linux terminal, send the text as a separate input after this answer. Running input is literal, so `@` references are neither completed nor expanded; Tab right after an unfinished one queues nothing and says so. While idle, Tab still completes. |
 | `/rules` | List active personal rules and their remaining instruction space |
-| `/usage` | Session tokens, context use, the last reply's timings and the log path |
+| `/usage` | Session tokens, cost by activity (including unpriced work), context use, the last reply's timings and the log path |
 | `/<name> text` | Run a custom command |
 
 `@` accepts `@src/app.py`, `@"notes with spaces.md"` and `@src/app.py#20-45` for a line range. A UTF-8 text file up to 256 KB is included in full, and a directory adds a one-level listing. Larger text files are passed by path only. PNG, JPEG, GIF, WebP and PDF references attach the file instead.

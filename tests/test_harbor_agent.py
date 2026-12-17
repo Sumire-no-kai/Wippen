@@ -37,6 +37,9 @@ class HarborWiringTests(unittest.TestCase):
             "known_usd": "1.122", "complete_usd": "1.12", "total_usd": None,
             "unpriced_calls": 1, "invalid_trials": 0,
         })
+        tracked = trial(SessionCost(Decimal("1.12"), 1).attributed("primary"))
+        self.assertEqual(job_spend([tracked, tracked])["breakdown"]["primary"]["known_usd"], "2.24")
+        self.assertNotIn("breakdown", job_spend([tracked, complete]))
         missing = job_spend([None, {}, {"metadata": {"wippen_cost": {"currency": "EUR"}}},
                              {**complete, "cost_usd": 9}, trial(SessionCost(unpriced_calls=2))])
         self.assertEqual(missing["invalid_trials"], 4)
@@ -221,6 +224,10 @@ class HarborWiringTests(unittest.TestCase):
             self.assertEqual((result["n_input_tokens"], result["n_cache_tokens"], result["n_output_tokens"],
                               result["cost_usd"]), (60, 18, 24, .03))
             self.assertEqual(result["metadata"]["wippen_compactions"], {"primary": 2, "children": 1})
+            parts = result["metadata"]["wippen_cost"]["breakdown"]
+            self.assertEqual(parts["children"]["known_usd"], "0.02")
+            self.assertEqual(parts["primary"]["known_usd"], "0.01")
+            self.assertEqual(parts["compaction"]["priced_calls"], 5)
             self.assertIn("container-trusted mode (docker)", audit_rows(path, limit=None, allow_partial=True)[0])
 
     def test_interrupted_trial_keeps_known_usage_without_claiming_totals(self):
