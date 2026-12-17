@@ -302,12 +302,12 @@ class EventLog:
         self._file.flush()
         if (cancelled or "inbox" in data or "background_run_id" in data or event in {
                 "inbox.discarded", "inbox.paused", "inbox.resumed",
-                "file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}):
+                "task.changed", "file.before_write", "file.written", "files.rewind_started", "conversation.rewound"}):
             os.fsync(self._file.fileno())
         self._sequence += 1
         self.version = version
         self._costs = costs
-        if cancelled or event.startswith("inbox.") or event in {"session.started", "user.message"} or "background_run_id" in data:
+        if cancelled or event.startswith("inbox.") or event in {"session.started", "user.message", "task.changed"} or "background_run_id" in data:
             self.inbox.receipts.advance(event, data, self._sequence, version)
         self._write_failed = False
         for listener in self._listeners:
