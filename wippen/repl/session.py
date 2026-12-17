@@ -118,6 +118,7 @@ class ReplSettings:
     rules: SessionRules | None = None
     on_session_open: Callable[["Repl"], None] | None = None
     on_start: Callable[["Repl"], None] | None = None
+    startup_selection: SessionSummary | None = None
 
     @property
     def has_task_budget(self) -> bool:
@@ -1213,9 +1214,16 @@ class Repl:
             if (change := rules.change_message(restored.rules)) is not None:
                 self.log.append("rules.changed", **rules.change_fields(), message=change)
                 self.add_message(UserMessage(change))
+
     def _restore_at_start(self, resume: str) -> RestoredSession | None:
         """Find and rebuild the session to continue, or explain why a new one starts."""
         try:
+            # Replay validates the route and workspace. The writer still
+            # rechecks visibility and the byte boundary under its lock.
+            selected = self.settings.startup_selection
+            if (selected is not None and selected.session_id == resume
+                    and selected.path.parent == self.settings.log_dir and selected.still_selectable()):
+                return self._restore(selected.path)
             if resume == "pick":
                 summary = self._pick("enter starts a new session")
                 if summary is None:

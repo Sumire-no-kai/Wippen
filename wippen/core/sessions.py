@@ -94,6 +94,20 @@ class SessionSummary:
     interrupted: bool = False
     # Why this session cannot continue with the current settings, or None.
     unavailable: str | None = None
+    selected_state: os.stat_result | None = field(default=None, repr=False, compare=False)
+
+    def still_selectable(self) -> bool:
+        """Reuse an explicit startup selection only while its log is unchanged."""
+        previous = self.selected_state
+        if previous is None:
+            return False
+        try:
+            current = self.path.stat()
+            return (os.path.samestat(previous, current) and current.st_size == previous.st_size
+                    and current.st_mtime_ns == previous.st_mtime_ns and current.st_ctime_ns == previous.st_ctime_ns
+                    and not is_hidden(self.path, self.session_id) and not log_in_use(self.path))
+        except OSError:
+            return False
 
     @property
     def label(self) -> str:
@@ -234,6 +248,7 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
         if not path.is_file() or is_hidden(path):
             return None
         with path.open("rb") as stream:
+            selected_state = os.fstat(stream.fileno()) if reference else None
             records = _records(_complete_lines(stream))
             opening = next(records, None)
             if (opening is None or opening["event"] != "session.started" or opening["session_id"] == exclude
@@ -320,7 +335,8 @@ def _session_summary(path: Path, started: dict | None, exclude: str | None,
     return SessionSummary(path, opening["session_id"], updated.astimezone(),
                           fallback if title is None else title, count, first.get("workdir"), forked_from,
                           name=name, git_branch=git_branch if isinstance(git_branch, str) else None,
-                          cost=costs.cost, interrupted=process_open, unavailable=unavailable)
+                          cost=costs.cost, interrupted=process_open, unavailable=unavailable,
+                          selected_state=selected_state)
 
 
 def find_session(

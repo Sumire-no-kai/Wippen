@@ -240,6 +240,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     if args.image and (args.task is None or args.fake):
         parser.error("--image requires a one-shot task with a model provider.")
     saved = None
+    args.startup_selection = None
     if not args.fake:
         if args.resume not in (None, "pick", "latest") and args.task is None:
             try:
@@ -258,6 +259,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
                 if not args.workdir.is_dir():
                     parser.error(f"The saved working directory {str(args.workdir)!r} no longer exists or is not a directory.")
                 args.resume = candidate.session_id
+                args.startup_selection = candidate
         try:
             workspace = Workspace(args.workdir, args.add_dir, load_dir_config=args.load_dir_config,
                                   writable=args.add_write_dir)
@@ -1065,7 +1067,7 @@ def _run_provider(
                     close_extensions=close_extensions, offline_shell=primary_shell_offline, network=network,
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
-                    prepare_session=prepare_session, rules=rules,
+                    prepare_session=prepare_session, rules=rules, startup_selection=args.startup_selection,
                     on_session_open=(lambda session: memory_notice(session, memory, opening_notes()))
                     if config.memory.read != "off" or config.memory.write != "off" else None,
                     on_start=offer_dream,
