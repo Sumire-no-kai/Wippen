@@ -30,6 +30,31 @@ and [Windows ARM](https://github.com/Sumire-no-kai/Wippen/actions/runs/500035912
 include built-in writes and path checks. No shell confinement, physical
 console, large checkout, external filter or crash during an atomic write was tested.
 
+The 80 ms delay decides these times, because overlap can never save more than
+one delay. What carries over is the fixed cost. Three runs of the independent
+case per delay on the same macOS host on 2026-12-17 gave these medians:
+
+| Delay per writer | Serial ms | Isolated ms | Isolated minus one delay |
+| ---: | ---: | ---: | ---: |
+| 0.08 s | 185 | 165 | 85 |
+| 1 s | 2036 | 1105 | 105 |
+| 3 s | 6039 | 3106 | 106 |
+
+Two checkouts of two files plus integration therefore cost about 0.1 s here,
+and about 0.35 to 0.5 s in the Windows runs above. A checkout grows with the
+repository. The median of five `git worktree add --detach` calls on fresh
+clones, same host and date, and the size of the checked-out files:
+
+| Repository | Files | One checkout ms | One checkout MB |
+| --- | ---: | ---: | ---: |
+| Wippen at 694c867 | 315 | 70 | 4.0 |
+| OpenHands software-agent-sdk at 1d2e6374d | 2,334 | 397 | 29.0 |
+| OpenCode at d58e2b8325 | 15,764 | 1,815 | 218.4 |
+
+Files that Git ignores, such as installed dependencies and build output, are
+missing from a fresh checkout. Recreating them is not measured and can cost
+more than the checkout itself.
+
 - Independent work requires no resolution. Both modes kept both additions.
 - For the same file, the parent keeps the first edit and the second proposal.
   A scripted reviewer reapplies the second append to the latest content.
@@ -39,12 +64,15 @@ console, large checkout, external filter or crash during an atomic write was tes
   requires a free destination. The fixture supplies one explicitly.
 - Interruption after the first committed write requires checking the journal
   and current digests, then applying only the remaining edit. Any mismatch
-  fails the experiment. All temporary checkouts are discarded after inspection.
+  fails the experiment. The fixture raises the interruption inside the same
+  process. It does not kill the process or restart from the journal. All
+  temporary checkouts are discarded after inspection.
 
-Keep serial writers for now. Checkout overhead exceeded the scripted overlap on
-both Windows hosts. The other hosts saved tens of milliseconds before human
-review. A feature would require durable ownership and recovery across crashes,
+Keep serial writers for now. Time is not the reason. Writers that work for
+minutes would gain far more from overlap than a checkout costs. The reasons are
+what a feature has to own: durable ownership and recovery across crashes,
 confined checkouts, approval and conflict UI, arbitrary patch handling, space
-reservations and safe retention of dirty trees. Each would need ongoing platform
-tests. These two-file runs cannot estimate actual project savings. The owner can
-revisit the decision with representative repository sizes and measured review time.
+reservations, ignored files that a checkout lacks and safe retention of dirty
+trees. Each would need ongoing platform tests. These fixtures also do not show
+how often real tasks split into independent edits, or how long a parent needs to
+review two results. The owner can revisit the decision with evidence on both.
