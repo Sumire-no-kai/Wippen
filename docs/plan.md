@@ -212,8 +212,10 @@ receives the original request of the task
 ([#436](https://github.com/Sumire-no-kai/Wippen/pull/436)). The
 [isolation experiment](../bench/writer_isolation.md) for parallel writers is
 done, and Wippen keeps one writer at a time. [Task ownership and handoff](stage-4-teams.md)
-is opt-in with `--teams`. The [M4 evidence](m4-acceptance.md) is ready for
-the author to review. M4 remains open pending that review.
+is opt-in with `--teams`. The next steps are:
+
+1. The author reviews the [M4 evidence](m4-acceptance.md). M4 remains open until then.
+2. Qualify native Windows on a physical computer before the next release.
 
 The [one-shot answer schema](https://github.com/Sumire-no-kai/Wippen/issues/437)
 is put off.
@@ -414,3 +416,4 @@ Quotations marked "in my words" are English translations of what I said in Chine
 | 2026-12-17 | Keep one writer at a time. Parallel writers are not built for now. The [isolation experiment](../bench/writer_isolation.md) stays under `bench/` and can be repeated ([#435](https://github.com/Sumire-no-kai/Wippen/pull/435)). Look at this again when there is evidence that real tasks often split into independent edits, and of how long reviewing two results takes. | In my words: "write it into the plan as suggested". The experiment lost no changes, and two checkouts of a tiny repository cost about 0.1 s on macOS, so time is not the reason. A feature would have to own crash recovery, conflict and approval UI, checkouts that lack ignored files and platform tests, and nothing yet shows that the work needs it. |
 | 2026-12-17 | The open details of [task ownership and handoff](stage-4-teams.md) ([#369](https://github.com/Sumire-no-kai/Wippen/pull/369)). A task starts with one claim, and every later claim is a recorded decision by the lead. At most 16 tasks can be unsettled. A claim is extended only by explicit renewal, never by other messages. M4 is shown by scripted replay and by running the installed command against a local server that injects faults, so it does not wait for Tapedeck. | In my words: "write it into the plan as suggested". One claim rules out automatic retries, and existing token and cost limits bound repeated decisions by the lead. The cap of 16 is a starting guess, not a measurement, and reaching it returns an error without ending the run. The run from outside the process shares no code with the replay tests, and neither check needs a paid call. |
 | 2026-12-17 | Put off the one-shot answer schema ([#437](https://github.com/Sumire-no-kai/Wippen/issues/437)). The issue stays open with the proposal. | In my words: "write it into the plan as suggested". The proposal checks the answer only after the run, which a calling script can do in a few lines, and nobody has asked for it yet. |
+| 2026-12-17 | Qualify native Windows on a physical computer before the next release instead of after the `gpt-6.2-sol` comparison. I go through a checklist of input, display, approvals, files, sessions and recovery after a killed process. CI also gets the [installed fault cases](../bench/m4_installed.py) on Windows. | In my words: "move it ahead of the release". The comparison waits for its budget and has no date, so Windows would have waited with it. CI runs the offline suite on Windows x64 and Arm, but nothing has covered a physical console, an input method or a killed process there. |
