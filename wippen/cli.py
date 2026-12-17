@@ -1154,6 +1154,9 @@ def _run_provider(
                     on_text=display, context_policy=ContextPolicy(args.compact_after_turn, args.compact_at),
                     registry=opening.registry, approve_tool=approve_yes, context_prefix=started["system"], max_cost=args.max_cost,
                 )
+            if args.teams:
+                from .core.task_effects import check_holds
+                check_holds(log)
             log.append(
                 "session.finished", answer=result.answer, stop_reason=result.stop_reason, tokens=result.tokens,
                 **({"input_disposition": "withdrawn", "input_sequence": 1} if result.input_withdrawn else {}),
@@ -1166,7 +1169,7 @@ def _run_provider(
     except KeyboardInterrupt:
         return 130
 
-    print(_one_shot_json(log, todos, result.answer, result.stop_reason, result.tokens))
+    print(_one_shot_json(log, todos, result.answer, result.stop_reason, result.tokens, teams=args.teams))
     if result.stop_reason == "cancelled":
         return 130
     if result.input_withdrawn:
@@ -1263,12 +1266,14 @@ def _add_configured_folders(args: argparse.Namespace, config: RuntimeConfig, wor
         workspace.add_root(root)
 
 
-def _one_shot_json(log: EventLog, todos: SessionTodos, answer: str, stop_reason: str, tokens: int) -> str:
+def _one_shot_json(log: EventLog, todos: SessionTodos, answer: str, stop_reason: str, tokens: int, *, teams=False) -> str:
     """Serialize the same public fields whether or not the first input was admitted."""
     return json.dumps({
         "answer": answer, "stop_reason": stop_reason, "tokens": tokens,
         "session_id": log.session_id if log.sequence else None,
         "event_log": str(log.path) if log.sequence else None, "todos": todos.items, "cost": log.cost.record(),
+        **({"waiting_tasks": {key: task.effects for key, task in log.inbox.receipts.tasks.records.items()
+                              if task.effects}} if teams else {}),
     })
 
 

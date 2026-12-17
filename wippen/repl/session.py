@@ -1489,7 +1489,19 @@ def _todo(repl: Repl, args: str) -> None:
 
 
 def _tasks(repl: Repl, args: str) -> None:
+    from ..core.ownership import TaskError
+    from ..core.task_effects import check_holds
+    from .team_view import lines, resolve, wrap
+
     try:
+        if repl._composer is None:
+            check_holds(repl.log)
+        if args.startswith("resolve "):
+            if repl._composer is not None:
+                raise TaskError("Resolve effects at the idle prompt.")
+            resolve(repl.log, args[8:])
+            repl.display.notice("Decision recorded. No operation was sent.")
+            args = ""
         if args:
             command, _, value = args.partition(" ")
             if args == "resume" and repl._composer is None:
@@ -1506,19 +1518,29 @@ def _tasks(repl: Repl, args: str) -> None:
                 return
             repl.log.inbox.discard(int(value))
             repl.display.notice(f"Discarded pending message #{value}.")
+        def notice(text):
+            if not repl.log.inbox.receipts.tasks.records:
+                repl.display.notice(text)
+                return
+            for line in wrap(text, max(8, repl._columns() - 4)):
+                repl.display.notice(line)
+
         pending = repl.log.inbox.pending()
-        repl.display.notice(f"Parent {repl.log.session_id}. Input revision {repl.log.inbox.receipts.revision}. "
+        notice(f"Parent {repl.log.session_id}. Input revision {repl.log.inbox.receipts.revision}. "
                             f"{len(pending)} pending messages.")
         request = repl.log.inbox.receipts.instructions
         if request.corrections:
             sources = ", ".join(f"#{item.sequence}" for item in request.corrections)
-            repl.display.notice(f"Corrections {sources} amend revision {request.amends}.")
+            notice(f"Corrections {sources} amend revision {request.amends}.")
+        if repl.log.inbox.receipts.tasks.records:
+            for line in lines(repl.log, repl._columns()):
+                repl.display.notice(line)
         for summary in repl.log.agents.summaries():
-            repl.display.notice(summary)
+            notice(summary)
         for row in pending:
             held = " (earlier task, held)" if row.kind == "steer" and row.target != request.task else ""
-            repl.display.notice(f"#{row.sequence} {row.kind}{held} from {row.sender} ({len(row.text.encode())} bytes)")
-    except (InboxError, ToolError) as exc:
+            notice(f"#{row.sequence} {row.kind}{held} from {row.sender} ({len(row.text.encode())} bytes)")
+    except (InboxError, TaskError, ToolError) as exc:
         repl.display.error(str(exc))
 
 

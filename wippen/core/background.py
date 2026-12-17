@@ -15,7 +15,7 @@ from .cost import SessionCost, tokens_unknown
 from .events import EventLog, log_in_use
 from .inbox import InboxError, MAX_WAKES
 from .messages import ToolResult
-from .tool_registry import ToolError
+from .tool_registry import SlotUnavailable, ToolError
 
 
 def _timestamp() -> str:
@@ -233,7 +233,7 @@ class Agents:
     def start(self, job: Job, work: Callable[[], str], *, limit: int, turn: int, call_id: str, cancelled) -> str:
         receipts = self.log.inbox.receipts
         if sum(key not in receipts.delivered for key in receipts.runs) >= limit:
-            raise ToolError("Completion slots are full. Wait for delivery before starting another child.")
+            raise SlotUnavailable("Completion slots are full. Wait for delivery before starting another child.")
 
         def worker():
             try:
@@ -270,6 +270,18 @@ class Agents:
                 job.stop.set()
                 job.thread.join()
         return f"Child session ID: {job.child_id}\nStatus: running. Deadline in {max(0, job.deadline - monotonic()):.1f}s."
+
+    def wait_state(self, owner: str) -> str:
+        job = self._jobs.get(owner)
+        if job and not job.done.is_set():
+            if job.status == "waiting for approval":
+                return job.status
+            if job.requesting:
+                return "waiting for an answer"
+            return job.status
+        if self.active(owner):
+            return "running"
+        return "owner stopped"
 
     def active(self, owner: str) -> bool:
         with self._lock:
@@ -424,8 +436,11 @@ class Agents:
 
     def reconcile(self) -> int:
         """Finish a broken handoff from recorded evidence. Never rerun the child."""
+        from .task_effects import check_holds
+
         tokens = 0
         receipts = self.log.inbox.receipts
+        check_holds(self.log)
         for key, record in tuple(receipts.runs.items()):
             if key in receipts.delivered:
                 continue
