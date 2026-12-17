@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import RLock
 from uuid import uuid4
 
+from .ownership import Tasks, TaskError
 from .events import EventLog, _lock_writer
 from .session_visibility import SESSION_ID, is_hidden
 
@@ -124,6 +125,7 @@ class Receipts:
     paused: bool = False
     instructions: Instructions = Instructions()
     runs: dict[str, dict] = field(default_factory=dict)
+    tasks: Tasks = field(default_factory=Tasks)
 
     @property
     def revision(self) -> int:
@@ -133,7 +135,13 @@ class Receipts:
         """Apply committed records identically on the live writer and replay."""
         # Writers before v8 had no inbox. Their cancelled replies hold nothing,
         # and pausing on them would show a hint and invite a v8 record.
-        if event == "session.started" and isinstance(data.get("task"), str):
+        if event == "task.changed":
+            try:
+                self.tasks.advance(**{key: data[key] for key in (
+                    "task_id", "proposal", "action", "revision", "now", "details")})
+            except KeyError as exc:
+                raise TaskError("Incomplete task record.") from exc
+        elif event == "session.started" and isinstance(data.get("task"), str):
             # One-shot tasks keep their existing zero revision and steer target.
             self.instructions = Instructions.start(0, data["task"], data.get("typed"))
         elif event == "inbox.paused" or (event == "reply.finished" and data.get("stop_reason") == "cancelled"

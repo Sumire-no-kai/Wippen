@@ -517,3 +517,12 @@ First, put a task with a clear answer in a small code repository, for example "r
 | Before the first two-protocol acceptance | Should M1 use the read-only coding task above, with an external script that applies and verifies the patch? | Suggestion: the first round opens only reads inside the working directory, to test the core, the adapters and the log first. Use the models the plan names for the real acceptance, and when connecting, check through the model list that `gpt-6.2-sol` is available to this account |
 
 The compaction threshold and Python's overhead depend on measured data from stage 1. Platform presets, the approval rule format, team storage and write isolation keep the decision points of their own stages. [Decisions by stage](plan.md#stages-and-milestones)
+
+## Task ownership
+
+The lead's [task ledger](stage-4-teams.md) shares the inbox replay path.
+Only the session writer commits a transition. The wall clock is sampled on
+the proposal, so replay never consults a later process's clock. Expiry prevents
+acceptance and renewal. It does not stop a child or authorize a replacement.
+The transition is synced before listeners can acknowledge it. Branches start
+without ownership, while rewinding text leaves the ledger in place.
