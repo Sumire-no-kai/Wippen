@@ -575,6 +575,11 @@ class CliWiringTests(unittest.TestCase):
             self.assertEqual(cli_main(["--provider", "anthropic", "--workdir", str(root / "work"),
                                        "--log-dir", str(root / "logs")]), 0)
         repl, = seen
+        # With no session-scoped discovery the filtered registry already
+        # contains exactly the tools for each fresh conversation.
+        for _ in range(2):
+            _, registry, _ = repl.settings.prepare_session(None)
+            self.assertIs(registry, repl.settings.registry)
         names = {definition.name for definition in repl.settings.registry.definitions}
         self.assertTrue({"read_file", "search_files", "edit_file", "write_file", "run_command", "update_todos"} <= names)
         self.assertIn("add-dir", repl.commands)
