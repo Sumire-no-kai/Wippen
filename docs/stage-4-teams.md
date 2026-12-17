@@ -20,6 +20,7 @@ the recorded outcome. No claim grants workspace access or tool approval.
 | First assignment | Record the claim, then send the task ID, generation, request and scope. A competing claim against the old revision fails. |
 | Restart | Rebuild ownership, handoffs, outstanding effects and terminal outcomes from the log. Match any pending delivery to its recorded ID. A lost acknowledgement cannot start a second attempt. |
 | Expired or replaced claim | Revoke the old generation before allowing a successor. Check for outstanding effects. Expiry alone gives no assurance that the old process stopped. |
+| Owner stopped without a handoff | Nothing is reassigned automatically. Give a successor the original request, the last committed evidence and a note that later work is unknown. The lead may do this only when no effect is outstanding. Otherwise a person decides. |
 | Late result | Keep its evidence with the old generation. It cannot close the task, replace current evidence or trigger a second settlement. |
 | Uncertain effect | Record that a person must reconcile the effect. Hold dispatch across restarts and expiry. Only an explicit human decision with evidence can resolve the hold. Never send the operation again automatically. |
 
@@ -53,12 +54,17 @@ must reconcile the receipt before any replacement can proceed.
 
 ## Decisions for the author
 
-1. **Claim count.** One claim or a bounded replacement for verified repeatable
-   work. Start with one. Require an explicit handoff to authorize a new owner.
-2. **Task cap.** A small fixed active-task limit or an owner-configured limit.
-   Start with a fixed cap of 16 active tasks and measure pressure before adding
-   configuration. This proposal does not change child concurrency.
+1. **Claim count.** One claim, or a bounded automatic replacement for verified
+   repeatable work. Start with one. Every later claim needs a recorded decision
+   by the lead, after a handoff or after checking what a stopped owner left.
+   The task's existing token and cost limits bound repeated decisions.
+2. **Task cap.** A small fixed limit on unsettled tasks, or one the owner
+   configures. Start with a fixed cap of 16 and measure pressure before adding
+   configuration. The number is a starting guess, not a measurement. Creating a
+   task above the cap returns an error and ends nothing. This proposal does not
+   change child concurrency.
 3. **Expiry.** Renew by explicit lead acknowledgement or on any progress
    message. Prefer explicit renewal so unrelated mail cannot extend a claim.
-4. **M4 evidence.** Scripted replay alone or replay plus an independent offline
-   fault trace. Prefer both, as outlined in the [acceptance draft](m4-acceptance.md).
+4. **M4 evidence.** Scripted replay alone, or replay plus a run of the installed
+   command against a local server that injects faults. Prefer both, as outlined
+   in the [acceptance draft](m4-acceptance.md). Neither needs a paid call.

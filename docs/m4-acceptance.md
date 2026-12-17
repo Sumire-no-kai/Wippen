@@ -11,7 +11,10 @@ the recorded outcome against an independent sequence of injected faults.
 | Avoid unbounded retries | Inject repeated delivery, stale generations, expiry and a lost receipt for an external write. Restart while waiting for a person. | Attempt and effect IDs, permitted claim count, zero automatic redispatches on hold, unchanged five stop reasons. |
 | Contain a member failure | Stop one reader while another works. Replace the first claim explicitly after confirming safe effects. Deliver its old result late. | Unaffected sibling result, retained late evidence and exactly one terminal outcome per completed task. |
 
-Repeat selected faults through a local Tapedeck trace to check transport
-behaviour independently. Record platform, commit, fixture and fault point.
+Repeat selected faults from outside the process. Run the installed `wippen`
+command against a local scripted server that cuts streams, delays replies and
+returns errors, kill it at the chosen points, then compare its event log with
+the requests the server received. This shares no code with the replay tests and
+needs no other project. Record platform, commit, fixture and fault point.
 The [ownership proposal](stage-4-teams.md) does not depend on parallel
 writers. A writer timing experiment does not qualify M4.
