@@ -109,6 +109,8 @@ def decide(args, context):
             # Mail can arrive between the first read and the owner stopping.
             check_holds(log)
         task = tasks.records[key]
+        if task.effects:
+            raise ToolError("Waiting for human reconciliation. Inspect the task and ask the user.")
         gaps = []
         if task.delivery and task.claim and action in ("settle", "handoff", "retire"):
             if args["revision"] != task.revision or args["generation"] != task.claim.generation:
