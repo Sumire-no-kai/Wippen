@@ -1,5 +1,6 @@
 """Drive real journals, threads and tool admission with scripted model calls."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -93,7 +94,10 @@ class BackgroundTests(TestCase):
         release, running = Event(), Event()
 
         def child(*_):
-            record = entries(self.log.path)
+            # The parent is appending to this journal. On Linux a read can end
+            # inside a record that crosses a page, so skip an unfinished line.
+            lines = self.log.path.read_bytes().splitlines(keepends=True)
+            record = [json.loads(line) for line in lines if line.endswith(b"\n")]
             start, = [r["data"] for r in record if r["event"] == "subagent.background_started"]
             child_log = entries(self.root / "logs" / (start["child_session_id"] + ".jsonl"))
             self.assertEqual(child_log[0]["data"]["background_run_id"], start["background_run_id"])
