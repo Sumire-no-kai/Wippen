@@ -207,6 +207,17 @@ class InboxTests(TestCase):
                                          version=saved.version) as writer:
                         writer.append("session.resumed", after_sequence=saved.sequence)
 
+    def test_queue_owns_subsequent_wakes_and_replay(self):
+        for turn, kind in enumerate(("queue", "completion"), 1):
+            if kind == "queue":
+                self.box.enqueue(kind, "Deferred requirement")
+            else:
+                self.box.enqueue(kind, "Job finished", sender="b" * 32)
+            self.box.commit(self.box.pending(), new_input=True, turn=turn)
+            self.log.append("reply.finished", tokens=0, stop_reason="end_turn", answer="ok")
+            self.assertEqual(self.box.receipts.instructions.original, "Deferred requirement")
+            self.assertEqual(restore(self.log.path, STARTED).receipts.instructions.original, "Deferred requirement")
+
     def test_auto_wake_cap_survives_restart_and_user_resets_it(self):
         for i in range(2):
             self.box.enqueue("completion", "done", sender="b" * 32)

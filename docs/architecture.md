@@ -353,7 +353,10 @@ When a session starts, `ToolRegistry` sorts capabilities by name and saves their
 
 An optional `review: true` on `run_subagent` requires a fresh read-only child.
 The first logged task asks it to check defaults, seek counterexamples and cite
-evidence. Review and ordinary investigation are distinct for duplicate detection.
+evidence. It includes the current task's recorded text separately from the
+parent brief and asks for requirements the brief omitted. The launch snapshots
+that task and its corrections before any background worker starts.
+Review and ordinary investigation are distinct for duplicate detection.
 The parent still judges conflicting findings against the user's requirement.
 No review starts automatically.
 

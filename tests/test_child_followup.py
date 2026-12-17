@@ -48,7 +48,10 @@ class ChildFollowupTests(unittest.TestCase):
             with EventLog(root / "logs") as log:
                 registry = ToolRegistry((self.tool(root, log, factory),))
                 reports = []
-                context = ToolContext(log.session_id, 1, lambda: False, lambda *args: reports.append(args) or True)
+                original = "  Check the default.\nAlso verify the cold start.  "
+                log.append("session.started", task="Expanded content", typed=original, **started(root))
+                context = ToolContext(log.session_id, 1, lambda: False, lambda *args: reports.append(args) or True,
+                                      agents=log.agents)
                 read = {"task": "Check the default behavior.", "access": "read", "review": True}
                 for extra in ({"access": "write"}, {"session_id": "a" * 32}, {"access": "write", "background": True}):
                     result = registry.execute(ToolCall("bad", "run_subagent", {**read, **extra}), context=context)
@@ -60,11 +63,50 @@ class ChildFollowupTests(unittest.TestCase):
                 self.assertEqual(declarations, [{"read_file", "search_files"}])
                 task = child.conversations[0].messages[0].text
                 self.assertIn("counterexample", task)
+                self.assertIn(original, task)
+                self.assertNotIn("Expanded content", task)
+                self.assertIn("outside the brief", task)
+                self.assertIn("Parent brief", task)
+                self.assertIn("no permissions", task)
+                self.assertEqual(restore(log.path, started(root)).receipts.instructions.original, original)
                 self.assertTrue(task.endswith(read["task"]))
                 path = log.path.parent / f"{reports[0][0]}.jsonl"
                 restored = restore(path, started(root), require_finished=True)
                 self.assertEqual(restored.conversation.messages[0].text, task)
                 self.assertEqual(dict(restored.cost.parts)["review"].known_usd, Decimal("0.01"))
+
+    def test_resumed_review_uses_the_second_task_and_keeps_corrections(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            child = Session(reply("Scope checked."))
+
+            @contextmanager
+            def factory(definitions):
+                yield child
+
+            with EventLog(root / "logs") as parent:
+                parent.append("session.started", task=None, interactive=True, **started(root))
+                parent.append("user.message", turn=1, text="Unrelated")
+                parent.append("reply.finished", answer="OK", tokens=1)
+                parent.append("user.message", turn=2, text="Second task", typed="Second task " + "é" * 5000 + "TAIL")
+                parent.inbox.enqueue("steer", "Preserve this correction")
+                parent.inbox.commit(parent.inbox.pending(), new_input=False, turn=2)
+                parent.append("reply.finished", answer="OK", tokens=1)
+            saved = restore(parent.path, started(root))
+            with EventLog.reopen(parent.path, saved.session_id, saved.sequence, saved.read_size) as log:
+                log.inbox.receipts = saved.receipts
+                registry = ToolRegistry((self.tool(root, log, factory),))
+                context = ToolContext(log.session_id, 3, lambda: False, lambda *_: True, agents=log.agents)
+                call = ToolCall("review", "run_subagent", {"task": "Inspect", "access": "read", "review": True})
+                result = registry.execute(call, context=context)
+                self.assertFalse(result.is_error, result.text)
+                task = child.conversations[0].messages[0].text
+                self.assertIn("Second task", task)
+                self.assertIn("truncated", task)
+                self.assertIn("Preserve this correction", task)
+                self.assertNotIn("TAIL", task)
+                self.assertNotIn("Unrelated", task)
+                self.assertNotIn("\ufffd", task)
 
     def test_followup_after_parent_resume_restores_child_and_charges_only_new_work(self):
         with TemporaryDirectory() as tmp:

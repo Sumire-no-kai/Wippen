@@ -167,6 +167,14 @@ Each `model.finished` and submitted `context.compacted` event carries a `cost` o
 
 The optional startup field `max_cost` is the USD limit for one task, as a decimal string. A task begins with a prompt sent at idle or an item queued with Tab; its corrections, agent mail and automatic replies share the same limit. A bounded task uses the difference between its current recorded cost and the cost when it started. On reaching the amount it ends with `cost_limit`; earlier tasks keep their charges in the session summary.
 
+For an optional review, the child's existing `session.started.task` contains
+the rendered request, brief and any corrections. The parent derives the original
+text from `typed` (legacy fallback to `task` or `text`) or the queued entry.
+Steering and automatic replies keep the same owner. The first 8,192 UTF-8 bytes
+are retained up to a character boundary, with an explicit truncation marker.
+Attachments are omitted and references in typed input are not expanded again.
+This text grants no permissions. Replay uses the recorded child input unchanged.
+
 The optional `cost.breakdown` on child links, session summaries, one-shot
 results and Harbor's `wippen_cost` partitions charges by activity. Each
 present entry has the same amount and count fields as the total. Omitted
