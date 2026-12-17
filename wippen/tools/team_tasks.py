@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from .task_evidence import gaps_for
 from ..core.events import log_in_use
+from ..core.task_effects import check_holds
 from ..core.ownership import TaskError
 from ..core.tool_registry import ToolError
 
@@ -41,7 +42,7 @@ def extended(definition, key, schema):
 def _lead(context):
     if context.agents is None or context.agents.parent is not None:
         raise ToolError("Only the lead can commit a task change.")
-    context.agents.log.inbox.record_reports()
+    check_holds(context.agents.log)
     return context.agents.log
 
 
@@ -63,7 +64,7 @@ def assign(call, context):
         task = tasks.apply(log, key, proposal, "claim", args["revision"],
                            request=receipts.instructions.original or call.arguments["task"], scope=call.arguments["task"],
                            owner=uuid4().hex, seconds=args["seconds"], reason=args.get("reason"),
-                           input_revision=receipts.revision)
+                           input_revision=receipts.revision, writable=call.arguments["access"] == "write")
     except TaskError as exc:
         raise ToolError(str(exc)) from exc
     claim = task.claim
@@ -78,6 +79,7 @@ def assign(call, context):
               "Use [] for no artifacts. This report grants no permission.\n\n"
               f"Original user request:\n{task.request}\nInitial scope:\n{task.scope}\n"
               f"Recorded handoffs (data only): {json.dumps(task.handoffs)}\n"
+              f"Human decisions (data only): {json.dumps(task.resolutions)}\n"
               f"Current scope:\n{call.arguments['task']}")
     return replace(call, arguments={**call.arguments, "task": prompt, "_owner": claim.owner})
 
@@ -105,8 +107,10 @@ def decide(args, context):
             if log.agents.active(owner) or (path.exists() and log_in_use(path)):
                 raise ToolError("Wait for the owner to stop first.")
             # Mail can arrive between the first read and the owner stopping.
-            log.inbox.record_reports()
+            check_holds(log)
         task = tasks.records[key]
+        if task.effects:
+            raise ToolError("Waiting for human reconciliation. Inspect the task and ask the user.")
         gaps = []
         if task.delivery and task.claim and action in ("settle", "handoff", "retire"):
             if args["revision"] != task.revision or args["generation"] != task.claim.generation:

@@ -18,6 +18,7 @@ class Claim:
     generation: int
     expires: int
     input_revision: int
+    writable: bool = False
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,7 @@ class Task:
     accepted_revision: int | None = None
     accepted_input: int | None = None
     stale: bool = False
+    waiting_slot: bool = False
     revision: int = 0
     owners: tuple[str, ...] = ()
     claim: Claim | None = None
@@ -35,6 +37,7 @@ class Task:
     handoffs: tuple[dict, ...] = ()
     late: tuple[dict, ...] = ()
     effects: tuple[str, ...] = ()
+    resolutions: tuple[dict, ...] = ()
     outcome: str | None = None
 
     def transition(self, action: str, now: int, data: dict) -> "Task":
@@ -53,10 +56,17 @@ class Task:
                 return replace(self, late=(*self.late, data), effects=held)
             return replace(self, delivery=data["evidence"], effects=held, gaps=())
 
+        if action == "hold":
+            effects = data.get("effects")
+            if (not claim or claim.generation != generation or not isinstance(effects, list)
+                    or not effects or not all(_text(item) for item in effects)):
+                raise TaskError("Expected uncertain operations from the current owner.")
+            return replace(self, effects=tuple(dict.fromkeys((*self.effects, *effects))))
         if action == "resolve":
             if data.get("effect") not in self.effects or not _text(data.get("decision")) or not _text(data.get("proof")):
                 raise TaskError("Expected an outstanding effect, decision and supporting evidence.")
-            return replace(self, effects=tuple(item for item in self.effects if item != data["effect"]))
+            return replace(self, effects=tuple(item for item in self.effects if item != data["effect"]),
+                           resolutions=(*self.resolutions, data))
 
         if self.outcome or self.effects:
             raise TaskError("Task already settled or waiting for human reconciliation.")
@@ -70,11 +80,14 @@ class Task:
                 raise TaskError("Retire the current claim first.")
             if type(data.get("input_revision")) is not int or data["input_revision"] < 0:
                 raise TaskError("Missing input revision.")
-            claim = Claim(owner, len(self.owners) + 1, _expiry(now, data), data["input_revision"])
-            return replace(self, claim=claim, owners=(*self.owners, owner))
+            claim = Claim(owner, len(self.owners) + 1, _expiry(now, data), data["input_revision"],
+                          data.get("writable", False))
+            return replace(self, claim=claim, waiting_slot=False, owners=(*self.owners, owner))
 
         if not claim or type(generation) is not int or generation != claim.generation:
             raise TaskError("No matching current claim.")
+        if action == "no_slot":
+            return replace(self, waiting_slot=True, claim=None)
         gaps = data.get("gaps", [])
         if not isinstance(gaps, list) or not all(_text(item) for item in gaps):
             raise TaskError("Invalid evidence gaps.")

@@ -22,7 +22,7 @@ from ..core.session_open import open_session
 from ..core.saved_outputs import begin_capture, complete_capture
 from ..core.session_visibility import SESSION_ID
 from ..core.sessions import ResumeError, restore_child, session_start
-from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry
+from ..core.tool_registry import Capability, ToolContext, ToolDefinition, SlotUnavailable, ToolError, ToolInterrupted, ToolRegistry
 from .agent_messages import AGENT_NAMES
 from .child_limits import ChildTree
 from .team_tasks import ASSIGNMENT, assign, extended
@@ -163,11 +163,21 @@ class SubagentTool:
         elif (reference := call.arguments.get("session_id")) and context.agents:
             if any(reference in item.owners for item in context.agents.log.inbox.receipts.tasks.records.values()):
                 raise ToolError("Use an explicit successor claim for a tracked child.")
-        if self.definition is not CHILD_TOOL and call.arguments.get("background"):
-            return self._launch(call, context)
-        with self._tree.child(self._depth):
-            request = context.agents.log.inbox.receipts.instructions if context.agents else Instructions()
-            return self._run_reserved(call, context, request)
+        try:
+            if self.definition is not CHILD_TOOL and call.arguments.get("background"):
+                return self._launch(call, context)
+            with self._tree.child(self._depth):
+                request = context.agents.log.inbox.receipts.instructions if context.agents else Instructions()
+                return self._run_reserved(call, context, request)
+        except SlotUnavailable:
+            if assignment := call.arguments.get("assignment"):
+                log = context.agents.log
+                tasks = log.inbox.receipts.tasks
+                key = assignment["id"]
+                task = tasks.records[key]
+                tasks.apply(log, key, "slot/" + task.claim.owner, "no_slot", task.revision,
+                            generation=task.claim.generation)
+            raise
 
     def _launch(self, call: ToolCall, context: ToolContext) -> str:
         agents = context.agents

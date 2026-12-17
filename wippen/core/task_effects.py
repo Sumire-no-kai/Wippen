@@ -1,0 +1,54 @@
+"""Reconcile completed or interrupted writers without repeating an operation."""
+
+from .events import log_in_use
+from .sessions import ResumeError, _complete_lines, _records
+
+
+def _uncertain(path, lead, owner):
+    pending = {}
+    unknown = []
+    with path.open("rb") as stream:
+        records = _records(_complete_lines(stream))
+        first = next(records, None)
+        if not first or first["session_id"] != owner or first["data"].get("parent_session_id") != lead:
+            raise ResumeError("Missing owner linkage.")
+        for row in records:
+            data = row["data"]
+            if row["event"] == "tool.started":
+                name = data["name"]
+                if not isinstance(name, str):
+                    raise ResumeError("Invalid operation name.")
+                if name in ("run_command", "edit_file", "write_file", "run_subagent") or name.startswith("mcp__"):
+                    pending[data.get("turn"), data["call_id"]] = f"{name} at owner record {row['sequence']}"
+            elif row["event"] == "tool.finished":
+                # A later turn can reuse a tool ID. Its result cannot resolve
+                # an earlier operation that is waiting for human evidence.
+                key = data.get("turn"), data["call_id"]
+                if data.get("outcome") == "unknown":
+                    pending.pop(key, None)
+                    unknown.append(f"Unknown result at owner record {row['sequence']}")
+                elif data["status"] == "completed":
+                    pending.pop(key, None)
+    return [*unknown, *pending.values()]
+
+
+def check_holds(log):
+    """Only the idle lead or its serial tool path may write these records."""
+    log.inbox.record_reports()
+    tasks = log.inbox.receipts.tasks
+    for key, task in tuple(tasks.records.items()):
+        claim = task.claim
+        if not claim or not claim.writable or log.agents.active(claim.owner):
+            continue
+        path = log.path.parent / (claim.owner + ".jsonl")
+        proposal = "audit/" + claim.owner
+        if proposal in tasks.proposals:
+            continue
+        try:
+            if log_in_use(path):
+                continue
+            effects = _uncertain(path, log.session_id, claim.owner)
+        except (OSError, ResumeError, KeyError, TypeError):
+            effects = ["Unable to establish the writer's outcome from its journal"]
+        if effects:
+            tasks.apply(log, key, proposal, "hold", task.revision, generation=claim.generation, effects=effects)

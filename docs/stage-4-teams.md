@@ -117,3 +117,23 @@ Use `handoff` to retire a claim and record the exact report with its gaps.
 A successor receives the original request, initial scope, handoffs and current
 instructions. Even a stopped owner with no report leaves a note about unknown
 work. Each later assignment requires a reason.
+
+## Held effects
+
+Use `/tasks` to inspect ownership, generation, remaining seconds, verification
+gaps and numbered holds. A capacity refusal means waiting for an execution
+slot and requires an explicit new claim. The background view distinguishes a
+pending model reply from a waiting approval. Expiry does not prove the owner
+stopped. An uncertain operation stays on hold even after restart or expiry.
+
+At the idle terminal use `/tasks resolve ID REV NUMBER applied EVIDENCE` or
+replace `applied` with `not-applied`. Check a receipt or other independent
+record first. This records the human decision for the next owner. It grants
+no approval and sends nothing. Agent mail cannot resolve a hold.
+
+A normal one-shot run with `--teams` includes `waiting_tasks`, mapping IDs to
+unresolved effects. A worker can report these explicitly. The lead also checks
+stopped writer journals for unknown results and interrupted operations. An
+unavailable writer log is itself a gap requiring reconciliation. This cannot
+prove a remote service's final state or detect an unreported side effect
+inside an otherwise completed command.

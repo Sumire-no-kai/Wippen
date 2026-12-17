@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from threading import BoundedSemaphore, Lock
 
 from ..core.messages import ToolCall
-from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError
+from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, SlotUnavailable
 from ..safety.destructive_commands import DestructiveCommand
 
 
@@ -28,7 +28,7 @@ class ChildTree:
         if not self._children.acquire(blocking=False):
             # A parent holding a slot cannot wait here for capacity that only
             # its own return would release. Return an actionable result instead.
-            raise ToolError("The child-session limit is reached. Retry after the other children finish.")
+            raise SlotUnavailable("The child-session limit is reached. Retry after the other children finish.")
         try:
             yield
         finally:

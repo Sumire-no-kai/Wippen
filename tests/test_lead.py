@@ -173,3 +173,95 @@ class LeadTests(TestCase):
         self.assertTrue(task.stale)
         self.assertEqual(task.outcome, "ok")
         self.assertEqual(restore(self.log.path, background.STARTED).receipts.tasks.records["files"], task)
+
+    def test_human_hold_json_and_narrow_terminal(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from prompt_toolkit.utils import get_cwidth
+        from wippen.cli import _one_shot_json
+        from wippen.repl.session import _tasks
+        from wippen.tools.builtins import SessionTodos
+
+        effect = "receipt " + "未确认" * 30 + "\x1b[1m"
+        self.run_parent(Session(reply(calls=(assignment(),)), reply("check")),
+                        self.registry(self.worker(evidence(effects=[effect]))))
+        self.log.inbox.receipts = restore(self.log.path, background.STARTED).receipts
+        args = (self.log, SessionTodos(self.log), "check", "end_turn", 50)
+        original = _one_shot_json(*args)
+        result = json.loads(_one_shot_json(*args, teams=True))
+        self.assertEqual(result.pop("waiting_tasks"), {"files": [effect]})
+        self.assertEqual(json.dumps(result), original)
+        held, = self.batch(self.registry(), decision("settle", outcome="complete"))
+        self.assertIn("human reconciliation", held.text)
+        repl = SimpleNamespace(log=self.log, display=Mock(), _composer=None, _columns=lambda: 80)
+        _tasks(repl, "")
+        rows = [call.args[0] for call in repl.display.notice.call_args_list]
+        self.assertIn("waiting for a person", " ".join(rows))
+        self.assertNotIn("\x1b", "".join(rows))
+        self.assertTrue(all(get_cwidth(line) <= 76 for line in rows))
+        for value in ("resolve files 1 1 applied proof", "resolve files 2 1 applied"):
+            _tasks(repl, value)
+            self.assertTrue(self.log.inbox.receipts.tasks.records["files"].effects)
+        _tasks(repl, "resolve files 2 1 applied Receipt 42")
+        resolved = restore(self.log.path, background.STARTED).receipts.tasks.records["files"]
+        self.assertFalse(resolved.effects)
+        self.assertEqual(resolved.resolutions[0]["proof"], "Receipt 42")
+        self.assertEqual(len(resolved.owners), 1)
+
+    def test_unpaired_writer_operation_requires_a_person_even_after_expiry(self):
+        from wippen.core.events import EventLog
+        from wippen.core.task_effects import check_holds
+        tasks = self.log.inbox.receipts.tasks
+        with EventLog(self.log.path.parent) as writer:
+            writer.append("session.started", parent_session_id=self.log.session_id)
+            tasks.apply(self.log, "save", "first", "claim", 0, owner=writer.session_id, request="save",
+                        writable=True, input_revision=0, seconds=1, clock=lambda: 0)
+            writer.append("tool.started", name="run_command", call_id="op")
+        check_holds(self.log)
+        effect, = tasks.records["save"].effects
+        tasks.apply(self.log, "save", "human", "resolve", 2, decision="applied", proof="ledger", effect=effect)
+        check_holds(self.log)
+        self.assertFalse(tasks.records["save"].effects)
+
+    def test_slot_is_not_an_automatic_retry(self):
+        from wippen.repl.team_view import lines
+        with self.tree.child(1), self.tree.child(1):
+            result, = self.batch(self.registry(), assignment())
+        self.assertTrue(result.is_error)
+        self.assertIn("execution slot", " ".join(lines(self.log, 80)))
+        self.assertIsNone(self.log.inbox.receipts.tasks.records["files"].claim)
+        self.assertEqual(restore(self.log.path, background.STARTED).receipts.tasks.records["files"].revision, 2)
+
+    def test_view_distinguishes_answer_and_approval(self):
+        from wippen.core.background import Job
+        from wippen.repl.team_view import lines
+        log = self.log
+        owner = "b"*32
+        log.inbox.receipts.tasks.apply(log, "files", "claim", "claim", 0, owner=owner, seconds=60,
+                                       input_revision=0, request="Check")
+        job = Job(100, 0, False, child_id=owner)
+        log.agents._jobs[owner] = job
+        try:
+            job.requesting = True
+            self.assertIn("waiting for an answer", " ".join(lines(log, 80)))
+            job.status = "waiting for approval"
+            view = list(lines(log, 80))
+            self.assertIn("waiting for approval", " ".join(view))
+            self.assertLessEqual(len(view), 3)
+        finally:
+            del log.agents._jobs[owner]
+
+    def test_reused_tool_id_cannot_clear_an_earlier_unknown_result(self):
+        from wippen.core.events import EventLog
+        from wippen.core.task_effects import check_holds
+        tasks = self.log.inbox.receipts.tasks
+        with EventLog(self.log.path.parent) as writer:
+            writer.append("session.started", parent_session_id=self.log.session_id)
+            tasks.apply(self.log, "save", "first", "claim", 0, owner=writer.session_id, request="save",
+                        writable=True, input_revision=0, seconds=60)
+            writer.append("tool.started", turn=1, name="run_command", call_id="same")
+            writer.append("tool.finished", turn=1, call_id="same", status="completed", outcome="unknown")
+            writer.append("tool.started", turn=2, name="read_file", call_id="same")
+            writer.append("tool.finished", turn=2, call_id="same", status="completed")
+        check_holds(self.log)
+        self.assertEqual(tasks.records["save"].effects, ("Unknown result at owner record 3",))

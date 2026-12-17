@@ -49,6 +49,10 @@ class ToolInterrupted(KeyboardInterrupt):
     """An interrupted tool with cleanup information for the paired result."""
 
 
+class SlotUnavailable(ToolError):
+    """Capacity refused a launch before a child started."""
+
+
 class ReadOnlyResource(ToolError):
     """Decline a write and expose the canonical path within a visible root."""
 
