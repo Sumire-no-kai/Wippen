@@ -1,5 +1,9 @@
 # M4 evidence
 
+The author accepted M4 on 2026-12-18 on the evidence below. Recovery after a
+killed process has not been tried on native Windows yet. That check is part of
+the Windows qualification before the next release.
+
 The author chose the two kinds of
 evidence for the [milestone](plan.md#stages-and-milestones) below on 2026-12-17:
 scripted replay, and a run of the installed command against a local server.
@@ -35,8 +39,7 @@ Run `python -m unittest discover -s tests -p test_m4_replay.py -v`.
 The table of expected transitions is independent of the reducer. This
 fixture compares reconstructed model inputs, not transport bytes or a
 running process after a kill. It adds no stop reason. The installed checks
-below cover a separate process boundary. Milestone sign-off remains with
-the author.
+below cover a separate process boundary.
 
 ## Installed command
 
