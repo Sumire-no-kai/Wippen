@@ -157,6 +157,9 @@ def run(args):
     print(json.dumps(dict(revisions=revisions, platform=platform.platform(), python=platform.python_version(),
                           fixture=digest([CASES, hashlib.sha256(Path(__file__).read_bytes()).hexdigest()]),
                           samples=args.samples)), flush=True)
+    # The warm-up must leave bytecode in both checkouts. Without it, a checkout
+    # that was never run compiles every module again inside the timed region.
+    environment = {name: value for name, value in os.environ.items() if name != "PYTHONDONTWRITEBYTECODE"}
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         for case in args.cases:
@@ -169,7 +172,7 @@ def run(args):
                 for index in order:
                     result = subprocess.check_output(
                         [sys.executable, str(Path(__file__).resolve()), "--worker", str(root), case],
-                        cwd=repos[index], text=True)
+                        cwd=repos[index], env=environment, text=True)
                     sample = json.loads(result)
                     states.add(sample["state"])
                     if len(states) != 1:

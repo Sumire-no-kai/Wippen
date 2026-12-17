@@ -1,19 +1,20 @@
 # Interactive startup and resume
 
-On 2026-12-17, run `python bench/startup.py --samples 9` from a checkout
-with the test dependencies. Use `--compare /path/to/other/checkout` to
-alternate two checkouts on one temporary workspace. Both must use the
-same Python environment. Each case discards a warm-up per checkout.
-The driver requires the same complete next request before reporting any
-pair. A resumed fixture repeats a complete simulated exchange and ends
-with a session name. The exact-ID case adds 300 unrelated named logs.
+Run `python bench/startup.py --samples 9` from a checkout with the test
+dependencies. Use `--compare /path/to/other/checkout` to alternate two
+checkouts on one temporary workspace. Both must use the same Python
+environment. Each case discards a warm-up per checkout, which also writes
+the bytecode caches. The driver requires the same complete next request
+before reporting any pair. A resumed fixture repeats a complete simulated
+exchange and ends with a session name. The exact-ID case adds 300 unrelated
+named logs.
 
-Baseline 8bcd2be, Python 3.13.5, macOS 27.3 arm64. Fixture generator and
+Measured on 2026-12-17 at 8bcd2be, Python 3.13.5, macOS 27.3 arm64. Fixture generator and
 case digest `b38ec4d41f1f8b1ffc3a3540405d99b503506192a98daea9233b3cd07a483ae3`.
 Each cell with two values shows median and nearest-rank p95 (the maximum
-of nine here). Start at CLI entry after importing the test harness, stop
-at the first prompt, then send a probe to the mock transport. Each sample
-uses a fresh process. Resume samples prepare a seed session before timing.
+of nine here). The timer starts at CLI entry, after the test harness is
+imported, and stops at the first prompt. A probe then goes to the mock
+transport. Each sample uses a fresh process. Resume samples prepare a seed session before timing.
 Peak RSS includes interpreter, fixture and import overhead. Timings include
 instrumentation, exclude real provider requests and terminal drawing,
 and should only be compared within a scenario.
