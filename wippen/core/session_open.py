@@ -146,6 +146,7 @@ def open_session(
     listeners: Sequence[Callable[[str, dict], None]] = (),
     restored: RestoredSession | None = None,
     price: PriceCall | None = None,
+    fresh_id: str | None = None,
     prepare_registry: Callable[[], ToolRegistry] | None = None,
 ) -> Iterator[SessionOpening]:
     """Share session setup while allowing the caller to keep process-owned resources alive.
@@ -159,7 +160,7 @@ def open_session(
         # Resume claims the original log's lock before opening a replacement
         # model session. Keep the original byte boundary, archive version and cost.
         if restored is None:
-            log = EventLog(directory, listeners, price=price)
+            log = EventLog(directory, listeners, price=price, fresh_id=fresh_id)
         else:
             log = EventLog.reopen(
                 restored.path, restored.session_id, restored.sequence, restored.read_size,

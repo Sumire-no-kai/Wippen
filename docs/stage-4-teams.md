@@ -1,7 +1,6 @@
 # Task ownership and handoff
 
-Design for [Stage 4](stage-4-research.md#order-of-work). Nothing on this
-page is implemented yet. The [December 17 decisions](plan.md#decision-record)
+Design for [Stage 4](stage-4-research.md#order-of-work). The [December 17 decisions](plan.md#decision-record)
 limit the first version to answering two questions. Who may finish this
 task now? What evidence will the next owner receive?
 
@@ -69,3 +68,26 @@ The author settled these on 2026-12-17.
 4. **M4 evidence.** Scripted replay, plus a run of the installed command against
    a local server that injects faults, as described in
    [M4 evidence](m4-acceptance.md). Neither needs a paid call.
+
+## Using tracked assignments
+
+Start a fresh session with `--teams`. Leave it out for the original tool
+schemas and prompts. Resume keeps the original declarations. Supply the flag
+again to enable their handlers. A todo is a local planning note. A team task
+binds a named piece of work to one child and records who can deliver it.
+
+Use `run_subagent` as usual, adding an `assignment` object with `id`,
+`revision` (initially zero), a unique `proposal` and a positive lease in
+`seconds`. The lead syncs the owner before launching the ordinary child.
+Repeated proposals return the prior record and never start another child.
+If launch fails, inspect the claim and retire it explicitly. A stopped child
+cannot be continued outside the ledger. Background admission, usage, child
+limits, workspace leases and approvals stay on the existing paths.
+
+The child sends a `task-report` message to its parent with the host-assigned
+generation. The lead records authenticated deliveries before acknowledging
+mail. Inspect the task with `wait_agents`, using `targets=[]`, `timeout=0`
+and a `decision` containing `id` and `action=inspect`. Changes also require
+the observed revision, generation and a unique proposal. Use `renew` with a
+duration, `retire` with a reason after checking a stopped owner, or `settle`
+with the terminal outcome. Expiry never triggers dispatch.

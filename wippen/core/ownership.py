@@ -1,6 +1,7 @@
 """Lead-owned task records. The clock is sampled once, before journalling."""
 
 from dataclasses import dataclass, field, replace
+import json
 import re
 from time import time
 
@@ -144,3 +145,26 @@ class Tasks:
         self.advance(**record, commit=False)
         log.append("task.changed", **record)
         return self.records[task_id]
+
+    def receive(self, log, row) -> None:
+        """Only authenticated owner mail proposes evidence. Other text remains ordinary mail."""
+        if not row.text.startswith("task-report "):
+            return
+        try:
+            report = json.loads(row.text[12:])
+            json.dumps(report, allow_nan=False)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(report, dict) or not isinstance(report.get("id"), str):
+            return
+        key = report["id"]
+        task = self.records.get(key)
+        if not task or not _text(report.get("proposal")):
+            return
+        proposal = f"owner/{row.sender}/{report['proposal']}"
+        try:
+            self.apply(log, key, proposal, "deliver", task.revision, owner=row.sender,
+                       generation=report.get("generation"), evidence=report.get("evidence"), message=row.id)
+        except TaskError:
+            # Still deliver malformed or misdirected mail without granting it authority.
+            return

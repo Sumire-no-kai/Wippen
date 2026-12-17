@@ -41,7 +41,7 @@ from .providers.presets import CHAT_BASE_URL_ENV, CHAT_PRESETS, CUSTOM_CHAT_KEY
 from .tools.references import expand_references
 from .tools.attachments import read_attachment, resize_new_images
 from .tools.child_limits import ChildTree
-from .tools.agent_messages import AGENT_TOOLS
+from .tools.agent_messages import AGENT_TOOLS, lead_tools
 from .tools.subagents import SubagentTool
 from .core.tool_registry import ToolApproval
 from .safety.container_trusted import container_requested, detect_container
@@ -195,6 +195,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
                         help="Share this token limit across a task and its automatic replies (default: no limit)")
     parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD",
                         help="Share this USD limit across a task and its automatic replies (default: no limit)")
+    parser.add_argument("--teams", action="store_true", help="Enable lead task ownership and handoff")
     parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for child sessions")
     parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a child session")
     parser.add_argument("--child-timeout", type=int, help="Set a child session deadline in seconds")
@@ -734,13 +735,13 @@ def _run_provider(
             answer_redactor=lambda text: redact_text(text, (api_key,), "[API credential]"),
             request_scope=child_request_scope,
         )
-        current = SubagentTool(child_session, lambda: child_registry(False), select_access=True,
+        current = SubagentTool(child_session, lambda: child_registry(False), select_access=True, teams=args.teams and depth == 1,
                                write_tools=(lambda: child_registry(True)) if can_write else None,
                                allow_commands=can_write and backend_problem is None, resume_registry=recorded_registry,
                                resume_factory=child_session, **common)
         if depth == 1:
             # Historical parent logs can still dispatch their recorded tool.
-            return current, SubagentTool(child_session, lambda: child_registry(False), **common), *AGENT_TOOLS
+            return current, SubagentTool(child_session, lambda: child_registry(False), **common), *lead_tools(args.teams)
         return current, *AGENT_TOOLS
 
     def fresh_registry(registry):

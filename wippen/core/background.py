@@ -271,6 +271,11 @@ class Agents:
                 job.thread.join()
         return f"Child session ID: {job.child_id}\nStatus: running. Deadline in {max(0, job.deadline - monotonic()):.1f}s."
 
+    def active(self, owner: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(owner)
+            return owner in self._children or (job is not None and not job.done.is_set())
+
     def interrupt(self, target: str) -> None:
         job = self._jobs.get(target)
         if job is None or job.done.is_set():

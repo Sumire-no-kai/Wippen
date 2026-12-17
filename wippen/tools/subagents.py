@@ -25,6 +25,7 @@ from ..core.sessions import ResumeError, restore_child, session_start
 from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry
 from .agent_messages import AGENT_NAMES
 from .child_limits import ChildTree
+from .team_tasks import ASSIGNMENT, assign, extended
 
 CHILD_TOOL = ToolDefinition(
     "run_readonly_subagent",
@@ -88,6 +89,7 @@ class SubagentTool:
         tree: ChildTree | None = None,
         depth: int = 1,
         select_access: bool = False,
+        teams: bool = False,
         write_tools: Callable[[], ToolRegistry] | None = None,
         allow_commands: bool = False,
         resume_registry=None,
@@ -98,6 +100,8 @@ class SubagentTool:
     ):
         """Keep local budgets and share execution capacity with the entire tree."""
         self.definition = CHILD_EXECUTION if select_access else CHILD_TOOL
+        if teams and select_access and depth == 1:
+            self.definition = extended(CHILD_EXECUTION, "assignment", ASSIGNMENT)
         self._write_tools = write_tools if select_access else None
         self._write_names = WRITE_TOOL_NAMES | ({"run_command"} if allow_commands else set())
         self._tree = tree if tree is not None else ChildTree(max_depth=1, max_concurrent=max_concurrent)
@@ -149,7 +153,17 @@ class SubagentTool:
             raise KeyboardInterrupt
         if call.arguments.get("review") and (call.arguments.get("access") != "read" or "session_id" in call.arguments):
             raise ToolError("Independent review requires access=read and a fresh session. Omit session_id.")
-        if self.definition is CHILD_EXECUTION and call.arguments.get("background"):
+        if "assignment" in call.arguments:
+            if call.arguments.get("background") and not self._background_enabled:
+                raise ToolError("Background tasks require a finite --child-timeout.")
+            claimed = assign(call, context)
+            if isinstance(claimed, str):
+                return claimed
+            call = claimed
+        elif (reference := call.arguments.get("session_id")) and context.agents:
+            if any(reference in item.owners for item in context.agents.log.inbox.receipts.tasks.records.values()):
+                raise ToolError("Use an explicit successor claim for a tracked child.")
+        if self.definition is not CHILD_TOOL and call.arguments.get("background"):
             return self._launch(call, context)
         with self._tree.child(self._depth):
             request = context.agents.log.inbox.receipts.instructions if context.agents else Instructions()
@@ -249,9 +263,9 @@ class SubagentTool:
             item.name for item in registry.definitions
             if (item.source == "builtin" and ((item.read_only and item.name in CHILD_TOOL_NAMES)
                                                or (writable and item.name in self._write_names)))
-            or (self.definition is CHILD_EXECUTION and item.source == "builtin" and item.name in AGENT_NAMES
+            or (self.definition is not CHILD_TOOL and item.source == "builtin" and item.name in AGENT_NAMES
                 and (item.name == "send_message" or self._depth < self._tree.max_depth))
-            or (self.definition is CHILD_EXECUTION and self._depth < self._tree.max_depth
+            or (self.definition is not CHILD_TOOL and self._depth < self._tree.max_depth
                 and item.source == "subagent" and item.name in SPAWN_TOOL_NAMES)
         }
         tools = registry.restrict(names)
@@ -347,7 +361,8 @@ class SubagentTool:
                 job.deadline = deadline
             try:
                 opening = resources.enter_context(open_session(
-                    self._log_dir, tools, open_model, listeners=(report_cost,), price=self._price, restored=restored,
+                    self._log_dir, tools, open_model, fresh_id=call.arguments.get("_owner"),
+                    listeners=(report_cost,), price=self._price, restored=restored,
                 ))
             except LogUnavailable as exc:
                 raise ToolError("The child session changed or is still running.") from exc

@@ -347,8 +347,19 @@ class Inbox:
         return [replace(row, untrusted=True) if not row.user and self.log.agents.marked(row.sender)
                 else row for row in batch]
 
+    def record_reports(self, rows=None) -> None:
+        """Claim changes cannot race an accepted report still waiting for model delivery."""
+        if not self.receipts.tasks.records:
+            return
+        for row in self.pending() if rows is None else rows:
+            if row.kind == "mail" and row.text.startswith("task-report "):
+                if row.untrusted or self.log.agents.marked(row.sender):
+                    self.log.mark_untrusted(row.id, "child")
+                self.receipts.tasks.receive(self.log, row)
+
     def discard(self, sequence: int) -> None:
         """Only the idle owner discards. Never hold the producer lock across a journal callback."""
+        self.record_reports()
         with self._locked():
             seq, rows = self._read()
             match = next((row for row in rows if row.sequence == sequence), None)
@@ -374,6 +385,7 @@ class Inbox:
             raise InboxError("No messages selected.")
         if any(item.untrusted for item in rows):
             self.log.mark_untrusted(rows[0].id, "child")
+        self.record_reports(rows)
         text = rendered(rows)
         data = dict(turn=turn, text=text, inbox=[asdict(item) for item in rows])
         if new_input:
