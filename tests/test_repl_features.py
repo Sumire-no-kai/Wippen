@@ -459,6 +459,14 @@ class FeatureRepl(unittest.TestCase):
         self.assertEqual(requests[0]["messages"][:len(sent)], sent)
         self.assertIn(" ›  /greet Bob", shown)
 
+    def test_duplicate_directory_is_refused_before_logging(self):
+        _, space, _, shown = self.run_repl("/add-dir ../extra\r/add-dir ../extra\r/exit\r")
+        self.assertIn("already in the workspace", shown)
+        self.assertEqual(len(space.roots), 2)
+        added = [e for e in events_of(self.logs()[0]) if e["event"] == "workspace.directory_added"]
+        self.assertEqual(len(added), 1)
+        self.assertTrue(space.roots[-1].read_only)
+
     def test_reference_completion(self):
         source = ReferenceSource(Workspace(self.root / "work"))
         self.assertEqual([(s.text, s.replace) for s in source.suggest("look at @sco")], [("@scores.csv", 4)])

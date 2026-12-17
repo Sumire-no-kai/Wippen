@@ -31,10 +31,7 @@ class ToolSchedulingContractTests(unittest.TestCase):
         for flags, expected in cases:
             with self.subTest(flags=flags):
                 calls = tuple(ToolCall(str(i), "fixture", {}) for i in range(len(flags)))
-                try:
-                    actual = plan_tool_groups(calls, flags)
-                except NotImplementedError:
-                    self.skipTest("Author-owned grouping hook is pending.")
+                actual = plan_tool_groups(calls, flags)
                 self.assertEqual(actual, expected)
 
 

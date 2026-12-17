@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from wippen.core.events import EventLog
 from wippen.core.messages import Conversation, UserMessage
 from wippen.tools.workspace import ReadError, Workspace, WorkspaceRoot, read_text
-from wippen.repl.workspace_commands import append_directory
+from wippen.repl.workspace_commands import add_directory
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -115,15 +115,14 @@ class WorkspaceTests(unittest.TestCase):
         (state / "inside").mkdir(parents=True)
         setup = Workspace(self.primary)
         setup.state_directory = state.resolve()
-        conversation = Conversation.start("Use the project")
         with EventLog(self.directory / "logs") as log:
             for path in (state, state / "inside"):
                 with self.assertRaisesRegex(ReadError, "session state are protected"):
-                    append_directory(setup, conversation, log, path)
+                    add_directory(setup, log, WorkspaceRoot.from_path(path))
                 with self.assertRaisesRegex(ReadError, "session state are protected"):
                     setup.add_root(WorkspaceRoot.from_path(path))
             # A root that contains the state directory is still allowed.
-            append_directory(setup, conversation, log, self.directory)
+            add_directory(setup, log, WorkspaceRoot.from_path(self.directory))
         self.assertEqual([root.path for root in setup.roots], [self.primary.resolve(), self.directory.resolve()])
         records = [json.loads(line) for line in log.path.read_text().splitlines()]
         self.assertEqual([record["data"]["root"]["path"] for record in records], [str(self.directory.resolve())])
@@ -132,9 +131,10 @@ class WorkspaceTests(unittest.TestCase):
         setup = Workspace(self.primary)
         conversation = Conversation.start("Use the project")
         with EventLog(self.directory / "logs") as log:
-            updated = append_directory(setup, conversation, log, self.extra)
+            root = WorkspaceRoot.from_path(self.extra)
+            updated = conversation.append(add_directory(setup, log, root))
             with self.assertRaisesRegex(ReadError, "already"):
-                append_directory(setup, updated, log, self.extra)
+                add_directory(setup, log, root)
         record, = [json.loads(line) for line in log.path.read_text().splitlines()]
         self.assertEqual(updated.messages[:-1], conversation.messages)
         self.assertIsInstance(updated.messages[-1], UserMessage)

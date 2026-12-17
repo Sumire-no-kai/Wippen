@@ -60,15 +60,12 @@ WINDOWS = {
 
 
 class AuthorDecisionTests(unittest.TestCase):
-    """Contract for the author's rule. Skipped until plan_manual_compaction is written."""
+    """Contract for the author's rule."""
 
     def test_every_window_gets_a_plan_the_protocols_accept(self):
         for name, messages in WINDOWS.items():
             with self.subTest(window=name):
-                try:
-                    plan = plan_manual_compaction(messages)
-                except NotImplementedError:
-                    self.skipTest("The author-owned /compact rule is pending.")
+                plan = plan_manual_compaction(messages)
                 self.assertIsInstance(plan, ManualCompaction)
                 check_plan(messages, plan)
 
