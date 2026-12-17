@@ -191,6 +191,11 @@ class Receipts:
             steers = tuple(item for item in entries if item.kind == "steer")
             if steers:
                 previous = self.instructions
+                # Preserve the historical settlement. Its verdict only covered
+                # the earlier request and cannot certify this new correction.
+                for key, task in self.tasks.records.items():
+                    if task.accepted_input == previous.revision:
+                        self.tasks.records[key] = replace(task, stale=True)
                 self.instructions = replace(previous, revision=sequence, amends=previous.revision,
                                             corrections=previous.corrections + steers)
             else:

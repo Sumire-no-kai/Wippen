@@ -121,6 +121,7 @@ class ToolContext:
     # A background launch reports its child's final result here when the
     # owner settles it, so repeated failures count as they would in the foreground.
     report_settlement: Callable[[ToolResult], None] | None = None
+    registry: "ToolRegistry | None" = None
 
 
 class ToolBudget:

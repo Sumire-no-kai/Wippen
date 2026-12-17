@@ -12,6 +12,11 @@ from wippen.tools.agent_messages import AGENT_TOOLS, lead_tools
 from wippen.tools.subagents import CHILD_EXECUTION
 
 
+def evidence(**overrides):
+    return dict(covered="all", observations="found", artifacts=[], effects=[], next="finish",
+                checks=[dict(criterion="config", conditions="fresh start", status="passed", reason="read back")]) | overrides
+
+
 def assignment(**args):
     return ToolCall("assign", "run_subagent", dict(task="Check files", access="read", assignment={
         "id": "files", "revision": 0, "seconds": 90, "proposal": "first", **args}))
@@ -39,7 +44,7 @@ class LeadTests(TestCase):
         return Session(send, reply("Short report"))
 
     def test_assignment_delivery_acceptance_and_replay(self):
-        child = self.worker({"observations": "found"})
+        child = self.worker(evidence())
         lead = Session(reply(calls=(assignment(),)), reply(calls=(decision("settle", outcome="checked"),)),
                        reply("done"))
         result = self.run_parent(lead, self.registry(child))
@@ -97,3 +102,74 @@ class LeadTests(TestCase):
             self.assertGreater(len(enabled), len(previous))
             self.assertIn(b"assignment", enabled)
             self.assertIn(b"decision", enabled)
+
+    def test_handoff_verifies_read_permissions_and_exact_file(self):
+        from hashlib import sha256
+        from wippen.safety.policy import PermissionPolicy, Rule
+        from wippen.tools.builtins import builtin_registry
+        from wippen.tools.workspace import Workspace
+
+        (self.root / "ok").write_bytes(b"verified")
+        (self.root / "blocked").write_bytes(b"verified")
+        digest = sha256(b"verified").hexdigest()
+        artifacts = [dict(path=path, sha256=digest) for path in ("ok", "blocked", "missing", "../outside")]
+        artifacts.append(dict(path="ok", sha256="0"*64))
+        report = evidence(artifacts=artifacts, next="Read the remaining files")
+        registry, _ = builtin_registry(
+            Workspace(self.root), self.log, extra_tools=(self.subagent(self.worker(report), teams=True), *lead_tools(True)),
+            policy=PermissionPolicy(rules=(Rule("read_file", "deny", self.root / "blocked"),)))
+        self.batch(registry, assignment())
+        result, = self.batch(registry, decision("handoff"))
+        self.assertFalse(result.is_error, result.text)
+        task = self.log.inbox.receipts.tasks.records["files"]
+        self.assertEqual(task.handoffs[0]["evidence"], report)
+        self.assertEqual(len(task.gaps), 4, task.gaps)
+        self.assertIn("digest mismatch", task.gaps[-1])
+        self.assertFalse(self.log.file_versions)
+
+    def test_short_report_steer_and_stopped_successor(self):
+        box = self.log.inbox
+        first = self.worker(evidence(next="check cold start"))
+        self.batch(self.registry(first), assignment())
+        box.enqueue("steer", "Check the second workspace too.")
+        box.commit(box.pending(), turn=2)
+        result, = self.batch(self.registry(), decision("settle", outcome="accepted"))
+        self.assertIn("Instructions changed", result.text)
+        self.assertIsNone(box.receipts.tasks.records["files"].outcome)
+        self.batch(self.registry(), decision("handoff", 3))
+        second = Session(reply("stopped"))
+        self.batch(self.registry(second), assignment(revision=4, proposal="second", reason="continued"))
+        prompt = second.conversations[0].messages[0].text
+        for text in ("Original user request:\nParent", "Check the second workspace too.", "check cold start"):
+            self.assertIn(text, prompt)
+        self.batch(self.registry(), decision("retire", 5, generation=2, reason="No effects found"))
+        third = Session(reply("recovered"))
+        self.batch(self.registry(third), assignment(revision=6, proposal="third", reason="finish checks"))
+        prompt = third.conversations[0].messages[0].text
+        self.assertIn("Later work is unknown", prompt)
+        self.assertIn("check cold start", prompt)
+
+    def test_delivery_supersedes_old_verdict_and_missing_checks_stay_open(self):
+        self.batch(self.registry(self.worker(evidence())), assignment())
+        box = self.log.inbox
+        owner = box.receipts.tasks.records["files"].claim.owner
+        report = dict(id="files", generation=1, proposal="second", evidence=evidence(checks=[]))
+        for _ in range(2):
+            box.enqueue("mail", "task-report " + json.dumps(report), sender=owner)
+        result, = self.batch(self.registry(), decision("settle", outcome="first"))
+        self.assertIn("Stale", result.text)
+        result, = self.batch(self.registry(), decision("settle", 3, proposal="later", outcome="second"))
+        self.assertIn("No checks", result.text)
+        self.assertIsNone(box.receipts.tasks.records["files"].outcome)
+
+    def test_correction_after_acceptance_marks_it_stale_without_resettling(self):
+        box = self.log.inbox
+        self.batch(self.registry(self.worker(evidence())), assignment())
+        self.batch(self.registry(), decision("settle", outcome="ok"))
+        self.assertEqual(box.receipts.tasks.records["files"].accepted_revision, 2)
+        box.enqueue("steer", "Also test the previous version")
+        box.commit(box.pending(), turn=2)
+        task = box.receipts.tasks.records["files"]
+        self.assertTrue(task.stale)
+        self.assertEqual(task.outcome, "ok")
+        self.assertEqual(restore(self.log.path, background.STARTED).receipts.tasks.records["files"], task)

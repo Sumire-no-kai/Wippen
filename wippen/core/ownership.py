@@ -23,6 +23,11 @@ class Claim:
 @dataclass(frozen=True)
 class Task:
     request: str
+    scope: str = ""
+    gaps: tuple[str, ...] = ()
+    accepted_revision: int | None = None
+    accepted_input: int | None = None
+    stale: bool = False
     revision: int = 0
     owners: tuple[str, ...] = ()
     claim: Claim | None = None
@@ -46,7 +51,7 @@ class Task:
             held = tuple(dict.fromkeys((*self.effects, *effects)))
             if not claim or generation != claim.generation or now >= claim.expires:
                 return replace(self, late=(*self.late, data), effects=held)
-            return replace(self, delivery=data["evidence"], effects=held)
+            return replace(self, delivery=data["evidence"], effects=held, gaps=())
 
         if action == "resolve":
             if data.get("effect") not in self.effects or not _text(data.get("decision")) or not _text(data.get("proof")):
@@ -70,6 +75,9 @@ class Task:
 
         if not claim or type(generation) is not int or generation != claim.generation:
             raise TaskError("No matching current claim.")
+        gaps = data.get("gaps", [])
+        if not isinstance(gaps, list) or not all(_text(item) for item in gaps):
+            raise TaskError("Invalid evidence gaps.")
         if action == "retire":
             if not _text(data.get("reason")):
                 raise TaskError("Check the stopped owner's work and record a reason.")
@@ -88,11 +96,14 @@ class Task:
             if action == "settle":
                 if not _text(data.get("outcome")):
                     raise TaskError("Missing terminal decision.")
-                return replace(self, claim=None, outcome=data["outcome"])
+                if gaps:
+                    return replace(self, gaps=tuple(gaps))
+                return replace(self, claim=None, outcome=data["outcome"], gaps=(),
+                               accepted_revision=self.revision, accepted_input=claim.input_revision)
             if action != "handoff":
                 raise TaskError("Unknown task action.")
-        return replace(self, claim=None, delivery=None,
-                       handoffs=(*self.handoffs, {"generation": generation, "evidence": evidence}))
+        handoff = {"generation": generation, "evidence": evidence, "gaps": gaps}
+        return replace(self, claim=None, delivery=None, gaps=tuple(gaps), handoffs=(*self.handoffs, handoff))
 
 
 def _text(value):
@@ -125,7 +136,7 @@ class Tasks:
                 raise TaskError("Start a task with a request and claim.")
             if sum(t.outcome is None for t in self.records.values()) >= 16:
                 raise TaskError("Already at the limit of 16 unsettled tasks.")
-            task = Task(details["request"])
+            task = Task(details["request"], scope=details.get("scope", ""))
         if revision != task.revision:
             raise TaskError(f"Stale task revision. Current revision is {task.revision}.")
         updated = replace(task.transition(action, now, details), revision=revision + 1)
