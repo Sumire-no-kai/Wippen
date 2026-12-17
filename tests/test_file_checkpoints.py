@@ -99,7 +99,7 @@ class CheckpointTests(unittest.TestCase):
                     on_text=lambda _: None, registry=registry, approve_tool=lambda _: ToolApproval(True, "user"),
                 )
                 restore_files(log, workspace, RestorePoint(1, "Replace."), archive_allowed=lambda: True,
-                              confirm=self.fail, notice=notices.append)
+                              approve=lambda _: True, confirm=self.fail, notice=notices.append)
             path.chmod(0o600)
             self.assertEqual(path.read_bytes(), b"replaced")
             records = [json.loads(line) for line in log.path.read_text(encoding="utf-8").splitlines()]
@@ -107,7 +107,7 @@ class CheckpointTests(unittest.TestCase):
             written = next(row for row in records if row["event"] == "file.written")
             self.assertEqual(before["data"]["state"], "unreadable")
             self.assertEqual(written["data"]["before_sequence"], before["sequence"])
-            self.assertEqual(notices, [f"{str(path)!r} · the previous file could not be read"])
+            self.assertIn(f"{str(path)!r} · skip · the previous file could not be read", notices)
 
     def test_writing_child_owns_its_copy(self):
         with TemporaryDirectory() as tmp:

@@ -54,6 +54,51 @@ class RewindTests(unittest.TestCase):
         with patch("wippen.repl.checkpoint_commands.checkpoint_prompt", side_effect=choices):
             repl.run_command("/rewind")
 
+    def test_preview_cancel_and_recheck_before_applying(self):
+        self.path.write_bytes(b"before")
+        repl = self.repl(Session(self.write(), reply("Done.")))
+        repl._open_session()
+        try:
+            repl.send("Replace notes")
+            conversation = repl.conversation
+            before = repl.log.path.read_bytes()
+            with patch.object(repl.display, "notice") as notice:
+                self.command(repl, "1", "1", "")
+            shown = "\n".join(call.args[0] for call in notice.call_args_list)
+            self.assertIn("Conversation", shown)
+            self.assertIn("Replace notes", shown)
+            self.assertIn("shell", shown)
+            self.assertIn("restore ·", shown)
+            self.assertEqual(repl.log.path.read_bytes(), before)
+            self.assertEqual(repl.conversation, conversation)
+            self.assertEqual(self.path.read_bytes(), b"agent")
+
+            def answer(_session, question):
+                if "Input number" in question:
+                    return "1"
+                if "Files and conversation" in question:
+                    return "3"
+                if "Overwrite" in question:
+                    return "no"
+                self.path.write_bytes(b"concurrent change")
+                return "yes"
+
+            with patch("wippen.repl.checkpoint_commands.checkpoint_prompt", side_effect=answer):
+                repl.run_command("/rewind")
+            self.assertEqual(self.path.read_bytes(), b"concurrent change")
+            with patch.object(repl.display, "notice") as notice:
+                self.command(repl, "1", "3", "")
+            self.assertTrue(any("conflict ·" in c.args[0] for c in notice.call_args_list))
+            self.path.write_bytes(b"before")
+            # Nothing is left to apply, so only the conversation still needs an answer.
+            with patch.object(repl.display, "notice") as notice:
+                self.command(repl, "1", "3")
+            self.assertTrue(any("skip ·" in c.args[0] for c in notice.call_args_list))
+            self.command(repl, "1", "1", "")
+            self.assertEqual(repl.conversation, conversation)
+        finally:
+            repl._close_session()
+
     def test_all_modes_and_live_resume_agree(self):
         for mode in ("1", "2", "3"):
             with self.subTest(mode=mode):
@@ -67,7 +112,7 @@ class RewindTests(unittest.TestCase):
                     repl.send("  Second question  ")
                     tail = repl.conversation
                     repl.log.mark_untrusted("fixture", "parent")
-                    self.command(repl, "2", mode)
+                    self.command(repl, "2", mode, "yes")
                     restored = restore(repl.log.path, repl.settings.started)
                     target = prefix if mode in {"1", "2"} else tail
                     self.assertEqual(repl.conversation, target)
@@ -144,7 +189,7 @@ class RewindTests(unittest.TestCase):
             prefix = repl.conversation
             repl.send("Second question")
             self.path.write_bytes(b"human change")
-            self.command(repl, "2", "1", "no")
+            self.command(repl, "2", "1", "yes", "no")
             self.assertEqual(self.path.read_bytes(), b"human change")
             self.assertEqual(repl.conversation, prefix)
             self.assertEqual(repl._draft.text, "Second question")
@@ -165,7 +210,7 @@ class RewindTests(unittest.TestCase):
         try:
             repl.send("Read the notes")
             repl.send("Change both files")
-            self.command(repl, "2", "2")
+            self.command(repl, "2", "2", "yes")
             reopened = restore(repl.log.path, repl.settings.started)
             self.assertEqual(reopened.file_versions, repl.log.file_versions)
             self.assertEqual(repl.log.file_versions[str(self.path)], sha256(b"base").hexdigest())
@@ -187,13 +232,13 @@ class RewindTests(unittest.TestCase):
                 repl.send(text)
             before_third = restore(repl.log.path, repl.settings.started,
                                    through_sequence=restore_points(repl.log.path)[2].sequence - 1).conversation
-            self.command(repl, "2", "2")
+            self.command(repl, "2", "2", "yes")
             repl.send("Fourth")
             points = restore_points(repl.log.path)
             self.assertEqual([(point.preview, point.abandoned) for point in points],
                              [("First", False), ("Second", True), ("Third", True), ("Fourth", False)])
             with patch.object(repl.display, "notice") as notice:
-                self.command(repl, "3", "2")
+                self.command(repl, "3", "2", "yes")
             shown = [call.args[0] for call in notice.call_args_list]
             self.assertIn("  3  Third (abandoned)", shown)
             self.assertIn("  4  Fourth", shown)
@@ -208,11 +253,15 @@ class RewindTests(unittest.TestCase):
         repl._open_session()
         try:
             repl.send("Create the file")
-            self.command(repl, "1", "3")
+            with patch.object(repl.display, "notice") as notice:
+                self.command(repl, "1", "3", "yes")
+            self.assertTrue(any("remove ·" in c.args[0] for c in notice.call_args_list))
             self.assertFalse(self.path.exists())
             points = restore_points(repl.log.path)
             self.assertTrue(points[1].undo)
-            self.command(repl, "2", "yes")
+            with patch.object(repl.display, "notice") as notice:
+                self.command(repl, "2", "yes")
+            self.assertTrue(any("create ·" in c.args[0] for c in notice.call_args_list))
             self.assertEqual(self.path.read_bytes(), b"agent")
             self.assertEqual(repl.log.file_versions[str(self.path)], restore(repl.log.path, repl.settings.started).file_versions[str(self.path)])
         finally:
@@ -250,11 +299,11 @@ class RewindTests(unittest.TestCase):
             repl.send("Write over the original")
             self.path.write_bytes(b"human change\n")
             with patch.object(repl.display, "notice") as notice:
-                self.command(repl, "1", "3", "no")
+                self.command(repl, "1", "3", "yes", "no")
                 self.assertTrue(any("-human change" in call.args[0] and "+original" in call.args[0]
                                     for call in notice.call_args_list))
             self.assertEqual(self.path.read_bytes(), b"human change\n")
-            self.command(repl, "1", "3", "yes")
+            self.command(repl, "1", "3", "yes", "yes")
             self.assertEqual(self.path.read_bytes(), b"original\n")
         finally:
             repl._close_session()
@@ -330,10 +379,10 @@ class RewindTests(unittest.TestCase):
                 "Its file changes cannot be checked.",
             ))
 
-            self.command(repl, "2", "3")
+            self.command(repl, "2", "3", "yes")
             self.assertFalse(second_path.exists())
             self.assertEqual(self.path.read_bytes(), b"agent")
-            self.command(repl, "1", "3")
+            self.command(repl, "1", "3", "yes")
             self.assertEqual(self.path.read_bytes(), b"original")
         finally:
             repl._close_session()
@@ -356,7 +405,7 @@ class RewindTests(unittest.TestCase):
             })
             repl.conversation = Conversation(compacted.task, (UserMessage("later compacted window"),))
             repl.send("Third question")
-            self.command(repl, "2", "2")
+            self.command(repl, "2", "2", "yes")
             self.assertEqual(repl.conversation, compacted)
             path = repl.log.path
             reopened = restore(path, repl.settings.started)
