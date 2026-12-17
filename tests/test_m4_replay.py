@@ -54,7 +54,7 @@ def reopen(stack, log):
 class ReplayTests(TestCase):
     def exercise(self, cut):
         with TemporaryDirectory() as tmp, ExitStack() as stack:
-            log = stack.enter_context(EventLog(Path(tmp)))
+            log = stack.enter_context(EventLog(Path(tmp).resolve()))
             log.append("session.started", task="Check both roots", **STARTED)
             observed = []
             for index, (name, owner, revision, attempts, settlements) in enumerate(TRACE):
@@ -114,7 +114,7 @@ class ReplayTests(TestCase):
 
     def test_lost_receipt_expiry_and_repeated_resume(self):
         with TemporaryDirectory() as tmp, ExitStack() as stack:
-            log = stack.enter_context(EventLog(Path(tmp)))
+            log = stack.enter_context(EventLog(Path(tmp).resolve()))
             log.append("session.started", task="save", **STARTED)
             tasks = log.inbox.receipts.tasks
             tasks.apply(log, "save", "attempt-1", "claim", 0, request="save", owner=FIRST,
