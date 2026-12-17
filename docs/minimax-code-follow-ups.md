@@ -150,7 +150,8 @@ Establish the P1 baselines before changing the catalog or compaction policy.
 On 2026-12-17 the first three landed: offline regressions (78) in
 [#425](https://github.com/Sumire-no-kai/Wippen/pull/425), request prefix (10) in
 [#432](https://github.com/Sumire-no-kai/Wippen/pull/432) and whole-task cost (11) in
-[#421](https://github.com/Sumire-no-kai/Wippen/pull/421). The one-shot answer schema (71) is open.
+[#421](https://github.com/Sumire-no-kai/Wippen/pull/421). The one-shot answer schema (71) has a
+[proposal](https://github.com/Sumire-no-kai/Wippen/issues/437) and waits for a decision.
 Keep [Tapedeck's CLI boundary](plan.md#design-principles) and use the
 [Harbor results reader](../bench/harbor/results.py) to cross-check accounting.
 
@@ -168,6 +169,11 @@ already delays schemas where supported. [The loader](../wippen/tools/tool_loadin
 still lists each deferred tool. Compare against this baseline, including the
 request that loads a schema. The adapter decides what the protocol allows.
 The catalog policy then decides which supported presentation to use.
+
+On 2026-12-17 the offline parts were measured: [tool catalogs](../bench/tool_catalogs.md)
+(28 and 29) and [large result previews](../bench/output_previews.md) (35). Neither
+changes a default. Whether a model finds and picks the right tool needs a paid
+comparison, and the preview prototype does not handle compact JSON.
 
 | Work | Behaviour to add | Acceptance case |
 |---|---|---|
