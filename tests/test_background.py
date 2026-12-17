@@ -564,6 +564,24 @@ class BackgroundTests(TestCase):
         self.log.append("conversation.rewound", input_sequence=first)
         self.assertFalse(restore(self.log.path, STARTED).receipts.instructions.corrections)
 
+    def test_background_review_keeps_the_request_it_was_launched_for(self):
+        model = Session(reply("Reviewed."))
+        call = launch()
+        call.arguments["review"] = True
+        start = self.log.agents.start
+
+        def next_task_first(*args, **options):
+            self.log.inbox.enqueue("queue", "Next task")
+            self.log.inbox.commit(self.log.inbox.pending(), new_input=True, turn=2)
+            return start(*args, **options)
+
+        with patch.object(self.log.agents, "start", side_effect=next_task_first):
+            self.batch(self.registry(model), call)
+        self.log.agents.collect(drain=True)
+        task = model.conversations[0].messages[0].text
+        self.assertIn("grants no permissions):\nParent\n", task)
+        self.assertNotIn("Next task", task)
+
     def test_correction_cancels_old_writer_and_keeps_sibling(self):
         release = Event()
         writes = []

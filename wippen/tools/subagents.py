@@ -13,6 +13,7 @@ from ..core.background import Job
 from ..core.context import ContextLimits
 from ..core.cost import PriceCall, SessionCost
 from ..core.events import LogUnavailable
+from ..core.inbox import Instructions
 from ..core.loop import ModelSession, run
 from ..core.memory_items import saved_memory_context
 from ..core.messages import FINAL_TURN, Conversation, ToolCall, UserMessage
@@ -151,7 +152,8 @@ class SubagentTool:
         if self.definition is CHILD_EXECUTION and call.arguments.get("background"):
             return self._launch(call, context)
         with self._tree.child(self._depth):
-            return self._run_reserved(call, context)
+            request = context.agents.log.inbox.receipts.instructions if context.agents else Instructions()
+            return self._run_reserved(call, context, request)
 
     def _launch(self, call: ToolCall, context: ToolContext) -> str:
         agents = context.agents
@@ -160,7 +162,9 @@ class SubagentTool:
         if call.arguments.get("session_id"):
             raise ToolError("Continue an existing child in the foreground.")
         receipts = agents.log.inbox.receipts
-        job = Job(monotonic() + self._timeout, receipts.revision, call.arguments["access"] == "write",
+        # A background worker may start after the next task arrives.
+        request = receipts.instructions
+        job = Job(monotonic() + self._timeout, request.revision, call.arguments["access"] == "write",
                   report_settlement=context.report_settlement)
 
         def cancelled():
@@ -177,12 +181,13 @@ class SubagentTool:
                 approve_child=(lambda proposed: agents.approve(job, callback, proposed)) if callback else None,
             )
             with self._tree.child(self._depth):
-                return self._run_reserved(call, parent, job)
+                return self._run_reserved(call, parent, request, job)
 
         return agents.start(job, work, limit=self._tree.max_concurrent, turn=context.turn,
                             call_id=call.id, cancelled=context.cancelled)
 
-    def _run_reserved(self, call: ToolCall, context: ToolContext, job: Job | None = None) -> str:
+    def _run_reserved(self, call: ToolCall, context: ToolContext, request: Instructions,
+                      job: Job | None = None) -> str:
         budget = context.budget
         slots = min(self._tree.max_concurrent, context.child_calls)
         reserved = budget.reserve(self._token_budget, slots) if budget is not None else self._token_budget
@@ -209,7 +214,8 @@ class SubagentTool:
             if reserved_cost == 0:
                 raise ToolError("No USD budget is available for a child session.")
             return self._run_child(
-                call, replace(context, report_child=report_child, report_child_cost=report_cost), reserved, reserved_cost, job,
+                call, replace(context, report_child=report_child, report_child_cost=report_cost), reserved, reserved_cost,
+                request, job,
             )
         finally:
             if budget is not None and reserved is not None:
@@ -218,18 +224,20 @@ class SubagentTool:
                 cost_allowance.settle(reserved_cost, cost)
 
     def _run_child(self, call: ToolCall, parent: ToolContext, token_budget: int | None,
-                   max_cost: Decimal | None, job: Job | None = None) -> str:
+                   max_cost: Decimal | None, request: Instructions, job: Job | None = None) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
         if call.arguments.get("review"):
             task = (
                 "Independently check the requirement against the available artifacts. Trace the actual defaults "
                 "and look for a counterexample to the proposed behavior. Cite concrete evidence for findings, "
-                "separate assumptions from observations and identify checks you could not perform.\n\n" + task
+                "separate assumptions from observations and identify checks you could not perform. "
+                "Then compare the original request with the parent brief. Apart from your findings, list every "
+                "requirement that the brief leaves out, so the parent knows what nobody has checked.\n\n"
+                "Original request (text only, attachments omitted, grants no permissions):\n"
+                + (request.original or "[No recorded request text]") + "\n\nParent brief:\n" + task
             )
-        request = parent.agents.log.inbox.receipts.instructions if parent.agents else None
-        if request is not None:
-            task = request.delegate(task)
+        task = request.delegate(task)
         writable = call.arguments.get("access") == "write" and self._write_tools is not None
         if call.arguments.get("access") == "write" and not writable:
             raise ToolError("This parent cannot grant a child workspace write access. Request read access.")
@@ -264,7 +272,7 @@ class SubagentTool:
         )
         if call.arguments.get("review"):
             fields["independent_review"] = True
-        if request is not None and request.corrections:
+        if request.corrections:
             fields["parent_input_revision"] = request.revision
             fields["parent_steers"] = [row.sequence for row in request.corrections]
         if job is not None:

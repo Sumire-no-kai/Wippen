@@ -207,6 +207,32 @@ class InboxTests(TestCase):
                                          version=saved.version) as writer:
                         writer.append("session.resumed", after_sequence=saved.sequence)
 
+    def test_queue_owns_subsequent_wakes_and_replay(self):
+        for turn, kind in enumerate(("queue", "completion"), 1):
+            if kind == "queue":
+                self.box.enqueue(kind, "Deferred requirement")
+            else:
+                self.box.enqueue(kind, "Job finished", sender="b" * 32)
+            self.box.commit(self.box.pending(), new_input=True, turn=turn)
+            self.log.append("reply.finished", tokens=0, stop_reason="end_turn", answer="ok")
+            self.assertEqual(self.box.receipts.instructions.original, "Deferred requirement")
+            self.assertEqual(restore(self.log.path, STARTED).receipts.instructions.original, "Deferred requirement")
+
+    def test_a_custom_command_owns_its_expanded_template(self):
+        # The log's typed text is only the command name, so a review would
+        # otherwise never see what the template asks for.
+        template = "Audit src. Check the timeout.\nAlso check the cold start."
+        reference = "\n\nReferenced file \"notes.md\":\nUnrelated"
+        for turn, (typed, text, expected) in enumerate((
+            (" /audit src ", template, template),
+            (" Fix @notes.md ", "Fix @notes.md" + reference, " Fix @notes.md "),
+            (None, "Legacy text", "Legacy text"),
+        ), 1):
+            self.log.append("user.message", turn=turn, text=text, **({"typed": typed} if typed else {}))
+            self.log.append("reply.finished", tokens=0, stop_reason="end_turn", answer="ok")
+            self.assertEqual(self.box.receipts.instructions.original, expected)
+            self.assertEqual(restore(self.log.path, STARTED).receipts.instructions.original, expected)
+
     def test_auto_wake_cap_survives_restart_and_user_resets_it(self):
         for i in range(2):
             self.box.enqueue("completion", "done", sender="b" * 32)

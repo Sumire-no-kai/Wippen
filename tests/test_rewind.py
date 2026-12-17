@@ -114,6 +114,9 @@ class RewindTests(unittest.TestCase):
                     repl.log.mark_untrusted("fixture", "parent")
                     self.command(repl, "2", mode, "yes")
                     restored = restore(repl.log.path, repl.settings.started)
+                    expected = "First question" if mode in {"1", "2"} else "  Second question  "
+                    self.assertEqual(repl.log.inbox.receipts.instructions.original, expected)
+                    self.assertEqual(restored.receipts.instructions.original, expected)
                     target = prefix if mode in {"1", "2"} else tail
                     self.assertEqual(repl.conversation, target)
                     self.assertEqual(restored.conversation, target)
