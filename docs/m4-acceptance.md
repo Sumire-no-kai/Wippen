@@ -70,7 +70,7 @@ retry case.
 
 The rows above come before the review changes. After them, a fresh wheel passed
 all 13 cases and both full suites on macOS 27.3 arm64 with Python 3.13.5, and the
-wheel job of [the pull request](https://github.com/Sumire-no-kai/Wippen/pull/PRNUM)
+wheel job of [the pull request](https://github.com/Sumire-no-kai/Wippen/pull/456)
 repeats the 13 cases on Linux and macOS.
 
 No native Windows process-kill qualification was attempted. The native CLI
