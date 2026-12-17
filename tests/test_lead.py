@@ -191,6 +191,8 @@ class LeadTests(TestCase):
         result = json.loads(_one_shot_json(*args, teams=True))
         self.assertEqual(result.pop("waiting_tasks"), {"files": [effect]})
         self.assertEqual(json.dumps(result), original)
+        held, = self.batch(self.registry(), decision("settle", outcome="complete"))
+        self.assertIn("human reconciliation", held.text)
         repl = SimpleNamespace(log=self.log, display=Mock(), _composer=None, _columns=lambda: 80)
         _tasks(repl, "")
         rows = [call.args[0] for call in repl.display.notice.call_args_list]
@@ -248,3 +250,18 @@ class LeadTests(TestCase):
             self.assertLessEqual(len(view), 3)
         finally:
             del log.agents._jobs[owner]
+
+    def test_reused_tool_id_cannot_clear_an_earlier_unknown_result(self):
+        from wippen.core.events import EventLog
+        from wippen.core.task_effects import check_holds
+        tasks = self.log.inbox.receipts.tasks
+        with EventLog(self.log.path.parent) as writer:
+            writer.append("session.started", parent_session_id=self.log.session_id)
+            tasks.apply(self.log, "save", "first", "claim", 0, owner=writer.session_id, request="save",
+                        writable=True, input_revision=0, seconds=60)
+            writer.append("tool.started", turn=1, name="run_command", call_id="same")
+            writer.append("tool.finished", turn=1, call_id="same", status="completed", outcome="unknown")
+            writer.append("tool.started", turn=2, name="read_file", call_id="same")
+            writer.append("tool.finished", turn=2, call_id="same", status="completed")
+        check_holds(self.log)
+        self.assertEqual(tasks.records["save"].effects, ("Unknown result at owner record 3",))
