@@ -1048,7 +1048,8 @@ def _run_provider(
                         updated = registry.with_tools(scoped_remote.tools())
                     if restored is not None:
                         return resume_session(restored, updated)
-                    updated = fresh_registry(updated)
+                    # Only session-scoped discovery changes the process tool set.
+                    updated = initial_registry if scoped_remote is None else fresh_registry(updated)
                     fields = started | initial_fields()
                     session_model = model_for(client, updated.definitions, primary=True, prompt=fields["system"])
                     return session_model, updated, startup_fields(session_model, fields)
