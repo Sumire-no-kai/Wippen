@@ -102,7 +102,10 @@ class SessionSummary:
         if previous is None:
             return False
         try:
-            current = self.path.stat()
+            # Compare two open handles. On Windows a path stat and fstat
+            # can report different file identities for the same log.
+            with self.path.open("rb") as stream:
+                current = os.fstat(stream.fileno())
             return (os.path.samestat(previous, current) and current.st_size == previous.st_size
                     and current.st_mtime_ns == previous.st_mtime_ns and current.st_ctime_ns == previous.st_ctime_ns
                     and not is_hidden(self.path, self.session_id) and not log_in_use(self.path))
