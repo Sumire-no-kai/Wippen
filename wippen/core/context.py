@@ -1,13 +1,16 @@
 """Budget one outgoing request using the selected model's context limits."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from .attachments import ContentBlock, ImageBlock, PdfBlock
 from .messages import AssistantMessage, Conversation, ToolMessage, UserMessage, message_record
+
+if TYPE_CHECKING:
+    from .tool_registry import ToolDefinition
 
 Reply = TypeVar("Reply")
 DEFAULT_OUTPUT_TOKENS = 4096
@@ -136,12 +139,14 @@ class ContextMeter:
             self._anchor, self._input_tokens = conversation, tokens
 
     def estimate(self, conversation: Conversation, tools: tuple[dict, ...], prefix: str) -> int:
+        """Size a window. `tools` holds what `ModelSession.sent_tools` declares for it."""
         anchor = self._anchor
         if (anchor is not None and anchor.checkpoint is conversation.checkpoint
                 and len(anchor.messages) <= len(conversation.messages)
                 and all(old is new for old, new in zip(anchor.messages, conversation.messages))):
             return self._input_tokens + sum(_message_tokens(message) for message in conversation.messages[len(anchor.messages):])
-        checkpoint = _text_tokens(json.dumps(conversation.checkpoint.items, ensure_ascii=False)) if conversation.checkpoint else 0
+        native = conversation.checkpoint
+        checkpoint = _text_tokens(json.dumps(native.items, ensure_ascii=False)) if native else 0
         return (
             _text_tokens(prefix) + _text_tokens(json.dumps(tools, ensure_ascii=False)) + checkpoint
             + sum(_message_tokens(message) for message in conversation.messages)
@@ -150,6 +155,15 @@ class ContextMeter:
 
 def _text_tokens(text: str) -> int:
     return (len(text.encode("utf-8")) + 2) // 3
+
+
+def _definition_tokens(definitions: Iterable["ToolDefinition"]) -> int:
+    """Estimate the schemas that a request adds after a tool batch."""
+    return sum(
+        8 + _text_tokens(json.dumps({"name": tool.name, "description": tool.description, "parameters": tool.parameters},
+                                    ensure_ascii=False))
+        for tool in definitions
+    )
 
 
 def _content_tokens(text: str, blocks: tuple[ContentBlock, ...]) -> int:
@@ -164,5 +178,6 @@ def _message_tokens(message: UserMessage | AssistantMessage | ToolMessage) -> in
     if isinstance(message, UserMessage):
         return 8 + _content_tokens(message.text, message.content_blocks)
     if isinstance(message, ToolMessage):
-        return 8 + sum(8 + _content_tokens(result.text, result.content_blocks) for result in message.results)
+        return (8 + sum(8 + _content_tokens(result.text, result.content_blocks) for result in message.results)
+                + _definition_tokens(message.loaded_tools))
     return 8 + _text_tokens(json.dumps(message_record(message), ensure_ascii=False))

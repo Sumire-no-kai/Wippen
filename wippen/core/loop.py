@@ -56,6 +56,17 @@ class ModelSession:
     tool_loading: DeferredTools | None = None
     compact_window: Callable[[Conversation, int, str | None], CompactedTurn[ModelReply]] | None = None
 
+    def sent_tools(self, conversation: Conversation) -> tuple[dict, ...]:
+        """The declarations that a request for this window carries outside its messages and checkpoint.
+
+        A compacted window declares its restored tools again. An adapter whose
+        checkpoint already delivers them overrides this.
+        """
+        return (*self.tools, *(
+            {"name": tool.name, "description": tool.description, "parameters": tool.parameters}
+            for tool in conversation.restored_tools
+        ))
+
     def checkpoint_user_texts(self, conversation: Conversation) -> tuple[str, ...]:
         """Expose any visible user text already included in the provider checkpoint."""
         return ()
@@ -215,12 +226,12 @@ def run(
             return False
         compacted = compact_context(
             session, conversation, log, turn=turn, trigger="overflow",
-            before=meter.estimate(conversation, tuple(session.tools), context_prefix),
+            before=meter.estimate(conversation, session.sent_tools(conversation), context_prefix),
             allowed_input=context_limits.allowed_input(context_limits.reserve(current.output_tokens)
                                                        if current.send_at_limit else current.output_tokens),
             hard_input_limit=context_limits.hard_input_limit(), should_cancel=should_cancel,
             limits=context_limits, active_input=active_input,
-            estimate=lambda window: meter.estimate(window, tuple(session.tools), context_prefix),
+            estimate=lambda window: meter.estimate(window, session.sent_tools(window), context_prefix),
             allow_tools=allow_tools, budget=None if token_budget is None else token_budget - tokens,
             protected=protected_input, recount=False,
         )
@@ -242,7 +253,7 @@ def run(
         if not log.inbox.path.exists():
             return
         limit = context_limits.allowed_input(context_limits.reserve(context_limits.max_output_tokens or 1024))
-        available = limit - 32 - meter.estimate(conversation, tuple(session.tools), context_prefix)
+        available = limit - 32 - meter.estimate(conversation, session.sent_tools(conversation), context_prefix)
         entries = log.inbox.select(idle=False, byte_limit=max(0, available) * 3, steers_only=steers_only)
         if entries:
             message = UserMessage(rendered(entries))
@@ -654,7 +665,7 @@ def _prepare_turn(
         prepared = session.prepare(conversation, allow_tools=allow_tools)
         reserve = limits.reserve(prepared.output_tokens) if prepared.send_at_limit else prepared.output_tokens
         allowed = limits.allowed_input(reserve)
-        estimated = meter.estimate(conversation, tuple(session.tools), prefix)
+        estimated = meter.estimate(conversation, session.sent_tools(conversation), prefix)
         source = "estimate"
         input_tokens = estimated
         # Start counting a tenth of the usable window before the compaction
@@ -665,7 +676,7 @@ def _prepare_turn(
             # Only a complete batch forms a durable recovery point. The next
             # request can use this replacement even if the reply is interrupted.
             if conversation.messages and isinstance(conversation.messages[-1], ToolMessage):
-                estimate = lambda window: meter.estimate(window, tuple(session.tools), prefix)
+                estimate = lambda window: meter.estimate(window, session.sent_tools(window), prefix)
                 masked = mask_context(conversation, log, start=start, turn=turn, estimate=estimate)
                 if masked is not conversation:
                     conversation = masked
@@ -693,7 +704,7 @@ def _prepare_turn(
                 allow_tools=allow_tools, budget=budget, protected=protected, operation=operation,
                 raw_input=raw_input, hard_input_limit=limits.hard_input_limit(), should_cancel=should_cancel,
                 limits=limits, active_input=active_input,
-                estimate=lambda window: meter.estimate(window, tuple(session.tools), prefix),
+                estimate=lambda window: meter.estimate(window, session.sent_tools(window), prefix),
                 recount=prepared.count_input is not None and protected is None,
             )
             timing.compact_ns += replacement.elapsed_ns
@@ -715,7 +726,7 @@ def _prepare_turn(
                     input_tokens = replacement.input_tokens
                     source = "provider" if replacement.measured else "estimate"
                 else:
-                    input_tokens, source = meter.estimate(conversation, tuple(session.tools), prefix), "estimate"
+                    input_tokens, source = meter.estimate(conversation, session.sent_tools(conversation), prefix), "estimate"
                 count = None
     except (KeyboardInterrupt, ModelError) as exc:
         elapsed = monotonic_ns() - started

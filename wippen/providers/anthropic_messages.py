@@ -93,6 +93,10 @@ class AnthropicSession(SessionMedia):
         )
         self.tools = tuple(_encode_tool(tool) for tool in self.tool_loading.startup_tools)
 
+    def sent_tools(self, conversation: Conversation) -> tuple[dict, ...]:
+        """The signed summary carries the restored definitions, so no request repeats them."""
+        return tuple(self.tools)
+
     def prepare_handoff(self, conversation: Conversation):
         return self.prepare(conversation, allow_tools=False, final_turn_note=False)
 
