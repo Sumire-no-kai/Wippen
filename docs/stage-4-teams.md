@@ -103,7 +103,10 @@ A worker sends text beginning with `task-report ` followed by one JSON object.
 The inbox supplies the sender. The lead checks the recorded owner and generation.
 The `sha256` of an artifact is optional. A read-only owner has no tool that
 computes one, so the lead falls back to the digest that the owner's journal
-recorded at its last read or write of the file.
+recorded at its last read or write of the file before it sent this report.
+What the owner sees afterwards needs a new report. The same text sent twice is
+one report. Under a reused `proposal`, different evidence is a new report, so
+a second version cannot hide an uncertain effect.
 
 ```json
 {"id":"startup","generation":1,"proposal":"sample","evidence":{
@@ -115,8 +118,10 @@ recorded at its last read or write of the file.
 
 A lead decision names the exact task revision. New evidence changes that
 revision. A correction to the request needs an owner that has received it before
-anything is accepted. A new prompt starts another task and changes nothing here,
-so a person can settle a hold and then simply ask the lead to continue.
+anything is accepted. The task keeps its corrections, so they also reach an
+owner assigned later, or under another prompt. A new prompt alone changes
+nothing here, so a person can settle a hold and then simply ask the lead to
+continue. If the lead assigns a successor under it, the task keeps that prompt too.
 The lead checks each file using the current read tool and full file digest
 without updating its own edit permissions. A denied, unreadable or changed
 file leaves a gap. Failed, unchecked and missing checks also leave gaps.
@@ -124,8 +129,8 @@ The lead must still compare the criteria to the request. A check marked
 passed is a worker assertion, not an independent correctness guarantee.
 
 Use `handoff` to retire a claim and record the exact report with its gaps.
-A successor receives the original request, initial scope, handoffs and current
-instructions. Even a stopped owner with no report leaves a note about unknown
+A successor receives the original request, later user messages, initial scope
+and handoffs. Even a stopped owner with no report leaves a note about unknown
 work. Each later assignment requires a reason.
 
 ## Held effects
@@ -143,7 +148,10 @@ no approval and sends nothing. Agent mail cannot resolve a hold.
 
 A normal one-shot run with `--teams` includes `waiting_tasks`, mapping IDs to
 unresolved effects. A worker can report these explicitly. The lead also checks
-stopped writer journals for unknown results and interrupted operations. An
+stopped writer journals, and those of the children they started, for unknown
+results, interrupted operations and commands that timed out. A command that was
+stopped partway may have done some of its work. The hold is not raised when the
+same owner later ran the same command to its end, whatever its exit status. An
 unavailable writer log is itself a gap requiring reconciliation. This cannot
 prove a remote service's final state or detect an unreported side effect
 inside an otherwise completed command.

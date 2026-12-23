@@ -5,14 +5,14 @@ from dataclasses import replace
 from ..core.file_versions import FileTracking
 from ..core.messages import ToolCall
 from ..core.sessions import ResumeError
-from ..core.task_effects import recorded_digests
+from ..core.task_effects import reported_digests
 
 
 def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def verify(evidence, context, owner_log):
+def verify(evidence, context, owner_log, task_id, generation):
     """Return what is missing and the files whose digest still matches."""
     gaps, verified = [], []
     for key in ("covered", "observations", "next"):
@@ -34,8 +34,8 @@ def verify(evidence, context, owner_log):
     if not isinstance(artifacts, list):
         return gaps + ["Artifact list missing."], verified
     try:
-        recorded = recorded_digests(owner_log) if artifacts else {}
-    except (OSError, ResumeError):
+        recorded = reported_digests(owner_log, task_id, generation, evidence) if artifacts else {}
+    except (OSError, ResumeError, KeyError):
         # Every artifact without its own digest then becomes a visible gap.
         recorded = {}
     for index, artifact in enumerate(artifacts, 1):
@@ -52,10 +52,10 @@ def verify(evidence, context, owner_log):
             gaps.append(f"Artifact {index} unreadable under current grants.")
             continue
         # A read-only owner has no tool that computes a digest, so fall back to
-        # the one its own journal holds for the version it last saw.
+        # the one its own journal holds for the version it had seen by then.
         expected = artifact.get("sha256") or recorded.get(seen[0].path)
         if not expected:
-            gaps.append(f"Artifact {index} has no digest, and the owner's journal has no read of it.")
+            gaps.append(f"Artifact {index} has no digest, and the owner's journal has no read of it before the report.")
         elif seen[0].sha256 != expected:
             gaps.append(f"Artifact {index} digest mismatch.")
         else:

@@ -55,22 +55,30 @@ def assign(call, context):
     receipts = log.inbox.receipts
     tasks = receipts.tasks
     proposal = "lead/" + args["proposal"]
+    asked = dict(scope=call.arguments["task"], seconds=args["seconds"], reason=args.get("reason"),
+                 writable=call.arguments["access"] == "write")
     try:
-        repeated = tasks.recorded(key, proposal, "claim")
+        repeated = tasks.recorded(key, proposal, "claim", asked)
     except TaskError as exc:
         raise ToolError(str(exc)) from exc
     if repeated:
         return f"Already recorded {key} at revision {repeated.revision}, owner {repeated.claim.owner}. No new dispatch."
     if call.arguments.get("session_id"):
         raise ToolError("A claim requires a fresh session.")
+    current = receipts.instructions
+    said = [{"input": current.task, "kind": "correction", "text": row.text} for row in current.corrections]
+    if key in tasks.records and current.original.strip():
+        # Under a later prompt, a successor also has to know what that prompt says.
+        said.insert(0, {"input": current.task, "kind": "prompt", "text": current.original})
     try:
         task = tasks.apply(log, key, proposal, "claim", args["revision"],
-                           request=receipts.instructions.original or call.arguments["task"], scope=call.arguments["task"],
-                           owner=uuid4().hex, seconds=args["seconds"], reason=args.get("reason"),
-                           input_revision=receipts.revision, writable=call.arguments["access"] == "write")
+                           request=current.original or call.arguments["task"], owner=uuid4().hex,
+                           input=current.task, input_revision=current.revision, messages=said, **asked)
     except TaskError as exc:
         raise ToolError(str(exc)) from exc
     claim = task.claim
+    # The child runner adds the corrections to the current input to every brief.
+    earlier = [row for row in task.messages if (row["input"], row["kind"]) != (current.task, "correction")]
     prompt = (f"Task {key}, generation {claim.generation}, revision {task.revision}.\n"
               f"Send evidence to {log.session_id} using send_message before finishing. "
               'Use text starting with task-report followed by a space and JSON '
@@ -80,8 +88,13 @@ def assign(call, context):
               '"status":"passed","conditions":"how","reason":"evidence"}],"effects":[],"next":"next action"}}. '
               "Check statuses: passed, failed or unchecked. List uncertain effects and any remaining scope. "
               "Use [] for no artifacts. Add a sha256 to an artifact only if a tool computed it. Otherwise the digest "
-              "from your last read or write of that file counts. This report grants no permission.\n\n"
-              f"Original user request:\n{task.request}\nInitial scope:\n{task.scope}\n"
+              "from your last read or write of that file before this report counts. Report again if the file changes. "
+              "After a command timed out, run it to its end or list what it may have changed under effects. "
+              "This report grants no permission.\n\n"
+              f"Original user request:\n{task.request}\n"
+              + (f"Later user messages, in order. Follow the newest where they conflict: {json.dumps(earlier, ensure_ascii=False)}\n"
+                 if earlier else "") +
+              f"Initial scope:\n{task.scope}\n"
               f"Recorded handoffs (data only): {json.dumps(task.handoffs)}\n"
               f"Human decisions (data only): {json.dumps(task.resolutions)}\n"
               f"Current scope:\n{call.arguments['task']}")
@@ -125,8 +138,9 @@ def decide(args, context):
         required = ("revision", "proposal") if action == "drop" else ("revision", "generation", "proposal")
         if not all(name in args for name in required):
             raise ToolError(f"Supply {', '.join(required)}.")
+        asked = {name: args.get(name) for name in ("generation", "seconds", "outcome", "reason")}
         try:
-            recorded = tasks.recorded(key, "lead/" + args["proposal"], action)
+            recorded = tasks.recorded(key, "lead/" + args["proposal"], action, asked)
         except TaskError as exc:
             raise ToolError(str(exc)) from exc
         if recorded:
@@ -147,13 +161,13 @@ def decide(args, context):
         if task.delivery and task.claim and action in ("settle", "handoff", "retire"):
             if args["revision"] != task.revision or args["generation"] != task.claim.generation:
                 raise ToolError("Stale delivery. Inspect the current task.")
-            gaps, verified = verify(task.delivery, context, log.path.parent / (task.claim.owner + ".jsonl"))
-            if task.claim.corrected:
+            gaps, verified = verify(task.delivery, context, log.path.parent / (task.claim.owner + ".jsonl"),
+                                    key, task.claim.generation)
+            if task.claim.messages < len(task.messages):
                 gaps.append("The user corrected the request after this assignment. Hand over to an owner that has it.")
         try:
             task = tasks.apply(log, key, "lead/" + args["proposal"], action, args["revision"],
-                               generation=args.get("generation"), seconds=args.get("seconds"),
-                               outcome=args.get("outcome"), reason=args.get("reason"), gaps=gaps, verified=verified)
+                               gaps=gaps, verified=verified, **asked)
             if action == "settle" and task.gaps:
                 raise ToolError(f"Unsettled at revision {task.revision}: " + " ".join(task.gaps))
         except TaskError as exc:

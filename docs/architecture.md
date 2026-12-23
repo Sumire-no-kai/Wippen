@@ -523,6 +523,7 @@ The compaction threshold and Python's overhead depend on measured data from stag
 The lead's [task ledger](stage-4-teams.md) shares the inbox replay path.
 Only the session writer commits a transition. The wall clock is sampled on
 the proposal, so replay never consults a later process's clock. Expiry prevents
-acceptance and renewal. It does not stop a child or authorize a replacement.
+acceptance until the lead renews the claim. It does not stop a child or
+authorize a replacement.
 The transition is synced before listeners can acknowledge it. Branches start
 without ownership, while rewinding text leaves the ledger in place.

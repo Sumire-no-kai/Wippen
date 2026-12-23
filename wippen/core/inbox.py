@@ -193,7 +193,7 @@ class Receipts:
                 previous = self.instructions
                 # Preserve the historical settlement. Its verdict only covered
                 # the earlier request and cannot certify this new correction.
-                self.tasks.correct(previous.revision)
+                self.tasks.correct(previous.task, [item.text for item in steers])
                 self.instructions = replace(previous, revision=sequence, amends=previous.revision,
                                             corrections=previous.corrections + steers)
             else:

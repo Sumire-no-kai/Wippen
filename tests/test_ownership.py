@@ -112,3 +112,6 @@ class OwnershipTests(TestCase):
         for action, task in (("renew", "a"), ("claim", "other")):
             with self.assertRaisesRegex(TaskError, "already used"):
                 self.apply(action, 1, task=task, proposal="same", generation=1, seconds=90, owner="b"*32)
+        self.apply("claim", 0, owner="b"*32, proposal="same")  # A repetition may only differ in what the host adds.
+        with self.assertRaisesRegex(TaskError, "other details"):
+            self.apply("claim", 0, owner="a"*32, proposal="same", seconds=99)

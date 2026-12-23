@@ -1,6 +1,7 @@
 """Lead-owned task records. The clock is sampled once, before journalling."""
 
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 import json
 import re
 from time import time
@@ -19,8 +20,8 @@ class Claim:
     expires: int
     input_revision: int
     writable: bool = False
-    # The user corrected the request after this owner received it.
-    corrected: bool = False
+    # How many of the task's later user messages this owner was given.
+    messages: int = 0
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,12 @@ class Task:
     scope: str = ""
     gaps: tuple[str, ...] = ()
     accepted_revision: int | None = None
-    accepted_input: int | None = None
+    # The user inputs this task was assigned under. A correction to any of
+    # them belongs to the task, whether or not it has an owner at the time.
+    inputs: tuple[int, ...] = ()
+    # What the user said after the original request: later prompts it was
+    # reassigned under and corrections. Every successor receives all of it.
+    messages: tuple[dict, ...] = ()
     stale: bool = False
     waiting_slot: bool = False
     revision: int = 0
@@ -85,9 +91,17 @@ class Task:
                 raise TaskError("Retire the current claim first.")
             if type(data.get("input_revision")) is not int or data["input_revision"] < 0:
                 raise TaskError("Missing input revision.")
+            origin, said = data.get("input", 0), data.get("messages", [])
+            if type(origin) is not int or origin < 0 or not isinstance(said, list) or not all(map(_is_message, said)):
+                raise TaskError("Invalid user messages for this claim.")
+            inputs, messages = self.inputs, self.messages
+            if origin not in inputs:
+                # Later corrections to this input arrive through `correct`.
+                inputs, messages = (*inputs, origin), (*messages, *said)
             claim = Claim(owner, len(self.owners) + 1, _expiry(now, data), data["input_revision"],
-                          data.get("writable", False))
-            return replace(self, claim=claim, waiting_slot=False, owners=(*self.owners, owner))
+                          data.get("writable", False), len(messages))
+            return replace(self, claim=claim, waiting_slot=False, owners=(*self.owners, owner), inputs=inputs,
+                           messages=messages)
 
         if action == "drop":
             if not _text(data.get("reason")):
@@ -127,7 +141,7 @@ class Task:
                 if gaps:
                     return replace(self, gaps=tuple(gaps))
                 return replace(self, claim=None, outcome=data["outcome"], gaps=(),
-                               accepted_revision=self.revision, accepted_input=claim.input_revision)
+                               accepted_revision=self.revision)
             if action != "handoff":
                 raise TaskError("Unknown task action.")
         handoff = {"generation": generation, "evidence": evidence, "gaps": gaps,
@@ -137,6 +151,31 @@ class Task:
 
 def _text(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def _is_message(value):
+    return (isinstance(value, dict) and type(value.get("input")) is int
+            and value.get("kind") in ("prompt", "correction") and _text(value.get("text")))
+
+
+# What the host adds to a proposal. A repeated one is compared without them.
+_HOST_FIELDS = frozenset({"request", "owner", "input", "input_revision", "messages", "message", "gaps", "verified"})
+
+
+def _asked(details: dict) -> dict:
+    return {key: value for key, value in details.items() if key not in _HOST_FIELDS and value is not None}
+
+
+def parse_report(text: object) -> dict | None:
+    """Read a worker's `task-report` mail, or return None for any other text."""
+    if not isinstance(text, str) or not text.startswith("task-report "):
+        return None
+    try:
+        report = json.loads(text[12:])
+        json.dumps(report, allow_nan=False)
+    except (ValueError, RecursionError):
+        return None
+    return report if isinstance(report, dict) and isinstance(report.get("id"), str) else None
 
 
 def _expiry(now, data):
@@ -149,8 +188,8 @@ def _expiry(now, data):
 @dataclass
 class Tasks:
     records: dict[str, Task] = field(default_factory=dict)
-    # What each proposal changed: the task, the action and its result.
-    proposals: dict[str, tuple[str, str, Task]] = field(default_factory=dict)
+    # What each proposal changed: the task, the action, its details and the result.
+    proposals: dict[str, tuple[str, str, dict, Task]] = field(default_factory=dict)
 
     def advance(self, *, task_id, proposal, action, revision, now, details, commit=True) -> Task:
         """Validate before append. Publish only after the writer has synced the event."""
@@ -172,28 +211,31 @@ class Tasks:
         updated = replace(task.transition(action, now, details), revision=revision + 1)
         if commit:
             self.records[task_id] = updated
-            self.proposals[proposal] = task_id, action, updated
+            self.proposals[proposal] = task_id, action, _asked(details), updated
         return updated
 
-    def recorded(self, task_id: str, proposal: str, action: str) -> Task | None:
+    def recorded(self, task_id: str, proposal: str, action: str, details: dict) -> Task | None:
         """The earlier result of a repeated proposal. An ID reused for anything else is an error."""
         if proposal not in self.proposals:
             return None
-        name, earlier, task = self.proposals[proposal]
+        name, earlier, asked, task = self.proposals[proposal]
         if (name, earlier) != (task_id, action):
             raise TaskError(f"Proposal already used to {earlier} {name}. Choose a new ID.")
+        if asked != _asked(details):
+            raise TaskError(f"Proposal already used to {earlier} {name} with other details. Choose a new ID.")
         return task
 
-    def correct(self, revision: int) -> None:
-        """A correction to input `revision` reached neither its accepted work nor its current owners."""
+    def correct(self, origin: int, texts: list[str]) -> None:
+        """Keep corrections to input `origin` with its tasks. Accepted work never saw them."""
+        said = tuple({"input": origin, "kind": "correction", "text": text} for text in texts)
         for key, task in self.records.items():
-            if task.accepted_input == revision:
-                self.records[key] = replace(task, stale=True)
-            elif task.claim and task.claim.input_revision == revision:
-                self.records[key] = replace(task, claim=replace(task.claim, corrected=True))
+            if origin not in task.inputs or task.dropped:
+                continue
+            self.records[key] = (replace(task, messages=(*task.messages, *said)) if task.outcome is None
+                                 else replace(task, stale=True))
 
     def apply(self, log, task_id: str, proposal: str, action: str, revision: int, *, clock=None, **details) -> Task:
-        if recorded := self.recorded(task_id, proposal, action):
+        if recorded := self.recorded(task_id, proposal, action, details):
             return recorded
         record = dict(task_id=task_id, proposal=proposal, action=action, revision=revision,
                       now=int((clock or time)()), details=details)
@@ -203,20 +245,15 @@ class Tasks:
 
     def receive(self, log, row) -> None:
         """Only authenticated owner mail proposes evidence. Other text remains ordinary mail."""
-        if not row.text.startswith("task-report "):
-            return
-        try:
-            report = json.loads(row.text[12:])
-            json.dumps(report, allow_nan=False)
-        except (ValueError, RecursionError):
-            return
-        if not isinstance(report, dict) or not isinstance(report.get("id"), str):
-            return
-        key = report["id"]
-        task = self.records.get(key)
+        report = parse_report(row.text)
+        task = self.records.get(report["id"]) if report else None
         if not task or not _text(report.get("proposal")):
             return
-        proposal = f"owner/{row.sender}/{report['proposal']}"
+        key = report["id"]
+        # A resent report is a repetition only when it says the same. Under a
+        # reused ID, other evidence or a new uncertain effect is a new report.
+        content = json.dumps([report.get("generation"), report.get("evidence")], sort_keys=True)
+        proposal = f"owner/{row.sender}/{report['proposal']}/{sha256(content.encode()).hexdigest()[:16]}"
         try:
             self.apply(log, key, proposal, "deliver", task.revision, owner=row.sender,
                        generation=report.get("generation"), evidence=report.get("evidence"), message=row.id)
