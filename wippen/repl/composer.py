@@ -13,6 +13,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 
 from ..core.inbox import Entry, InboxError, PublicationUnconfirmed
+from ..core.stopping import stoppable
 from .display import STYLE
 
 
@@ -143,7 +144,8 @@ class Composer:
         outcome = Future()
 
         def work():
-            self._complete(outcome, operation)
+            with stoppable(self.cancelled.is_set):
+                self._complete(outcome, operation)
             self._ended.set()
             self._wake()
 
