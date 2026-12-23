@@ -275,8 +275,10 @@ alone." A child is already running. Here is the trace through the system.
 | Rewind or branch | Select the instruction view of the retained prefix. Preserve local deduplication on rewind. A new branch has its own empty spool. |
 
 [Instructions and receipts](../wippen/core/inbox.py) keep different identifiers
-for different jobs. A random message ID deduplicates one logical enqueue,
-the inbox sequence orders pending items, and the journal sequence identifies
+for different jobs. A message ID deduplicates one logical enqueue. It is random,
+except for `send_message`, where it derives from the sender and the sequence of
+its `tool.started` record, so a team lead can find the call in that journal. The
+inbox sequence orders pending items, and the journal sequence identifies
 the active instruction revision. Using a count of visible messages would
 reuse an old revision after a rewind. A new ordinary input or queued task
 starts another request. The next delegated task carries the steers of the

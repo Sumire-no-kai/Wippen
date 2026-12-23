@@ -321,16 +321,14 @@ class LeadTests(TestCase):
         check_holds(self.log)
         return self.log.inbox.receipts.tasks.records[key].effects
 
-    def test_a_timed_out_command_needs_a_person_until_it_ran_to_its_end(self):
+    def test_a_timed_out_command_needs_a_person_even_after_a_rerun(self):
         push = {"command": "git push", "timeout_seconds": 1}
         stopped = push, "completed", {"is_error": True, "failure": "command_timeout"}
-        effect, = self.audited(stopped)
-        self.assertIn("timed out at owner record 3", effect)
-        for failure in ({}, {"is_error": True, "failure": "command_failed"}):
-            self.assertEqual(self.audited(stopped, (push | {"timeout_seconds": 90}, "completed", failure)), ())
-        for other in (({"command": "git status"}, "completed", {}), (push | {"path": "sub"}, "completed", {}),
-                      (push, "completed", {"is_error": True, "failure": "user_denied"}), stopped):
-            self.assertEqual(len(self.audited(stopped, other)), 1, other)
+        for later in ((), ((push | {"timeout_seconds": 90}, "completed", {}),),
+                      ((push | {"timeout_seconds": 90}, "completed", {"is_error": True, "failure": "command_failed"}),)):
+            effect, = self.audited(stopped, *later)
+            self.assertIn("timed out at owner record 3", effect)
+        self.assertEqual(len(self.audited(stopped, stopped)), 2)
         # Only a command that really started can have done something.
         self.assertEqual(self.audited((push, "completed", {"is_error": True, "failure": "sandbox_startup_failed"})), ())
 
@@ -384,6 +382,95 @@ class LeadTests(TestCase):
             self.assertEqual(third.count(text), 1, text)
         self.assertEqual(restore(self.log.path, background.STARTED).receipts.tasks, tasks)
 
+    def interactive(self, text):
+        """A session with a prompt instead of a one-shot task."""
+        from wippen.core.events import EventLog
+
+        self.log = self.enterContext(EventLog(self.root / "logs"))
+        self.log.append("session.started", task=None, interactive=True, **background.STARTED)
+        self.log.append("user.message", turn=1, text=text, typed=text)
+
+    def reload(self):
+        self.log.inbox.receipts = restore(self.log.path, background.STARTED).receipts
+        return self.log.inbox.receipts.tasks
+
+    def test_a_successor_after_a_rewind_reads_the_messages_in_their_order(self):
+        self.interactive("The request")
+        box = self.log.inbox
+
+        def steer(text, turn):
+            box.enqueue("steer", text)
+            box.commit(box.pending(), turn=turn)
+
+        def assign(number):
+            model = Session(reply("stopped"))
+            self.batch(self.registry(model), assignment(revision=2 * number - 2, proposal=f"assign{number}", reason="next"))
+            self.batch(self.registry(), decision("retire", 2 * number - 1, proposal=f"retire{number}", generation=number,
+                                                 reason="No effects found"))
+            return model.conversations[0].messages[0].text
+
+        assign(1)
+        steer("Use red", 2)
+        self.log.append("reply.finished", answer="ok", tokens=1, stop_reason="end_turn")
+        self.log.append("user.message", turn=3, text="Use blue", typed="Use blue")
+        second_input = self.log.sequence
+        steer("Include tests", 4)
+        said = ("The request", "Use red", "Use blue", "Include tests")
+        for number in (2, 3):
+            with self.subTest(number=number):
+                brief = assign(number)
+                self.assertEqual([brief.count(text) for text in said], [1] * 4)
+                self.assertEqual(sorted(said, key=brief.index), list(said))
+            self.log.append("reply.finished", answer="ok", tokens=1, stop_reason="end_turn")
+            if number == 2:
+                self.log.append("conversation.rewound", input_sequence=second_input)
+                self.reload()
+
+    def test_a_correction_blocks_an_owner_from_an_older_log(self):
+        def claim(number, revision):
+            # Written before a claim recorded its input and the user's messages.
+            self.log.inbox.receipts.tasks.apply(
+                self.log, "files", f"claim{number}", "claim", revision, request="Inspect A", seconds=90,
+                input_revision=self.log.inbox.receipts.revision, owner=str(number) * 32, reason="next")
+            self.log.inbox.receipts.tasks.apply(self.log, "files", f"report{number}", "deliver", revision + 1,
+                                                generation=number, owner=str(number) * 32, evidence=evidence())
+
+        def steer(text, turn):
+            self.log.inbox.enqueue("steer", text)
+            self.log.inbox.commit(self.log.inbox.pending(), turn=turn)
+
+        def settle(revision, generation):
+            result, = self.batch(self.registry(), decision("settle", revision, generation=generation, outcome="ok",
+                                                           proposal=f"settle{revision}"))
+            return result
+
+        self.interactive("Inspect A")
+        steer("Known to the first owner", 2)
+        claim(1, 0)
+        self.assertEqual(self.reload().records["files"].claim.messages, 1)
+        steer("Include B", 3)
+        self.log.append("reply.finished", answer="ok", tokens=1, stop_reason="end_turn")
+        self.reload()
+        self.assertIn("corrected the request", settle(2, 1).text)
+        # An older successor under a later prompt was never told what the user had said before.
+        self.batch(self.registry(), decision("retire", 3, reason="No effects found"))
+        self.log.append("user.message", turn=4, text="Go on", typed="Go on")
+        claim(2, 4)
+        self.reload()
+        self.assertIn("corrected the request", settle(6, 2).text)
+
+    def test_a_tracked_review_reads_the_request_once(self):
+        for tracked in (True, False):
+            model = Session(reply("done"))
+            call = assignment()
+            arguments = {**call.arguments, "review": True}
+            if not tracked:
+                del arguments["assignment"]
+            self.batch(self.registry(model), ToolCall("review", "run_subagent", arguments))
+            brief = model.conversations[0].messages[0].text
+            self.assertEqual(brief.count("\nParent\n"), 1, brief)
+            self.assertIn("Then compare the original request with the parent brief.", brief)
+
     def test_a_correction_marks_only_work_of_its_own_input_stale(self):
         box, tasks = self.log.inbox, self.log.inbox.receipts.tasks
         self.batch(self.registry(self.worker(evidence())), assignment())
@@ -394,6 +481,7 @@ class LeadTests(TestCase):
         self.assertFalse(tasks.records["files"].stale)
 
     def test_a_report_counts_what_its_owner_had_seen_by_then(self):
+        from wippen.core.events import EventLog
         from wippen.tools.builtins import builtin_registry
         from wippen.tools.workspace import Workspace
 
@@ -408,25 +496,34 @@ class LeadTests(TestCase):
                 return reply(calls=(ToolCall(key, "read_file", {"path": "x"}),))
             return step
 
-        def send(key):
-            return reply(calls=(ToolCall(key, "send_message", dict(target=self.log.session_id, text=text)),))
+        def send(key, target=None):
+            return reply(calls=(ToolCall(key, "send_message", dict(target=target or self.log.session_id, text=text)),))
+
+        peer = self.enterContext(EventLog(self.log.path.parent))
+        peer.append("session.started", task="Peer", **background.STARTED)
+        self.enterContext(self.log.agents.child(peer.agents))
 
         def registry(*extra):
             return builtin_registry(Workspace(self.root), self.log, extra_tools=extra)[0]
 
-        for index, (steps, accepted) in enumerate((
-            ((read("a", "one"), send("r")), True),
-            ((read("a", "one"), send("r"), read("b", "two")), False),
-            # The owner looked again and stands by the same report.
-            ((read("a", "one"), send("r"), read("b", "two"), send("again")), True),
-            ((send("r"), read("a", "one")), False),
+        for index, (steps, revision, accepted) in enumerate((
+            ((read("a", "one"), send("r")), 2, True),
+            ((read("a", "one"), send("r"), send("again")), 2, True),
+            ((read("a", "one"), send("r"), read("b", "two")), 2, False),
+            # The owner looked again and stands by the same report. The lead has to decide anew.
+            ((read("a", "one"), send("r"), read("b", "two"), send("again")), 3, True),
+            # What it told a sibling is not evidence for the lead.
+            ((read("a", "one"), send("r"), read("b", "two"), send("peer", peer.session_id)), 2, False),
+            ((send("r"), read("a", "one")), 2, False),
         )):
             with self.subTest(index=index):
                 self.log.inbox.receipts.tasks.records.clear()
                 owner = self.subagent(Session(*steps, reply("done")), teams=True, read_tools=lambda: registry(*AGENT_TOOLS))
                 tools = registry(owner, *lead_tools(True))
                 self.batch(tools, assignment(proposal=f"assign{index}"))
-                result, = self.batch(tools, decision("settle", proposal=f"settle{index}", outcome="ok"))
+                self.log.inbox.record_reports()
+                self.assertEqual(self.log.inbox.receipts.tasks.records["files"].revision, revision)
+                result, = self.batch(tools, decision("settle", revision, proposal=f"settle{index}", outcome="ok"))
                 self.assertEqual(result.is_error, not accepted, result.text)
 
     def test_a_reused_report_id_with_new_content_is_a_new_report(self):

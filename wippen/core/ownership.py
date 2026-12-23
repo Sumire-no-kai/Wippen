@@ -22,6 +22,8 @@ class Claim:
     writable: bool = False
     # How many of the task's later user messages this owner was given.
     messages: int = 0
+    # The message that carried the owner's current report.
+    report: str | None = None
 
 
 @dataclass(frozen=True)
@@ -65,7 +67,8 @@ class Task:
                 return replace(self, late=(*self.late, data), effects=held)
             # The lead cannot renew while it waits for a foreground owner, so
             # an expired claim keeps the report. Accepting it needs a renewal.
-            return replace(self, delivery=data["evidence"], effects=held, gaps=())
+            return replace(self, claim=replace(claim, report=data.get("message")), delivery=data["evidence"],
+                           effects=held, gaps=())
 
         if action == "hold":
             effects = data.get("effects")
@@ -98,8 +101,10 @@ class Task:
             if origin not in inputs:
                 # Later corrections to this input arrive through `correct`.
                 inputs, messages = (*inputs, origin), (*messages, *said)
+            # `incomplete` marks a successor from an older log. Its brief held only
+            # part of the messages, so it counts as having received none.
             claim = Claim(owner, len(self.owners) + 1, _expiry(now, data), data["input_revision"],
-                          data.get("writable", False), len(messages))
+                          data.get("writable", False), 0 if data.get("incomplete") else len(messages))
             return replace(self, claim=claim, waiting_slot=False, owners=(*self.owners, owner), inputs=inputs,
                            messages=messages)
 
@@ -159,16 +164,17 @@ def _is_message(value):
 
 
 # What the host adds to a proposal. A repeated one is compared without them.
-_HOST_FIELDS = frozenset({"request", "owner", "input", "input_revision", "messages", "message", "gaps", "verified"})
+_HOST_FIELDS = frozenset({"request", "owner", "input", "input_revision", "messages", "incomplete", "message", "gaps",
+                          "verified"})
 
 
 def _asked(details: dict) -> dict:
     return {key: value for key, value in details.items() if key not in _HOST_FIELDS and value is not None}
 
 
-def parse_report(text: object) -> dict | None:
+def _parse_report(text: str) -> dict | None:
     """Read a worker's `task-report` mail, or return None for any other text."""
-    if not isinstance(text, str) or not text.startswith("task-report "):
+    if not text.startswith("task-report "):
         return None
     try:
         report = json.loads(text[12:])
@@ -245,14 +251,18 @@ class Tasks:
 
     def receive(self, log, row) -> None:
         """Only authenticated owner mail proposes evidence. Other text remains ordinary mail."""
-        report = parse_report(row.text)
+        from .task_effects import versions_when_sent
+
+        report = _parse_report(row.text)
         task = self.records.get(report["id"]) if report else None
-        if not task or not _text(report.get("proposal")):
+        if not task or not _text(report.get("proposal")) or row.sender not in task.owners:
             return
         key = report["id"]
-        # A resent report is a repetition only when it says the same. Under a
-        # reused ID, other evidence or a new uncertain effect is a new report.
-        content = json.dumps([report.get("generation"), report.get("evidence")], sort_keys=True)
+        seen = versions_when_sent(log.path.with_name(row.sender + ".jsonl"), row.sender, row.id)
+        # A resent report is a repetition only when it says the same about the
+        # same files. Under a reused ID, other evidence, a new uncertain effect
+        # or a newer file version is a new report that needs a new decision.
+        content = json.dumps([report.get("generation"), report.get("evidence"), seen], sort_keys=True)
         proposal = f"owner/{row.sender}/{report['proposal']}/{sha256(content.encode()).hexdigest()[:16]}"
         try:
             self.apply(log, key, proposal, "deliver", task.revision, owner=row.sender,

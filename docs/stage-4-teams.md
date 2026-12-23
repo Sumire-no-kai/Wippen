@@ -23,7 +23,7 @@ the recorded outcome. No claim grants workspace access or tool approval.
 | Work no longer needed | Drop the task with a reason once no effect is outstanding. It is terminal, frees its place under the cap and never counts as accepted. |
 | Owner stopped without a handoff | Nothing is reassigned automatically. Give a successor the original request, the last committed evidence and a note that later work is unknown. The lead may do this only when no effect is outstanding. Otherwise a person decides. |
 | Late result | Keep its evidence with the old generation. It cannot close the task, replace current evidence or trigger a second settlement. |
-| Uncertain effect | Record that a person must reconcile the effect. Hold dispatch across restarts and expiry. Only an explicit human decision with evidence can resolve the hold. Never send the operation again automatically. |
+| Uncertain effect | Record that a person must reconcile the effect. Hold dispatch across restarts and expiry. Only an explicit human decision with evidence can resolve the hold. Never send the operation again automatically. A command that timed out counts as uncertain, because part of its work may be done. A later run of the same command does not settle the first one. |
 
 ## Handoff
 
@@ -104,9 +104,12 @@ The inbox supplies the sender. The lead checks the recorded owner and generation
 The `sha256` of an artifact is optional. A read-only owner has no tool that
 computes one, so the lead falls back to the digest that the owner's journal
 recorded at its last read or write of the file before it sent this report.
-What the owner sees afterwards needs a new report. The same text sent twice is
-one report. Under a reused `proposal`, different evidence is a new report, so
-a second version cannot hide an uncertain effect.
+The lead finds that moment by the ID of the message it received, so a copy sent
+to another session proves nothing here. What the owner sees afterwards needs a
+new report. The same text about the same file versions is one report. Under a
+reused `proposal`, different evidence or a newer file version is a new report.
+It raises the revision, so the lead has to decide again, and it cannot hide an
+uncertain effect.
 
 ```json
 {"id":"startup","generation":1,"proposal":"sample","evidence":{
@@ -119,7 +122,8 @@ a second version cannot hide an uncertain effect.
 A lead decision names the exact task revision. New evidence changes that
 revision. A correction to the request needs an owner that has received it before
 anything is accepted. The task keeps its corrections, so they also reach an
-owner assigned later, or under another prompt. A new prompt alone changes
+owner assigned later, or under another prompt, in the order the user gave them.
+A new prompt alone changes
 nothing here, so a person can settle a hold and then simply ask the lead to
 continue. If the lead assigns a successor under it, the task keeps that prompt too.
 The lead checks each file using the current read tool and full file digest

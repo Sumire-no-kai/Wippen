@@ -4,15 +4,14 @@ from dataclasses import replace
 
 from ..core.file_versions import FileTracking
 from ..core.messages import ToolCall
-from ..core.sessions import ResumeError
-from ..core.task_effects import reported_digests
+from ..core.task_effects import versions_when_sent
 
 
 def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def verify(evidence, context, owner_log, task_id, generation):
+def verify(evidence, context, owner_log, owner, message):
     """Return what is missing and the files whose digest still matches."""
     gaps, verified = [], []
     for key in ("covered", "observations", "next"):
@@ -33,11 +32,7 @@ def verify(evidence, context, owner_log, task_id, generation):
     artifacts = evidence.get("artifacts")
     if not isinstance(artifacts, list):
         return gaps + ["Artifact list missing."], verified
-    try:
-        recorded = reported_digests(owner_log, task_id, generation, evidence) if artifacts else {}
-    except (OSError, ResumeError, KeyError, TypeError):
-        # Every artifact without its own digest then becomes a visible gap.
-        recorded = {}
+    recorded = versions_when_sent(owner_log, owner, message) if artifacts else {}
     for index, artifact in enumerate(artifacts, 1):
         if not isinstance(artifact, dict) or not _text(artifact.get("path")):
             gaps.append(f"Artifact {index} lacks a path.")

@@ -5,6 +5,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from hashlib import sha256
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
@@ -63,6 +64,11 @@ class PublicationUnconfirmed(InboxError):
     def __init__(self, entry: Entry):
         self.entry = entry
         super().__init__(f"Message #{entry.sequence} is visible but sync failed. Retry unchanged to confirm it.")
+
+
+def message_id(sender: str, tool_sequence: int) -> str:
+    """Name a message after the `send_message` record in its sender's journal, so the reader can find it there."""
+    return sha256(f"{sender}:{tool_sequence}".encode()).hexdigest()[:32]
 
 
 def decode(raw: dict) -> Entry:
@@ -131,14 +137,27 @@ class Receipts:
     def revision(self) -> int:
         return self.instructions.revision
 
+    def said(self, task_id: str) -> dict:
+        """The input that a claim is made under, and what the user said with it besides the task's request."""
+        current = self.instructions
+        messages = [{"input": current.task, "kind": "correction", "text": row.text} for row in current.corrections]
+        if task_id in self.tasks.records and current.original.strip():
+            # Under a later prompt, a successor also has to know what that prompt says.
+            messages.insert(0, {"input": current.task, "kind": "prompt", "text": current.original})
+        return {"input": current.task, "messages": messages}
+
     def advance(self, event: str, data: dict, sequence: int, version: int) -> None:
         """Apply committed records identically on the live writer and replay."""
         # Writers before v8 had no inbox. Their cancelled replies hold nothing,
         # and pausing on them would show a hint and invite a v8 record.
         if event == "task.changed":
             try:
-                self.tasks.advance(**{key: data[key] for key in (
-                    "task_id", "proposal", "action", "revision", "now", "details")})
+                record = {key: data[key] for key in ("task_id", "proposal", "action", "revision", "now", "details")}
+                if record["action"] == "claim" and isinstance(record["details"], dict) and "input" not in record["details"]:
+                    # A claim from before the field was recorded. Replay stands where the lead stood.
+                    record["details"] = {**record["details"], **self.said(record["task_id"]),
+                                         "incomplete": record["task_id"] in self.tasks.records}
+                self.tasks.advance(**record)
             except KeyError as exc:
                 raise TaskError("Incomplete task record.") from exc
         elif event == "session.started" and isinstance(data.get("task"), str):
