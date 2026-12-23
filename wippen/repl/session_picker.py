@@ -14,10 +14,6 @@ from ..core.sessions import ResumeError, SessionSummary, archived_summary, find_
 from .display import STYLE
 
 
-def terminal_input(source) -> bool:
-    return source is None and bool(sys.stdin and sys.stdin.isatty())
-
-
 def preview(row: SessionSummary, started: dict) -> str:
     """Replay only on demand so abandoned and withdrawn exchanges stay out."""
     try:
@@ -140,7 +136,7 @@ def pick(repl, cancel, exclude):
     directory, started = repl.settings.log_dir, repl.settings.started
     rows = list_sessions(directory, started, exclude=exclude, other_routes=True)
     menu = Picker(rows)
-    interactive = terminal_input(repl._input)
+    interactive = repl.terminal_input
     if interactive and not rows and not (directory / ".archived").is_dir():
         repl.display.notice("No earlier sessions in this directory.")
         return None
