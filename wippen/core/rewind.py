@@ -246,6 +246,7 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
         finished = set()
         calls = {}
         spawned = {}
+        unlinked = {}  # Background runs that this log starts and does not link.
         call_starts = {}
         confirmed = None  # The write that the next tool result reports again.
         active_input = 0
@@ -321,13 +322,22 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                         # Older logs contain the digest but have no pre-image.
                         add(FileWrite(log_path, sequence, active_input, observation, None), data)
                 confirmed = None
-            elif name == "subagent.linked":
+            elif name in {"subagent.background_started", "subagent.linked"}:
                 identifier = data.get("child_session_id")
                 if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
                     raise ResumeError("Invalid child session ID.")
-                spawned.pop((data.get("call_id"), data.get("turn")), None)
-                collect_child(identifier, sequence=sequence, parent_call=(data.get("call_id"), data.get("turn")),
+                parent_call = data.get("call_id"), data.get("turn")
+                spawned.pop(parent_call, None)
+                if name == "subagent.background_started":
+                    unlinked[data["background_run_id"]] = identifier, parent_call
+                    continue
+                unlinked.pop(data.get("background_run_id"), None)
+                collect_child(identifier, sequence=sequence, parent_call=parent_call,
                               background="background_run_id" in data)
+        # After a crash, recovery links only the runs of the root. Those that a
+        # child had started keep their writes in their own journals.
+        for identifier, parent_call in unlinked.values():
+            collect_child(identifier, sequence=records[-1]["sequence"], parent_call=parent_call, background=True)
         # A new child that ran until a crash has no link, and its ID is only in its own log.
         for started, input_sequence in spawned.values():
             if input_sequence >= point.sequence and not point.undo:

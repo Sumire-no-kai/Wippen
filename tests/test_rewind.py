@@ -83,8 +83,8 @@ class RewindTests(unittest.TestCase):
             yield Writer(self, log)
 
     @contextmanager
-    def child(self, root, call_id, background=True):
-        """A child, linked by its parent only after it ended."""
+    def child(self, root, call_id, background=True, linked=True):
+        """A child, linked by its parent only after it ended, or not at all if a crash came first."""
         run = {"call_id": call_id, "turn": 1} | ({"background_run_id": uuid4().hex} if background else {})
         root.log.append("tool.started", call_id=call_id, turn=1, name="run_subagent", arguments={"background": background})
         with EventLog(self.log_directory) as log:
@@ -95,8 +95,9 @@ class RewindTests(unittest.TestCase):
                 writer = Writer(self, log)
                 writer.begin(log.sequence)
                 yield writer
-        root.log.append("subagent.linked", child_session_id=log.session_id, tokens=1, status="completed", notice="Done",
-                        untrusted=False, **run)
+        if linked:
+            root.log.append("subagent.linked", child_session_id=log.session_id, tokens=1, status="completed", notice="Done",
+                            untrusted=False, **run)
 
     def forget_positions(self):
         """Turn the children's closed journals into those of a version that recorded no write positions."""
@@ -554,6 +555,28 @@ class RewindTests(unittest.TestCase):
                 plan = root.plan(1)
                 self.assertEqual([self.copy(item) for item in plan.files], [b"original"] if known else [])
                 self.assertEqual(len(plan.notices), 0 if known else 1, plan.notices)
+
+    def test_a_nested_run_that_a_crash_left_without_a_link_still_counts(self):
+        for background in (False, True):
+            with self.subTest(background=background), self.family() as root:
+                self.path.write_bytes(b"original")
+                root.send(1)
+                with (self.child(root, "child", background=background) as child,
+                      self.child(child, "grandchild", linked=False) as grandchild):
+                    grandchild.save(b"grandchild")
+                    child.save(b"child")
+                    # While it runs, its journal can still grow.
+                    self.assertTrue(root.plan(1).notices)
+                root.finish()
+                plan = root.plan(1)
+                self.assertEqual(plan.notices, ())
+                item, = plan.files
+                self.assertEqual(self.copy(item), b"original")
+                self.assertEqual(item.last_write.sha256, sha256(b"child").hexdigest())
+                self.forget_positions()
+                plan = root.plan(1)
+                self.assertEqual(plan.files, ())
+                self.assertRegex(" ".join(plan.notices), "does not say in which order")
 
     def test_older_sessions_that_waited_for_each_other_keep_the_order_of_the_journals(self):
         self.path.write_bytes(b"original")
