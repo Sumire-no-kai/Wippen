@@ -1,13 +1,16 @@
 """Budget one outgoing request using the selected model's context limits."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from .attachments import ContentBlock, ImageBlock, PdfBlock
 from .messages import AssistantMessage, Conversation, ToolMessage, UserMessage, message_record
+
+if TYPE_CHECKING:
+    from .tool_registry import ToolDefinition
 
 Reply = TypeVar("Reply")
 DEFAULT_OUTPUT_TOKENS = 4096
@@ -141,15 +144,36 @@ class ContextMeter:
                 and len(anchor.messages) <= len(conversation.messages)
                 and all(old is new for old, new in zip(anchor.messages, conversation.messages))):
             return self._input_tokens + sum(_message_tokens(message) for message in conversation.messages[len(anchor.messages):])
-        checkpoint = _text_tokens(json.dumps(conversation.checkpoint.items, ensure_ascii=False)) if conversation.checkpoint else 0
+        items = conversation.checkpoint.items if conversation.checkpoint else ()
+        checkpoint = _text_tokens(json.dumps(items, ensure_ascii=False)) if items else 0
+        # A compacted window sends the loaded definitions again, except where
+        # the provider's own checkpoint already carries them.
+        restored = _definition_tokens(tool for tool in conversation.restored_tools if not _contains(items, tool.parameters))
         return (
-            _text_tokens(prefix) + _text_tokens(json.dumps(tools, ensure_ascii=False)) + checkpoint
+            _text_tokens(prefix) + _text_tokens(json.dumps(tools, ensure_ascii=False)) + checkpoint + restored
             + sum(_message_tokens(message) for message in conversation.messages)
         )
 
 
 def _text_tokens(text: str) -> int:
     return (len(text.encode("utf-8")) + 2) // 3
+
+
+def _definition_tokens(definitions: Iterable["ToolDefinition"]) -> int:
+    """Estimate the schemas that a request carries besides its startup tools."""
+    return sum(
+        8 + _text_tokens(json.dumps({"name": tool.name, "description": tool.description, "parameters": tool.parameters},
+                                    ensure_ascii=False))
+        for tool in definitions
+    )
+
+
+def _contains(value: object, wanted: object) -> bool:
+    """Whether a JSON value holds `wanted` at any depth."""
+    if value == wanted:
+        return True
+    children = value.values() if isinstance(value, dict) else value if isinstance(value, (list, tuple)) else ()
+    return any(_contains(child, wanted) for child in children)
 
 
 def _content_tokens(text: str, blocks: tuple[ContentBlock, ...]) -> int:
@@ -164,5 +188,6 @@ def _message_tokens(message: UserMessage | AssistantMessage | ToolMessage) -> in
     if isinstance(message, UserMessage):
         return 8 + _content_tokens(message.text, message.content_blocks)
     if isinstance(message, ToolMessage):
-        return 8 + sum(8 + _content_tokens(result.text, result.content_blocks) for result in message.results)
+        return (8 + sum(8 + _content_tokens(result.text, result.content_blocks) for result in message.results)
+                + _definition_tokens(message.loaded_tools))
     return 8 + _text_tokens(json.dumps(message_record(message), ensure_ascii=False))
