@@ -200,8 +200,8 @@ class Composer:
         try:
             while worker.is_alive() or not self._requests.empty():
                 if pressed.is_set() and not told:
-                    # A blocked provider call, such as a compaction, can take
-                    # a while to return. Say so rather than appear frozen.
+                    # Opening a connection or an unfinished tool can take a
+                    # while to return. Say so rather than appear frozen.
                     self.repl.display.notice("Still stopping: waiting for the current operation to return.")
                     told = True
                 try:

@@ -150,10 +150,10 @@ def _wrap_backends(client: httpx2.Client, kind: type, wrap) -> None:
     # the backend of its pinned HTTPX/httpcore pools.
     transports = (client._transport, *client._mounts.values())
     for transport in transports:
-        if isinstance(transport, httpx2.HTTPTransport):
-            pool = transport._pool
-            if not isinstance(pool._network_backend, kind):
-                pool._network_backend = wrap(pool._network_backend)
+        # Only a transport that opens connections has a pool.
+        pool = getattr(transport, "_pool", None)
+        if pool is not None and not isinstance(pool._network_backend, kind):
+            pool._network_backend = wrap(pool._network_backend)
 
 
 def limit_client(client: httpx2.Client, deadline: float) -> None:
