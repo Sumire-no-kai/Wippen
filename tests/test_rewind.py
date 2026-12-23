@@ -83,12 +83,20 @@ class RewindTests(unittest.TestCase):
             yield Writer(self, log)
 
     @contextmanager
-    def child(self, root, call_id, background=True, linked=True):
-        """A child, linked by its parent only after it ended, or not at all if a crash came first."""
+    def child(self, root, call_id, background=True, linked=True, again=None):
+        """A child, linked by its parent only after it ended, or not at all if a crash came first.
+
+        `again` continues an earlier child.
+        """
         run = {"call_id": call_id, "turn": 1} | ({"background_run_id": uuid4().hex} if background else {})
-        root.log.append("tool.started", call_id=call_id, turn=1, name="run_subagent", arguments={"background": background})
-        with EventLog(self.log_directory) as log:
-            log.append("session.started", task="Edit", parent_session_id=root.log.session_id, parent_call_id=call_id, parent_turn=1)
+        root.log.append("tool.started", call_id=call_id, turn=1, name="run_subagent",
+                        arguments={"background": background} | ({"session_id": again.log.session_id} if again else {}))
+        with (EventLog.reopen(again.log.path, again.log.session_id, again.log.sequence, again.log.path.stat().st_size,
+                              version=again.log.version) if again else EventLog(self.log_directory)) as log:
+            log.append("session.resumed" if again else "session.started", task="Edit",
+                       parent_session_id=root.log.session_id, parent_call_id=call_id, parent_turn=1)
+            if again:
+                log.append("user.message", turn=2, text="Go on")
             if background:
                 root.log.append("subagent.background_started", child_session_id=log.session_id, revision=0, **run)
             with root.log.agents.child(log.agents):
@@ -577,6 +585,34 @@ class RewindTests(unittest.TestCase):
                 plan = root.plan(1)
                 self.assertEqual(plan.files, ())
                 self.assertRegex(" ".join(plan.notices), "does not say in which order")
+
+    def test_a_continued_nested_run_without_a_link_is_not_guessed_in_an_older_log(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child", background=False) as child:
+                with self.child(child, "grandchild") as grandchild:
+                    pass
+                with self.child(child, "again", linked=False, again=grandchild) as grandchild:
+                    child.save(b"child")
+                    grandchild.save(b"grandchild")
+                    child.save(b"after")
+            root.finish()
+            plan = root.plan(1)
+            self.assertEqual(plan.notices, ())
+            self.assertEqual([self.copy(item) for item in plan.files], [b"original"])
+            self.forget_positions()
+            self.assertEqual(root.plan(1).files, ())
+
+    def test_an_unreadable_child_is_reported_once(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child") as child:
+                child.save(b"child")
+            root.finish()
+            child.log.path.unlink()
+            self.assertEqual(len(root.plan(1).notices), 1)
 
     def test_older_sessions_that_waited_for_each_other_keep_the_order_of_the_journals(self):
         self.path.write_bytes(b"original")

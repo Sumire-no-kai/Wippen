@@ -300,7 +300,8 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                     if (isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{32}", identifier)
                             and isinstance(parent_call[0], str) and type(parent_call[1]) is int
                             and parent_call not in linked_calls):
-                        collect_child(identifier, sequence=sequence, parent_call=parent_call, continuation_only=True)
+                        collect_child(identifier, sequence=sequence, parent_call=parent_call,
+                                      background=arguments.get("background") is True, continuation_only=True)
             elif name == "file.written":
                 observation = FileVersion.from_record(data)
                 before_id = data.get("before_sequence")
