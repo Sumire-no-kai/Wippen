@@ -512,6 +512,17 @@ class RewindTests(unittest.TestCase):
             item, = plan.files
             self.assertEqual((item.first_write.version.path, self.copy(item)), (str(other), b"alone"))
             self.assertTrue(any("does not say in which order" in notice for notice in plan.notices), plan.notices)
+            # Neither a later input nor an undo depends on that order.
+            root.send(2)
+            root.save(b"later")
+            item, = root.plan(2).files
+            self.assertEqual(self.copy(item), b"parent")
+            root.log.append("files.rewind_started", input_sequence=root.log.sequence)
+            root.begin(root.log.sequence)
+            root.save(b"restored")
+            undo = [point for point in restore_points(root.log.path) if point.undo][0]
+            item, = file_restore_plan(root.log.path, undo).files
+            self.assertEqual(self.copy(item), b"later")
 
     def test_a_copy_from_an_earlier_input_is_not_used_for_a_later_one(self):
         self.path.write_bytes(b"original")

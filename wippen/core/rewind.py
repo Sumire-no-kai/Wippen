@@ -111,14 +111,22 @@ def select_file_restores(writes: list[FileWrite], point: RestorePoint) -> tuple[
     return tuple(FileRestore(write, latest[path]) for path, write in first.items())
 
 
-def _unordered_paths(writes: list[FileWrite]) -> set[str]:
-    """Paths where an older background write may have come before or after another session's."""
+def _unordered_paths(writes: list[FileWrite], point: RestorePoint) -> set[str]:
+    """Paths whose restore depends on the unknown moment of an older background write.
+
+    It matters against another session's write, and against the restore point
+    itself when the run began before that input and ended after it.
+    """
+    if point.undo:
+        return set()  # An undo uses the copies and digests of its own restore.
     by_path: dict[str, list[FileWrite]] = {}
     for write in writes:
         by_path.setdefault(write.version.path, []).append(write)
     return {
         path for path, group in by_path.items()
-        if any(loose.earliest is not None and other.log_path != loose.log_path
+        if any(loose.earliest is not None and loose.earliest[0] < point.sequence <= loose.position[0] for loose in group)
+        or any(loose.earliest is not None and other.log_path != loose.log_path
+               and max(loose.input_sequence, other.input_sequence) >= point.sequence
                and loose.earliest < other.position and (other.earliest or other.position) < loose.position
                for loose in group for other in group)
     }
@@ -328,7 +336,7 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
     # A stable sort keeps the journal order of writes that share a position.
     writes.sort(key=lambda write: write.position)
     selected = select_file_restores(writes, point)
-    unordered = _unordered_paths(writes)
+    unordered = _unordered_paths(writes, point)
     notices.extend(f"{item.first_write.version.path!r} was written by overlapping sessions in an older log, "
                    "which does not say in which order. It cannot be restored."
                    for item in selected if item.first_write.version.path in unordered)
