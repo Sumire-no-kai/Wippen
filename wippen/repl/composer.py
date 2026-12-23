@@ -13,6 +13,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 
 from ..core.inbox import Entry, InboxError, PublicationUnconfirmed
+from ..core.stopping import stoppable
 from .display import STYLE
 
 
@@ -143,7 +144,8 @@ class Composer:
         outcome = Future()
 
         def work():
-            self._complete(outcome, operation)
+            with stoppable(self.cancelled.is_set):
+                self._complete(outcome, operation)
             self._ended.set()
             self._wake()
 
@@ -198,8 +200,8 @@ class Composer:
         try:
             while worker.is_alive() or not self._requests.empty():
                 if pressed.is_set() and not told:
-                    # A blocked provider call, such as a compaction, can take
-                    # a while to return. Say so rather than appear frozen.
+                    # Opening a connection or an unfinished tool can take a
+                    # while to return. Say so rather than appear frozen.
                     self.repl.display.notice("Still stopping: waiting for the current operation to return.")
                     told = True
                 try:

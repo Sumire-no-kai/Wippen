@@ -108,8 +108,9 @@ A late steer starts another run on the same budget. Running input
 is literal text. Stage attachments and expand references at the idle prompt.
 Tab at the end of an unfinished `@` reference queues nothing and says so,
 since at the idle prompt the same key completes a path.
-Ctrl+C signals cooperative cancellation. A blocked synchronous transport can
-still wait until its next callback or timeout. EOF also requests cancellation
+Ctrl+C signals cooperative cancellation. A wait for the model notices it within
+about a tenth of a second. Opening a connection can still take until its
+timeout. EOF also requests cancellation
 and says so. The closed editor keeps serving display calls until the worker
 returns and ignores Ctrl+C meanwhile, so recovery never reads a log that the
 worker is still writing.

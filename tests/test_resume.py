@@ -81,12 +81,13 @@ class ResumeTests(unittest.TestCase):
         directory, self.root = workspace()
         self.addCleanup(directory.cleanup)
 
-    def repl(self, mock, keys, *, resume=None, max_turns=2):
+    def repl(self, mock, keys, *, resume=None, max_turns=2, terminal=False):
         shown = io.StringIO()
         with create_pipe_input() as keyboard:
             keyboard.send_text(keys)
             repl = Repl(settings(mock, self.root, max_turns=max_turns), input=keyboard, output=DummyOutput(),
                         display_output=PlainTextOutput(shown))
+            repl.terminal_input = terminal
             self.assertEqual(repl.run(resume=resume), 0)
         return repl, shown.getvalue()
 
@@ -631,8 +632,7 @@ class ResumeTests(unittest.TestCase):
 
         def pick(keys):
             self.repl(MockAnthropic(sse("end_turn", text="Other")), "Unrelated\r/exit\r")
-            with patch("wippen.repl.session_picker.terminal_input", return_value=True):
-                return self.repl(MockAnthropic(), "/resume\r" + keys + "\r/exit\r")[0]
+            return self.repl(MockAnthropic(), "/resume\r" + keys + "\r/exit\r", terminal=True)[0]
 
         for query in ("topic-search", "SHORT", "Original", "2", "\x1b[B"):
             with self.subTest(query=query):
@@ -678,8 +678,7 @@ class ResumeTests(unittest.TestCase):
         original, _ = self.repl(MockAnthropic(sse("end_turn", text="Hi.")), "Hello.\r/exit\r")
         with EventLog(self.root / "logs") as other:
             other.append("session.started", task="Incompatible", **{**original.settings.started, "model": "other"})
-        with patch("wippen.repl.session_picker.terminal_input", return_value=True):
-            repl, shown = self.repl(MockAnthropic(), "/resume\rIncompatible\r/exit\r")
+        repl, shown = self.repl(MockAnthropic(), "/resume\rIncompatible\r/exit\r", terminal=True)
         self.assertIsNone(repl.conversation)
         # The picker kept the current session. It did not try to resume and fail.
         self.assertNotIn("differs from the saved session", shown)
