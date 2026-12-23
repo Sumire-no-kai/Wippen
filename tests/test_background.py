@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, get_ident
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -29,6 +29,7 @@ from wippen.core.input_draft import InputDraft
 from wippen.core.loop import run
 from wippen.core.messages import Conversation, ToolCall, UserMessage
 from wippen.core.sessions import ResumeError, restore, restore_before_input
+from wippen.core.stopping import stop_requested
 from wippen.core.tool_batches import execute_tool_batch
 from wippen.core.tool_registry import Tool, ToolApproval, ToolContext, ToolDefinition, ToolError, ToolRegistry
 from wippen.repl.session import Repl
@@ -816,6 +817,26 @@ class BackgroundTests(TestCase):
         self.assertFalse(self.log.untrusted)
         self.log.inbox.commit([notice], turn=2, new_input=True)
         self.assertTrue(self.log.untrusted)
+
+    def test_a_stop_reaches_a_child_whose_model_sends_nothing(self):
+        waiting, stopped = Event(), Event()
+
+        def silent(*_):
+            waiting.set()
+            end = monotonic() + 3
+            while monotonic() < end:
+                if stop_requested.get()():
+                    stopped.set()
+                    raise KeyboardInterrupt
+                sleep(0.01)
+            return reply("Never stopped")
+
+        self.batch(self.registry(Session(silent)), launch())
+        self.assertTrue(waiting.wait(3))
+        run, = self.log.inbox.receipts.runs.values()
+        self.log.agents.interrupt(run["child_session_id"])
+        self.log.agents.collect(drain=True)
+        self.assertTrue(stopped.is_set())
 
     def test_a_running_background_child_holds_a_tree_slot(self):
         self.tree = ChildTree(max_depth=2, max_concurrent=1)

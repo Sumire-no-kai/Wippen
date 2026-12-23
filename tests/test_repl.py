@@ -340,6 +340,21 @@ class ApprovalTests(unittest.TestCase):
             repl = Repl(settings(MockAnthropic(), root), display_output=PlainTextOutput(io.StringIO()))
             self.assertEqual(repl.approve(self.REQUEST), Approval(ApprovalChoice.ALLOW_ONCE))
 
+    def test_a_console_is_recognized_on_every_platform(self):
+        # Windows fills in an input object of its own, which must not look like one from a caller.
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        for platform, live in (("win32", False), ("linux", True)):
+            for tty in (True, False):
+                with self.subTest(platform=platform, tty=tty), create_pipe_input() as keyboard, \
+                        create_app_session(input=keyboard, output=DummyOutput()), \
+                        patch("wippen.repl.session.sys.platform", platform), patch("sys.stdin") as stdin:
+                    stdin.isatty.return_value = tty
+                    repl = Repl(settings(MockAnthropic(), root), output=DummyOutput())
+                    self.assertEqual((repl.terminal_input, repl.live_input), (tty, tty and live))
+                    given = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput())
+                    self.assertFalse(given.terminal_input)
+
     def test_prompt_toolkit_typeahead_cannot_approve_or_leak_into_the_next_prompt(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)

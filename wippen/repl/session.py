@@ -173,7 +173,9 @@ class Repl:
     ):
         """Use the real terminal unless a test passes its own input and outputs."""
         self.settings = settings
-        self.live_input = input is None and sys.platform != "win32" and bool(sys.stdin and sys.stdin.isatty())
+        # Windows replaces a missing `input` below, so decide first whether the user types here.
+        self.terminal_input = input is None and bool(sys.stdin and sys.stdin.isatty())
+        self.live_input = self.terminal_input and sys.platform != "win32"
         self._composer: Composer | None = None
         if sys.platform == "win32":
             if output is None and sys.stdout is not None and not sys.stdout.isatty():

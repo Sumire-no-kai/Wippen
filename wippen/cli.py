@@ -607,6 +607,11 @@ def _run_provider(
 
     def open_client():
         """Open one independent client for the REPL, a one-shot run or a child."""
+        client = new_client()
+        make_stoppable(client if args.provider == "gemini" else client._client)
+        return client
+
+    def new_client():
         if args.provider == "gemini":
             # An API key header must stay on the selected origin. An HTTP
             # redirect or transparent retry would also bypass per-call logging.
@@ -693,7 +698,7 @@ def _run_provider(
                 resumed, _, _ = replay_model(child_client, definitions, restored)
                 yield resumed
 
-    from .providers.deadline import child_deadline, child_request_scope, limit_client
+    from .providers.deadline import child_deadline, child_request_scope, limit_client, make_stoppable
 
     # Keep the tree until cancelled workers finish, even if the REPL has
     # already begun another session in the same workspace.
