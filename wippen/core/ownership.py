@@ -182,7 +182,7 @@ def _asked(details: dict) -> dict:
 # What makes a worker's message a report, also a badly written one: a line that
 # starts with these words, or the field that only a report has. A file such as
 # `task-report.md` is none.
-REPORT = re.compile(r'^[^\w\n/]*task-report(?![-./]?\w)|"evidence"\s*:', re.IGNORECASE | re.MULTILINE)
+REPORT = re.compile(r'^[^\w\n./\\]*task-report(?![/\\]|[-.]?\w)|"evidence"\s*:', re.IGNORECASE | re.MULTILINE)
 
 
 def read_report(text: str) -> dict:
@@ -195,7 +195,9 @@ def read_report(text: str) -> dict:
     if (not isinstance(report, dict) or not _text(report.get("id")) or type(report.get("generation")) is not int
             or not isinstance(report.get("evidence"), dict) or not report["evidence"]):
         raise TaskError("Expected id, generation and evidence as in the assignment.")
-    effects = report["evidence"].get("effects", [])
+    if "effects" in report:
+        raise TaskError("Put effects inside evidence.")
+    effects = report["evidence"].get("effects")
     if not isinstance(effects, list) or not all(map(_text, effects)):
         raise TaskError("Expected effects as a list of texts, or [] for none.")
     return report
@@ -208,10 +210,15 @@ def unreadable(text: str, reason: str) -> dict:
         report, _ = json.JSONDecoder().raw_decode(text, text.index("{"))
     except (ValueError, RecursionError):
         return evidence
-    said = report.get("evidence", report)
-    if isinstance(said, dict) and isinstance(said.get("effects"), list):
-        effects = (item.strip() if isinstance(item, str) else json.dumps(item) for item in said["effects"] if item)
-        evidence["effects"] = list(filter(None, effects))
+    # A misplaced list alongside evidence or an extra wrapper around the
+    # report cannot clear a hold. Keep an explicit empty list distinct from
+    # a writer that said nothing about effects.
+    sections = [report.get("evidence"), report]
+    sections.extend(value["evidence"] for value in report.values() if isinstance(value, dict) and "evidence" in value)
+    for section in sections:
+        if isinstance(section, dict) and isinstance(section.get("effects"), list):
+            effects = (item.strip() if isinstance(item, str) else json.dumps(item) for item in section["effects"] if item)
+            evidence.setdefault("effects", []).extend(filter(None, effects))
     return evidence
 
 

@@ -96,6 +96,22 @@ def reported_files(path, owner, message, evidence) -> list[tuple[str | None, str
     return found
 
 
+def _report_text(arguments) -> str | None:
+    """Recover a report even when a bad argument kept the tool from sending it."""
+    if isinstance(arguments, dict):
+        text = arguments.get("text", arguments.get("message"))
+        if isinstance(text, str) and REPORT.search(text):
+            return text
+        # A misspelled field can still carry a report and its outstanding effects.
+        for key, value in arguments.items():
+            if key not in ("target", "text") and isinstance(value, str) and REPORT.search(value):
+                return value
+        if isinstance(text, str):
+            return None  # Ordinary mail.
+    # Without readable arguments we cannot rule out a report.
+    return json.dumps(arguments)
+
+
 def _reports(path, lead, owner) -> list[tuple[str, str, bool]]:
     """The message ID and text of each report that this owner wanted to send, and whether the tool sent it.
 
@@ -103,7 +119,8 @@ def _reports(path, lead, owner) -> list[tuple[str, str, bool]]:
     the model's reply shows what the owner had to say.
     """
     def told_another(target):
-        return (isinstance(target, str) and target != lead and SESSION_ID.fullmatch(target)
+        # Sending to oneself fails even though the owner's journal exists.
+        return (isinstance(target, str) and target not in (lead, owner) and SESSION_ID.fullmatch(target)
                 and path.with_name(target + ".jsonl").exists())
 
     found = {}
@@ -112,14 +129,13 @@ def _reports(path, lead, owner) -> list[tuple[str, str, bool]]:
             data = row["data"]
             if row["event"] == "model.finished":
                 for call in (data.get("message") or {}).get("calls", ()):
-                    said = call["arguments"] if isinstance(call["arguments"], dict) else {}
-                    if call["name"] != "send_message" or told_another(said.get("target")):
+                    if call["name"] != "send_message":
                         continue
-                    text = said.get("text")
-                    if not isinstance(text, str):
-                        # The tool refuses this call. Nobody can tell that it was no report.
-                        text = json.dumps(call["arguments"])
-                    elif not REPORT.search(text):
+                    arguments = call["arguments"]
+                    if isinstance(arguments, dict) and told_another(arguments.get("target")):
+                        continue
+                    text = _report_text(arguments)
+                    if text is None:
                         continue
                     found[data["turn"], call["id"]] = [f"{owner}/{data['turn']}/{call['id']}", text, False]
             elif row["event"] in ("tool.started", "tool.finished"):
@@ -169,8 +185,8 @@ def check_holds(log):
             effects = ["Unable to establish the writer's outcome from its journal"] if claim.writable else []
         _record_unsent(log, key, reports)
         task = tasks.records[key]
-        if claim.writable and task.delivery and "unreadable" in task.delivery and "effects" not in task.delivery:
-            effects.append("The owner's last report may name uncertain effects, but nobody could read it")
+        if claim.writable and task.delivery and "effects" not in task.delivery:
+            effects.append("The owner's last report did not give a readable list of uncertain effects")
         proposal = "audit/" + claim.owner
         if effects and proposal not in tasks.proposals:
             tasks.apply(log, key, proposal, "hold", task.revision, generation=claim.generation, effects=effects)

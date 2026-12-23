@@ -746,15 +746,17 @@ class LeadTests(TestCase):
         from wippen.core.events import EventLog
 
         words = ["task-report.md is ready", "task-report-v2 is in docs", "./task-report is old", "task-reports: none",
+                 ".task-report is the output file", "task-report/ is empty",
+                 r"task-report\notes.txt is ready", r".\task-report is empty",
                  "The task-report follows.", "task-report missing. Send it again."]
         sibling = self.enterContext(EventLog(self.log.path.parent))
         sibling.append("session.started", task="Peer", **background.STARTED)
         self.enterContext(self.log.agents.child(sibling.agents))
         for teams, call, peer, count in (
-            (False, ToolCall("c", "run_subagent", dict(task="Check", access="read")), self.log, 6),
-            (True, ToolCall("d", "run_subagent", dict(task="Check", access="read")), self.log, 6),
-            (True, assignment(id="other", proposal="other"), sibling, 6),
-            (True, assignment(), self.log, 5),
+            (False, ToolCall("c", "run_subagent", dict(task="Check", access="read")), self.log, len(words)),
+            (True, ToolCall("d", "run_subagent", dict(task="Check", access="read")), self.log, len(words)),
+            (True, assignment(id="other", proposal="other"), sibling, len(words)),
+            (True, assignment(), self.log, len(words) - 1),
         ):
             with self.subTest(teams=teams, call=call.id, sibling=peer is sibling):
                 before = len(peer.inbox.pending())
@@ -785,12 +787,21 @@ class LeadTests(TestCase):
                 except InboxError:
                     break
 
+        def send_to_self(key):
+            def step(*_):
+                owner = self.log.inbox.receipts.tasks.records[key].claim.owner
+                return self.send(text(key, failed), owner)
+            return step
+
         cases = {
             "too long": lambda key: self.send(text(key, failed | {"observations": "x" * 9000})),
             "unknown target": lambda key: self.send(text(key, failed), "d" * 32),
+            "self": send_to_self,
             "inbox full": lambda key: lambda *_: full() or self.send(text(key, failed)),
             "wrong field": lambda key: reply(calls=(ToolCall("s", "send_message", dict(
                 target=self.log.session_id, message=text(key, failed))),)),
+            "empty text": lambda key: reply(calls=(ToolCall("s", "send_message", dict(
+                target=self.log.session_id, text="", message=text(key, failed))),)),
             "broken arguments": lambda key: reply(calls=(ToolCall("s", "send_message", None),)),
             "turn limit": lambda key: self.send(text(key, failed)),
         }
@@ -805,7 +816,7 @@ class LeadTests(TestCase):
                 self.batch(self.registry(), decision("inspect", id=key))
                 task = self.reload().records[key]
                 self.assertEqual(task.delivery["unreadable"], "It never reached the lead.")
-                known = name not in ("wrong field", "broken arguments")
+                known = name != "broken arguments"
                 self.assertEqual((task.revision, task.effects), (3, ("receipt",) if known else ()))
                 if known:
                     resolve(self.log, f"{key} 3 1 not-applied Looked it up")
@@ -820,10 +831,12 @@ class LeadTests(TestCase):
         sibling = self.enterContext(EventLog(self.log.path.parent))
         sibling.append("session.started", task="Peer", **background.STARTED)
         report = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
+        note = ToolCall("s", "send_message", dict(target=self.log.session_id, message="Checking the docs."))
         worker = Session(self.send(report), self.send("note " * 2000), self.send(report, sibling.session_id),
+                         reply(calls=(note,)),
                          reply(calls=(ToolCall("r", "read_file", {"path": "missing"}),)), reply("done"))
         self.batch(self.registry(worker), assignment())
-        self.assertEqual([row["is_error"] for row in self.results()], [False, True, True, True])
+        self.assertEqual([row["is_error"] for row in self.results()], [False, True, True, True, True])
         result, = self.batch(self.registry(), decision("settle", outcome="ok"))
         self.assertFalse(result.is_error, result.text)
 
@@ -887,6 +900,9 @@ class LeadTests(TestCase):
         held = evidence(effects=["receipt"])
         fields = dict(id="files", generation=1, evidence=held)
         for index, (words, effects) in enumerate((
+            (json.dumps({"report": fields}), ("receipt",)),
+            (json.dumps(fields | {"evidence": evidence(), "effects": ["receipt"]}), ("receipt",)),
+            (json.dumps(fields | {"effects": ["second"]}), ("receipt", "second")),
             (json.dumps(fields | {"id": "typo"}), ("receipt",)), (json.dumps(fields | {"generation": 2}), ("receipt",)),
             (json.dumps(fields) + " Done.", ("receipt",)), (json.dumps({"generation": 1} | held), ("receipt",)),
             (json.dumps(fields | {"evidence": held | {"effects": ["receipt", {"name": "x"}, {}, " "]}}), ("receipt", '{"name": "x"}')),
@@ -894,6 +910,7 @@ class LeadTests(TestCase):
         )):
             with self.subTest(words):
                 key = f"files{index}"
+                words = words.replace('"id": "files"', f'"id": "{key}"')
                 good = json.dumps(dict(id=key, generation=1, evidence=evidence()))
                 worker = Session(self.send("task-report " + words), self.send("task-report " + good), reply("done"))
                 self.batch(self.registry(worker), assignment(id=key, proposal=key))
@@ -903,9 +920,11 @@ class LeadTests(TestCase):
 
     def test_a_person_checks_a_writer_whose_last_report_hides_its_effects(self):
         for access, words, effects in (("write", '{"id":"files"', 1), ("write", '{"evidence":{"effects":[]}}', 0),
-                                       ("read", '{"id":"files"', 0)):
+                                       ("read", '{"id":"files"', 0),
+                                       ("write", '{"id":"files","generation":1,"evidence":{"covered":"all"}}', 1)):
             with self.subTest(access=access, words=words):
                 key = f"files{len(self.log.inbox.receipts.tasks.records)}"
+                words = words.replace('"id":"files"', f'"id":"{key}"')
                 call = assignment(id=key, proposal=key)
                 call = replace(call, arguments=call.arguments | {"access": access})
                 worker = Session(self.send("task-report " + words), reply("done"))
