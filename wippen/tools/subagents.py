@@ -20,6 +20,7 @@ from ..core.messages import FINAL_TURN, Conversation, ToolCall, UserMessage
 from ..core.rule_items import chat_instructions, chat_items
 from ..core.session_open import open_session
 from ..core.saved_outputs import begin_capture, complete_capture
+from ..core.stopping import stoppable
 from ..core.session_visibility import SESSION_ID
 from ..core.sessions import ResumeError, restore_child, session_start
 from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry
@@ -410,16 +411,17 @@ class SubagentTool:
                             else Conversation.start(message))
             if updated_rules is not None:
                 conversation = replace(conversation, messages=(*conversation.messages[:-1], updated_rules, message))
-            result = run(
-                opening.model, log, self._workdir, conversation=conversation, first_turn=turn, input_sequence=input_sequence,
-                context_limits=self._context_limits,
-                max_turns=self._max_turns, token_budget=token_budget, max_cost=max_cost, on_text=lambda _: None,
-                registry=opening.registry, should_cancel=cancelled, approve_tool=parent.approve_child,
-                on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
-                final_turn_prompt=(restored.started if restored is not None else fields).get("final_turn_prompt", FINAL_TURN),
-                context_meter=restored.context_meter if restored is not None else None,
-                context_prefix=restored.started.get("system", self._system) if restored is not None else fields["system"],
-            )
+            with stoppable(cancelled):
+                result = run(
+                    opening.model, log, self._workdir, conversation=conversation, first_turn=turn, input_sequence=input_sequence,
+                    context_limits=self._context_limits,
+                    max_turns=self._max_turns, token_budget=token_budget, max_cost=max_cost, on_text=lambda _: None,
+                    registry=opening.registry, should_cancel=cancelled, approve_tool=parent.approve_child,
+                    on_usage=lambda tokens: parent.report_child(log.session_id, tokens),
+                    final_turn_prompt=(restored.started if restored is not None else fields).get("final_turn_prompt", FINAL_TURN),
+                    context_meter=restored.context_meter if restored is not None else None,
+                    context_prefix=restored.started.get("system", self._system) if restored is not None else fields["system"],
+                )
             reply = {"answer": result.answer, "stop_reason": result.stop_reason, "tokens": result.tokens}
             if restored is not None:
                 log.append("reply.finished", **reply)
