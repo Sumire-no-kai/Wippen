@@ -534,7 +534,9 @@ class RewindTests(unittest.TestCase):
             self.assertEqual(self.copy(item), b"later")
 
     def test_older_nested_journals_are_not_guessed(self):
-        for order, known in (("gcg", False), ("cg", False), ("rgcr", True), ("gc", False), ("cc", True)):
+        # The root's own writes (r) can settle the first change, the last one or both.
+        for order, known in (("gcg", False), ("cg", False), ("gc", False), ("rgc", False), ("gcr", False),
+                             ("rgcr", True), ("cc", True)):
             with self.subTest(order), self.family() as root:
                 self.path.write_bytes(b"original")
                 root.send(1)
@@ -552,6 +554,23 @@ class RewindTests(unittest.TestCase):
                 plan = root.plan(1)
                 self.assertEqual([self.copy(item) for item in plan.files], [b"original"] if known else [])
                 self.assertEqual(len(plan.notices), 0 if known else 1, plan.notices)
+
+    def test_older_sessions_that_waited_for_each_other_keep_the_order_of_the_journals(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child", background=False) as child:
+                child.save(b"child")
+                with self.child(child, "grandchild", background=False) as grandchild:
+                    grandchild.save(b"grandchild")
+                child.save(b"after")
+            root.finish()
+            self.forget_positions()
+            plan = root.plan(1)
+            self.assertEqual(plan.notices, ())
+            item, = plan.files
+            self.assertEqual(self.copy(item), b"original")
+            self.assertEqual(item.last_write.sha256, sha256(b"after").hexdigest())
 
     def test_an_older_run_across_the_restore_point_is_not_guessed(self):
         for restored in (False, True):
