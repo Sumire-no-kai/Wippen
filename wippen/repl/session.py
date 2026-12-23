@@ -918,7 +918,7 @@ class Repl:
         prepared = self._model.prepare(self.conversation, allow_tools=True)
         limits = self.settings.limits
         output = limits.reserve(prepared.output_tokens) if prepared.send_at_limit else prepared.output_tokens
-        before = self._context_meter.estimate(self.conversation, tuple(self._model.tools), self._context_prefix)
+        before = self._context_meter.estimate(self.conversation, self._model.sent_tools(self.conversation), self._context_prefix)
         return before, limits.allowed_input(output)
 
     def compact(self) -> None:
@@ -934,7 +934,7 @@ class Repl:
         except ModelError as exc:
             self.display.error(str(exc))
             return
-        estimate = lambda window: self._context_meter.estimate(window, tuple(self._model.tools), self._context_prefix)
+        estimate = lambda window: self._context_meter.estimate(window, self._model.sent_tools(window), self._context_prefix)
         replacement = compact_context(
             self._model, self.conversation, self.log, turn=self.turn, trigger="user",
             before=before, raw_input=before, estimate=estimate,

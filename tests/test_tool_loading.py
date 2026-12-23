@@ -4,6 +4,7 @@ import os
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -19,10 +20,12 @@ from catalog_fixture import cli_main
 from wippen import cli
 from wippen.providers.anthropic_messages import COMPACTION_BETA, INLINE_TOOLS_BETA, AnthropicSession
 from wippen.providers.chat_completions import ChatCompletionsSession
-from wippen.core.context import ContextLimits, ContextPolicy, PreparedTurn
+from wippen.core.context import ContextLimits, ContextMeter, ContextPolicy, PreparedTurn
 from wippen.core.events import EventLog
 from wippen.core.loop import run
-from wippen.core.messages import AssistantMessage, Conversation, ModelReply, ToolCall, UserMessage
+from wippen.core.messages import (
+    AssistantMessage, Conversation, ModelError, ModelReply, NativeContent, ToolCall, UserMessage,
+)
 from wippen.providers.openai_responses import ResponsesSession
 from wippen.tools.tool_loading import LOAD_TOOL, ToolLoading
 from wippen.core.tool_registry import Tool, ToolApproval, ToolDefinition, ToolRegistry
@@ -135,6 +138,40 @@ class DeferredLoadingTests(unittest.TestCase):
             base_url="https://api.moonshot.ai/v1", api_key="fixture", max_retries=0, http_client=http_client,
         )
         return client, ChatCompletionsSession(client, "kimi-k3.1-pro", "Stable instructions", tools=definitions)
+
+    def test_the_estimate_follows_the_declarations_that_each_adapter_sends(self):
+        schema = {"type": "object", "properties": {f"option_{i}": {"type": "string"} for i in range(200)}}
+        tool = replace(MCP_TOOL, parameters=schema)
+        definition = {"name": tool.name, "description": tool.description, "input_schema": schema}
+        summary = {"type": "compaction", "content": "Summary", "signature": "fixture", "tool_changes": [
+            {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": definition}}]}
+        opaque = {"type": "compaction", "encrypted_content": "opaque"}
+        kept = {"type": "additional_tools", "role": "developer", "tools": [
+            {"type": "function", "name": tool.name, "parameters": schema}]}
+        size = len(json.dumps(schema)) // 3
+        for name, build, checkpoint, sent in (
+            ("chat handoff", self.kimi_session, None, True),
+            ("signed summary", self.messages_session, NativeContent("anthropic", (summary,)), False),
+            ("opaque window", self.responses_session, NativeContent("openai", (opaque,)), True),
+            ("window that kept a declaration", self.responses_session, NativeContent("openai", (kept, opaque)), True),
+        ):
+            bodies = []
+
+            def handle(request):
+                bodies.append(request.content)
+                return httpx2.Response(400, json={"error": {"message": "fixture"}})
+
+            client, session = build(httpx2.Client(transport=httpx2.MockTransport(handle)), (tool,))
+            window = Conversation("Start", (UserMessage("Resume", kind="compaction_resume"),), checkpoint)
+            estimates = []
+            with self.subTest(name), client:
+                for current in (window, replace(window, restored_tools=(tool,))):
+                    estimates.append(ContextMeter().estimate(current, session.sent_tools(current), ""))
+                    with self.assertRaises(ModelError):
+                        session.prepare(current, allow_tools=True).send(lambda: None, lambda _: None)
+                expected = size if sent else 0
+                self.assertAlmostEqual((len(bodies[1]) - len(bodies[0])) / 3, expected, delta=size / 5)
+                self.assertAlmostEqual(estimates[1] - estimates[0], expected, delta=size / 5)
 
     def test_messages_append_native_definition_after_results(self):
         requests, events, _ = self.run_fixture(self.messages_session, [
@@ -299,6 +336,7 @@ class DeferredLoadingTests(unittest.TestCase):
         ))
         session = Mock()
         session.tools = ()
+        session.sent_tools.return_value = ()
         session.compact_window = None
         session.tool_loading = ToolLoading(registry.definitions, enabled=True)
         session.prepare.side_effect = [

@@ -1,9 +1,12 @@
+import json
 import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from wippen.core.context import ContextLimits
+from wippen.core.context import ContextLimits, ContextMeter
+from wippen.core.messages import Conversation, ToolMessage, ToolResult, UserMessage
+from wippen.core.tool_registry import ToolDefinition
 from wippen.tools.workspace import TEXT_LIMIT, ReadError, read_text
 
 
@@ -17,6 +20,24 @@ class ContextTests(unittest.TestCase):
         limits = ContextLimits(100, 990, native_window_tokens=1000)
         self.assertEqual(limits.allowed_input(20), 80)
         self.assertEqual(limits.hard_input_limit(), 990)
+
+    def test_loaded_definitions_count_until_the_provider_counted_them(self):
+        schema = {"type": "object", "properties": {f"option_{i}": {"type": "string"} for i in range(200)}}
+        tool = ToolDefinition("mcp__records__find", "Find a record.", schema, source="mcp")
+        size = len(json.dumps(schema)) // 3
+        base = Conversation("Start", (UserMessage("Start"),))
+        result = ToolMessage((ToolResult("load", "ready"),))
+        loaded = base.append(ToolMessage(result.results, (tool,)))
+        for anchored in (False, True):
+            with self.subTest(anchored=anchored):
+                meter = ContextMeter()
+                if anchored:
+                    meter.observe(base, 1000)
+                added = meter.estimate(loaded, (), "") - meter.estimate(base.append(result), (), "")
+                self.assertTrue(size <= added <= size + 100)
+        meter = ContextMeter()
+        meter.observe(loaded, 5000)
+        self.assertEqual(meter.estimate(loaded, (), ""), 5000)
 
     def test_workspace_resolves_directory_and_blocks_environment_names_case_insensitively(self):
         with TemporaryDirectory() as directory:
