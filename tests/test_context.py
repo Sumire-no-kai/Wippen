@@ -1,12 +1,11 @@
 import json
 import os
 import unittest
-from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wippen.core.context import ContextLimits, ContextMeter
-from wippen.core.messages import Conversation, NativeContent, ToolMessage, ToolResult, UserMessage
+from wippen.core.messages import Conversation, ToolMessage, ToolResult, UserMessage
 from wippen.core.tool_registry import ToolDefinition
 from wippen.tools.workspace import TEXT_LIMIT, ReadError, read_text
 
@@ -22,42 +21,23 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(limits.allowed_input(20), 80)
         self.assertEqual(limits.hard_input_limit(), 990)
 
-    def test_loaded_definitions_count_once_wherever_a_request_carries_them(self):
+    def test_loaded_definitions_count_until_the_provider_counted_them(self):
         schema = {"type": "object", "properties": {f"option_{i}": {"type": "string"} for i in range(200)}}
         tool = ToolDefinition("mcp__records__find", "Find a record.", schema, source="mcp")
         size = len(json.dumps(schema)) // 3
         base = Conversation("Start", (UserMessage("Start"),))
         result = ToolMessage((ToolResult("load", "ready"),))
-        loaded = ToolMessage(result.results, (tool,))
-        carried = {"type": "compaction", "tool_changes": [{"tool": {"definition": {
-            "name": tool.name, "input_schema": dict(reversed(schema.items()))}}}]}
-
-        def estimate(window, meter=None):
-            return (meter or ContextMeter()).estimate(window, (), "Stable instructions")
-
-        def added(before, after, meter=None):
-            return estimate(after, meter) - estimate(before, meter)
-
-        opaque = {"type": "compaction", "data": "opaque"}
-        kept = {"type": "additional_tools", "tools": [{"name": tool.name, "parameters": schema}]}
-        summary, retained = (replace(base, checkpoint=NativeContent("openai", items)) for items in ((opaque,), (kept, opaque)))
-        anchored = ContextMeter()
-        anchored.observe(base, 1000)
-        for name, before, after, meter in (
-            ("whole window", base.append(result), base.append(loaded), None),
-            ("after a provider count", base.append(result), base.append(loaded), anchored),
-            ("handoff window", base, replace(base, restored_tools=(tool,)), None),
-            ("declared after a checkpoint", summary, replace(summary, restored_tools=(tool,)), None),
-            ("declared again after a checkpoint that kept it", retained, replace(retained, restored_tools=(tool,)), None),
-        ):
-            with self.subTest(name):
-                self.assertTrue(size <= added(before, after, meter) <= size + 100)
-        checkpoint = replace(base, checkpoint=NativeContent("anthropic", (carried,)))
-        self.assertEqual(added(checkpoint, replace(checkpoint, restored_tools=(tool,))), 0)
-        # A provider count of the window already includes the definition.
-        counted = ContextMeter()
-        counted.observe(base.append(loaded), 5000)
-        self.assertEqual(estimate(base.append(loaded), counted), 5000)
+        loaded = base.append(ToolMessage(result.results, (tool,)))
+        for anchored in (False, True):
+            with self.subTest(anchored=anchored):
+                meter = ContextMeter()
+                if anchored:
+                    meter.observe(base, 1000)
+                added = meter.estimate(loaded, (), "") - meter.estimate(base.append(result), (), "")
+                self.assertTrue(size <= added <= size + 100)
+        meter = ContextMeter()
+        meter.observe(loaded, 5000)
+        self.assertEqual(meter.estimate(loaded, (), ""), 5000)
 
     def test_workspace_resolves_directory_and_blocks_environment_names_case_insensitively(self):
         with TemporaryDirectory() as directory:

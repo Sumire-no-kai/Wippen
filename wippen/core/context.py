@@ -139,6 +139,7 @@ class ContextMeter:
             self._anchor, self._input_tokens = conversation, tokens
 
     def estimate(self, conversation: Conversation, tools: tuple[dict, ...], prefix: str) -> int:
+        """Size a window. `tools` holds what `ModelSession.sent_tools` declares for it."""
         anchor = self._anchor
         if (anchor is not None and anchor.checkpoint is conversation.checkpoint
                 and len(anchor.messages) <= len(conversation.messages)
@@ -146,9 +147,8 @@ class ContextMeter:
             return self._input_tokens + sum(_message_tokens(message) for message in conversation.messages[len(anchor.messages):])
         native = conversation.checkpoint
         checkpoint = _text_tokens(json.dumps(native.items, ensure_ascii=False)) if native else 0
-        restored = 0 if native and native.carries_tools else _definition_tokens(conversation.restored_tools)
         return (
-            _text_tokens(prefix) + _text_tokens(json.dumps(tools, ensure_ascii=False)) + checkpoint + restored
+            _text_tokens(prefix) + _text_tokens(json.dumps(tools, ensure_ascii=False)) + checkpoint
             + sum(_message_tokens(message) for message in conversation.messages)
         )
 
@@ -158,7 +158,7 @@ def _text_tokens(text: str) -> int:
 
 
 def _definition_tokens(definitions: Iterable["ToolDefinition"]) -> int:
-    """Estimate the schemas that a request carries besides its startup tools."""
+    """Estimate the schemas that a request adds after a tool batch."""
     return sum(
         8 + _text_tokens(json.dumps({"name": tool.name, "description": tool.description, "parameters": tool.parameters},
                                     ensure_ascii=False))
