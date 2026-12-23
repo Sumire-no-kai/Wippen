@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import count
 from queue import Empty, SimpleQueue
 from threading import Event, RLock, Thread
 from time import monotonic
@@ -94,6 +95,22 @@ class Agents:
         # Problems that left work durable but unannounced. They travel up with
         # each closing child, and the top-level run reports them when it ends.
         self._problems: list[str] = []
+        self._writes = count(1)
+
+    def write_position(self) -> dict[str, int]:
+        """Where a child's file write falls among the writes of its whole session family.
+
+        Call it while holding the workspace write lease. The root journal's
+        sequence orders the write against the root's own writes, also across
+        a restart. The count orders writes of different children between two
+        root records. A root session needs neither: its journal is the order.
+        """
+        if self.parent is None:
+            return {}
+        root = self.parent
+        while root.parent is not None:
+            root = root.parent
+        return {"root_sequence": root.log.sequence, "write_order": next(root._writes)}
 
     @contextmanager
     def child(self, child: "Agents"):

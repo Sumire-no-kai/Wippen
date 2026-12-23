@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from unittest.mock import patch
+from uuid import uuid4
 
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
@@ -16,6 +17,7 @@ from test_subagents import Session, reply
 from wippen.core.compaction_user_context import recorded_user_inputs
 from wippen.core.context import ContextLimits
 from wippen.core.events import EventLog
+from wippen.core.file_checkpoints import FileCheckpoints, FileCopyStore
 from wippen.core.messages import Conversation, NativeContent, ToolCall, UserMessage, message_record
 from wippen.core.rewind import RestorePoint, file_restore_plan, restore_points
 from wippen.core.session_open import CurrentLog
@@ -28,6 +30,33 @@ from wippen.tools.subagents import SubagentTool
 from wippen.tools.workspace import Workspace
 
 
+class Writer:
+    """One session of a family, writing through the real checkpoints of its own journal."""
+
+    def __init__(self, test, log):
+        self.test, self.log, self.checkpoints = test, log, None
+
+    def begin(self, sequence):
+        self.checkpoints = FileCheckpoints(self.log, sequence, lambda: True)
+
+    def save(self, data, path=None):
+        path = path or self.test.path
+        self.checkpoints.capture(str(path), path.stat().st_size, path.read_bytes)
+        path.write_bytes(data)
+        self.checkpoints.written(str(path), sha256(data).hexdigest())
+
+    def send(self, number):
+        self.log.append("user.message", turn=number, text=f"Input {number}")
+        self.begin(self.log.sequence)
+
+    def finish(self):
+        self.log.append("reply.finished", answer="ok", tokens=1, stop_reason="end_turn")
+
+    def plan(self, number):
+        point = [item for item in restore_points(self.log.path) if item.preview == f"Input {number}"][0]
+        return file_restore_plan(self.log.path, point)
+
+
 class RewindTests(unittest.TestCase):
     def setUp(self):
         temporary, self.root = workspace()
@@ -38,6 +67,61 @@ class RewindTests(unittest.TestCase):
         self.workspace.private_paths += (self.log_directory,)
         self.current_log = CurrentLog()
         self.registry, _ = builtin_registry(self.workspace, self.current_log)
+
+    @contextmanager
+    def family(self, path=None):
+        """A root session, or the same one opened again by a new process."""
+        started = {"workdir": str(self.workspace.primary), "provider": "fixture", "model": "fixture", "system": "Fixture"}
+        saved = restore(path, started) if path is not None else None
+        with (EventLog(self.log_directory) if saved is None else
+              EventLog.reopen(path, saved.session_id, saved.sequence, saved.read_size, version=saved.version)) as log:
+            if saved is None:
+                log.append("session.started", task=None, interactive=True, **started)
+            else:
+                log.inbox.receipts = saved.receipts
+                log.append("session.resumed", after_sequence=saved.sequence)
+            yield Writer(self, log)
+
+    @contextmanager
+    def child(self, root, call_id, background=True, linked=True, again=None):
+        """A child, linked by its parent only after it ended, or not at all if a crash came first.
+
+        `again` continues an earlier child.
+        """
+        run = {"call_id": call_id, "turn": 1} | ({"background_run_id": uuid4().hex} if background else {})
+        root.log.append("tool.started", call_id=call_id, turn=1, name="run_subagent",
+                        arguments={"background": background} | ({"session_id": again.log.session_id} if again else {}))
+        with (EventLog.reopen(again.log.path, again.log.session_id, again.log.sequence, again.log.path.stat().st_size,
+                              version=again.log.version) if again else EventLog(self.log_directory)) as log:
+            log.append("session.resumed" if again else "session.started", task="Edit",
+                       parent_session_id=root.log.session_id, parent_call_id=call_id, parent_turn=1)
+            if again:
+                log.append("user.message", turn=2, text="Go on")
+            if background:
+                root.log.append("subagent.background_started", child_session_id=log.session_id, revision=0, **run)
+            with root.log.agents.child(log.agents):
+                writer = Writer(self, log)
+                writer.begin(log.sequence)
+                yield writer
+        if linked:
+            root.log.append("subagent.linked", child_session_id=log.session_id, tokens=1, status="completed", notice="Done",
+                            untrusted=False, **run)
+
+    def forget_positions(self):
+        """Turn the children's closed journals into those of a version that recorded no write positions."""
+        for log in self.log_directory.glob("*.jsonl"):
+            rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            if not any("root_sequence" in row["data"] for row in rows):
+                continue  # The root's journal has none, and it is still open for writing.
+            for row in rows:
+                for key in ("root_sequence", "write_order"):
+                    row["data"].pop(key, None)
+            log.write_bytes("".join(json.dumps(row) + "\n" for row in rows).encode())
+
+    def copy(self, item):
+        """The bytes that a restore would put back."""
+        before = item.first_write.before
+        return FileCopyStore(item.first_write.log_path).get(before["sha256"], before["size_bytes"])
 
     def repl(self, model):
         keyboard = self.enterContext(create_pipe_input())
@@ -389,6 +473,203 @@ class RewindTests(unittest.TestCase):
             self.assertEqual(self.path.read_bytes(), b"original")
         finally:
             repl._close_session()
+
+    def test_restore_ignores_when_a_background_child_settled(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child") as child:
+                child.save(b"child")
+                root.save(b"parent")
+                child.save(b"child again")
+                root.save(b"parent again")
+            root.finish()
+            root.send(2)
+            root.save(b"later")
+            root.finish()
+            for target, expected in ((2, b"parent again"), (1, b"original")):
+                item, = root.plan(target).files
+                self.assertEqual(self.copy(item), expected)
+                # The last write is the root's, so nothing looks changed from outside.
+                self.assertEqual(item.last_write.sha256, sha256(b"later").hexdigest())
+
+    def test_restore_orders_siblings_and_survives_a_restart(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "first") as first, self.child(root, "second") as second:
+                second.save(b"one")
+                first.save(b"two")
+                second.save(b"three")
+            root.finish()
+            item, = root.plan(1).files
+            self.assertEqual(item.last_write.sha256, sha256(b"three").hexdigest())
+        with self.family(root.log.path) as again:
+            again.send(2)
+            with self.child(again, "third") as third:
+                third.save(b"four")
+            again.finish()
+            item, = again.plan(1).files
+            self.assertEqual((self.copy(item), item.last_write.sha256), (b"original", sha256(b"four").hexdigest()))
+            item, = again.plan(2).files
+            self.assertEqual(self.copy(item), b"three")
+
+    def test_older_overlapping_journals_are_not_guessed(self):
+        other = self.workspace.primary / "alone"
+        other.write_bytes(b"alone")
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child") as child:
+                child.save(b"child")
+                child.save(b"changed", other)
+                root.save(b"parent")
+            root.finish()
+            self.forget_positions()
+            plan = root.plan(1)
+            item, = plan.files
+            self.assertEqual((item.first_write.version.path, self.copy(item)), (str(other), b"alone"))
+            self.assertTrue(any("does not say in which order" in notice for notice in plan.notices), plan.notices)
+            # Neither a later input nor an undo depends on that order.
+            root.send(2)
+            root.save(b"later")
+            item, = root.plan(2).files
+            self.assertEqual(self.copy(item), b"parent")
+            root.log.append("files.rewind_started", input_sequence=root.log.sequence)
+            root.begin(root.log.sequence)
+            root.save(b"restored")
+            undo = [point for point in restore_points(root.log.path) if point.undo][0]
+            item, = file_restore_plan(root.log.path, undo).files
+            self.assertEqual(self.copy(item), b"later")
+
+    def test_older_nested_journals_are_not_guessed(self):
+        # The root's own writes (r) can settle the first change, the last one or both.
+        for order, known in (("gcg", False), ("cg", False), ("gc", False), ("rgc", False), ("gcr", False),
+                             ("rgcr", True), ("cc", True)):
+            with self.subTest(order), self.family() as root:
+                self.path.write_bytes(b"original")
+                root.send(1)
+                if order[0] == "r":
+                    root.save(b"first")
+                with self.child(root, "child", background=False) as child, self.child(child, "grandchild") as grandchild:
+                    for index, writer in enumerate(order.strip("r")):
+                        (child if writer == "c" else grandchild).save(f"{writer}{index}".encode())
+                if order[-1] == "r":
+                    root.save(b"last")
+                root.finish()
+                item, = root.plan(1).files
+                self.assertEqual(self.copy(item), b"original")
+                self.forget_positions()
+                plan = root.plan(1)
+                self.assertEqual([self.copy(item) for item in plan.files], [b"original"] if known else [])
+                self.assertEqual(len(plan.notices), 0 if known else 1, plan.notices)
+
+    def test_a_nested_run_that_a_crash_left_without_a_link_still_counts(self):
+        for background in (False, True):
+            with self.subTest(background=background), self.family() as root:
+                self.path.write_bytes(b"original")
+                root.send(1)
+                with (self.child(root, "child", background=background) as child,
+                      self.child(child, "grandchild", linked=False) as grandchild):
+                    grandchild.save(b"grandchild")
+                    child.save(b"child")
+                    # While it runs, its journal can still grow.
+                    self.assertTrue(root.plan(1).notices)
+                root.finish()
+                plan = root.plan(1)
+                self.assertEqual(plan.notices, ())
+                item, = plan.files
+                self.assertEqual(self.copy(item), b"original")
+                self.assertEqual(item.last_write.sha256, sha256(b"child").hexdigest())
+                self.forget_positions()
+                plan = root.plan(1)
+                self.assertEqual(plan.files, ())
+                self.assertRegex(" ".join(plan.notices), "does not say in which order")
+
+    def test_a_continued_nested_run_without_a_link_is_not_guessed_in_an_older_log(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child", background=False) as child:
+                with self.child(child, "grandchild") as grandchild:
+                    pass
+                with self.child(child, "again", linked=False, again=grandchild) as grandchild:
+                    child.save(b"child")
+                    grandchild.save(b"grandchild")
+                    child.save(b"after")
+            root.finish()
+            plan = root.plan(1)
+            self.assertEqual(plan.notices, ())
+            self.assertEqual([self.copy(item) for item in plan.files], [b"original"])
+            self.forget_positions()
+            self.assertEqual(root.plan(1).files, ())
+
+    def test_an_unreadable_child_is_reported_once(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child") as child:
+                child.save(b"child")
+            root.finish()
+            child.log.path.unlink()
+            self.assertEqual(len(root.plan(1).notices), 1)
+
+    def test_older_sessions_that_waited_for_each_other_keep_the_order_of_the_journals(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child", background=False) as child:
+                child.save(b"child")
+                with self.child(child, "grandchild", background=False) as grandchild:
+                    grandchild.save(b"grandchild")
+                child.save(b"after")
+            root.finish()
+            self.forget_positions()
+            plan = root.plan(1)
+            self.assertEqual(plan.notices, ())
+            item, = plan.files
+            self.assertEqual(self.copy(item), b"original")
+            self.assertEqual(item.last_write.sha256, sha256(b"after").hexdigest())
+
+    def test_an_older_run_across_the_restore_point_is_not_guessed(self):
+        for restored in (False, True):
+            with self.subTest(restored=restored), self.family() as root:
+                self.path.write_bytes(b"original")
+                root.send(1)
+                with self.child(root, "child") as child:
+                    child.save(b"child")
+                    root.finish()
+                    root.send(2)
+                    if restored:
+                        root.log.append("files.rewind_started", input_sequence=root.log.sequence)
+                        root.begin(root.log.sequence)
+                        root.save(b"restored")
+                root.finish()
+                self.forget_positions()
+                # The child wrote before input 2 but was linked after it.
+                plan = root.plan(2)
+                self.assertEqual(plan.files, ())
+                self.assertTrue(any("does not say in which order" in notice for notice in plan.notices), plan.notices)
+                if restored:
+                    # An undo only needs the copy that its own restore made.
+                    undo, = [point for point in restore_points(root.log.path) if point.undo]
+                    item, = file_restore_plan(root.log.path, undo).files
+                    self.assertEqual(self.copy(item), b"child")
+
+    def test_a_copy_from_an_earlier_input_is_not_used_for_a_later_one(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child") as child:
+                child.save(b"first input")
+                root.finish()
+                root.send(2)
+                child.save(b"second input")
+            root.finish()
+            item, = root.plan(1).files
+            self.assertEqual(self.copy(item), b"original")
+            item, = root.plan(2).files
+            self.assertIsNone(item.first_write.before)
 
     def test_rewind_crosses_compaction_and_preserves_next_request_on_resume(self):
         model = Session(reply("Before."), reply("Second."), reply("Third."))

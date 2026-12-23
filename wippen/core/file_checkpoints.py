@@ -76,14 +76,15 @@ class FileCheckpoints:
                 state = "session_limit" if digest is None else "copied"
                 if digest is not None:
                     fields = {"sha256": digest, "size_bytes": len(raw)}
-        self.log.append("file.before_write", input_sequence=self.input_sequence, path=path, state=state, **fields)
+        self.log.append("file.before_write", input_sequence=self.input_sequence, path=path, state=state, **fields,
+                        **self.log.agents.write_position())
         self._before[path] = self.log.sequence
         return state
 
     def written(self, path: str, digest: str | None) -> None:
         """Record which capture a successful mutation used, even before tool completion."""
         self.log.append("file.written", input_sequence=self.input_sequence, path=path,
-                        sha256=digest, before_sequence=self._before[path])
+                        sha256=digest, before_sequence=self._before[path], **self.log.agents.write_position())
         self._committed.add(path)
 
 
