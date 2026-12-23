@@ -98,13 +98,15 @@ class RewindTests(unittest.TestCase):
                         untrusted=False, **run)
 
     def forget_positions(self):
-        """Turn the journals into those of a version that recorded no write positions."""
+        """Turn the children's closed journals into those of a version that recorded no write positions."""
         for log in self.log_directory.glob("*.jsonl"):
             rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            if not any("root_sequence" in row["data"] for row in rows):
+                continue  # The root's journal has none, and it is still open for writing.
             for row in rows:
                 for key in ("root_sequence", "write_order"):
                     row["data"].pop(key, None)
-            log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            log.write_bytes("".join(json.dumps(row) + "\n" for row in rows).encode())
 
     def copy(self, item):
         """The bytes that a restore would put back."""
