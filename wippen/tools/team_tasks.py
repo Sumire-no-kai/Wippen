@@ -78,7 +78,7 @@ def assign(call, context):
         raise ToolError(str(exc)) from exc
     claim = task.claim
     # The child runner adds the corrections to the current input to every brief.
-    earlier = [row for row in task.messages if (row["input"], row["kind"]) != (current.task, "correction")]
+    earlier = [row for row in task.messages if row["kind"] == "prompt" or row not in said]
     prompt = (f"Task {key}, generation {claim.generation}, revision {task.revision}.\n"
               f"Send evidence to {log.session_id} using send_message before finishing. "
               'Use text starting with task-report followed by a space and JSON '

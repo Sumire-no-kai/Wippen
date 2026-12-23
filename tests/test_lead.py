@@ -296,7 +296,7 @@ class LeadTests(TestCase):
         check_holds(self.log)
         self.assertFalse(tasks.records["save"].effects)
 
-    def audited(self, *steps, nested=()):
+    def audited(self, *steps, nested=(), link="subagent.linked"):
         """Holds raised for a writer whose journal holds these commands."""
         from wippen.core.events import EventLog
         from wippen.core.task_effects import check_holds
@@ -317,7 +317,7 @@ class LeadTests(TestCase):
                 with EventLog(self.log.path.parent) as child:
                     child.append("session.started", parent_session_id=writer.session_id)
                     record(child, nested)
-                writer.append("subagent.linked", child_session_id=child.session_id, tokens=1)
+                writer.append(link, child_session_id=child.session_id, tokens=1)
         check_holds(self.log)
         return self.log.inbox.receipts.tasks.records[key].effects
 
@@ -339,8 +339,9 @@ class LeadTests(TestCase):
         self.assertEqual(self.audited(done, nested=[done]), ())
         for step in (({"command": "make"}, None, {}), ({"command": "make"}, "completed", {"outcome": "unknown"}),
                      ({"command": "make"}, "completed", {"is_error": True, "failure": "command_timeout"})):
-            effect, = self.audited(done, nested=[step])
-            self.assertRegex(effect, "^Child [0-9a-f]{8}: ")
+            for link in ("subagent.linked", "subagent.background_started"):
+                effect, = self.audited(done, nested=[step], link=link)
+                self.assertRegex(effect, "^Child [0-9a-f]{8}: ")
 
     def test_corrections_reach_every_later_owner(self):
         box, tasks = self.log.inbox, self.log.inbox.receipts.tasks

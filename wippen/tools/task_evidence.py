@@ -35,7 +35,7 @@ def verify(evidence, context, owner_log, task_id, generation):
         return gaps + ["Artifact list missing."], verified
     try:
         recorded = reported_digests(owner_log, task_id, generation, evidence) if artifacts else {}
-    except (OSError, ResumeError, KeyError):
+    except (OSError, ResumeError, KeyError, TypeError):
         # Every artifact without its own digest then becomes a visible gap.
         recorded = {}
     for index, artifact in enumerate(artifacts, 1):

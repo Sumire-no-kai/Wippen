@@ -54,7 +54,7 @@ def _uncertain(path, lead, owner):
                 elif data["status"] == "completed" and failure in (None, "command_failed"):
                     # The same command later ran to its end, so its result is known.
                     timed_out.pop(command, None)
-            elif row["event"] == "subagent.linked":
+            elif row["event"] in {"subagent.linked", "subagent.background_started"}:
                 child = data.get("child_session_id")
                 if not isinstance(child, str) or not SESSION_ID.fullmatch(child):
                     raise ResumeError("Invalid child session ID.")
