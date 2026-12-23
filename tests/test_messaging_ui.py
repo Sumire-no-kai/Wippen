@@ -5,6 +5,7 @@ import io
 import json
 from dataclasses import replace
 from threading import Event, current_thread, enumerate as threads
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -23,6 +24,7 @@ from wippen.core.messages import AssistantMessage, Conversation, ModelReply, Nat
 from wippen.providers import anthropic_messages, chat_completions, openai_responses
 from wippen.providers.gemini_interactions import GeminiSession
 from wippen.core.sessions import restore
+from wippen.core.stopping import stop_requested
 from wippen.providers.media import WireMedia
 from wippen.repl import session as session_module
 from wippen.repl.composer import Composer
@@ -71,6 +73,22 @@ class LiveInputTests(TestCase):
         self.assertTrue(self.repl._deliver_waiting())
         self.assertEqual(self.model.seen[-1].messages[-1].text, "next")
         self.assertFalse(self.repl._deliver_waiting())
+
+    def test_ctrl_c_reaches_a_model_that_sends_nothing(self):
+        def silent(*_args):
+            self.keyboard.send_text("\x03")
+            end = monotonic() + 3
+            while monotonic() < end:
+                # A provider's network wait asks this between its short reads.
+                if stop_requested.get()():
+                    raise KeyboardInterrupt
+                sleep(0.01)
+            self.fail("The stop never reached the waiting request.")
+
+        self.model.prepare = lambda *_args, **_options: PreparedTurn(10, lambda: InputCount(5), silent)
+        self.repl.send("start")
+        finished = [row["data"] for row in events_of(self.repl.log.path) if row["event"] == "reply.finished"]
+        self.assertEqual([row["stop_reason"] for row in finished], ["cancelled"])
 
     def test_status_keeps_revision_and_stop_pauses_automatic_work(self):
         self.repl.log.append("user.message", text="Check file A.", turn=1)
