@@ -73,11 +73,13 @@ class FileWrite:
     input_sequence: int
     version: FileVersion
     before: dict | None
-    # (root sequence, count) of the change. The journal of a background child
-    # written before positions were recorded only bounds it: it happened after
-    # `earliest` and before `position`.
+    # (root sequence, count) of the change. A child's journal written before
+    # positions were recorded only bounds it: the change happened after
+    # `earliest`, the start of the child's run, and before `position`, its link.
     position: tuple[int, int] = (0, 0)
     earliest: tuple[int, int] | None = None
+    # Others could write while this run did, so its place in the journals says nothing.
+    background: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,10 +92,10 @@ def select_file_restores(writes: list[FileWrite], point: RestorePoint) -> tuple[
     """Choose the earliest in-scope pre-image and guard it with the last write identity.
 
     `writes` is in the order of the changes: the root's by sequence, and a
-    child's by the position recorded with each write. A foreground child
-    without positions stands at the record that links it, since nothing else
-    writes while it runs. Wall-clock timestamps would let a clock correction
-    reorder them.
+    child's by the position recorded with each write. A child without
+    positions stands at the record that links it, and `_unordered_paths` finds
+    the files for which that is not enough. Wall-clock timestamps would let a
+    clock correction reorder them.
     """
     first = {}
     latest = {}
@@ -111,25 +113,34 @@ def select_file_restores(writes: list[FileWrite], point: RestorePoint) -> tuple[
     return tuple(FileRestore(write, latest[path]) for path, write in first.items())
 
 
+def _certainly_before(first: FileWrite, second: FileWrite) -> bool:
+    """Whether the logs prove the order of two writes that are listed in this order."""
+    if first.log_path == second.log_path or not (first.background or second.background):
+        return True
+    return first.position < (second.earliest or second.position)
+
+
 def _unordered_paths(writes: list[FileWrite], point: RestorePoint) -> set[str]:
     """Paths whose restore depends on the unknown moment of an older background write.
 
-    It matters against another session's write, and against the restore point
-    itself when the run began before that input and ended after it.
+    A restore needs the first write after the restore point and the last write
+    of all. The order of the writes between them does not matter.
     """
     if point.undo:
         return set()  # An undo uses the copies and digests of its own restore.
     by_path: dict[str, list[FileWrite]] = {}
     for write in writes:
         by_path.setdefault(write.version.path, []).append(write)
-    return {
-        path for path, group in by_path.items()
-        if any(loose.earliest is not None and loose.earliest[0] < point.sequence <= loose.position[0] for loose in group)
-        or any(loose.earliest is not None and other.log_path != loose.log_path
-               and max(loose.input_sequence, other.input_sequence) >= point.sequence
-               and loose.earliest < other.position and (other.earliest or other.position) < loose.position
-               for loose in group for other in group)
-    }
+    unordered = set()
+    for path, group in by_path.items():
+        scope = [write for write in group if write.input_sequence >= point.sequence]
+        if scope and (
+            any(write.background and write.earliest[0] < point.sequence for write in scope)
+            or not all(_certainly_before(scope[0], write) for write in scope[1:])
+            or not all(_certainly_before(write, group[-1]) for write in group[:-1])
+        ):
+            unordered.add(path)
+    return unordered
 
 
 def requires_confirmation(expected: str | None, actual: str | None) -> bool:
@@ -182,8 +193,7 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
         """Place a child's write among the root's records."""
         position = _recorded_position(data)
         if position is None:
-            # An older journal. A background run may have overlapped other writers.
-            return replace(write, position=(run.linked, 0), earliest=(run.started, 0) if run.background else None)
+            return replace(write, position=(run.linked, 0), earliest=(run.started, 0), background=run.background)
         if not root_inputs or not root_inputs[0] <= position[0] <= loaded[path][-1]["sequence"]:
             raise ResumeError("A file write has an invalid position.")
         active, before = input_at(position[0]), write.before

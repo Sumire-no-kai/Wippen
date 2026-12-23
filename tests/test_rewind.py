@@ -83,13 +83,14 @@ class RewindTests(unittest.TestCase):
             yield Writer(self, log)
 
     @contextmanager
-    def child(self, root, call_id):
-        """A background child, linked by the root only after it ended."""
-        run = {"call_id": call_id, "turn": 1, "background_run_id": uuid4().hex}
-        root.log.append("tool.started", call_id=call_id, turn=1, name="run_subagent", arguments={"background": True})
+    def child(self, root, call_id, background=True):
+        """A child, linked by its parent only after it ended."""
+        run = {"call_id": call_id, "turn": 1} | ({"background_run_id": uuid4().hex} if background else {})
+        root.log.append("tool.started", call_id=call_id, turn=1, name="run_subagent", arguments={"background": background})
         with EventLog(self.log_directory) as log:
             log.append("session.started", task="Edit", parent_session_id=root.log.session_id, parent_call_id=call_id, parent_turn=1)
-            root.log.append("subagent.background_started", child_session_id=log.session_id, revision=0, **run)
+            if background:
+                root.log.append("subagent.background_started", child_session_id=log.session_id, revision=0, **run)
             with root.log.agents.child(log.agents):
                 writer = Writer(self, log)
                 writer.begin(log.sequence)
@@ -531,6 +532,26 @@ class RewindTests(unittest.TestCase):
             undo = [point for point in restore_points(root.log.path) if point.undo][0]
             item, = file_restore_plan(root.log.path, undo).files
             self.assertEqual(self.copy(item), b"later")
+
+    def test_older_nested_journals_are_not_guessed(self):
+        for order, known in (("gcg", False), ("cg", False), ("rgcr", True), ("gc", False), ("cc", True)):
+            with self.subTest(order), self.family() as root:
+                self.path.write_bytes(b"original")
+                root.send(1)
+                if order[0] == "r":
+                    root.save(b"first")
+                with self.child(root, "child", background=False) as child, self.child(child, "grandchild") as grandchild:
+                    for index, writer in enumerate(order.strip("r")):
+                        (child if writer == "c" else grandchild).save(f"{writer}{index}".encode())
+                if order[-1] == "r":
+                    root.save(b"last")
+                root.finish()
+                item, = root.plan(1).files
+                self.assertEqual(self.copy(item), b"original")
+                self.forget_positions()
+                plan = root.plan(1)
+                self.assertEqual([self.copy(item) for item in plan.files], [b"original"] if known else [])
+                self.assertEqual(len(plan.notices), 0 if known else 1, plan.notices)
 
     def test_an_older_run_across_the_restore_point_is_not_guessed(self):
         for restored in (False, True):
