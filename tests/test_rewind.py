@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from unittest.mock import patch
+from uuid import uuid4
 
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
@@ -16,6 +17,7 @@ from test_subagents import Session, reply
 from wippen.core.compaction_user_context import recorded_user_inputs
 from wippen.core.context import ContextLimits
 from wippen.core.events import EventLog
+from wippen.core.file_checkpoints import FileCheckpoints, FileCopyStore
 from wippen.core.messages import Conversation, NativeContent, ToolCall, UserMessage, message_record
 from wippen.core.rewind import RestorePoint, file_restore_plan, restore_points
 from wippen.core.session_open import CurrentLog
@@ -28,6 +30,33 @@ from wippen.tools.subagents import SubagentTool
 from wippen.tools.workspace import Workspace
 
 
+class Writer:
+    """One session of a family, writing through the real checkpoints of its own journal."""
+
+    def __init__(self, test, log):
+        self.test, self.log, self.checkpoints = test, log, None
+
+    def begin(self, sequence):
+        self.checkpoints = FileCheckpoints(self.log, sequence, lambda: True)
+
+    def save(self, data, path=None):
+        path = path or self.test.path
+        self.checkpoints.capture(str(path), path.stat().st_size, path.read_bytes)
+        path.write_bytes(data)
+        self.checkpoints.written(str(path), sha256(data).hexdigest())
+
+    def send(self, number):
+        self.log.append("user.message", turn=number, text=f"Input {number}")
+        self.begin(self.log.sequence)
+
+    def finish(self):
+        self.log.append("reply.finished", answer="ok", tokens=1, stop_reason="end_turn")
+
+    def plan(self, number):
+        point = [item for item in restore_points(self.log.path) if item.preview == f"Input {number}"][0]
+        return file_restore_plan(self.log.path, point)
+
+
 class RewindTests(unittest.TestCase):
     def setUp(self):
         temporary, self.root = workspace()
@@ -38,6 +67,40 @@ class RewindTests(unittest.TestCase):
         self.workspace.private_paths += (self.log_directory,)
         self.current_log = CurrentLog()
         self.registry, _ = builtin_registry(self.workspace, self.current_log)
+
+    @contextmanager
+    def family(self, path=None):
+        """A root session, or the same one opened again by a new process."""
+        started = {"workdir": str(self.workspace.primary), "provider": "fixture", "model": "fixture", "system": "Fixture"}
+        saved = restore(path, started) if path is not None else None
+        with (EventLog(self.log_directory) if saved is None else
+              EventLog.reopen(path, saved.session_id, saved.sequence, saved.read_size, version=saved.version)) as log:
+            if saved is None:
+                log.append("session.started", task=None, interactive=True, **started)
+            else:
+                log.inbox.receipts = saved.receipts
+                log.append("session.resumed", after_sequence=saved.sequence)
+            yield Writer(self, log)
+
+    @contextmanager
+    def child(self, root, call_id):
+        """A background child, linked by the root only after it ended."""
+        run = {"call_id": call_id, "turn": 1, "background_run_id": uuid4().hex}
+        root.log.append("tool.started", call_id=call_id, turn=1, name="run_subagent", arguments={"background": True})
+        with EventLog(self.log_directory) as log:
+            log.append("session.started", task="Edit", parent_session_id=root.log.session_id, parent_call_id=call_id, parent_turn=1)
+            root.log.append("subagent.background_started", child_session_id=log.session_id, revision=0, **run)
+            with root.log.agents.child(log.agents):
+                writer = Writer(self, log)
+                writer.begin(log.sequence)
+                yield writer
+        root.log.append("subagent.linked", child_session_id=log.session_id, tokens=1, status="completed", notice="Done",
+                        untrusted=False, **run)
+
+    def copy(self, item):
+        """The bytes that a restore would put back."""
+        before = item.first_write.before
+        return FileCopyStore(item.first_write.log_path).get(before["sha256"], before["size_bytes"])
 
     def repl(self, model):
         keyboard = self.enterContext(create_pipe_input())
@@ -389,6 +452,81 @@ class RewindTests(unittest.TestCase):
             self.assertEqual(self.path.read_bytes(), b"original")
         finally:
             repl._close_session()
+
+    def test_restore_ignores_when_a_background_child_settled(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child") as child:
+                child.save(b"child")
+                root.save(b"parent")
+                child.save(b"child again")
+                root.save(b"parent again")
+            root.finish()
+            root.send(2)
+            root.save(b"later")
+            root.finish()
+            for target, expected in ((2, b"parent again"), (1, b"original")):
+                item, = root.plan(target).files
+                self.assertEqual(self.copy(item), expected)
+                # The last write is the root's, so nothing looks changed from outside.
+                self.assertEqual(item.last_write.sha256, sha256(b"later").hexdigest())
+
+    def test_restore_orders_siblings_and_survives_a_restart(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "first") as first, self.child(root, "second") as second:
+                second.save(b"one")
+                first.save(b"two")
+                second.save(b"three")
+            root.finish()
+        with self.family(root.log.path) as again:
+            again.send(2)
+            with self.child(again, "third") as third:
+                third.save(b"four")
+            again.finish()
+            item, = again.plan(1).files
+            self.assertEqual((self.copy(item), item.last_write.sha256), (b"original", sha256(b"four").hexdigest()))
+            item, = again.plan(2).files
+            self.assertEqual(self.copy(item), b"three")
+
+    def test_older_overlapping_journals_are_not_guessed(self):
+        other = self.workspace.primary / "alone"
+        other.write_bytes(b"alone")
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child") as child:
+                child.save(b"child")
+                child.save(b"changed", other)
+                root.save(b"parent")
+            root.finish()
+            for log in root.log.path.parent.glob("*.jsonl"):
+                rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+                for row in rows:
+                    for key in ("root_sequence", "write_order"):
+                        row["data"].pop(key, None)
+                log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            plan = root.plan(1)
+            item, = plan.files
+            self.assertEqual((item.first_write.version.path, self.copy(item)), (str(other), b"alone"))
+            self.assertTrue(any("does not say in which order" in notice for notice in plan.notices), plan.notices)
+
+    def test_a_copy_from_an_earlier_input_is_not_used_for_a_later_one(self):
+        self.path.write_bytes(b"original")
+        with self.family() as root:
+            root.send(1)
+            with self.child(root, "child") as child:
+                child.save(b"first input")
+                root.finish()
+                root.send(2)
+                child.save(b"second input")
+            root.finish()
+            item, = root.plan(1).files
+            self.assertEqual(self.copy(item), b"original")
+            item, = root.plan(2).files
+            self.assertIsNone(item.first_write.before)
 
     def test_rewind_crosses_compaction_and_preserves_next_request_on_resume(self):
         model = Session(reply("Before."), reply("Second."), reply("Third."))
