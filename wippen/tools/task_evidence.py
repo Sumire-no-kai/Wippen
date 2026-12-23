@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from ..core.file_versions import FileTracking
 from ..core.messages import ToolCall
-from ..core.task_effects import versions_when_sent
+from ..core.task_effects import reported_files
 
 
 def _text(value):
@@ -32,8 +32,8 @@ def verify(evidence, context, owner_log, owner, message):
     artifacts = evidence.get("artifacts")
     if not isinstance(artifacts, list):
         return gaps + ["Artifact list missing."], verified
-    recorded = versions_when_sent(owner_log, owner, message) if artifacts else {}
-    for index, artifact in enumerate(artifacts, 1):
+    known = reported_files(owner_log, owner, message, evidence)
+    for index, (artifact, (target, digest)) in enumerate(zip(artifacts, known), 1):
         if not isinstance(artifact, dict) or not _text(artifact.get("path")):
             gaps.append(f"Artifact {index} lacks a path.")
             continue
@@ -48,9 +48,12 @@ def verify(evidence, context, owner_log, owner, message):
             continue
         # A read-only owner has no tool that computes a digest, so fall back to
         # the one its own journal holds for the version it had seen by then.
-        expected = artifact.get("sha256") or recorded.get(seen[0].path)
+        expected = artifact.get("sha256") or digest
         if not expected:
-            gaps.append(f"Artifact {index} has no digest, and the owner's journal has no read of it before the report.")
+            gaps.append(f"Artifact {index} has no digest, and the owner's journal has no read of it under this path "
+                        "before the report.")
+        elif not artifact.get("sha256") and seen[0].path != target:
+            gaps.append(f"Artifact {index} now leads to another file than the owner had read.")
         elif seen[0].sha256 != expected:
             gaps.append(f"Artifact {index} digest mismatch.")
         else:

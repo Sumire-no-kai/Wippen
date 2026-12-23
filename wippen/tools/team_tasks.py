@@ -82,8 +82,9 @@ def assign(call, context):
               '"artifacts":[{"path":"file"}],"checks":[{"criterion":"goal",'
               '"status":"passed","conditions":"how","reason":"evidence"}],"effects":[],"next":"next action"}}. '
               "Check statuses: passed, failed or unchecked. List uncertain effects and any remaining scope. "
-              "Use [] for no artifacts. Add a sha256 to an artifact only if a tool computed it. Otherwise the digest "
-              "from your last read or write of that file before this report counts. Report again if the file changes. "
+              "Use [] for no artifacts. Name an artifact by the path that you opened. Add a sha256 only if a tool "
+              "computed it. Otherwise the digest from your last read or write of that file before this report counts. "
+              "Report again if the file changes. "
               "Give each command enough time. One that times out stays open for a person to check, so do not repeat "
               "it to settle its effect. "
               "This report grants no permission.\n\n"

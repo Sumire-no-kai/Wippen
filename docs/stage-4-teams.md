@@ -106,15 +106,22 @@ computes one, so the lead falls back to the digest that the owner's journal
 recorded at its last read or write of the file before it sent this report.
 The lead finds that moment by the ID of the message it received, so a copy sent
 to another session proves nothing here. What the owner sees afterwards needs a
-new report.
+new report. The owner must have used the reported path itself, or the full path
+of the file. The lead also checks that the path still leads to the same file, so
+a link that was changed since leaves a gap.
 
 Each message counts once, by its ID. A report repeats the owner's latest one if
-it has the same evidence and the named artifacts have the same versions. Files
-that the report does not name do not matter. Every other report raises the
+it has the same evidence and its artifacts still are the same files with the same
+versions. Other files do not matter. Every other report raises the
 revision, so the lead has to decide again. That includes a return to an earlier
 statement, such as failed, passed and failed again, and a new message about an
 uncertain effect that a person has already settled. The worker's `proposal` has
 no influence on this.
+
+Logs from before this rule can lack a report that reused a `proposal`. If it is
+still pending, its place in the inbox decides whether it replaces the current
+report or is kept as a late one. If the current report has no known place,
+neither counts, and the task needs a successor.
 
 ```json
 {"id":"startup","generation":1,"proposal":"sample","evidence":{

@@ -66,8 +66,14 @@ class Task:
             if data.get("repeated"):
                 return self
             held = tuple(dict.fromkeys((*self.effects, *effects)))
-            if not claim or generation != claim.generation:
+            if not claim or generation != claim.generation or data.get("superseded"):
                 return replace(self, late=(*self.late, data), effects=held)
+            if data.get("unordered"):
+                known = {"owner": claim.owner, "generation": generation, "evidence": self.delivery, "message": claim.report}
+                return replace(self, claim=replace(claim, report=None), delivery=None, effects=held,
+                               late=(*self.late, *([known] if self.delivery else []), data),
+                               gaps=("An older log does not show which report of this owner was the last one. "
+                                     "Retire the claim and assign a successor.",))
             # The lead cannot renew while it waits for a foreground owner, so
             # an expired claim keeps the report. Accepting it needs a renewal.
             return replace(self, claim=replace(claim, report=data.get("message")), delivery=data["evidence"],
@@ -139,7 +145,7 @@ class Task:
             if now >= claim.expires:
                 raise TaskError("Claim expired. Check the owner, then renew or retire the claim.")
             if not self.delivery:
-                raise TaskError("The owner has not delivered evidence.")
+                raise TaskError(" ".join(("The owner has not delivered evidence.", *self.gaps)))
             evidence = self.delivery
             if action == "settle":
                 if not _text(data.get("outcome")):
@@ -192,13 +198,24 @@ def _expiry(now, data):
     return now + seconds
 
 
+@dataclass(frozen=True)
+class Report:
+    task: str
+    generation: int
+    evidence: dict
+    # Its place in the lead's inbox, which older logs did not record.
+    sequence: int | None
+    # Whether it became the owner's current report when it was recorded.
+    current: bool
+
+
 @dataclass
 class Tasks:
     records: dict[str, Task] = field(default_factory=dict)
     # What each proposal changed: the task, the action, its details and the result.
     proposals: dict[str, tuple[str, str, dict, Task]] = field(default_factory=dict)
-    # Every report by its message ID, in the order received: the task, the generation and the evidence.
-    reports: dict[str, tuple[str, int, dict]] = field(default_factory=dict)
+    # Every report by its message ID, in the order recorded.
+    reports: dict[str, Report] = field(default_factory=dict)
 
     def advance(self, *, task_id, proposal, action, revision, now, details, commit=True) -> Task:
         """Validate before append. Publish only after the writer has synced the event."""
@@ -222,7 +239,9 @@ class Tasks:
             updated = replace(updated, revision=revision + 1)
         if commit:
             if action == "deliver" and isinstance(details.get("message"), str):
-                self.reports[details["message"]] = task_id, details["generation"], details["evidence"]
+                self.reports[details["message"]] = Report(
+                    task_id, details["generation"], details["evidence"], details.get("sequence"),
+                    not (details.get("superseded") or details.get("unordered")))
             self.records[task_id] = updated
             self.proposals[proposal] = task_id, action, _asked(details), updated
         return updated
@@ -258,7 +277,7 @@ class Tasks:
 
     def receive(self, log, row) -> None:
         """Only authenticated owner mail proposes evidence. Other text remains ordinary mail."""
-        from .task_effects import same_files
+        from .task_effects import reported_files
 
         report = _parse_report(row.text)
         task = self.records.get(report["id"]) if report else None
@@ -266,15 +285,28 @@ class Tasks:
         if not task or row.id in self.reports or not _text(report.get("proposal")) or row.sender not in task.owners:
             return
         key, generation, evidence = report["id"], report.get("generation"), report.get("evidence")
-        details = dict(owner=row.sender, generation=generation, evidence=evidence, message=row.id)
-        # A report repeats the owner's latest one if it says the same about the
-        # same files. Anything else needs a new decision, also when it returns to
-        # an earlier statement or names an effect that a person settled since.
-        # The worker's own proposal ID decides nothing.
-        latest = next((item for item in reversed(self.reports) if self.reports[item][:2] == (key, generation)), None)
-        if (latest and self.reports[latest][2] == evidence and set(evidence.get("effects", [])) <= set(task.effects)
-                and same_files(log.path.with_name(row.sender + ".jsonl"), row.sender, latest, row.id, evidence)):
-            details["repeated"] = True
+        details = dict(owner=row.sender, generation=generation, evidence=evidence, message=row.id, sequence=row.sequence)
+        latest = next((item for item, known in reversed(self.reports.items())
+                       if known.current and (known.task, known.generation) == (key, generation)), None)
+        if latest:
+            known = self.reports[latest]
+            place = known.sequence or log.inbox.place(latest)
+            journal = log.path.with_name(row.sender + ".jsonl")
+            # Older versions left out a report that reused a proposal ID. It can
+            # still be pending here and be older than what they recorded, so the
+            # order comes before the content.
+            if place is None:
+                details["unordered"] = True
+            elif row.sequence < place:
+                details["superseded"] = True
+            # A report repeats the owner's latest one if it says the same about
+            # the same files. Anything else needs a new decision, also when it
+            # returns to an earlier statement or names an effect that a person
+            # settled since. The worker's own proposal ID decides nothing.
+            elif (known.evidence == evidence and set(evidence.get("effects", [])) <= set(task.effects)
+                    and reported_files(journal, row.sender, latest, evidence)
+                    == reported_files(journal, row.sender, row.id, evidence)):
+                details["repeated"] = True
         try:
             self.apply(log, key, f"owner/{row.id}", "deliver", task.revision, **details)
         except TaskError:

@@ -1,11 +1,11 @@
 """Reconcile completed or interrupted writers without repeating an operation."""
 
-from os import path as paths
+from pathlib import Path
 
 from .events import log_in_use
 from .inbox import message_id
 from .session_visibility import SESSION_ID
-from .sessions import ResumeError, _complete_lines, _records, session_start
+from .sessions import ResumeError, _complete_lines, _records
 
 
 def _uncertain(path, lead, owner):
@@ -50,43 +50,46 @@ def _uncertain(path, lead, owner):
     return [*unknown, *pending.values(), *timed_out, *nested]
 
 
-def versions_when_sent(path, owner, message) -> dict[str, str | None]:
-    """The digest of each file as its owner had last read or written it when it sent this message.
+def reported_files(path, owner, message, evidence) -> list[tuple[str | None, str | None]]:
+    """For each artifact, the file and digest that its owner knew by this name when it sent this message.
 
-    What the owner saw afterwards, or told anyone else, says nothing about this
-    report. Without a readable journal or this message in it, nothing is known.
+    A name can lead to another file later, and the owner can know that file
+    from elsewhere. So only a read or write under the reported name counts, or
+    one of the file whose full path is reported. What the owner saw after this
+    message, or told anyone else, says nothing about it. (None, None) stands
+    for an artifact that the journal does not settle, or that has a digest of
+    its own.
     """
-    seen = {}
+    artifacts = evidence.get("artifacts")
+    if not isinstance(artifacts, list):
+        return []
+    unknown = [(None, None)] * len(artifacts)
+    calls, targets, digests = {}, {}, {}
     try:
         with path.open("rb") as stream:
             for row in _records(_complete_lines(stream)):
                 data = row["data"]
-                if (row["event"] == "tool.started" and data["name"] == "send_message"
-                        and message_id(owner, row["sequence"]) == message):
-                    return seen
-                if row["event"] == "tool.finished" and isinstance(version := data.get("file_version"), dict):
-                    seen[version["path"]] = version.get("sha256")
-    except (OSError, ResumeError, KeyError, TypeError):
-        pass  # Every artifact without its own digest then becomes a visible gap.
-    return {}
-
-
-def same_files(path, owner, earlier, later, evidence) -> bool:
-    """Whether two messages of an owner rest on the same versions of the artifacts in this evidence."""
-    before, after = versions_when_sent(path, owner, earlier), versions_when_sent(path, owner, later)
-    changed = {name for name in before.keys() | after.keys() if name not in before or name not in after
-               or before[name] != after[name]}
-    if not changed:
-        return True
-    try:
-        root = session_start(path)["workdir"]
-        named = {paths.normpath(paths.join(root, item["path"])) for item in evidence["artifacts"]
-                 if not item.get("sha256")}
+                if row["event"] == "session.started":
+                    root = Path(data["workdir"])
+                elif row["event"] == "tool.started":
+                    if data["name"] == "send_message" and message_id(owner, row["sequence"]) == message:
+                        break
+                    calls[data.get("turn"), data["call_id"]] = data["arguments"].get("path")
+                elif row["event"] == "tool.finished" and isinstance(version := data.get("file_version"), dict):
+                    digests[version["path"]] = version.get("sha256")
+                    if isinstance(name := calls.get((data.get("turn"), data["call_id"])), str):
+                        targets[str(root / name)] = version["path"]
+            else:
+                return unknown
     except (OSError, ResumeError, KeyError, TypeError, AttributeError):
-        return False
-    # Only the lead's read tool can follow a link or another spelling. A name
-    # that the journal does not hold as written may stand for any changed file.
-    return named <= after.keys() and not named & changed
+        return unknown  # Every artifact without its own digest then becomes a visible gap.
+    found = []
+    for artifact in artifacts:
+        name = artifact.get("path") if isinstance(artifact, dict) and not artifact.get("sha256") else None
+        name = str(root / name) if isinstance(name, str) else None
+        target = targets.get(name, name)
+        found.append((target, digests[target]) if target in digests else (None, None))
+    return found
 
 
 def check_holds(log):

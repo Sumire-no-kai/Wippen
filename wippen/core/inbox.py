@@ -379,6 +379,11 @@ class Inbox:
                     self.log.mark_untrusted(row.id, "child")
                 self.receipts.tasks.receive(self.log, row)
 
+    def place(self, identifier: str) -> int | None:
+        """The sequence of a delivered or pending message. Discarded mail leaves none."""
+        rows = {row.id: row.sequence for row in self.pending()}
+        return self.receipts.delivered.get(identifier, rows.get(identifier))
+
     def discard(self, sequence: int) -> None:
         """Only the idle owner discards. Never hold the producer lock across a journal callback."""
         self.record_reports()

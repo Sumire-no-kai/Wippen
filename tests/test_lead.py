@@ -1,5 +1,6 @@
 import json
-from unittest import TestCase
+import sys
+from unittest import TestCase, skipIf
 from unittest.mock import patch
 
 import test_background as background
@@ -487,17 +488,17 @@ class LeadTests(TestCase):
         from wippen.tools.builtins import builtin_registry
         from wippen.tools.workspace import Workspace
 
-        path = self.root / "x"
+        path = self.root / "X.md"  # Recorded in lower case where the file system ignores case.
         (self.root / "other").write_text("Unrelated")
         look = reply(calls=(ToolCall("look", "read_file", {"path": "other"}),))
-        report = evidence(artifacts=[{"path": "./x"}])
+        report = evidence(artifacts=[{"path": "./X.md"}])
         text = "task-report " + json.dumps(dict(id="files", generation=1, proposal="item", evidence=report))
 
         def read(key, content=None):
             def step(*_):
                 if content is not None:
                     path.write_text(content)
-                return reply(calls=(ToolCall(key, "read_file", {"path": "x"}),))
+                return reply(calls=(ToolCall(key, "read_file", {"path": "X.md"}),))
             return step
 
         def send(key, target=None):
@@ -534,6 +535,40 @@ class LeadTests(TestCase):
                 self.assertEqual(self.log.inbox.receipts.tasks.records["files"].revision, revision)
                 result, = self.batch(tools, decision("settle", revision, proposal=f"settle{index}", outcome="ok"))
                 self.assertEqual(result.is_error, not accepted, result.text)
+
+    @skipIf(sys.platform == "win32", "Creating a link needs a privilege on Windows.")
+    def test_a_link_to_another_file_needs_a_new_report(self):
+        from wippen.tools.builtins import builtin_registry
+        from wippen.tools.workspace import Workspace
+
+        for name in ("a", "b"):
+            (self.root / name).write_text("The same words")
+        link = self.root / "x"
+        link.symlink_to("a")
+
+        def read(path):
+            return reply(calls=(ToolCall(path, "read_file", {"path": path}),))
+
+        def registry(*extra):
+            return builtin_registry(Workspace(self.root), self.log, extra_tools=extra)[0]
+
+        def send(*_):
+            return reply(calls=(ToolCall("send", "send_message", dict(
+                target=self.log.session_id, text="task-report " + json.dumps(dict(
+                    id="files", generation=1, proposal="item", evidence=evidence(artifacts=[{"path": "x"}]))))),))
+
+        # The owner also knew the other file, but not as the one it reports.
+        owner = Session(read("b"), read("x"), send, reply("done"))
+        tools = registry(self.subagent(owner, teams=True, read_tools=lambda: registry(*AGENT_TOOLS)), *lead_tools(True))
+        self.batch(tools, assignment())
+        link.unlink()
+        link.symlink_to("b")
+        result, = self.batch(tools, decision("settle", outcome="ok"))
+        self.assertRegex(result.text, "^Unsettled.*Artifact 1 now leads to another file")
+        link.unlink()
+        link.symlink_to("a")
+        result, = self.batch(tools, decision("settle", 3, proposal="again", outcome="ok"))
+        self.assertFalse(result.is_error, result.text)
 
     def test_a_report_that_its_owner_never_logged_proves_no_version(self):
         from wippen.tools.builtins import builtin_registry
@@ -593,63 +628,142 @@ class LeadTests(TestCase):
             box.record_reports()
             self.assertEqual((task.revision, task.delivery["checks"][0]["status"]), (revision, status))
             self.assertEqual(self.log.inbox.receipts.tasks.records["files"], task)
-        result, = self.batch(self.registry(), decision("settle", 4, outcome="ok"))
+        # A person can discard mail that the ledger already knows. The next report still follows it.
+        for status, revision in (("passed", 5), ("failed", 6)):
+            box.discard(box.pending()[-1].sequence)
+            mail(status)
+            box.record_reports()
+            task = box.receipts.tasks.records["files"]
+            self.assertEqual((task.revision, task.delivery["checks"][0]["status"]), (revision, status))
+        result, = self.batch(self.registry(), decision("settle", 6, outcome="ok"))
         self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
         # A former owner that repeats itself is no news either.
-        self.batch(self.registry(), decision("retire", 5, reason="Stopped"))
+        self.batch(self.registry(), decision("retire", 7, reason="Stopped"))
         mail("failed")
         box.record_reports()
-        self.assertEqual(self.reload().records["files"].revision, 6)
+        self.assertEqual(self.reload().records["files"].revision, 8)
         mail("passed")
         box.record_reports()
         task = self.reload().records["files"]
-        self.assertEqual((task.revision, len(task.late), task.delivery), (7, 1, None))
+        self.assertEqual((task.revision, len(task.late), task.delivery), (9, 1, None))
         # The same words from the next owner are its own report.
-        self.batch(self.registry(Session(reply("done"))), assignment(revision=7, proposal="second", reason="Continue"))
+        self.batch(self.registry(Session(reply("done"))), assignment(revision=9, proposal="second", reason="Continue"))
         owner = self.log.inbox.receipts.tasks.records["files"].claim.owner
         check = dict(criterion="smoke test", conditions="fresh", status="passed", reason="ran it")
         report = dict(id="files", generation=2, proposal="item", evidence=evidence(checks=[check]))
         self.log.inbox.enqueue("mail", "task-report " + json.dumps(report), sender=owner)
         self.log.inbox.record_reports()
         task = self.log.inbox.receipts.tasks.records["files"]
-        self.assertEqual((task.revision, task.delivery), (9, report["evidence"]))
+        self.assertEqual((task.revision, task.delivery), (11, report["evidence"]))
 
-    def test_a_repeated_report_depends_only_on_the_files_it_names(self):
+    def test_a_reported_name_stands_for_the_file_that_its_owner_opened_by_it(self):
         from wippen.core.events import EventLog
         from wippen.core.inbox import message_id
-        from wippen.core.task_effects import same_files
+        from wippen.core.task_effects import reported_files
+
+        def full(name):
+            return str(self.root / name)
 
         with EventLog(self.root) as log:
             log.append("session.started", task="Work", **background.STARTED | {"workdir": str(self.root)})
 
-            def read(name, digit):
-                log.append("tool.finished", turn=1, call_id="r", status="completed",
-                           file_version={"path": str(self.root / name), "sha256": digit * 64})
+            def read(name, target, digit):
+                call = dict(turn=1, call_id=f"r{log.sequence}")
+                log.append("tool.started", **call, name="read_file", arguments={"path": name})
+                log.append("tool.finished", **call, status="completed",
+                           file_version={"path": full(target), "sha256": digit * 64})
 
             def send():
                 log.append("tool.started", turn=1, call_id="s", name="send_message", arguments={})
                 return message_id(log.session_id, log.sequence)
 
-            read("x", "1")
+            read("b", "b", "2")
+            read("link", "a", "1")
+            read("README.md", "readme.md", "3")
             first = send()
-            read("other", "1")
+            read("link", "b", "2")
+            read("a", "a", "4")
             second = send()
-            read("x", "2")
-            third = send()
-        for artifacts, expected in (
-            ([], (True, True)),
-            ([{"path": "x"}], (True, False)),
-            ([{"path": str(self.root / "x")}], (True, False)),
-            # Only the lead can tell which file this is, so any change may concern it.
-            ([{"path": "link"}], (False, False)),
-            # The digest that a tool computed stands for itself.
-            ([{"path": "built", "sha256": "3" * 64}], (True, True)),
-            (["x"], (False, False)), (None, (False, False)),
+        # Not reported yet when the messages were sent.
+        with EventLog.reopen(log.path, log.session_id, log.sequence, log.path.stat().st_size, version=log.version) as log:
+            read("late", "late", "5")
+        unknown = (None, None)
+        for name, before, after in (
+            ("link", (full("a"), "1" * 64), (full("b"), "2" * 64)),
+            ("./link", (full("a"), "1" * 64), (full("b"), "2" * 64)),
+            (full("a"), (full("a"), "1" * 64), (full("a"), "4" * 64)),
+            ("README.md", (full("readme.md"), "3" * 64), (full("readme.md"), "3" * 64)),
+            ("late", unknown, unknown), ("other", unknown, unknown), (None, unknown, unknown),
         ):
-            with self.subTest(artifacts):
-                self.assertEqual(tuple(same_files(log.path, log.session_id, a, b, {"artifacts": artifacts})
-                                       for a, b in ((first, second), (second, third))), expected)
-                self.assertTrue(same_files(log.path, log.session_id, first, first, {"artifacts": artifacts}))
+            with self.subTest(name):
+                self.assertEqual([reported_files(log.path, log.session_id, message, {"artifacts": [{"path": name}]})
+                                  for message in (first, second)], [[before], [after]])
+        for artifacts, expected in (
+            ([{"path": "link", "sha256": "9" * 64}, "link", {}], [unknown] * 3), (None, []), ([], []),
+        ):
+            self.assertEqual(reported_files(log.path, log.session_id, first, {"artifacts": artifacts}), expected)
+        self.assertEqual(reported_files(log.path, log.session_id, "0" * 32, {"artifacts": [{"path": "a"}]}), [unknown])
+
+    def test_an_older_log_that_left_out_reports_never_ends_on_an_earlier_one(self):
+        def build(*reports, discard=False, read=0):
+            """Mail as an older version recorded it: only the first report under each proposal ID."""
+            tasks = self.log.inbox.receipts.tasks
+            key = f"files{len(tasks.records)}"
+            result, = self.batch(self.registry(Session(reply("done"))), assignment(id=key, proposal=key))
+            self.assertFalse(result.is_error, result.text)
+            owner, used = tasks.records[key].claim.owner, set()
+            for proposal, status in reports:
+                check = dict(criterion="startup", conditions="fresh", status=status, reason=status)
+                report = evidence(checks=[check], effects=["receipt"] if proposal == "held" else [])
+                self.log.inbox.enqueue("mail", "task-report " + json.dumps(
+                    dict(id=key, generation=1, proposal=proposal, evidence=report)), sender=owner)
+                row = self.log.inbox.pending()[-1]
+                if proposal not in used:
+                    tasks.apply(self.log, key, f"owner/{owner}/{proposal}", "deliver", tasks.records[key].revision,
+                                owner=owner, generation=1, evidence=report, message=row.id)
+                used.add(proposal)
+            with patch.object(self.log.inbox, "record_reports"):
+                if discard:
+                    self.log.inbox.discard(self.log.inbox.pending()[-1].sequence)
+                if read:
+                    self.log.inbox.commit(self.log.inbox.pending()[:read], turn=1)
+            for _ in range(2):
+                self.reload()
+                self.log.inbox.record_reports()
+            task = self.log.inbox.receipts.tasks.records[key]
+            self.assertEqual(self.reload().records[key], task)
+            result, = self.batch(self.registry(), decision("settle", task.revision, id=key, proposal="settle" + key,
+                                                           outcome="ok"))
+            for row in self.log.inbox.pending():
+                self.log.append("inbox.discarded", id=row.id, sequence=row.sequence)
+            return task, result
+
+        first, passed, failed = ("retry", "failed"), ("retry", "passed"), ("final", "failed")
+        for reports in ((first, passed, failed), (first, passed, passed, failed),
+                        # The second one says the same as the last.
+                        (("retry", "unchecked"), first, passed, failed)):
+            with self.subTest(reports):
+                task, result = build(*reports)
+                self.assertEqual((task.delivery["checks"][0]["status"], len(task.late)), ("failed", len(reports) - 2))
+                self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
+        # The one that was left out is the last.
+        task, result = build(("retry", "passed"), ("final", "passed"), first)
+        self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
+        task, result = build(first, failed, passed)
+        self.assertFalse(result.is_error, result.text)
+        # The model has already read what the older version recorded last.
+        task, result = build(first, ("final", "passed"), first, read=2)
+        self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
+        # Nothing shows any more where the discarded one stood.
+        for reports in ((first, passed, failed), (first, passed, passed, failed),
+                        (("retry", "unchecked"), first, passed, failed)):
+            with self.subTest(reports, discarded=True):
+                task, result = build(*reports, discard=True)
+                self.assertIsNone(task.delivery)
+                self.assertEqual(len(task.late), len(reports) - 1)
+                self.assertRegex(result.text, "not delivered evidence. An older log does not show")
+        task, _ = build(("held", "passed"), ("held", "failed"), failed)
+        self.assertEqual(task.effects, ("receipt",))
 
     def test_an_older_log_does_not_count_its_pending_report_twice(self):
         self.batch(self.registry(Session(reply("done"))), assignment())
