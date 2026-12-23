@@ -1,5 +1,6 @@
 import json
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import TestCase, skipIf
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from test_request_prefix import adapter, response
 from test_subagents import Session, reply, entries
 from wippen.core.messages import Conversation, ToolCall
 from wippen.core.sessions import restore
+from wippen.core.task_effects import check_holds
 from wippen.core.tool_registry import ToolRegistry
 from wippen.tools.agent_messages import AGENT_TOOLS, lead_tools
 from wippen.tools.subagents import CHILD_EXECUTION
@@ -45,6 +47,14 @@ class LeadTests(TestCase):
             return reply(calls=(ToolCall("evidence", "send_message", dict(
                 target=self.log.session_id, text="task-report " + json.dumps(report))),))
         return Session(send, reply("Short report"))
+
+    def send(self, text, target=None):
+        return reply(calls=(ToolCall("send", "send_message", dict(target=target or self.log.session_id, text=text)),))
+
+    def results(self):
+        """What the tools told the child that started last."""
+        child = [row["data"]["child_session_id"] for row in entries(self.log.path) if row["event"] == "subagent.linked"][-1]
+        return [row["data"] for row in entries(self.log.path.with_name(child + ".jsonl")) if row["event"] == "tool.finished"]
 
     def test_assignment_delivery_acceptance_and_replay(self):
         child = self.worker(evidence())
@@ -285,7 +295,6 @@ class LeadTests(TestCase):
 
     def test_unpaired_writer_operation_requires_a_person_even_after_expiry(self):
         from wippen.core.events import EventLog
-        from wippen.core.task_effects import check_holds
         tasks = self.log.inbox.receipts.tasks
         with EventLog(self.log.path.parent) as writer:
             writer.append("session.started", parent_session_id=self.log.session_id)
@@ -301,8 +310,6 @@ class LeadTests(TestCase):
     def audited(self, *steps, nested=(), link="subagent.linked"):
         """Holds raised for a writer whose journal holds these commands."""
         from wippen.core.events import EventLog
-        from wippen.core.task_effects import check_holds
-
         def record(log, steps):
             for index, (arguments, status, extra) in enumerate(steps):
                 log.append("tool.started", turn=index, call_id="same", name="run_command", arguments=arguments)
@@ -676,14 +683,17 @@ class LeadTests(TestCase):
             {"id": 1}, {"id": "other"}, {"generation": "1"}, {"generation": True}, {"generation": 2}, {"evidence": {}},
             {"evidence": "failed"}, *({"evidence": failed | {"effects": value}} for value in ("none", None, [""], [{}])),
         )]
+        flat = json.dumps({"id": "files", "generation": 1} | failed)
+        cases = [text, f"Here it is: {text}", f"My report:\ntask-report {flat}", f"**Task-Report** {flat}",
+                 *("task-report " + case for case in cases)]
         self.batch(self.registry(self.worker(evidence())), assignment())
         box = self.log.inbox
         owner = box.receipts.tasks.records["files"].claim.owner
         for revision, case in enumerate(cases, 3):
             with self.subTest(case):
-                box.discard(box.enqueue("mail", "task-report " + case, sender=owner))
+                box.discard(box.enqueue("mail", case, sender=owner))
                 task = self.reload().records["files"]
-                self.assertEqual((task.revision, task.delivery["text"]), (revision, "task-report " + case))
+                self.assertEqual((task.revision, task.delivery["text"]), (revision, case))
                 self.assertEqual(task.effects, ())
         result, = self.batch(self.registry(), decision("settle", revision, outcome="ok"))
         self.assertRegex(result.text, "^Unsettled.*last report could not be read. Expected effects")
@@ -719,22 +729,193 @@ class LeadTests(TestCase):
         self.assertIn("It names task files, generation 2.", task.late[0]["evidence"]["unreadable"])
 
     def test_a_worker_learns_at_once_that_its_report_cannot_be_read(self):
-        def send(text):
-            return lambda *_: reply(calls=(ToolCall("send", "send_message", dict(target=self.log.session_id, text=text)),))
-
         good = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
-        worker = Session(send(good + " Done."), send("Almost there."), send(good), reply("done"))
+        wrong = "task-report " + json.dumps(dict(id="files", generation=2, evidence=evidence()))
+        words = [good + " Done.", wrong, "Almost there.", good]
+        worker = Session(*(self.send(text) for text in words), reply("done"))
         self.batch(self.registry(worker), assignment())
-        self.assertEqual([row.text for row in self.log.inbox.pending()], ["Almost there.", good])
-        owner = self.log.inbox.receipts.tasks.records["files"].claim.owner
-        first, *_ = [row["data"] for row in entries(self.log.path.with_name(owner + ".jsonl")) if row["event"] == "tool.finished"]
-        self.assertIn("Not sent. Expected one JSON object after task-report and no other text.", json.dumps(first))
-        self.assertEqual(self.batch(self.registry(), decision("settle", outcome="ok"))[0].is_error, False)
-        # The lead reports to nobody, so it can use these words.
-        lead = SimpleNamespace(parent=None, send=lambda target, text, identifier: 7)
-        call = ToolCall("ask", "send_message", dict(target=owner, text="task-report missing. Send it again."))
-        context = SimpleNamespace(agents=lead, tool_sequence=None)
-        self.assertIn("#7", next(tool for tool in AGENT_TOOLS if tool.definition.name == "send_message").invoke(call, context))
+        self.assertEqual([row.text for row in self.log.inbox.pending()], words)
+        first, second, *others = self.results()
+        self.assertIn("cannot read this report. Expected one JSON object after task-report and no other text. Send", first["text"])
+        self.assertIn("cannot read this report. It names task files, generation 2. Send", second["text"])
+        self.assertEqual([row["text"] for row in others], [f"Queued message #{n}. Delivery is pending." for n in (3, 4)])
+        result, = self.batch(self.registry(), decision("settle", 4, outcome="ok"))
+        self.assertFalse(result.is_error, result.text)
+
+    def test_only_the_report_of_an_owner_to_its_lead_follows_the_protocol(self):
+        from wippen.core.events import EventLog
+
+        words = ["task-report.md is ready", "task-report-v2 is in docs", "./task-report is old", "task-reports: none",
+                 "The task-report follows.", "task-report missing. Send it again."]
+        sibling = self.enterContext(EventLog(self.log.path.parent))
+        sibling.append("session.started", task="Peer", **background.STARTED)
+        self.enterContext(self.log.agents.child(sibling.agents))
+        for teams, call, peer, count in (
+            (False, ToolCall("c", "run_subagent", dict(task="Check", access="read")), self.log, 6),
+            (True, ToolCall("d", "run_subagent", dict(task="Check", access="read")), self.log, 6),
+            (True, assignment(id="other", proposal="other"), sibling, 6),
+            (True, assignment(), self.log, 5),
+        ):
+            with self.subTest(teams=teams, call=call.id, sibling=peer is sibling):
+                before = len(peer.inbox.pending())
+                worker = Session(*(self.send(text, peer.session_id) for text in words), reply("done"))
+                result, = self.batch(self.registry(worker, teams=teams), call)
+                self.assertFalse(result.is_error, result.text)
+                self.assertEqual([row.text for row in peer.inbox.pending()][before:], words)
+                self.assertEqual(sum("cannot read" not in row["text"] for row in self.results()), count)
+        self.batch(self.registry(), decision("inspect"))
+        records = self.log.inbox.receipts.tasks.records
+        self.assertIsNone(records["other"].delivery)
+        self.assertEqual(records["files"].delivery["text"], words[-1])
+
+    def test_a_report_that_never_arrives_does_not_leave_an_earlier_success_in_place(self):
+        from wippen.core.inbox import MAX_PENDING, InboxError
+        from wippen.repl.team_view import resolve
+
+        failed = evidence(effects=["receipt"])
+        failed["checks"][0]["status"] = "failed"
+
+        def text(key, said):
+            return "task-report " + json.dumps(dict(id=key, generation=1, evidence=said))
+
+        def full(*_):
+            for index in range(MAX_PENDING):
+                try:
+                    self.log.inbox.enqueue("mail", "note", sender="c" * 32)
+                except InboxError:
+                    break
+
+        cases = {
+            "too long": lambda key: self.send(text(key, failed | {"observations": "x" * 9000})),
+            "unknown target": lambda key: self.send(text(key, failed), "d" * 32),
+            "inbox full": lambda key: lambda *_: full() or self.send(text(key, failed)),
+            "wrong field": lambda key: reply(calls=(ToolCall("s", "send_message", dict(
+                target=self.log.session_id, message=text(key, failed))),)),
+            "broken arguments": lambda key: reply(calls=(ToolCall("s", "send_message", None),)),
+            "turn limit": lambda key: self.send(text(key, failed)),
+        }
+        for name, last in cases.items():
+            with self.subTest(name):
+                key = name.replace(" ", "_")
+                worker = Session(self.send(text(key, evidence())), last(key), reply("done"))
+                limit = 2 if name == "turn limit" else None
+                tools = ToolRegistry((self.subagent(worker, teams=True, max_turns=limit), *lead_tools(True)))
+                self.batch(tools, assignment(id=key, proposal=key))
+                self.assertTrue(self.results()[-1]["is_error"])
+                self.batch(self.registry(), decision("inspect", id=key))
+                task = self.reload().records[key]
+                self.assertEqual(task.delivery["unreadable"], "It never reached the lead.")
+                known = name not in ("wrong field", "broken arguments")
+                self.assertEqual((task.revision, task.effects), (3, ("receipt",) if known else ()))
+                if known:
+                    resolve(self.log, f"{key} 3 1 not-applied Looked it up")
+                result, = self.batch(self.registry(), decision("settle", 4 if known else 3, id=key, proposal=key + "s", outcome="ok"))
+                self.assertRegex(result.text, "^Unsettled.*could not be read. It never reached the lead.")
+                for row in self.log.inbox.pending():
+                    self.log.inbox.discard(row.sequence)
+
+    def test_other_calls_that_fail_say_nothing_about_the_task(self):
+        from wippen.core.events import EventLog
+
+        sibling = self.enterContext(EventLog(self.log.path.parent))
+        sibling.append("session.started", task="Peer", **background.STARTED)
+        report = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
+        worker = Session(self.send(report), self.send("note " * 2000), self.send(report, sibling.session_id),
+                         reply(calls=(ToolCall("r", "read_file", {"path": "missing"}),)), reply("done"))
+        self.batch(self.registry(worker), assignment())
+        self.assertEqual([row["is_error"] for row in self.results()], [False, True, True, True])
+        result, = self.batch(self.registry(), decision("settle", outcome="ok"))
+        self.assertFalse(result.is_error, result.text)
+
+    def test_a_report_that_arrived_counts_once_even_if_the_owner_journal_does_not_show_it(self):
+        report = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
+        box = self.log.inbox
+        # The tool reported an error, or an older version chose the message ID.
+        for key, change in (("unsure", patch.object(box, "_sync_directory", side_effect=OSError)),
+                            ("older", patch("wippen.tools.agent_messages.message_id", return_value="e" * 32))):
+            with self.subTest(key):
+                worker = Session(self.send(report.replace("files", key)), reply("done"))
+                with change:
+                    self.batch(self.registry(worker), assignment(id=key, proposal=key))
+                self.assertEqual(self.results()[0]["is_error"], key == "unsure")
+                result, = self.batch(self.registry(), decision("settle", id=key, proposal=key + "s", outcome="ok"))
+                self.assertFalse(result.is_error, result.text)
+
+    def test_mail_that_arrives_while_the_owner_stops_comes_before_an_unsent_report(self):
+        def text(status, **said):
+            check = dict(criterion="config", conditions="fresh", status=status, reason="read back")
+            return "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence(checks=[check], **said)))
+
+        worker = Session(self.send(text("passed")), self.send(text("failed", observations="x" * 9000)), reply("done"))
+        self.batch(self.registry(worker), assignment())
+        box = self.log.inbox
+        record, calls = box.record_reports, []
+
+        def late(rows=None):
+            # The first look at the queue is just too early.
+            calls.append(rows)
+            return record([] if len(calls) == 1 else rows)
+
+        with patch.object(box, "record_reports", late):
+            self.batch(self.registry(), decision("inspect"))
+        task = self.reload().records["files"]
+        self.assertEqual((task.revision, task.delivery["unreadable"], task.gaps), (3, "It never reached the lead.", ()))
+
+    def test_a_report_that_cannot_be_recorded_is_an_error(self):
+        long = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence(observations="x" * 9000)))
+        self.batch(self.registry(Session(self.send(long), reply("done"))), assignment())
+        with patch.object(self.log, "append", side_effect=OSError("disk full")), self.assertRaisesRegex(OSError, "disk full"):
+            check_holds(self.log)
+
+    def test_a_report_that_arrives_later_replaces_one_that_did_not(self):
+        report = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
+        long = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence(observations="x" * 9000)))
+        held = long.replace('"effects": []', '"effects": ["receipt"]')
+        for key, first, effects in (("files", long, ()), ("held", held, ("receipt",))):
+            with self.subTest(key):
+                words = [text.replace('"files"', f'"{key}"') for text in (first, report)]
+                worker = Session(*(self.send(text) for text in words), reply("done"))
+                self.batch(self.registry(worker), assignment(id=key, proposal=key))
+                self.batch(self.registry(), decision("inspect", id=key))
+                task = self.reload().records[key]
+                self.assertEqual((task.delivery, task.effects, len(task.late)), (evidence(), effects, len(effects)))
+                # Looking again finds nothing new.
+                self.batch(self.registry(), decision("inspect", id=key))
+                self.assertEqual(self.reload().records[key], task)
+
+    def test_a_report_keeps_its_uncertain_effects_when_nobody_can_read_the_rest(self):
+        held = evidence(effects=["receipt"])
+        fields = dict(id="files", generation=1, evidence=held)
+        for index, (words, effects) in enumerate((
+            (json.dumps(fields | {"id": "typo"}), ("receipt",)), (json.dumps(fields | {"generation": 2}), ("receipt",)),
+            (json.dumps(fields) + " Done.", ("receipt",)), (json.dumps({"generation": 1} | held), ("receipt",)),
+            (json.dumps(fields | {"evidence": held | {"effects": ["receipt", {"name": "x"}, {}, " "]}}), ("receipt", '{"name": "x"}')),
+            (json.dumps(fields)[:-3], ()), (json.dumps(fields | {"evidence": held | {"effects": "receipt"}}), ()),
+        )):
+            with self.subTest(words):
+                key = f"files{index}"
+                good = json.dumps(dict(id=key, generation=1, evidence=evidence()))
+                worker = Session(self.send("task-report " + words), self.send("task-report " + good), reply("done"))
+                self.batch(self.registry(worker), assignment(id=key, proposal=key))
+                result, = self.batch(self.registry(), decision("settle", 3, id=key, proposal=key + "s", outcome="ok"))
+                task = self.reload().records[key]
+                self.assertEqual((task.effects, result.is_error, task.outcome), (effects, bool(effects), None if effects else "ok"))
+
+    def test_a_person_checks_a_writer_whose_last_report_hides_its_effects(self):
+        for access, words, effects in (("write", '{"id":"files"', 1), ("write", '{"evidence":{"effects":[]}}', 0),
+                                       ("read", '{"id":"files"', 0)):
+            with self.subTest(access=access, words=words):
+                key = f"files{len(self.log.inbox.receipts.tasks.records)}"
+                call = assignment(id=key, proposal=key)
+                call = replace(call, arguments=call.arguments | {"access": access})
+                worker = Session(self.send("task-report " + words), reply("done"))
+                write = lambda: (background.read_file_tool(self.root), *AGENT_TOOLS)
+                tools = ToolRegistry((self.subagent(worker, teams=True, write=write), *lead_tools(True)))
+                result, = self.batch(tools, call)
+                self.assertFalse(result.is_error, result.text)
+                result, = self.batch(self.registry(), decision("retire", 2, id=key, proposal=key + "r", reason="Stopped"))
+                task = self.reload().records[key]
+                self.assertEqual((len(task.effects), result.is_error), (effects, bool(effects)))
 
     def test_discard_cannot_remove_a_report_that_arrived_after_the_snapshot(self):
         from wippen.core.inbox import InboxError
@@ -976,7 +1157,6 @@ class LeadTests(TestCase):
 
     def test_reused_tool_id_cannot_clear_an_earlier_unknown_result(self):
         from wippen.core.events import EventLog
-        from wippen.core.task_effects import check_holds
         tasks = self.log.inbox.receipts.tasks
         with EventLog(self.log.path.parent) as writer:
             writer.append("session.started", parent_session_id=self.log.session_id)

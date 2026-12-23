@@ -1,9 +1,11 @@
 """Reconcile completed or interrupted writers without repeating an operation."""
 
+import json
 from pathlib import Path
 
 from .events import log_in_use
 from .inbox import message_id
+from .ownership import REPORT, unreadable
 from .session_visibility import SESSION_ID
 from .sessions import ResumeError, _complete_lines, _records
 
@@ -94,23 +96,81 @@ def reported_files(path, owner, message, evidence) -> list[tuple[str | None, str
     return found
 
 
+def _reports(path, lead, owner) -> list[tuple[str, str, bool]]:
+    """The message ID and text of each report that this owner wanted to send, and whether the tool sent it.
+
+    A call can be refused, cancelled or skipped at the turn limit. Then only
+    the model's reply shows what the owner had to say.
+    """
+    def told_another(target):
+        return (isinstance(target, str) and target != lead and SESSION_ID.fullmatch(target)
+                and path.with_name(target + ".jsonl").exists())
+
+    found = {}
+    with path.open("rb") as stream:
+        for row in _records(_complete_lines(stream)):
+            data = row["data"]
+            if row["event"] == "model.finished":
+                for call in (data.get("message") or {}).get("calls", ()):
+                    said = call["arguments"] if isinstance(call["arguments"], dict) else {}
+                    if call["name"] != "send_message" or told_another(said.get("target")):
+                        continue
+                    text = said.get("text")
+                    if not isinstance(text, str):
+                        # The tool refuses this call. Nobody can tell that it was no report.
+                        text = json.dumps(call["arguments"])
+                    elif not REPORT.search(text):
+                        continue
+                    found[data["turn"], call["id"]] = [f"{owner}/{data['turn']}/{call['id']}", text, False]
+            elif row["event"] in ("tool.started", "tool.finished"):
+                if entry := found.get((data.get("turn"), data["call_id"])):
+                    if row["event"] == "tool.started":
+                        entry[0] = message_id(owner, row["sequence"])
+                    else:
+                        entry[2] = not data["is_error"]
+    return [tuple(entry) for entry in found.values()]
+
+
+def _record_unsent(log, key, reports):
+    """A report that never arrived is no success. The lead must not rely on an earlier one."""
+    tasks = log.inbox.receipts.tasks
+    if not all(sent for *_, sent in reports):
+        # More mail can have arrived before the owner stopped. It comes first.
+        log.inbox.record_reports()
+    for index, (identifier, text, sent) in enumerate(reports):
+        if sent or identifier in tasks.reports:
+            continue
+        evidence = unreadable(text, "It never reached the lead.")
+        later = index + 1 < len(reports)
+        if later and not evidence.get("effects"):
+            continue  # The next report took its place.
+        task = tasks.records[key]
+        tasks.apply(log, key, "owner/" + identifier, "deliver", task.revision, owner=task.claim.owner,
+                    generation=task.claim.generation, evidence=evidence, message=identifier,
+                    **({"superseded": True} if later else {}))
+
+
 def check_holds(log):
     """Only the idle lead or its serial tool path may write these records."""
     log.inbox.record_reports()
     tasks = log.inbox.receipts.tasks
     for key, task in tuple(tasks.records.items()):
         claim = task.claim
-        if not claim or not claim.writable or log.agents.active(claim.owner):
+        if not claim or log.agents.active(claim.owner):
             continue
         path = log.path.parent / (claim.owner + ".jsonl")
-        proposal = "audit/" + claim.owner
-        if proposal in tasks.proposals:
-            continue
         try:
             if log_in_use(path):
                 continue
-            effects = _uncertain(path, log.session_id, claim.owner)
+            reports = _reports(path, log.session_id, claim.owner)
+            effects = _uncertain(path, log.session_id, claim.owner) if claim.writable else []
         except (OSError, ResumeError, KeyError, TypeError):
-            effects = ["Unable to establish the writer's outcome from its journal"]
-        if effects:
+            reports = []
+            effects = ["Unable to establish the writer's outcome from its journal"] if claim.writable else []
+        _record_unsent(log, key, reports)
+        task = tasks.records[key]
+        if claim.writable and task.delivery and "unreadable" in task.delivery and "effects" not in task.delivery:
+            effects.append("The owner's last report may name uncertain effects, but nobody could read it")
+        proposal = "audit/" + claim.owner
+        if effects and proposal not in tasks.proposals:
             tasks.apply(log, key, proposal, "hold", task.revision, generation=claim.generation, effects=effects)

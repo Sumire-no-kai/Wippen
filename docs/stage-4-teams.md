@@ -101,11 +101,21 @@ for a foreground owner, so it can also renew after the claim expired.
 
 A worker sends text beginning with `task-report ` followed by one JSON object.
 The inbox supplies the sender, which alone decides whose report it is. The task
-ID and generation in the text must match it. `send_message` refuses a worker's
-report that it cannot read, so the worker can correct it at once. If one arrives
-anyway, or names another task, it still replaces the owner's earlier report. The
-task then stays unsettled, because an unreadable failure must not leave an
-earlier success in place.
+ID and generation in the text must match it.
+
+The owner's last report counts, even if nobody can read it. Otherwise a failure
+with a mistake in its format would leave an earlier success in place. A line that
+starts with `task-report`, or an `"evidence"` field, makes a message to the lead a
+report. If the lead cannot read it, `send_message` says so and the worker can send
+a corrected one. Until then the task stays unsettled. The uncertain effects that
+such a report lists still hold the task, also after a correction.
+
+A report can also fail to arrive: it is too long, the inbox is full, the target
+is wrong, or the run stops first. The owner's journal still has it. Once the
+owner has stopped, the lead reads that journal, and a last report that never
+arrived counts as one that nobody can read. If such a report of a writer does not
+show its uncertain effects, a person has to check them. What a worker writes only
+in its final answer or in other messages is no report.
 
 The `sha256` of an artifact is optional. A read-only owner has no tool that
 computes one, so the lead falls back to the digest that the owner's journal

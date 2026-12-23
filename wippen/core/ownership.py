@@ -179,8 +179,10 @@ def _asked(details: dict) -> dict:
     return {key: value for key, value in details.items() if key not in _HOST_FIELDS and value is not None}
 
 
-# A worker's message about its task. One JSON object has to follow.
-REPORT = re.compile(r"\s*task-report\b")
+# What makes a worker's message a report, also a badly written one: a line that
+# starts with these words, or the field that only a report has. A file such as
+# `task-report.md` is none.
+REPORT = re.compile(r'^[^\w\n/]*task-report(?![-./]?\w)|"evidence"\s*:', re.IGNORECASE | re.MULTILINE)
 
 
 def read_report(text: str) -> dict:
@@ -197,6 +199,20 @@ def read_report(text: str) -> dict:
     if not isinstance(effects, list) or not all(map(_text, effects)):
         raise TaskError("Expected effects as a list of texts, or [] for none.")
     return report
+
+
+def unreadable(text: str, reason: str) -> dict:
+    """Evidence for a report that cannot count. It still holds the uncertain effects that the text lists."""
+    evidence = {"unreadable": reason, "text": text}
+    try:
+        report, _ = json.JSONDecoder().raw_decode(text, text.index("{"))
+    except (ValueError, RecursionError):
+        return evidence
+    said = report.get("evidence", report)
+    if isinstance(said, dict) and isinstance(said.get("effects"), list):
+        effects = (item.strip() if isinstance(item, str) else json.dumps(item) for item in said["effects"] if item)
+        evidence["effects"] = list(filter(None, effects))
+    return evidence
 
 
 def _expiry(now, data):
@@ -283,25 +299,32 @@ class Tasks:
         log.append("task.changed", **record)
         return self.records[task_id]
 
+    def read(self, sender: str, text: str) -> tuple[str, int, dict] | None:
+        """The task, generation and evidence of a report. None if the sender owns no task or says something else."""
+        # Each owner is a fresh session with one claim, so the sender alone says
+        # whose report this is. A worker also asks from its own thread.
+        claim = next(((key, task.owners.index(sender) + 1) for key, task in tuple(self.records.items())
+                      if sender in task.owners), None)
+        if claim is None or not REPORT.search(text):
+            return None
+        try:
+            report = read_report(text)
+            if (report["id"], report["generation"]) != claim:
+                raise TaskError(f"It names task {report['id']}, generation {report['generation']}.")
+        except TaskError as exc:
+            # Still the owner's last word. Ignoring it would leave an earlier success in place.
+            return *claim, unreadable(text, str(exc))
+        return *claim, report["evidence"]
+
     def receive(self, log, row) -> None:
         """Only authenticated owner mail proposes evidence. Other text remains ordinary mail."""
         from .task_effects import reported_files
 
-        # Each owner is a fresh session with one claim, so the sender alone says whose report this is.
-        key = next((key for key, task in self.records.items() if row.sender in task.owners), None)
         # Mail stays pending until the model gets it, so each message counts once here.
-        if key is None or row.id in self.reports:
+        if row.id in self.reports or not (report := self.read(row.sender, row.text)):
             return
+        key, generation, evidence = report
         task = self.records[key]
-        generation = task.owners.index(row.sender) + 1
-        try:
-            report = read_report(row.text)
-            if (report["id"], report["generation"]) != (key, generation):
-                raise TaskError(f"It names task {report['id']}, generation {report['generation']}.")
-            evidence = report["evidence"]
-        except TaskError as exc:
-            # Still the owner's last word. Ignoring it would leave an earlier success in place.
-            evidence = {"unreadable": str(exc), "text": row.text}
         details = dict(owner=row.sender, generation=generation, evidence=evidence, message=row.id, sequence=row.sequence)
         latest = next((item for item, known in reversed(self.reports.items())
                        if known.current and (known.task, known.generation) == (key, generation)), None)

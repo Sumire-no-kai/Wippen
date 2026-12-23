@@ -5,7 +5,6 @@ from dataclasses import dataclass
 
 from .team_tasks import DECISION, decide, extended
 from ..core.inbox import message_id
-from ..core.ownership import REPORT, TaskError, read_report
 from ..core.tool_registry import ToolContext, ToolDefinition, ToolError
 
 _TARGET = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
@@ -22,14 +21,15 @@ class AgentTool:
         agents = context.agents
         args = call.arguments
         if self.definition.name == "send_message":
-            if agents.parent is not None and REPORT.match(args["text"]):
-                try:
-                    read_report(args["text"])
-                except TaskError as exc:
-                    raise ToolError(f"Not sent. {exc}") from exc
             sent = message_id(context.session_id, context.tool_sequence) if context.tool_sequence is not None else None
             sequence = agents.send(args["target"], args["text"], identifier=sent)
-            return f"Queued message #{sequence}. Delivery is pending."
+            queued = f"Queued message #{sequence}. Delivery is pending."
+            lead = agents.parent
+            if lead is not None and args["target"] == lead.log.session_id:
+                report = lead.log.inbox.receipts.tasks.read(context.session_id, args["text"])
+                if report and (reason := report[2].get("unreadable")):
+                    return f"{queued} The lead cannot read this report. {reason} Send a corrected one."
+            return queued
         if self.definition.name == "wait_agents":
             if "decision" in args:
                 if args["targets"] or args["timeout"]:
