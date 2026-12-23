@@ -1,7 +1,6 @@
 """Lead-owned task records. The clock is sampled once, before journalling."""
 
 from dataclasses import dataclass, field, replace
-from hashlib import sha256
 import json
 import re
 from time import time
@@ -22,6 +21,8 @@ class Claim:
     writable: bool = False
     # How many of the task's later user messages this owner was given.
     messages: int = 0
+    # A successor from an older log. Its brief may have held only some of them.
+    incomplete: bool = False
     # The message that carried the owner's current report.
     report: str | None = None
 
@@ -62,6 +63,8 @@ class Task:
             effects = data["evidence"].get("effects", [])
             if not isinstance(effects, list) or not all(_text(item) for item in effects):
                 raise TaskError("Invalid outstanding effects.")
+            if data.get("repeated"):
+                return self
             held = tuple(dict.fromkeys((*self.effects, *effects)))
             if not claim or generation != claim.generation:
                 return replace(self, late=(*self.late, data), effects=held)
@@ -101,10 +104,8 @@ class Task:
             if origin not in inputs:
                 # Later corrections to this input arrive through `correct`.
                 inputs, messages = (*inputs, origin), (*messages, *said)
-            # `incomplete` marks a successor from an older log. Its brief held only
-            # part of the messages, so it counts as having received none.
             claim = Claim(owner, len(self.owners) + 1, _expiry(now, data), data["input_revision"],
-                          data.get("writable", False), 0 if data.get("incomplete") else len(messages))
+                          data.get("writable", False), len(messages), data.get("incomplete", False))
             return replace(self, claim=claim, waiting_slot=False, owners=(*self.owners, owner), inputs=inputs,
                            messages=messages)
 
@@ -196,6 +197,8 @@ class Tasks:
     records: dict[str, Task] = field(default_factory=dict)
     # What each proposal changed: the task, the action, its details and the result.
     proposals: dict[str, tuple[str, str, dict, Task]] = field(default_factory=dict)
+    # Every report by its message ID, in the order received: the task, the generation and the evidence.
+    reports: dict[str, tuple[str, int, dict]] = field(default_factory=dict)
 
     def advance(self, *, task_id, proposal, action, revision, now, details, commit=True) -> Task:
         """Validate before append. Publish only after the writer has synced the event."""
@@ -214,8 +217,12 @@ class Tasks:
             task = Task(details["request"], scope=details.get("scope", ""))
         if revision != task.revision:
             raise TaskError(f"Stale task revision. Current revision is {task.revision}.")
-        updated = replace(task.transition(action, now, details), revision=revision + 1)
+        updated = task.transition(action, now, details)
+        if updated is not task:
+            updated = replace(updated, revision=revision + 1)
         if commit:
+            if action == "deliver" and isinstance(details.get("message"), str):
+                self.reports[details["message"]] = task_id, details["generation"], details["evidence"]
             self.records[task_id] = updated
             self.proposals[proposal] = task_id, action, _asked(details), updated
         return updated
@@ -251,22 +258,25 @@ class Tasks:
 
     def receive(self, log, row) -> None:
         """Only authenticated owner mail proposes evidence. Other text remains ordinary mail."""
-        from .task_effects import versions_when_sent
+        from .task_effects import same_files
 
         report = _parse_report(row.text)
         task = self.records.get(report["id"]) if report else None
-        if not task or not _text(report.get("proposal")) or row.sender not in task.owners:
+        # Mail stays pending until the model gets it, so each message counts once here.
+        if not task or row.id in self.reports or not _text(report.get("proposal")) or row.sender not in task.owners:
             return
-        key = report["id"]
-        seen = versions_when_sent(log.path.with_name(row.sender + ".jsonl"), row.sender, row.id)
-        # A resent report is a repetition only when it says the same about the
-        # same files. Under a reused ID, other evidence, a new uncertain effect
-        # or a newer file version is a new report that needs a new decision.
-        content = json.dumps([report.get("generation"), report.get("evidence"), seen], sort_keys=True)
-        proposal = f"owner/{row.sender}/{report['proposal']}/{sha256(content.encode()).hexdigest()[:16]}"
+        key, generation, evidence = report["id"], report.get("generation"), report.get("evidence")
+        details = dict(owner=row.sender, generation=generation, evidence=evidence, message=row.id)
+        # A report repeats the owner's latest one if it says the same about the
+        # same files. Anything else needs a new decision, also when it returns to
+        # an earlier statement or names an effect that a person settled since.
+        # The worker's own proposal ID decides nothing.
+        latest = next((item for item in reversed(self.reports) if self.reports[item][:2] == (key, generation)), None)
+        if (latest and self.reports[latest][2] == evidence and set(evidence.get("effects", [])) <= set(task.effects)
+                and same_files(log.path.with_name(row.sender + ".jsonl"), row.sender, latest, row.id, evidence)):
+            details["repeated"] = True
         try:
-            self.apply(log, key, proposal, "deliver", task.revision, owner=row.sender,
-                       generation=report.get("generation"), evidence=report.get("evidence"), message=row.id)
+            self.apply(log, key, f"owner/{row.id}", "deliver", task.revision, **details)
         except TaskError:
             # Still deliver malformed or misdirected mail without granting it authority.
             return

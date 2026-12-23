@@ -66,7 +66,7 @@ new enqueue can finish during that callback.
 | Interruption | Recovery |
 |---|---|
 | Before atomic publication | No acknowledgement. The composer retains the draft. |
-| Replacement succeeded but directory sync failed | An unchanged retry uses the same ID. Confirm the visible row or its receipt. After confirmation the same text can be submitted again as a distinct item. |
+| Replacement succeeded but directory sync failed | An unchanged retry uses the same ID. Confirm the visible row or its receipt. After confirmation the same text can be submitted again as a distinct item. This applies to the composer. A repeated `send_message` call is always a new message, and its error says so. |
 | Publication succeeded, receipt missing | The item remains pending. Reusing the same ID returns its original sequence. |
 | Journal write, flush or sync failed | Retire that writer, including for shutdown. A new owner checks the log boundary under lock. A complete line wins over the spool. A torn tail leaves the item pending. |
 | Journal receipt synced, old spool still present | Replay the recorded text once. Ignore that ID in the spool, including after rewind. |

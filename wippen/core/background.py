@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from .cost import SessionCost, tokens_unknown
 from .events import EventLog, log_in_use
-from .inbox import InboxError, MAX_WAKES
+from .inbox import InboxError, MAX_WAKES, PublicationUnconfirmed
 from .messages import ToolResult
 from .tool_registry import SlotUnavailable, ToolError
 
@@ -174,6 +174,10 @@ class Agents:
             try:
                 return peer.log.inbox.enqueue("mail", text, sender=self.log.session_id, untrusted=self.log.untrusted,
                                               identifier=identifier)
+            except PublicationUnconfirmed as exc:
+                # Every tool call sends a new message, so a model cannot confirm this one.
+                raise ToolError(f"Message #{exc.entry.sequence} is visible to the recipient, but a power loss could "
+                                "still remove it. Sending the text again adds a second message.") from exc
             except InboxError as exc:
                 raise ToolError(str(exc)) from exc
 

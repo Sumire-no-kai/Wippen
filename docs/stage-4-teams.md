@@ -106,10 +106,15 @@ computes one, so the lead falls back to the digest that the owner's journal
 recorded at its last read or write of the file before it sent this report.
 The lead finds that moment by the ID of the message it received, so a copy sent
 to another session proves nothing here. What the owner sees afterwards needs a
-new report. The same text about the same file versions is one report. Under a
-reused `proposal`, different evidence or a newer file version is a new report.
-It raises the revision, so the lead has to decide again, and it cannot hide an
-uncertain effect.
+new report.
+
+Each message counts once, by its ID. A report repeats the owner's latest one if
+it has the same evidence and the named artifacts have the same versions. Files
+that the report does not name do not matter. Every other report raises the
+revision, so the lead has to decide again. That includes a return to an earlier
+statement, such as failed, passed and failed again, and a new message about an
+uncertain effect that a person has already settled. The worker's `proposal` has
+no influence on this.
 
 ```json
 {"id":"startup","generation":1,"proposal":"sample","evidence":{
@@ -154,8 +159,7 @@ A normal one-shot run with `--teams` includes `waiting_tasks`, mapping IDs to
 unresolved effects. A worker can report these explicitly. The lead also checks
 stopped writer journals, and those of the children they started, for unknown
 results, interrupted operations and commands that timed out. A command that was
-stopped partway may have done some of its work. The hold is not raised when the
-same owner later ran the same command to its end, whatever its exit status. An
-unavailable writer log is itself a gap requiring reconciliation. This cannot
-prove a remote service's final state or detect an unreported side effect
-inside an otherwise completed command.
+stopped partway may have done some of its work, and running it again does not
+settle the first attempt. An unavailable writer log is itself a gap requiring
+reconciliation. This cannot prove a remote service's final state or detect an
+unreported side effect inside an otherwise completed command.

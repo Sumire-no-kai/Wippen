@@ -1,9 +1,11 @@
 """Reconcile completed or interrupted writers without repeating an operation."""
 
+from os import path as paths
+
 from .events import log_in_use
 from .inbox import message_id
 from .session_visibility import SESSION_ID
-from .sessions import ResumeError, _complete_lines, _records
+from .sessions import ResumeError, _complete_lines, _records, session_start
 
 
 def _uncertain(path, lead, owner):
@@ -67,6 +69,24 @@ def versions_when_sent(path, owner, message) -> dict[str, str | None]:
     except (OSError, ResumeError, KeyError, TypeError):
         pass  # Every artifact without its own digest then becomes a visible gap.
     return {}
+
+
+def same_files(path, owner, earlier, later, evidence) -> bool:
+    """Whether two messages of an owner rest on the same versions of the artifacts in this evidence."""
+    before, after = versions_when_sent(path, owner, earlier), versions_when_sent(path, owner, later)
+    changed = {name for name in before.keys() | after.keys() if name not in before or name not in after
+               or before[name] != after[name]}
+    if not changed:
+        return True
+    try:
+        root = session_start(path)["workdir"]
+        named = {paths.normpath(paths.join(root, item["path"])) for item in evidence["artifacts"]
+                 if not item.get("sha256")}
+    except (OSError, ResumeError, KeyError, TypeError, AttributeError):
+        return False
+    # Only the lead's read tool can follow a link or another spelling. A name
+    # that the journal does not hold as written may stand for any changed file.
+    return named <= after.keys() and not named & changed
 
 
 def check_holds(log):

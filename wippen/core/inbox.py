@@ -59,7 +59,7 @@ class Entry:
 
 
 class PublicationUnconfirmed(InboxError):
-    """The row is visible but its directory entry may not survive a power loss."""
+    """The row is visible but its directory entry may not survive a power loss. The same ID confirms it."""
 
     def __init__(self, entry: Entry):
         self.entry = entry

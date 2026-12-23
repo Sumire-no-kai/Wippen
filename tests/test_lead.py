@@ -1,5 +1,6 @@
 import json
 from unittest import TestCase
+from unittest.mock import patch
 
 import test_background as background
 from bench.request_prefix import HISTORY
@@ -458,7 +459,7 @@ class LeadTests(TestCase):
         self.log.append("user.message", turn=4, text="Go on", typed="Go on")
         claim(2, 4)
         self.reload()
-        self.assertRegex(settle(6, 2).text, "^Unsettled.*corrected the request")
+        self.assertRegex(settle(6, 2).text, "^Unsettled.*older log does not show")
 
     def test_a_tracked_review_reads_the_request_once(self):
         for tracked in (True, False):
@@ -487,7 +488,9 @@ class LeadTests(TestCase):
         from wippen.tools.workspace import Workspace
 
         path = self.root / "x"
-        report = evidence(artifacts=[{"path": "x"}])
+        (self.root / "other").write_text("Unrelated")
+        look = reply(calls=(ToolCall("look", "read_file", {"path": "other"}),))
+        report = evidence(artifacts=[{"path": "./x"}])
         text = "task-report " + json.dumps(dict(id="files", generation=1, proposal="item", evidence=report))
 
         def read(key, content=None):
@@ -513,12 +516,17 @@ class LeadTests(TestCase):
             ((read("a", "one"), send("r"), read("b", "two")), 2, False),
             # The owner looked again and stands by the same report. The lead has to decide anew.
             ((read("a", "one"), send("r"), read("b", "two"), send("again")), 3, True),
+            ((read("a", "one"), send("r"), read("b", "two"), send("s"), read("c", "one"), send("t")), 4, True),
+            # A file that the report does not name changes nothing.
+            ((read("a", "one"), send("r"), look, send("again")), 2, True),
+            ((read("a", "one"), look, send("r"), read("b", "two"), send("again")), 3, True),
             # What it told a sibling is not evidence for the lead.
             ((read("a", "one"), send("r"), read("b", "two"), send("peer", peer.session_id)), 2, False),
             ((send("r"), read("a", "one")), 2, False),
         )):
             with self.subTest(index=index):
                 self.log.inbox.receipts.tasks.records.clear()
+                self.log.inbox.receipts.tasks.reports.clear()
                 owner = self.subagent(Session(*steps, reply("done")), teams=True, read_tools=lambda: registry(*AGENT_TOOLS))
                 tools = registry(owner, *lead_tools(True))
                 self.batch(tools, assignment(proposal=f"assign{index}"))
@@ -560,7 +568,118 @@ class LeadTests(TestCase):
         self.assertEqual(mail().revision, 2)
         held = mail(effects=["receipt"])
         self.assertEqual((held.revision, held.effects), (3, ("receipt",)))
+        self.assertEqual(mail(effects=["receipt"]), held)
+        tasks.apply(self.log, "files", "human/1", "resolve", 3, effect="receipt", decision="applied", proof="r-1")
+        # The owner may have done it again since a person looked.
+        again = mail(effects=["receipt"])
+        self.assertEqual((again.revision, again.effects), (5, ("receipt",)))
         self.assertEqual(restore(self.log.path, background.STARTED).receipts.tasks, tasks)
+
+    def test_the_last_of_several_reports_counts(self):
+        self.batch(self.registry(Session(reply("done"))), assignment())
+        box = self.log.inbox
+        owner = box.receipts.tasks.records["files"].claim.owner
+
+        def mail(status):
+            check = dict(criterion="smoke test", conditions="fresh", status=status, reason="ran it")
+            report = dict(id="files", generation=1, proposal="item", evidence=evidence(checks=[check]))
+            box.enqueue("mail", "task-report " + json.dumps(report), sender=owner)
+
+        # All of it is still waiting for the model, so every look sees every message again.
+        for status, revision in (("failed", 2), ("passed", 3), ("passed", 3), ("failed", 4)):
+            mail(status)
+            box.record_reports()
+            task = self.reload().records["files"]
+            box.record_reports()
+            self.assertEqual((task.revision, task.delivery["checks"][0]["status"]), (revision, status))
+            self.assertEqual(self.log.inbox.receipts.tasks.records["files"], task)
+        result, = self.batch(self.registry(), decision("settle", 4, outcome="ok"))
+        self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
+        # A former owner that repeats itself is no news either.
+        self.batch(self.registry(), decision("retire", 5, reason="Stopped"))
+        mail("failed")
+        box.record_reports()
+        self.assertEqual(self.reload().records["files"].revision, 6)
+        mail("passed")
+        box.record_reports()
+        task = self.reload().records["files"]
+        self.assertEqual((task.revision, len(task.late), task.delivery), (7, 1, None))
+        # The same words from the next owner are its own report.
+        self.batch(self.registry(Session(reply("done"))), assignment(revision=7, proposal="second", reason="Continue"))
+        owner = self.log.inbox.receipts.tasks.records["files"].claim.owner
+        check = dict(criterion="smoke test", conditions="fresh", status="passed", reason="ran it")
+        report = dict(id="files", generation=2, proposal="item", evidence=evidence(checks=[check]))
+        self.log.inbox.enqueue("mail", "task-report " + json.dumps(report), sender=owner)
+        self.log.inbox.record_reports()
+        task = self.log.inbox.receipts.tasks.records["files"]
+        self.assertEqual((task.revision, task.delivery), (9, report["evidence"]))
+
+    def test_a_repeated_report_depends_only_on_the_files_it_names(self):
+        from wippen.core.events import EventLog
+        from wippen.core.inbox import message_id
+        from wippen.core.task_effects import same_files
+
+        with EventLog(self.root) as log:
+            log.append("session.started", task="Work", **background.STARTED | {"workdir": str(self.root)})
+
+            def read(name, digit):
+                log.append("tool.finished", turn=1, call_id="r", status="completed",
+                           file_version={"path": str(self.root / name), "sha256": digit * 64})
+
+            def send():
+                log.append("tool.started", turn=1, call_id="s", name="send_message", arguments={})
+                return message_id(log.session_id, log.sequence)
+
+            read("x", "1")
+            first = send()
+            read("other", "1")
+            second = send()
+            read("x", "2")
+            third = send()
+        for artifacts, expected in (
+            ([], (True, True)),
+            ([{"path": "x"}], (True, False)),
+            ([{"path": str(self.root / "x")}], (True, False)),
+            # Only the lead can tell which file this is, so any change may concern it.
+            ([{"path": "link"}], (False, False)),
+            # The digest that a tool computed stands for itself.
+            ([{"path": "built", "sha256": "3" * 64}], (True, True)),
+            (["x"], (False, False)), (None, (False, False)),
+        ):
+            with self.subTest(artifacts):
+                self.assertEqual(tuple(same_files(log.path, log.session_id, a, b, {"artifacts": artifacts})
+                                       for a, b in ((first, second), (second, third))), expected)
+                self.assertTrue(same_files(log.path, log.session_id, first, first, {"artifacts": artifacts}))
+
+    def test_an_older_log_does_not_count_its_pending_report_twice(self):
+        self.batch(self.registry(Session(reply("done"))), assignment())
+        box, tasks = self.log.inbox, self.log.inbox.receipts.tasks
+        owner = tasks.records["files"].claim.owner
+        report = evidence(effects=["receipt missing"])
+        box.enqueue("mail", "task-report " + json.dumps(dict(id="files", generation=1, proposal="item", evidence=report)),
+                    sender=owner)
+        pending, = box.pending()
+        # An older version named the record after the worker's proposal.
+        tasks.apply(self.log, "files", f"owner/{owner}/item", "deliver", 1, owner=owner, generation=1, evidence=report,
+                    message=pending.id)
+        tasks.apply(self.log, "files", "human/1", "resolve", 2, effect="receipt missing", decision="applied", proof="r-1")
+        before = self.reload().records["files"]
+        self.log.inbox.record_reports()
+        self.assertEqual(self.log.inbox.receipts.tasks.records["files"], before)
+        self.assertEqual((before.revision, before.effects), (3, ()))
+
+    def test_an_unconfirmed_message_is_not_sent_again(self):
+        from wippen.core.events import EventLog
+
+        peer = self.enterContext(EventLog(self.log.path.parent))
+        peer.append("session.started", task="Peer", **background.STARTED)
+        self.enterContext(self.log.agents.child(peer.agents))
+        send = ToolCall("send", "send_message", dict(target=peer.session_id, text="Hello"))
+        with patch.object(peer.inbox, "_sync_directory", side_effect=OSError("sync")):
+            result, = self.batch(self.registry(), send)
+        self.assertTrue(result.is_error)
+        self.assertRegex(result.text, "Message #1 is visible.*adds a second message")
+        self.assertEqual(len(peer.inbox.pending()), 1)
 
     def test_slot_is_not_an_automatic_retry(self):
         from wippen.repl.team_view import lines

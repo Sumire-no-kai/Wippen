@@ -159,7 +159,10 @@ def decide(args, context):
                 raise ToolError("Stale delivery. Inspect the current task.")
             gaps, verified = verify(task.delivery, context, log.path.parent / (task.claim.owner + ".jsonl"),
                                     task.claim.owner, task.claim.report)
-            if task.claim.messages < len(task.messages):
+            if task.claim.incomplete and task.messages:
+                gaps.append("This older log does not show whether the owner received the user's later messages. "
+                            "Hand over to a new owner.")
+            elif task.claim.messages < len(task.messages):
                 gaps.append("The user corrected the request after this assignment. Hand over to an owner that has it.")
         try:
             task = tasks.apply(log, key, "lead/" + args["proposal"], action, args["revision"],
