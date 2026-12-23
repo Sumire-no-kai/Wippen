@@ -442,6 +442,7 @@ class LeadTests(TestCase):
         def settle(revision, generation):
             result, = self.batch(self.registry(), decision("settle", revision, generation=generation, outcome="ok",
                                                            proposal=f"settle{revision}"))
+            self.assertTrue(result.is_error, result.text)
             return result
 
         self.interactive("Inspect A")
@@ -451,13 +452,13 @@ class LeadTests(TestCase):
         steer("Include B", 3)
         self.log.append("reply.finished", answer="ok", tokens=1, stop_reason="end_turn")
         self.reload()
-        self.assertIn("corrected the request", settle(2, 1).text)
+        self.assertRegex(settle(2, 1).text, "^Unsettled.*corrected the request")
         # An older successor under a later prompt was never told what the user had said before.
         self.batch(self.registry(), decision("retire", 3, reason="No effects found"))
         self.log.append("user.message", turn=4, text="Go on", typed="Go on")
         claim(2, 4)
         self.reload()
-        self.assertIn("corrected the request", settle(6, 2).text)
+        self.assertRegex(settle(6, 2).text, "^Unsettled.*corrected the request")
 
     def test_a_tracked_review_reads_the_request_once(self):
         for tracked in (True, False):
@@ -525,6 +526,24 @@ class LeadTests(TestCase):
                 self.assertEqual(self.log.inbox.receipts.tasks.records["files"].revision, revision)
                 result, = self.batch(tools, decision("settle", revision, proposal=f"settle{index}", outcome="ok"))
                 self.assertEqual(result.is_error, not accepted, result.text)
+
+    def test_a_report_that_its_owner_never_logged_proves_no_version(self):
+        from wippen.tools.builtins import builtin_registry
+        from wippen.tools.workspace import Workspace
+
+        (self.root / "x").write_text("one")
+        owner = Session(reply(calls=(ToolCall("a", "read_file", {"path": "x"}),)), reply("done"))
+        tools = builtin_registry(Workspace(self.root), self.log, extra_tools=(
+            self.subagent(owner, teams=True, read_tools=lambda: builtin_registry(Workspace(self.root), self.log)[0]),
+            *lead_tools(True)))[0]
+        self.batch(tools, assignment())
+        # Messages from before their ID named the record have a random one.
+        self.log.inbox.enqueue("mail", "task-report " + json.dumps(dict(
+            id="files", generation=1, proposal="item", evidence=evidence(artifacts=[{"path": "x"}]))),
+            sender=self.log.inbox.receipts.tasks.records["files"].claim.owner)
+        self.log.inbox.record_reports()
+        result, = self.batch(tools, decision("settle", outcome="ok"))
+        self.assertRegex(result.text, "^Unsettled.*Artifact 1 has no digest")
 
     def test_a_reused_report_id_with_new_content_is_a_new_report(self):
         self.batch(self.registry(Session(reply("done"))), assignment())
