@@ -97,6 +97,15 @@ class RewindTests(unittest.TestCase):
         root.log.append("subagent.linked", child_session_id=log.session_id, tokens=1, status="completed", notice="Done",
                         untrusted=False, **run)
 
+    def forget_positions(self):
+        """Turn the journals into those of a version that recorded no write positions."""
+        for log in self.log_directory.glob("*.jsonl"):
+            rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            for row in rows:
+                for key in ("root_sequence", "write_order"):
+                    row["data"].pop(key, None)
+            log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
     def copy(self, item):
         """The bytes that a restore would put back."""
         before = item.first_write.before
@@ -481,6 +490,8 @@ class RewindTests(unittest.TestCase):
                 first.save(b"two")
                 second.save(b"three")
             root.finish()
+            item, = root.plan(1).files
+            self.assertEqual(item.last_write.sha256, sha256(b"three").hexdigest())
         with self.family(root.log.path) as again:
             again.send(2)
             with self.child(again, "third") as third:
@@ -502,12 +513,7 @@ class RewindTests(unittest.TestCase):
                 child.save(b"changed", other)
                 root.save(b"parent")
             root.finish()
-            for log in root.log.path.parent.glob("*.jsonl"):
-                rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-                for row in rows:
-                    for key in ("root_sequence", "write_order"):
-                        row["data"].pop(key, None)
-                log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            self.forget_positions()
             plan = root.plan(1)
             item, = plan.files
             self.assertEqual((item.first_write.version.path, self.copy(item)), (str(other), b"alone"))
@@ -523,6 +529,31 @@ class RewindTests(unittest.TestCase):
             undo = [point for point in restore_points(root.log.path) if point.undo][0]
             item, = file_restore_plan(root.log.path, undo).files
             self.assertEqual(self.copy(item), b"later")
+
+    def test_an_older_run_across_the_restore_point_is_not_guessed(self):
+        for restored in (False, True):
+            with self.subTest(restored=restored), self.family() as root:
+                self.path.write_bytes(b"original")
+                root.send(1)
+                with self.child(root, "child") as child:
+                    child.save(b"child")
+                    root.finish()
+                    root.send(2)
+                    if restored:
+                        root.log.append("files.rewind_started", input_sequence=root.log.sequence)
+                        root.begin(root.log.sequence)
+                        root.save(b"restored")
+                root.finish()
+                self.forget_positions()
+                # The child wrote before input 2 but was linked after it.
+                plan = root.plan(2)
+                self.assertEqual(plan.files, ())
+                self.assertTrue(any("does not say in which order" in notice for notice in plan.notices), plan.notices)
+                if restored:
+                    # An undo only needs the copy that its own restore made.
+                    undo, = [point for point in restore_points(root.log.path) if point.undo]
+                    item, = file_restore_plan(root.log.path, undo).files
+                    self.assertEqual(self.copy(item), b"child")
 
     def test_a_copy_from_an_earlier_input_is_not_used_for_a_later_one(self):
         self.path.write_bytes(b"original")
