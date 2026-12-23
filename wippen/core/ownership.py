@@ -282,7 +282,7 @@ class Tasks:
         report = _parse_report(row.text)
         task = self.records.get(report["id"]) if report else None
         # Mail stays pending until the model gets it, so each message counts once here.
-        if not task or row.id in self.reports or not _text(report.get("proposal")) or row.sender not in task.owners:
+        if not task or row.id in self.reports or row.sender not in task.owners:
             return
         key, generation, evidence = report["id"], report.get("generation"), report.get("evidence")
         details = dict(owner=row.sender, generation=generation, evidence=evidence, message=row.id, sequence=row.sequence)

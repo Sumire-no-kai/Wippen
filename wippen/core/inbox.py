@@ -386,11 +386,14 @@ class Inbox:
 
     def discard(self, sequence: int) -> None:
         """Only the idle owner discards. Never hold the producer lock across a journal callback."""
-        self.record_reports()
+        # A producer can append between recording reports and rewriting the
+        # queue. Never discard a report that was not in the snapshot we checked.
+        checked = self.pending() if self.receipts.tasks.records else None
+        self.record_reports(checked)
         with self._locked():
             seq, rows = self._read()
             match = next((row for row in rows if row.sequence == sequence), None)
-            if match is None:
+            if match is None or (checked is not None and match not in checked):
                 raise InboxError("No pending message with that sequence.")
             if match.kind != "completion":
                 self._publish(seq, [row for row in rows if row.sequence != sequence])

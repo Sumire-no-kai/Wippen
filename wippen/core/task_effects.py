@@ -56,9 +56,8 @@ def reported_files(path, owner, message, evidence) -> list[tuple[str | None, str
     A name can lead to another file later, and the owner can know that file
     from elsewhere. So only a read or write under the reported name counts, or
     one of the file whose full path is reported. What the owner saw after this
-    message, or told anyone else, says nothing about it. (None, None) stands
-    for an artifact that the journal does not settle, or that has a digest of
-    its own.
+    message, or told anyone else, says nothing about it. A supplied digest
+    replaces the observed digest, but not the identity of a known file.
     """
     artifacts = evidence.get("artifacts")
     if not isinstance(artifacts, list):
@@ -85,10 +84,13 @@ def reported_files(path, owner, message, evidence) -> list[tuple[str | None, str
         return unknown  # Every artifact without its own digest then becomes a visible gap.
     found = []
     for artifact in artifacts:
-        name = artifact.get("path") if isinstance(artifact, dict) and not artifact.get("sha256") else None
+        name = artifact.get("path") if isinstance(artifact, dict) else None
         name = str(root / name) if isinstance(name, str) else None
         target = targets.get(name, name)
-        found.append((target, digests[target]) if target in digests else (None, None))
+        if target in digests:
+            found.append((target, None if artifact.get("sha256") else digests[target]))
+        else:
+            found.append((None, None))
     return found
 
 

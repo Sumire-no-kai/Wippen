@@ -570,6 +570,46 @@ class LeadTests(TestCase):
         result, = self.batch(tools, decision("settle", 3, proposal="again", outcome="ok"))
         self.assertFalse(result.is_error, result.text)
 
+    @skipIf(sys.platform == "win32", "Creating a link needs a privilege on Windows.")
+    def test_an_explicit_digest_does_not_hide_a_change_of_directory_target(self):
+        from hashlib import sha256
+        from wippen.tools.builtins import builtin_registry
+        from wippen.tools.workspace import Workspace
+
+        for name in ("a", "b"):
+            (self.root / name).mkdir()
+            (self.root / name / "notes").write_bytes(b"same")
+        link = self.root / "work"
+        link.symlink_to("a", target_is_directory=True)
+        digest = sha256(b"same").hexdigest()
+        report = evidence(artifacts=[dict(path="./work/notes", sha256=digest)])
+        text = "task-report " + json.dumps(dict(id="files", generation=1, proposal="item", evidence=report))
+        read = reply(calls=tuple(ToolCall(key, "read_file", {"path": path})
+                                 for key, path in (("r", "work/notes"), ("other", "b/notes"))))
+        send = reply(calls=(ToolCall("send", "send_message", dict(target=self.log.session_id, text=text)),))
+
+        def switch(*_):
+            link.unlink()
+            link.symlink_to("b", target_is_directory=True)
+            return read
+
+        def registry(*extra):
+            return builtin_registry(Workspace(self.root), self.log, extra_tools=extra)[0]
+
+        worker = Session(read, send, switch, send, reply("done"))
+        tools = registry(self.subagent(worker, teams=True, read_tools=lambda: registry(*AGENT_TOOLS)), *lead_tools(True))
+        self.batch(tools, assignment())
+        self.log.inbox.record_reports()
+        self.assertEqual(self.reload().records["files"].revision, 3)
+        link.unlink()
+        link.symlink_to("a", target_is_directory=True)
+        result, = self.batch(tools, decision("settle", 3, outcome="ok"))
+        self.assertRegex(result.text, "^Unsettled.*Artifact 1 now leads to another file")
+        link.unlink()
+        link.symlink_to("b", target_is_directory=True)
+        result, = self.batch(tools, decision("settle", 4, proposal="retry", outcome="ok"))
+        self.assertFalse(result.is_error, result.text)
+
     def test_a_report_that_its_owner_never_logged_proves_no_version(self):
         from wippen.tools.builtins import builtin_registry
         from wippen.tools.workspace import Workspace
@@ -609,6 +649,45 @@ class LeadTests(TestCase):
         again = mail(effects=["receipt"])
         self.assertEqual((again.revision, again.effects), (5, ("receipt",)))
         self.assertEqual(restore(self.log.path, background.STARTED).receipts.tasks, tasks)
+
+    def test_a_worker_cannot_hide_a_failed_check_by_omitting_the_proposal(self):
+        self.batch(self.registry(self.worker(evidence())), assignment())
+        box = self.log.inbox
+        owner = box.receipts.tasks.records["files"].claim.owner
+        for index, fields in enumerate(({}, {"proposal": " "}), 1):
+            failed = evidence()
+            failed["checks"][0].update(status="failed", reason=f"attempt {index}")
+            report = dict(id="files", generation=1, evidence=failed, **fields)
+            number = box.enqueue("mail", "task-report " + json.dumps(report), sender=owner)
+            box.discard(number)
+            task = self.reload().records["files"]
+            self.assertEqual((task.revision, task.delivery), (2 + index, failed))
+        result, = self.batch(self.registry(), decision("settle", 4, outcome="ok"))
+        self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
+
+    def test_discard_cannot_remove_a_report_that_arrived_after_the_snapshot(self):
+        from wippen.core.inbox import InboxError
+
+        self.batch(self.registry(self.worker(evidence())), assignment())
+        box = self.log.inbox
+        first, = box.pending()
+        pending = box.pending
+        failed = evidence()
+        failed["checks"][0]["status"] = "failed"
+        report = dict(id="files", generation=1, proposal="again", evidence=failed)
+
+        def concurrent_send():
+            rows = pending()
+            number = box.enqueue("mail", "task-report " + json.dumps(report), sender=first.sender)
+            self.assertEqual(number, first.sequence + 1)
+            return rows
+
+        with patch.object(box, "pending", concurrent_send), self.assertRaisesRegex(InboxError, "No pending message"):
+            box.discard(first.sequence + 1)
+        self.assertEqual(len(box.pending()), 2)
+        self.reload()
+        result, = self.batch(self.registry(), decision("settle", 3, outcome="ok"))
+        self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
 
     def test_the_last_of_several_reports_counts(self):
         self.batch(self.registry(Session(reply("done"))), assignment())
@@ -699,7 +778,8 @@ class LeadTests(TestCase):
                 self.assertEqual([reported_files(log.path, log.session_id, message, {"artifacts": [{"path": name}]})
                                   for message in (first, second)], [[before], [after]])
         for artifacts, expected in (
-            ([{"path": "link", "sha256": "9" * 64}, "link", {}], [unknown] * 3), (None, []), ([], []),
+            ([{"path": "link", "sha256": "9" * 64}, "link", {}], [(full("a"), None), unknown, unknown]),
+            (None, []), ([], []),
         ):
             self.assertEqual(reported_files(log.path, log.session_id, first, {"artifacts": artifacts}), expected)
         self.assertEqual(reported_files(log.path, log.session_id, "0" * 32, {"artifacts": [{"path": "a"}]}), [unknown])

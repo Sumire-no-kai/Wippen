@@ -52,7 +52,7 @@ def verify(evidence, context, owner_log, owner, message):
         if not expected:
             gaps.append(f"Artifact {index} has no digest, and the owner's journal has no read of it under this path "
                         "before the report.")
-        elif not artifact.get("sha256") and seen[0].path != target:
+        elif target is not None and seen[0].path != target:
             gaps.append(f"Artifact {index} now leads to another file than the owner had read.")
         elif seen[0].sha256 != expected:
             gaps.append(f"Artifact {index} digest mismatch.")
