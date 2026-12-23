@@ -180,20 +180,32 @@ def _asked(details: dict) -> dict:
 
 
 # What makes a worker's message a report, also a badly written one: a line that
-# starts with these words, or the field that only a report has. A file such as
-# `task-report.md` is none.
-REPORT = re.compile(r'^[^\w\n./\\]*task-report(?![/\\]|[-.]?\w)|"evidence"\s*:', re.IGNORECASE | re.MULTILINE)
+# starts with these words, or the field that only a report has. A model can write
+# the line break after the words as `\n` and escape every quote. A file or folder
+# such as `task-report.md` is no report.
+REPORT = re.compile(r"""^[^\w\n./\\]*task-report(?![-.]?\w|/|\\(?:\w\w|\s|$))|["']evidence\\*["']\s*:""",
+                    re.IGNORECASE | re.MULTILINE)
+EFFECTS = re.compile(r'"effects"\s*:\s*')
+
+
+def _once(pairs: list) -> dict:
+    """An object in a report. JSON would drop the first of two fields with the same name without a word."""
+    if len(fields := dict(pairs)) < len(pairs):
+        raise TaskError("Use each field only once.")
+    return fields
 
 
 def read_report(text: str) -> dict:
     """The fields of a `task-report` message, or a TaskError that tells its sender what is wrong."""
     try:
-        report = json.loads(REPORT.sub("", text, count=1))
+        report = json.loads(REPORT.sub("", text, count=1), object_pairs_hook=_once)
         json.dumps(report, allow_nan=False)
+    except TaskError:
+        raise
     except (ValueError, RecursionError) as exc:
         raise TaskError("Expected one JSON object after task-report and no other text.") from exc
     if (not isinstance(report, dict) or not _text(report.get("id")) or type(report.get("generation")) is not int
-            or not isinstance(report.get("evidence"), dict) or not report["evidence"]):
+            or not isinstance(report.get("evidence"), dict)):
         raise TaskError("Expected id, generation and evidence as in the assignment.")
     if "effects" in report:
         raise TaskError("Put effects inside evidence.")
@@ -206,19 +218,22 @@ def read_report(text: str) -> dict:
 def unreadable(text: str, reason: str) -> dict:
     """Evidence for a report that cannot count. It still holds the uncertain effects that the text lists."""
     evidence = {"unreadable": reason, "text": text}
-    try:
-        report, _ = json.JSONDecoder().raw_decode(text, text.index("{"))
-    except (ValueError, RecursionError):
-        return evidence
-    # A misplaced list alongside evidence or an extra wrapper around the
-    # report cannot clear a hold. Keep an explicit empty list distinct from
-    # a writer that said nothing about effects.
-    sections = [report.get("evidence"), report]
-    sections.extend(value["evidence"] for value in report.values() if isinstance(value, dict) and "evidence" in value)
-    for section in sections:
-        if isinstance(section, dict) and isinstance(section.get("effects"), list):
-            effects = (item.strip() if isinstance(item, str) else json.dumps(item) for item in section["effects"] if item)
-            evidence.setdefault("effects", []).extend(filter(None, effects))
+    effects, complete = [], []
+    # The JSON around a list can be broken, wrapped or repeated, so every list
+    # counts on its own, wherever it stands.
+    for name in EFFECTS.finditer(text):
+        try:
+            listed, _ = json.JSONDecoder().raw_decode(text, name.end())
+            said = [item.strip() if isinstance(item, str) else json.dumps(item) for item in listed if item]
+        except (ValueError, TypeError, RecursionError):
+            listed = None
+        complete.append(isinstance(listed, list))
+        if complete[-1]:
+            effects += filter(None, said)
+    # Only complete lists can say that there are none. Without this field, a
+    # person has to check what a writer left open.
+    if effects or (complete and all(complete)):
+        evidence["effects"] = effects
     return evidence
 
 

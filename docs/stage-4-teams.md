@@ -106,23 +106,25 @@ ID and generation in the text must match it.
 The owner's last report counts, even if nobody can read it. Otherwise a failure
 with a mistake in its format would leave an earlier success in place. A line that
 starts with `task-report`, or an `"evidence"` field, makes a message to the lead a
-report. Paths such as `.task-report`, `task-report.md` and `task-report/` are
-ordinary text. If the lead cannot read a report, `send_message` says so and the
-worker can send a corrected one. Until then the task stays unsettled. The
-uncertain effects that such a report lists still hold the task, also after a
-correction.
+report, also with quotes or line breaks that the model escaped by mistake. Paths
+such as `.task-report`, `task-report.md` and `task-report/` are ordinary text. If
+the lead cannot read a report, `send_message` says so and the worker can send a
+corrected one. Until then the task stays unsettled. The uncertain effects that
+such a report lists still hold the task, also after a correction.
 
 A report can fail to arrive if it is too long, the inbox is full, the target
 is wrong, or the run stops first. The owner's journal still has it. Once the
 owner has stopped, the lead reads that journal, and a last report that never
 arrived counts as one that nobody can read. Sending a report to oneself is a
 failed send. A copy addressed to another worker leaves the lead's report alone.
+A refused call without a report in its arguments does too. The ledger keeps no
+more of an undelivered report than a message can hold.
 
 List outstanding effects under `evidence.effects`, using `[]` for none. The lead
-keeps listed effects even when the report is in the wrong argument or the list
-is outside `evidence`. If a writer's last report omits the list, a person has
-to check the writer's actions. The lead reads the worker's final answer and
-ordinary messages separately from the task ledger.
+keeps every `"effects"` list of a report that it cannot read, wherever the list
+stands. If a writer's last report shows no complete list, a person has to check
+the writer's actions. The lead reads the worker's final answer and ordinary
+messages separately from the task ledger.
 
 The `sha256` of an artifact is optional. A read-only owner has no tool that
 computes one, so the lead falls back to the digest that the owner's journal

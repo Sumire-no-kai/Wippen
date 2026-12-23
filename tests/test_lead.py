@@ -731,15 +731,17 @@ class LeadTests(TestCase):
     def test_a_worker_learns_at_once_that_its_report_cannot_be_read(self):
         good = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
         wrong = "task-report " + json.dumps(dict(id="files", generation=2, evidence=evidence()))
-        words = [good + " Done.", wrong, "Almost there.", good]
+        twice = good.replace('"effects": []', '"effects": [], "effects": []')
+        words = [good + " Done.", wrong, twice, "Almost there.", good]
         worker = Session(*(self.send(text) for text in words), reply("done"))
         self.batch(self.registry(worker), assignment())
         self.assertEqual([row.text for row in self.log.inbox.pending()], words)
-        first, second, *others = self.results()
+        first, second, third, *others = self.results()
         self.assertIn("cannot read this report. Expected one JSON object after task-report and no other text. Send", first["text"])
         self.assertIn("cannot read this report. It names task files, generation 2. Send", second["text"])
-        self.assertEqual([row["text"] for row in others], [f"Queued message #{n}. Delivery is pending." for n in (3, 4)])
-        result, = self.batch(self.registry(), decision("settle", 4, outcome="ok"))
+        self.assertIn("cannot read this report. Use each field only once. Send", third["text"])
+        self.assertEqual([row["text"] for row in others], [f"Queued message #{n}. Delivery is pending." for n in (4, 5)])
+        result, = self.batch(self.registry(), decision("settle", 5, outcome="ok"))
         self.assertFalse(result.is_error, result.text)
 
     def test_only_the_report_of_an_owner_to_its_lead_follows_the_protocol(self):
@@ -747,7 +749,7 @@ class LeadTests(TestCase):
 
         words = ["task-report.md is ready", "task-report-v2 is in docs", "./task-report is old", "task-reports: none",
                  ".task-report is the output file", "task-report/ is empty",
-                 r"task-report\notes.txt is ready", r".\task-report is empty",
+                 r"task-report\notes.txt is ready", r".\task-report is empty", "task-report\\ is a folder",
                  "The task-report follows.", "task-report missing. Send it again."]
         sibling = self.enterContext(EventLog(self.log.path.parent))
         sibling.append("session.started", task="Peer", **background.STARTED)
@@ -825,18 +827,61 @@ class LeadTests(TestCase):
                 for row in self.log.inbox.pending():
                     self.log.inbox.discard(row.sequence)
 
+    def test_a_failure_counts_however_the_worker_wrote_it(self):
+        failed = evidence(effects=["receipt"])
+        failed["checks"][0]["status"] = "failed"
+        for index, (form, known) in enumerate((
+            # A line break and quotes that the model escaped once too often, or another kind of quote.
+            (lambda text, _: dict(text="task-report\\n" + json.dumps(text)[1:-1]), False),
+            (lambda _, report: dict(text="task-report\\n" + json.dumps(report | report.pop("evidence"))), True),
+            (lambda text, _: dict(text=json.dumps(text)[1:-1]), False), (lambda _, report: dict(text=repr(report)), False),
+            # Wrong arguments, which the tool refuses.
+            (lambda _, report: dict(text=report), True), (lambda _, report: dict(text={"report": report}), True),
+            (lambda _, report: report, True), (lambda text, _: dict(content=text), True),
+            (lambda text, _: dict(text="See details.", details=text), True),
+            (lambda text, _: dict(text=text.replace('["receipt"]', "[]"), message=text), True),
+            (lambda text, _: dict(text=[text]), False),
+        )):
+            with self.subTest(index):
+                key = f"files{index}"
+                report = dict(id=key, generation=1, evidence=failed)
+                said = {"target": self.log.session_id, **form(json.dumps(report), report)}
+                good = json.dumps(dict(id=key, generation=1, evidence=evidence()))
+                worker = Session(self.send("task-report " + good), reply(calls=(ToolCall("s", "send_message", said),)), reply("done"))
+                self.batch(self.registry(worker), assignment(id=key, proposal=key))
+                self.batch(self.registry(), decision("inspect", id=key))
+                task = self.reload().records[key]
+                self.assertIn("unreadable", task.delivery)
+                self.assertEqual(task.effects, ("receipt",) if known else ())
+
+    def test_the_ledger_keeps_no_more_of_an_unsent_report_than_a_message_holds(self):
+        from wippen.core.inbox import MAX_BYTES
+
+        for key, said, effects in (("long", dict(observations="x" * 100_000, effects=["receipt"]), "receipt"),
+                                   ("many", dict(effects=["x" * 100_000]), "The report lists more uncertain effects")):
+            with self.subTest(key):
+                report = "task-report " + json.dumps(dict(id=key, generation=1, evidence=evidence(**said)))
+                self.batch(self.registry(Session(self.send(report), reply("done"))), assignment(id=key, proposal=key))
+                self.batch(self.registry(), decision("inspect", id=key))
+                task = self.reload().records[key]
+                self.assertEqual(task.delivery["text"], report[:MAX_BYTES])
+                effect, = task.effects
+                self.assertIn(effects, effect)
+                self.assertLess(len(effect), 100)
+
     def test_other_calls_that_fail_say_nothing_about_the_task(self):
         from wippen.core.events import EventLog
 
         sibling = self.enterContext(EventLog(self.log.path.parent))
         sibling.append("session.started", task="Peer", **background.STARTED)
         report = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
-        note = ToolCall("s", "send_message", dict(target=self.log.session_id, message="Checking the docs."))
+        notes = [dict(message="Checking the docs."), dict(content="Checking the docs."), {}, dict(text=None), dict(text=5),
+                 dict(text={"note": "Checking the docs."}), dict(text="Checking the docs.", priority=2)]
         worker = Session(self.send(report), self.send("note " * 2000), self.send(report, sibling.session_id),
-                         reply(calls=(note,)),
-                         reply(calls=(ToolCall("r", "read_file", {"path": "missing"}),)), reply("done"))
+                         *(reply(calls=(ToolCall("s", "send_message", {"target": self.log.session_id, **note}),)) for note in notes),
+                         reply(calls=(ToolCall("r", "read_file", {"path": "task-report missing"}),)), reply("done"))
         self.batch(self.registry(worker), assignment())
-        self.assertEqual([row["is_error"] for row in self.results()], [False, True, True, True, True])
+        self.assertEqual([row["is_error"] for row in self.results()], [False] + [True] * (len(notes) + 3))
         result, = self.batch(self.registry(), decision("settle", outcome="ok"))
         self.assertFalse(result.is_error, result.text)
 
@@ -906,7 +951,11 @@ class LeadTests(TestCase):
             (json.dumps(fields | {"id": "typo"}), ("receipt",)), (json.dumps(fields | {"generation": 2}), ("receipt",)),
             (json.dumps(fields) + " Done.", ("receipt",)), (json.dumps({"generation": 1} | held), ("receipt",)),
             (json.dumps(fields | {"evidence": held | {"effects": ["receipt", {"name": "x"}, {}, " "]}}), ("receipt", '{"name": "x"}')),
-            (json.dumps(fields)[:-3], ()), (json.dumps(fields | {"evidence": held | {"effects": "receipt"}}), ()),
+            (json.dumps(fields)[:-1], ("receipt",)), ("{files} " + json.dumps(fields), ("receipt",)),
+            (json.dumps({"data": {"report": fields}}), ("receipt",)), (json.dumps([fields]), ("receipt",)),
+            (json.dumps(fields)[:-2] + ', "effects": []}}', ("receipt",)),
+            (json.dumps({"effects": "none"} | fields), ("receipt",)),
+            (json.dumps(fields).split('"receipt"')[0], ()), (json.dumps(fields | {"evidence": held | {"effects": "receipt"}}), ()),
         )):
             with self.subTest(words):
                 key = f"files{index}"
@@ -921,7 +970,9 @@ class LeadTests(TestCase):
     def test_a_person_checks_a_writer_whose_last_report_hides_its_effects(self):
         for access, words, effects in (("write", '{"id":"files"', 1), ("write", '{"evidence":{"effects":[]}}', 0),
                                        ("read", '{"id":"files"', 0),
-                                       ("write", '{"id":"files","generation":1,"evidence":{"covered":"all"}}', 1)):
+                                       ("write", '{"id":"files","generation":1,"evidence":{"covered":"all"}}', 1),
+                                       ("write", '{"evidence":{"effects":[]},"effects":"receipt"}', 1),
+                                       ("write", '{"evidence":{"effects":[]},"effects":["rec', 1)):
             with self.subTest(access=access, words=words):
                 key = f"files{len(self.log.inbox.receipts.tasks.records)}"
                 words = words.replace('"id":"files"', f'"id":"{key}"')

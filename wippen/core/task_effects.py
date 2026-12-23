@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from .events import log_in_use
-from .inbox import message_id
+from .inbox import MAX_BYTES, message_id
 from .ownership import REPORT, unreadable
 from .session_visibility import SESSION_ID
 from .sessions import ResumeError, _complete_lines, _records
@@ -97,19 +97,12 @@ def reported_files(path, owner, message, evidence) -> list[tuple[str | None, str
 
 
 def _report_text(arguments) -> str | None:
-    """Recover a report even when a bad argument kept the tool from sending it."""
-    if isinstance(arguments, dict):
-        text = arguments.get("text", arguments.get("message"))
-        if isinstance(text, str) and REPORT.search(text):
-            return text
-        # A misspelled field can still carry a report and its outstanding effects.
-        for key, value in arguments.items():
-            if key not in ("target", "text") and isinstance(value, str) and REPORT.search(value):
-                return value
-        if isinstance(text, str):
-            return None  # Ordinary mail.
-    # Without readable arguments we cannot rule out a report.
-    return json.dumps(arguments)
+    """What a call of `send_message` reports, also in a wrong field or as an object. None for other mail."""
+    if not isinstance(arguments, dict):
+        return json.dumps(arguments)  # Broken arguments cannot rule out a report.
+    said = [value for value in arguments.values() if isinstance(value, str)]
+    said.append(json.dumps({key: value for key, value in arguments.items() if not isinstance(value, str)}))
+    return "\n".join(filter(REPORT.search, said)) or None
 
 
 def _reports(path, lead, owner) -> list[tuple[str, str, bool]]:
@@ -157,6 +150,10 @@ def _record_unsent(log, key, reports):
         if sent or identifier in tasks.reports:
             continue
         evidence = unreadable(text, "It never reached the lead.")
+        # It can be longer than any message. The lead reads the ledger, so keep only what a message could say.
+        evidence["text"] = text[:MAX_BYTES]
+        if sum(map(len, evidence.get("effects", ()))) > MAX_BYTES:
+            evidence["effects"] = ["The report lists more uncertain effects than a message holds. Read the owner's journal"]
         later = index + 1 < len(reports)
         if later and not evidence.get("effects"):
             continue  # The next report took its place.
