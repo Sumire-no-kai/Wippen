@@ -179,16 +179,24 @@ def _asked(details: dict) -> dict:
     return {key: value for key, value in details.items() if key not in _HOST_FIELDS and value is not None}
 
 
-def _parse_report(text: str) -> dict | None:
-    """Read a worker's `task-report` mail, or return None for any other text."""
-    if not text.startswith("task-report "):
-        return None
+# A worker's message about its task. One JSON object has to follow.
+REPORT = re.compile(r"\s*task-report\b")
+
+
+def read_report(text: str) -> dict:
+    """The fields of a `task-report` message, or a TaskError that tells its sender what is wrong."""
     try:
-        report = json.loads(text[12:])
+        report = json.loads(REPORT.sub("", text, count=1))
         json.dumps(report, allow_nan=False)
-    except (ValueError, RecursionError):
-        return None
-    return report if isinstance(report, dict) and isinstance(report.get("id"), str) else None
+    except (ValueError, RecursionError) as exc:
+        raise TaskError("Expected one JSON object after task-report and no other text.") from exc
+    if (not isinstance(report, dict) or not _text(report.get("id")) or type(report.get("generation")) is not int
+            or not isinstance(report.get("evidence"), dict) or not report["evidence"]):
+        raise TaskError("Expected id, generation and evidence as in the assignment.")
+    effects = report["evidence"].get("effects", [])
+    if not isinstance(effects, list) or not all(map(_text, effects)):
+        raise TaskError("Expected effects as a list of texts, or [] for none.")
+    return report
 
 
 def _expiry(now, data):
@@ -279,12 +287,21 @@ class Tasks:
         """Only authenticated owner mail proposes evidence. Other text remains ordinary mail."""
         from .task_effects import reported_files
 
-        report = _parse_report(row.text)
-        task = self.records.get(report["id"]) if report else None
+        # Each owner is a fresh session with one claim, so the sender alone says whose report this is.
+        key = next((key for key, task in self.records.items() if row.sender in task.owners), None)
         # Mail stays pending until the model gets it, so each message counts once here.
-        if not task or row.id in self.reports or row.sender not in task.owners:
+        if key is None or row.id in self.reports:
             return
-        key, generation, evidence = report["id"], report.get("generation"), report.get("evidence")
+        task = self.records[key]
+        generation = task.owners.index(row.sender) + 1
+        try:
+            report = read_report(row.text)
+            if (report["id"], report["generation"]) != (key, generation):
+                raise TaskError(f"It names task {report['id']}, generation {report['generation']}.")
+            evidence = report["evidence"]
+        except TaskError as exc:
+            # Still the owner's last word. Ignoring it would leave an earlier success in place.
+            evidence = {"unreadable": str(exc), "text": row.text}
         details = dict(owner=row.sender, generation=generation, evidence=evidence, message=row.id, sequence=row.sequence)
         latest = next((item for item, known in reversed(self.reports.items())
                        if known.current and (known.task, known.generation) == (key, generation)), None)
@@ -307,8 +324,4 @@ class Tasks:
                     and reported_files(journal, row.sender, latest, evidence)
                     == reported_files(journal, row.sender, row.id, evidence)):
                 details["repeated"] = True
-        try:
-            self.apply(log, key, f"owner/{row.id}", "deliver", task.revision, **details)
-        except TaskError:
-            # Still deliver malformed or misdirected mail without granting it authority.
-            return
+        self.apply(log, key, f"owner/{row.id}", "deliver", task.revision, **details)

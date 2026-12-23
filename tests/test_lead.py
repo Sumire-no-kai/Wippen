@@ -1,5 +1,6 @@
 import json
 import sys
+from types import SimpleNamespace
 from unittest import TestCase, skipIf
 from unittest.mock import patch
 
@@ -250,7 +251,6 @@ class LeadTests(TestCase):
         self.assertIn("Artifact 3 has no digest", unread)
 
     def test_human_hold_json_and_narrow_terminal(self):
-        from types import SimpleNamespace
         from unittest.mock import Mock
         from prompt_toolkit.utils import get_cwidth
         from wippen.cli import _one_shot_json
@@ -664,6 +664,77 @@ class LeadTests(TestCase):
             self.assertEqual((task.revision, task.delivery), (2 + index, failed))
         result, = self.batch(self.registry(), decision("settle", 4, outcome="ok"))
         self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
+
+    def test_a_report_that_cannot_be_read_does_not_leave_an_earlier_success_in_place(self):
+        failed = evidence()
+        failed["checks"][0]["status"] = "failed"
+        fields = dict(id="files", generation=1, proposal="again", evidence=failed)
+        text = json.dumps(fields)
+        cases = [text[:-3], text + "\nThe check failed.", f"```json\n{text}\n```", "[]", "", ": " + text] + [
+            json.dumps({key: value for key, value in fields.items() if key != name}) for name in ("id", "generation", "evidence")
+        ] + [json.dumps(fields | change) for change in (
+            {"id": 1}, {"id": "other"}, {"generation": "1"}, {"generation": True}, {"generation": 2}, {"evidence": {}},
+            {"evidence": "failed"}, *({"evidence": failed | {"effects": value}} for value in ("none", None, [""], [{}])),
+        )]
+        self.batch(self.registry(self.worker(evidence())), assignment())
+        box = self.log.inbox
+        owner = box.receipts.tasks.records["files"].claim.owner
+        for revision, case in enumerate(cases, 3):
+            with self.subTest(case):
+                box.discard(box.enqueue("mail", "task-report " + case, sender=owner))
+                task = self.reload().records["files"]
+                self.assertEqual((task.revision, task.delivery["text"]), (revision, "task-report " + case))
+                self.assertEqual(task.effects, ())
+        result, = self.batch(self.registry(), decision("settle", revision, outcome="ok"))
+        self.assertRegex(result.text, "^Unsettled.*last report could not be read. Expected effects")
+        # Other mail of the owner is no report, and nobody else can speak for it.
+        for sender, words in ((owner, "The task-report follows."), (owner, "task-reports: none"), ("c" * 32, "task-report ?")):
+            box.enqueue("mail", words, sender=sender)
+        # White space around a report is no reason to refuse it.
+        for index, words in enumerate(("task-report\n%s\n", " task-report%s"), 1):
+            report = json.dumps(fields | {"evidence": evidence(observations=str(index))})
+            box.enqueue("mail", words % report, sender=owner)
+            box.record_reports()
+            self.assertEqual(box.receipts.tasks.records["files"].revision, revision + 1 + index)
+        result, = self.batch(self.registry(), decision("settle", revision + 3, proposal="again", outcome="ok"))
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual(self.reload().records["files"].outcome, "ok")
+
+    def test_a_former_owner_that_cannot_be_read_does_not_disturb_its_successor(self):
+        self.batch(self.registry(self.worker(evidence())), assignment())
+        former = self.log.inbox.receipts.tasks.records["files"].claim.owner
+        self.log.inbox.record_reports()
+        result, = self.batch(self.registry(), decision("handoff", 2, proposal="pass"))
+        self.assertFalse(result.is_error, result.text)
+        self.batch(self.registry(Session(reply("done"))), assignment(revision=3, proposal="second", reason="next"))
+        current = self.log.inbox.receipts.tasks.records["files"].claim.owner
+        report = json.dumps(dict(id="files", generation=2, evidence=evidence()))
+        self.log.inbox.enqueue("mail", "task-report " + report, sender=current)
+        # It names the current generation, which is not its own.
+        report = json.dumps(dict(id="files", generation=2, evidence=evidence(observations="mine")))
+        self.log.inbox.enqueue("mail", "task-report " + report, sender=former)
+        self.log.inbox.record_reports()
+        task = self.reload().records["files"]
+        self.assertEqual((task.delivery, len(task.late), task.late[0]["generation"]), (evidence(), 1, 1))
+        self.assertIn("It names task files, generation 2.", task.late[0]["evidence"]["unreadable"])
+
+    def test_a_worker_learns_at_once_that_its_report_cannot_be_read(self):
+        def send(text):
+            return lambda *_: reply(calls=(ToolCall("send", "send_message", dict(target=self.log.session_id, text=text)),))
+
+        good = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
+        worker = Session(send(good + " Done."), send("Almost there."), send(good), reply("done"))
+        self.batch(self.registry(worker), assignment())
+        self.assertEqual([row.text for row in self.log.inbox.pending()], ["Almost there.", good])
+        owner = self.log.inbox.receipts.tasks.records["files"].claim.owner
+        first, *_ = [row["data"] for row in entries(self.log.path.with_name(owner + ".jsonl")) if row["event"] == "tool.finished"]
+        self.assertIn("Not sent. Expected one JSON object after task-report and no other text.", json.dumps(first))
+        self.assertEqual(self.batch(self.registry(), decision("settle", outcome="ok"))[0].is_error, False)
+        # The lead reports to nobody, so it can use these words.
+        lead = SimpleNamespace(parent=None, send=lambda target, text, identifier: 7)
+        call = ToolCall("ask", "send_message", dict(target=owner, text="task-report missing. Send it again."))
+        context = SimpleNamespace(agents=lead, tool_sequence=None)
+        self.assertIn("#7", next(tool for tool in AGENT_TOOLS if tool.definition.name == "send_message").invoke(call, context))
 
     def test_discard_cannot_remove_a_report_that_arrived_after_the_snapshot(self):
         from wippen.core.inbox import InboxError

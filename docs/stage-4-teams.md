@@ -100,7 +100,13 @@ for a foreground owner, so it can also renew after the claim expired.
 ## Evidence format
 
 A worker sends text beginning with `task-report ` followed by one JSON object.
-The inbox supplies the sender. The lead checks the recorded owner and generation.
+The inbox supplies the sender, which alone decides whose report it is. The task
+ID and generation in the text must match it. `send_message` refuses a worker's
+report that it cannot read, so the worker can correct it at once. If one arrives
+anyway, or names another task, it still replaces the owner's earlier report. The
+task then stays unsettled, because an unreadable failure must not leave an
+earlier success in place.
+
 The `sha256` of an artifact is optional. A read-only owner has no tool that
 computes one, so the lead falls back to the digest that the owner's journal
 recorded at its last read or write of the file before it sent this report.

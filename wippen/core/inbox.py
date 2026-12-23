@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import RLock
 from uuid import uuid4
 
-from .ownership import Tasks, TaskError
+from .ownership import REPORT, Tasks, TaskError
 from .events import EventLog, _lock_writer
 from .session_visibility import SESSION_ID, is_hidden
 
@@ -374,7 +374,7 @@ class Inbox:
         if not self.receipts.tasks.records:
             return
         for row in self.pending() if rows is None else rows:
-            if row.kind == "mail" and row.text.startswith("task-report "):
+            if row.kind == "mail" and REPORT.match(row.text):
                 if row.untrusted or self.log.agents.marked(row.sender):
                     self.log.mark_untrusted(row.id, "child")
                 self.receipts.tasks.receive(self.log, row)

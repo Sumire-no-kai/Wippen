@@ -13,6 +13,8 @@ def _text(value):
 
 def verify(evidence, context, owner_log, owner, message):
     """Return what is missing and the files whose digest still matches."""
+    if reason := evidence.get("unreadable"):
+        return [f"The owner's last report could not be read. {reason}"], []
     gaps, verified = [], []
     for key in ("covered", "observations", "next"):
         if not _text(evidence.get(key)):
