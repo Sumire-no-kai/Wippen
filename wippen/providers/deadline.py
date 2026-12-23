@@ -105,6 +105,11 @@ class _StoppableStream(httpcore2.NetworkStream):
     def read(self, max_bytes, timeout=None):
         ends = None if timeout is None else monotonic() + timeout
         while True:
+            # Ask before every read. A server that keeps sending heartbeats
+            # never lets a wait time out, and they reach no output callback.
+            stopped = stop_requested.get()
+            if stopped is not None and stopped():
+                raise KeyboardInterrupt
             wait = STOP_INTERVAL if ends is None else min(STOP_INTERVAL, max(0.001, ends - monotonic()))
             try:
                 return self.stream.read(max_bytes, wait)
@@ -112,9 +117,6 @@ class _StoppableStream(httpcore2.NetworkStream):
                 # A timed-out wait has read nothing, so the next one continues the same response.
                 if ends is not None and monotonic() >= ends:
                     raise
-            stopped = stop_requested.get()
-            if stopped is not None and stopped():
-                raise KeyboardInterrupt
 
     def write(self, buffer, timeout=None):
         self.stream.write(buffer, timeout)

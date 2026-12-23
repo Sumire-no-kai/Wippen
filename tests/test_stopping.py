@@ -41,6 +41,16 @@ class StoppingTests(TestCase):
                 if self.path.endswith(("/count_tokens", "/input_tokens")):
                     self.answer(b'{"input_tokens":5}')
                     return
+                if self.path == "/heartbeats":
+                    self.send_response(200)
+                    self.end_headers()
+                    end = monotonic() + SILENCE
+                    while monotonic() < end:
+                        self.wfile.write(b": ping\n\n")
+                        test.reached.set()
+                        sleep(STOP_INTERVAL / 5)
+                    test.gave_up.set()
+                    return
                 if self.path == "/slow":
                     self.send_response(200)
                     self.send_header("Content-Length", "12")
@@ -89,6 +99,13 @@ class StoppingTests(TestCase):
             self.client().post("/silent", content=b"")
         self.assertLess(monotonic() - started, SILENCE / 2)
         self.assertIsNone(stop_requested.get())
+
+    def test_a_requested_stop_ends_a_stream_of_heartbeats(self):
+        stop = Event()
+        self.when_reached(stop.set)
+        with stoppable(stop.is_set), self.assertRaises(KeyboardInterrupt):
+            self.client().post("/heartbeats", content=b"")
+        self.assertFalse(self.gave_up.is_set())
 
     def test_a_pending_interrupt_ends_a_silent_wait(self):
         # On Windows Ctrl+C leaves a blocked read alone. interrupt_main does
