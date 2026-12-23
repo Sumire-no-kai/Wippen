@@ -38,16 +38,17 @@ class ContextTests(unittest.TestCase):
         def added(before, after, meter=None):
             return estimate(after, meter) - estimate(before, meter)
 
+        opaque = {"type": "compaction", "data": "opaque"}
+        kept = {"type": "additional_tools", "tools": [{"name": tool.name, "parameters": schema}]}
+        summary, retained = (replace(base, checkpoint=NativeContent("openai", items)) for items in ((opaque,), (kept, opaque)))
         anchored = ContextMeter()
         anchored.observe(base, 1000)
         for name, before, after, meter in (
             ("whole window", base.append(result), base.append(loaded), None),
             ("after a provider count", base.append(result), base.append(loaded), anchored),
             ("handoff window", base, replace(base, restored_tools=(tool,)), None),
-            ("checkpoint without the definition",
-             replace(base, checkpoint=NativeContent("openai", ({"type": "compaction", "data": "opaque"},))),
-             replace(base, checkpoint=NativeContent("openai", ({"type": "compaction", "data": "opaque"},)),
-                     restored_tools=(tool,)), None),
+            ("declared after a checkpoint", summary, replace(summary, restored_tools=(tool,)), None),
+            ("declared again after a checkpoint that kept it", retained, replace(retained, restored_tools=(tool,)), None),
         ):
             with self.subTest(name):
                 self.assertTrue(size <= added(before, after, meter) <= size + 100)

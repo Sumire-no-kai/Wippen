@@ -124,6 +124,16 @@ class NativeContent:
     protocol: ProtocolName
     items: tuple[dict, ...]
 
+    @property
+    def carries_tools(self) -> bool:
+        """Whether a checkpoint itself delivers the window's `restored_tools`.
+
+        A signed Anthropic summary does, and its adapter restores only what the
+        summary names. The Responses adapter declares them again after the
+        checkpoint, even if the provider kept an earlier declaration.
+        """
+        return self.protocol == "anthropic"
+
     def for_protocol(self, protocol: ProtocolName) -> tuple[dict, ...]:
         """Check ownership before forwarding the opaque items without rewriting them."""
         if self.protocol != protocol:

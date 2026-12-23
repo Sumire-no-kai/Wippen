@@ -144,11 +144,9 @@ class ContextMeter:
                 and len(anchor.messages) <= len(conversation.messages)
                 and all(old is new for old, new in zip(anchor.messages, conversation.messages))):
             return self._input_tokens + sum(_message_tokens(message) for message in conversation.messages[len(anchor.messages):])
-        items = conversation.checkpoint.items if conversation.checkpoint else ()
-        checkpoint = _text_tokens(json.dumps(items, ensure_ascii=False)) if items else 0
-        # A compacted window sends the loaded definitions again, except where
-        # the provider's own checkpoint already carries them.
-        restored = _definition_tokens(tool for tool in conversation.restored_tools if not _contains(items, tool.parameters))
+        native = conversation.checkpoint
+        checkpoint = _text_tokens(json.dumps(native.items, ensure_ascii=False)) if native else 0
+        restored = 0 if native and native.carries_tools else _definition_tokens(conversation.restored_tools)
         return (
             _text_tokens(prefix) + _text_tokens(json.dumps(tools, ensure_ascii=False)) + checkpoint + restored
             + sum(_message_tokens(message) for message in conversation.messages)
@@ -166,14 +164,6 @@ def _definition_tokens(definitions: Iterable["ToolDefinition"]) -> int:
                                     ensure_ascii=False))
         for tool in definitions
     )
-
-
-def _contains(value: object, wanted: object) -> bool:
-    """Whether a JSON value holds `wanted` at any depth."""
-    if value == wanted:
-        return True
-    children = value.values() if isinstance(value, dict) else value if isinstance(value, (list, tuple)) else ()
-    return any(_contains(child, wanted) for child in children)
 
 
 def _content_tokens(text: str, blocks: tuple[ContentBlock, ...]) -> int:
