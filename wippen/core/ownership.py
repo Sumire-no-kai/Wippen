@@ -186,6 +186,8 @@ def _asked(details: dict) -> dict:
 REPORT = re.compile(r"""^[^\w\n./\\]*task-report(?![-.]?\w|/|\\(?!([nrt]\\)*[nrt]\W*\{))"""
                     r"""|["']evidence\\*["']\s*:(?=\s*[\[{"'\\])""", re.IGNORECASE | re.MULTILINE)
 EFFECTS = re.compile(r'"effects"\s*:\s*')
+RECOVER_EFFECTS = re.compile(r"""(?:"effects"|'effects')\s*:\s*""")
+PLAIN_ITEM = re.compile(r"""\s*(['"])([^'"\\]*)\1\s*([,\]])""")
 
 
 def _once(pairs: list) -> dict:
@@ -214,25 +216,51 @@ def read_report(text: str) -> dict:
     return report
 
 
+def _effect_list(text: str, start: int) -> list | None:
+    """Recover only complete lists. Never evaluate a worker's text as code."""
+    try:
+        value, _ = json.JSONDecoder().raw_decode(text, start)
+        return value if isinstance(value, list) else None
+    except (ValueError, RecursionError):
+        pass
+    # A model sometimes writes a list of plain strings with single quotes
+    # or a trailing comma. Keep those effects even after a correction.
+    if not text.startswith("[", start):
+        return None
+    items = []
+    pos = start + 1
+    while item := PLAIN_ITEM.match(text, pos):
+        items.append(item[2])
+        pos = item.end()
+        if item[3] == "]":
+            return items
+    return items if items and text[pos:].lstrip().startswith("]") else None
+
+
 def unreadable(text: str, reason: str) -> dict:
     """Evidence for a report that cannot count. It still holds the uncertain effects that the text lists."""
     evidence = {"unreadable": reason, "text": text}
-    if not EFFECTS.search(text):
+    if not RECOVER_EFFECTS.search(text) and r'\"effects\"' in text:
         try:
             text = json.loads('"' + text.strip().strip('"') + '"', strict=False)  # Escaped once too often.
         except ValueError:
-            pass
+            # Only the payload was encoded, leaving a prefix or a wrapper
+            # outside the quoted string. Remove one layer of escaping.
+            text = re.sub(r'\\(["\\])', r'\1', text)
     effects, complete = [], []
     # The JSON around a list can be broken, wrapped or repeated, so every list
     # counts on its own, wherever it stands.
-    for name in EFFECTS.finditer(text):
+    for name in RECOVER_EFFECTS.finditer(text):
+        listed = _effect_list(text, name.end())
+        if listed is None:
+            complete.append(False)
+            continue
         try:
-            listed, _ = json.JSONDecoder().raw_decode(text, name.end())
             said = [item.strip() if isinstance(item, str) else json.dumps(item) for item in listed if item]
-        except (ValueError, TypeError, RecursionError):
-            listed = None
-        complete.append(isinstance(listed, list))
-        if complete[-1]:
+        except RecursionError:
+            complete.append(False)
+        else:
+            complete.append(True)
             effects += filter(None, said)
     # Only complete lists can say that there are none. Without this field, a
     # person has to check what a writer left open.

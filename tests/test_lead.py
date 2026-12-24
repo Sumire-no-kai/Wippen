@@ -834,19 +834,25 @@ class LeadTests(TestCase):
     def report_in_many_forms(self, corrected):
         failed = evidence(effects=["receipt"])
         failed["checks"][0]["status"] = "failed"
-        for index, (form, known) in enumerate((
+        for index, form in enumerate((
             # A line break and quotes that the model escaped once too often, or another kind of quote.
-            (lambda text, _: dict(text="task-report\\n" + json.dumps(text)[1:-1]), True),
-            (lambda _, report: dict(text="task-report\\n\\n" + json.dumps(report | report.pop("evidence"))), True), (lambda text, _: dict(text=json.dumps("task-report " + text)), True),
-            (lambda _, report: dict(text="task-report\\n" + json.dumps(report | report.pop("evidence"))), True),
-            (lambda text, _: dict(text=json.dumps(text)[1:-1]), True), (lambda _, report: dict(text=repr(report)), False),
+            lambda text, _: dict(text="task-report\\n" + json.dumps(text)[1:-1]),
+            lambda _, report: dict(text="task-report\\n\\n" + json.dumps(report | report.pop("evidence"))),
+            lambda text, _: dict(text=json.dumps("task-report " + text)),
+            lambda _, report: dict(text="task-report\\n" + json.dumps(report | report.pop("evidence"))),
+            lambda text, _: dict(text=json.dumps(text)[1:-1]),
+            lambda _, report: dict(text=repr(report)),
+            lambda text, _: dict(text="task-report " + json.dumps(text)),
             # Wrong arguments, which the tool refuses.
-            (lambda _, report: dict(text=report), True), (lambda _, report: dict(text={"report": report}), True),
-            (lambda _, report: report, True), (lambda text, _: dict(content=text), True),
-            (lambda text, _: dict(text="See details.", details=text), True),
-            (lambda text, _: dict(text=text.replace('["receipt"]', "[]"), message=text), True),
-            (lambda text, _: dict(text=[text]), True), (lambda text, _: dict(text=[{"type": "text", "text": "task-report " + text}]), True),
-            (lambda text, _: dict(text=text.replace('["receipt"]', "[]"), effects=["receipt"]), True),
+            lambda _, report: dict(text=report),
+            lambda _, report: dict(text={"report": report}),
+            lambda _, report: report,
+            lambda text, _: dict(content=text),
+            lambda text, _: dict(text="See details.", details=text),
+            lambda text, _: dict(text=text.replace('["receipt"]', "[]"), message=text),
+            lambda text, _: dict(text=[text]),
+            lambda text, _: dict(text=[{"type": "text", "text": "task-report " + text}]),
+            lambda text, _: dict(text=text.replace('["receipt"]', "[]"), effects=["receipt"]),
         )):
             with self.subTest(index):
                 key = f"files{index}"
@@ -859,13 +865,36 @@ class LeadTests(TestCase):
                 self.batch(self.registry(), decision("inspect", id=key))
                 task = self.reload().records[key]
                 self.assertEqual("unreadable" in task.delivery, not corrected)
-                self.assertEqual(task.effects, ("receipt",) if known else ())
+                self.assertEqual(task.effects, ("receipt",))
 
     def test_a_failure_counts_however_the_worker_wrote_it(self):
         self.report_in_many_forms(corrected=False)
 
     def test_a_correction_keeps_the_effects_however_the_worker_wrote_them(self):
         self.report_in_many_forms(corrected=True)
+
+    def test_a_writer_cannot_clear_a_list_by_resending_after_a_format_error(self):
+        for key, effects in (("pending", ["receipt"]), ("clear", []), ("wrapped", ["receipt"]), ("comma", ["receipt"])):
+            with self.subTest(key):
+                good = dict(id=key, generation=1, evidence=evidence())
+                first = json.dumps(good | {"evidence": evidence(effects=effects)})
+                if key == "wrapped":
+                    text = json.dumps({"data": first})
+                elif key == "comma":
+                    text = first.replace('["receipt"]', '["receipt",]')
+                else:
+                    text = json.dumps(first)
+                worker = Session(self.send("task-report " + text),
+                                 self.send("task-report " + json.dumps(good)), reply("done"))
+                call = assignment(id=key, proposal=key)
+                write = lambda: (background.read_file_tool(self.root), *AGENT_TOOLS)
+                tools = ToolRegistry((self.subagent(worker, teams=True, write=write), *lead_tools(True)))
+                self.batch(tools, replace(call, arguments=call.arguments | {"access": "write"}))
+                result, = self.batch(self.registry(), decision("settle", 3, id=key, proposal=key + "s", outcome="ok"))
+                task = self.reload().records[key]
+                self.assertEqual(task.effects, tuple(effects))
+                self.assertEqual(result.is_error, bool(effects))
+                self.assertEqual(task.outcome, None if effects else "ok")
 
     def test_the_ledger_keeps_no_more_of_an_unsent_report_than_a_message_holds(self):
         from wippen.core.inbox import MAX_BYTES

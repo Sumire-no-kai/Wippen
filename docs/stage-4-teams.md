@@ -123,7 +123,9 @@ more of an undelivered report than a message can hold.
 
 List outstanding effects once, under `evidence.effects`, using `[]` for none. The
 lead keeps every `"effects"` list of a report that it cannot read, wherever the
-list stands in the text or in the arguments of the call. If a writer's last
+list stands in the text or in the arguments of the call. This includes a JSON
+payload encoded twice and plain string lists with single quotes or a trailing
+comma. These reports still require correction. If a writer's last
 report shows no complete list, a person has to check the writer's actions. The
 lead reads the worker's final answer and ordinary messages separately from the
 task ledger.
