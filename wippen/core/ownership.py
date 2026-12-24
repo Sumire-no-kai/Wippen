@@ -180,11 +180,11 @@ def _asked(details: dict) -> dict:
 
 
 # What makes a worker's message a report, also a badly written one: a line that
-# starts with these words, or the field that only a report has. A model can write
-# the line break after the words as `\n` and escape every quote. A file or folder
-# such as `task-report.md` is no report.
-REPORT = re.compile(r"""^[^\w\n./\\]*task-report(?![-.]?\w|/|\\(?:\w\w|\s|$))|["']evidence\\*["']\s*:""",
-                    re.IGNORECASE | re.MULTILINE)
+# starts with these words, or the field that only a report has, with data after
+# it. A model can write the line break before the data as `\n` and escape every
+# quote. A file or folder such as `task-report.md` is no report.
+REPORT = re.compile(r"""^[^\w\n./\\]*task-report(?![-.]?\w|/|\\(?!([nrt]\\)*[nrt]\W*\{))"""
+                    r"""|["']evidence\\*["']\s*:(?=\s*[\[{"'\\])""", re.IGNORECASE | re.MULTILINE)
 EFFECTS = re.compile(r'"effects"\s*:\s*')
 
 
@@ -207,17 +207,21 @@ def read_report(text: str) -> dict:
     if (not isinstance(report, dict) or not _text(report.get("id")) or type(report.get("generation")) is not int
             or not isinstance(report.get("evidence"), dict)):
         raise TaskError("Expected id, generation and evidence as in the assignment.")
-    if "effects" in report:
-        raise TaskError("Put effects inside evidence.")
     effects = report["evidence"].get("effects")
-    if not isinstance(effects, list) or not all(map(_text, effects)):
-        raise TaskError("Expected effects as a list of texts, or [] for none.")
+    # A second list elsewhere in the report could say something else.
+    if not isinstance(effects, list) or not all(map(_text, effects)) or len(EFFECTS.findall(text)) > 1:
+        raise TaskError("Expected effects once, inside evidence, as a list of texts, or [] for none.")
     return report
 
 
 def unreadable(text: str, reason: str) -> dict:
     """Evidence for a report that cannot count. It still holds the uncertain effects that the text lists."""
     evidence = {"unreadable": reason, "text": text}
+    if not EFFECTS.search(text):
+        try:
+            text = json.loads('"' + text.strip().strip('"') + '"', strict=False)  # Escaped once too often.
+        except ValueError:
+            pass
     effects, complete = [], []
     # The JSON around a list can be broken, wrapped or repeated, so every list
     # counts on its own, wherever it stands.

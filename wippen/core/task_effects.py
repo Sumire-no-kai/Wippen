@@ -100,9 +100,15 @@ def _report_text(arguments) -> str | None:
     """What a call of `send_message` reports, also in a wrong field or as an object. None for other mail."""
     if not isinstance(arguments, dict):
         return json.dumps(arguments)  # Broken arguments cannot rule out a report.
-    said = [value for value in arguments.values() if isinstance(value, str)]
-    said.append(json.dumps({key: value for key, value in arguments.items() if not isinstance(value, str)}))
-    return "\n".join(filter(REPORT.search, said)) or None
+    values = list(arguments.values())
+    for value in values:  # It grows, so this reaches every level.
+        if isinstance(value, (dict, list)):
+            values.extend(value.values() if isinstance(value, dict) else value)
+    said = [value for value in values if isinstance(value, str) and not SESSION_ID.fullmatch(value)]
+    if fields := {key: value for key, value in arguments.items() if not isinstance(value, str)}:
+        said.append(json.dumps(fields))
+    # A field next to the report can name effects too.
+    return "\n".join(said) if any(map(REPORT.search, said)) else None
 
 
 def _reports(path, lead, owner) -> list[tuple[str, str, bool]]:
@@ -151,8 +157,8 @@ def _record_unsent(log, key, reports):
             continue
         evidence = unreadable(text, "It never reached the lead.")
         # It can be longer than any message. The lead reads the ledger, so keep only what a message could say.
-        evidence["text"] = text[:MAX_BYTES]
-        if sum(map(len, evidence.get("effects", ()))) > MAX_BYTES:
+        evidence["text"] = text.encode(errors="replace")[:MAX_BYTES].decode(errors="ignore")
+        if len("".join(evidence.get("effects", ())).encode(errors="replace")) > MAX_BYTES:
             evidence["effects"] = ["The report lists more uncertain effects than a message holds. Read the owner's journal"]
         later = index + 1 < len(reports)
         if later and not evidence.get("effects"):

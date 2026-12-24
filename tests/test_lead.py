@@ -731,17 +731,19 @@ class LeadTests(TestCase):
     def test_a_worker_learns_at_once_that_its_report_cannot_be_read(self):
         good = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
         wrong = "task-report " + json.dumps(dict(id="files", generation=2, evidence=evidence()))
-        twice = good.replace('"effects": []', '"effects": [], "effects": []')
-        words = [good + " Done.", wrong, twice, "Almost there.", good]
+        twice = good.replace('"checks": ', '"checks": [], "checks": ')
+        elsewhere = good.replace('"status": ', '"effects": [], "status": ')
+        words = [good + " Done.", wrong, twice, elsewhere, "Almost there.", good]
         worker = Session(*(self.send(text) for text in words), reply("done"))
         self.batch(self.registry(worker), assignment())
         self.assertEqual([row.text for row in self.log.inbox.pending()], words)
-        first, second, third, *others = self.results()
+        first, second, third, fourth, *others = self.results()
         self.assertIn("cannot read this report. Expected one JSON object after task-report and no other text. Send", first["text"])
         self.assertIn("cannot read this report. It names task files, generation 2. Send", second["text"])
         self.assertIn("cannot read this report. Use each field only once. Send", third["text"])
-        self.assertEqual([row["text"] for row in others], [f"Queued message #{n}. Delivery is pending." for n in (4, 5)])
-        result, = self.batch(self.registry(), decision("settle", 5, outcome="ok"))
+        self.assertIn("cannot read this report. Expected effects once, inside evidence", fourth["text"])
+        self.assertEqual([row["text"] for row in others], [f"Queued message #{n}. Delivery is pending." for n in (5, 6)])
+        result, = self.batch(self.registry(), decision("settle", 6, outcome="ok"))
         self.assertFalse(result.is_error, result.text)
 
     def test_only_the_report_of_an_owner_to_its_lead_follows_the_protocol(self):
@@ -750,6 +752,8 @@ class LeadTests(TestCase):
         words = ["task-report.md is ready", "task-report-v2 is in docs", "./task-report is old", "task-reports: none",
                  ".task-report is the output file", "task-report/ is empty",
                  r"task-report\notes.txt is ready", r".\task-report is empty", "task-report\\ is a folder",
+                 r"task-report\n.txt changed", r"task-report\.gitignore changed", r"task-report\1\logs copied",
+                 "I checked the column 'evidence': all rows are populated.", 'The field "evidence": see the docs.',
                  "The task-report follows.", "task-report missing. Send it again."]
         sibling = self.enterContext(EventLog(self.log.path.parent))
         sibling.append("session.started", task="Peer", **background.STARTED)
@@ -827,44 +831,57 @@ class LeadTests(TestCase):
                 for row in self.log.inbox.pending():
                     self.log.inbox.discard(row.sequence)
 
-    def test_a_failure_counts_however_the_worker_wrote_it(self):
+    def report_in_many_forms(self, corrected):
         failed = evidence(effects=["receipt"])
         failed["checks"][0]["status"] = "failed"
         for index, (form, known) in enumerate((
             # A line break and quotes that the model escaped once too often, or another kind of quote.
-            (lambda text, _: dict(text="task-report\\n" + json.dumps(text)[1:-1]), False),
+            (lambda text, _: dict(text="task-report\\n" + json.dumps(text)[1:-1]), True),
+            (lambda _, report: dict(text="task-report\\n\\n" + json.dumps(report | report.pop("evidence"))), True), (lambda text, _: dict(text=json.dumps("task-report " + text)), True),
             (lambda _, report: dict(text="task-report\\n" + json.dumps(report | report.pop("evidence"))), True),
-            (lambda text, _: dict(text=json.dumps(text)[1:-1]), False), (lambda _, report: dict(text=repr(report)), False),
+            (lambda text, _: dict(text=json.dumps(text)[1:-1]), True), (lambda _, report: dict(text=repr(report)), False),
             # Wrong arguments, which the tool refuses.
             (lambda _, report: dict(text=report), True), (lambda _, report: dict(text={"report": report}), True),
             (lambda _, report: report, True), (lambda text, _: dict(content=text), True),
             (lambda text, _: dict(text="See details.", details=text), True),
             (lambda text, _: dict(text=text.replace('["receipt"]', "[]"), message=text), True),
-            (lambda text, _: dict(text=[text]), False),
+            (lambda text, _: dict(text=[text]), True), (lambda text, _: dict(text=[{"type": "text", "text": "task-report " + text}]), True),
+            (lambda text, _: dict(text=text.replace('["receipt"]', "[]"), effects=["receipt"]), True),
         )):
             with self.subTest(index):
                 key = f"files{index}"
                 report = dict(id=key, generation=1, evidence=failed)
                 said = {"target": self.log.session_id, **form(json.dumps(report), report)}
-                good = json.dumps(dict(id=key, generation=1, evidence=evidence()))
-                worker = Session(self.send("task-report " + good), reply(calls=(ToolCall("s", "send_message", said),)), reply("done"))
+                good = self.send("task-report " + json.dumps(dict(id=key, generation=1, evidence=evidence())))
+                steps = [good, reply(calls=(ToolCall("s", "send_message", said),))]
+                worker = Session(*(reversed(steps) if corrected else steps), reply("done"))
                 self.batch(self.registry(worker), assignment(id=key, proposal=key))
                 self.batch(self.registry(), decision("inspect", id=key))
                 task = self.reload().records[key]
-                self.assertIn("unreadable", task.delivery)
+                self.assertEqual("unreadable" in task.delivery, not corrected)
                 self.assertEqual(task.effects, ("receipt",) if known else ())
+
+    def test_a_failure_counts_however_the_worker_wrote_it(self):
+        self.report_in_many_forms(corrected=False)
+
+    def test_a_correction_keeps_the_effects_however_the_worker_wrote_them(self):
+        self.report_in_many_forms(corrected=True)
 
     def test_the_ledger_keeps_no_more_of_an_unsent_report_than_a_message_holds(self):
         from wippen.core.inbox import MAX_BYTES
 
         for key, said, effects in (("long", dict(observations="x" * 100_000, effects=["receipt"]), "receipt"),
-                                   ("many", dict(effects=["x" * 100_000]), "The report lists more uncertain effects")):
+                                   ("wide", dict(observations="界" * 8000, effects=["receipt"]), "receipt"),
+                                   ("many", dict(effects=["x" * 100_000]), "The report lists more uncertain effects"),
+                                   ("wide_many", dict(effects=["界" * 2800]), "The report lists more uncertain effects")):
             with self.subTest(key):
-                report = "task-report " + json.dumps(dict(id=key, generation=1, evidence=evidence(**said)))
+                report = "task-report " + json.dumps(dict(id=key, generation=1, evidence=evidence(**said)), ensure_ascii=False)
                 self.batch(self.registry(Session(self.send(report), reply("done"))), assignment(id=key, proposal=key))
                 self.batch(self.registry(), decision("inspect", id=key))
                 task = self.reload().records[key]
-                self.assertEqual(task.delivery["text"], report[:MAX_BYTES])
+                kept = task.delivery["text"]
+                self.assertTrue(report.startswith(kept))
+                self.assertIn(len(kept.encode()), range(MAX_BYTES - 2, MAX_BYTES + 1))
                 effect, = task.effects
                 self.assertIn(effects, effect)
                 self.assertLess(len(effect), 100)
