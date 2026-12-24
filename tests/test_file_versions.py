@@ -365,7 +365,6 @@ class StaleWriteTests(unittest.TestCase):
                 self.assertFalse(execute(opening.registry, opening.log, write, restored.last_turn + 1).is_error)
             self.assertEqual(target.read_text(encoding="utf-8"), "created")
 
-    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_agent_can_recreate_a_file_it_removed_with_a_command(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -374,7 +373,8 @@ class StaleWriteTests(unittest.TestCase):
             log = EventLog(root / "logs")
             registry, _ = builtin_registry(Workspace(root), log)
             read = ToolCall("read", "read_file", {"path": target.name})
-            remove = ToolCall("remove", "run_command", {"command": "rm notes.txt"})
+            command = "Remove-Item -LiteralPath notes.txt" if os.name == "nt" else "rm notes.txt"
+            remove = ToolCall("remove", "run_command", {"command": command})
             write = ToolCall("write", "write_file", {"path": target.name, "text": "created"})
             with log:
                 self.assertFalse(execute(registry, log, read).is_error)

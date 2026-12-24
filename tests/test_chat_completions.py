@@ -1,7 +1,6 @@
 import io
 import json
 import os
-import shlex
 import subprocess
 import sys
 import unittest
@@ -295,17 +294,16 @@ class ChatCompletionsTests(unittest.TestCase):
             ("first", "z"), ("second", "a"),
         ])
 
-    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_builtin_search_read_edit_and_test_chain(self):
         def invoke(name, arguments):
             call = {"index": 0, "id": name, "type": "function",
                     "function": {"name": name, "arguments": json.dumps(arguments)}}
             return stream(chunk({"tool_calls": [call]}), chunk(finish="tool_calls"), chunk(usage=USAGE))
 
-        command = (
-            f"{shlex.quote(sys.executable)} -c "
-            + shlex.quote("from pathlib import Path; assert '80.00' in Path('scores.csv').read_text(); print('test passed')")
-        )
+        if os.name == "nt":
+            command = "if ([IO.File]::ReadAllText('scores.csv').Contains('80.00')) { [Console]::Write('test passed') } else { exit 1 }"
+        else:
+            command = "grep -Fq '80.00' scores.csv && echo 'test passed'"
         todo = [{"text": "Verify the score", "status": "completed"}]
         code, output, events, requests, _ = self.run_cli(
             invoke("search_files", {"mode": "glob", "pattern": "*.csv"}),
