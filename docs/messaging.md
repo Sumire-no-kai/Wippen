@@ -146,6 +146,21 @@ enabled for interactive macOS and Linux input. Redirected input and native
 Windows keep their existing synchronous editor pending physical console
 checks of IME input, paste, focus, redraw and interruption.
 
+### Qualifying input on a Windows console
+
+For a physical console check only, start an interactive session with
+`wippen --qualify-windows-input`. This opt-in lasts for that process. Windows
+keeps the synchronous editor by default. Redirected input stays synchronous.
+The switch changes neither tool permissions nor approval prompts.
+
+During a reply, use Enter to correct the current request and Tab to queue
+the next one. Check both in `/tasks` and confirm their order. Compose and
+edit wide text with an IME, paste multiple lines, change focus and resize
+the window. Verify that an unfinished draft survives redraw, Ctrl+C stops
+the reply and a subsequent request still works. Check that typing ahead
+cannot answer an approval. Restart without the switch to check the default.
+Pipe tests exercise the opt-in but cannot qualify a physical input method.
+
 ## Who owns a delegated run?
 
 A task ID is a child session ID. A background run has a second random ID.
