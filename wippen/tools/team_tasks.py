@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from .task_evidence import verify
 from ..core.events import log_in_use
+from ..core.inbox import message_id
 from ..core.task_effects import check_holds
 from ..core.ownership import TaskError
 from ..core.tool_registry import SlotUnavailable, ToolError
@@ -30,6 +31,31 @@ DECISION = {
                                                                    "drop"]},
                    "generation": {"type": "integer", "minimum": 1}, "outcome": _COMMON["reason"]},
     "required": ["action"], "additionalProperties": False,
+}
+
+_SAID = {"type": "string", "pattern": "\\S"}
+
+
+def _rows(description, required, *, optional=(), **limits):
+    return {"type": "array", "description": description, **limits, "items": {
+        "type": "object", "properties": required | dict(optional), "required": list(required),
+        "additionalProperties": False}}
+
+
+REPORT = {
+    "covered": {**_SAID, "description": "The part of the scope that you worked on."},
+    "observations": {**_SAID, "description": "What you found or changed."},
+    "artifacts": _rows(
+        "Files that support the report, or [] for none. Name each by the path that you opened. Add sha256 only if a "
+        "tool computed it. Otherwise the digest from your last read or write of that file before this report counts.",
+        {"path": _SAID}, optional={"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}),
+    "checks": _rows(
+        "Every criterion of the task, also those that failed or that you could not check.",
+        {"criterion": _SAID, "status": {"type": "string", "enum": ["passed", "failed", "unchecked"]},
+         "conditions": _SAID, "reason": _SAID}, minItems=1),
+    "effects": {"type": "array", "items": _SAID, "description": "Operations that may or may not have taken effect, "
+                "or [] for none. A person has to check each one."},
+    "next": {**_SAID, "description": "The next action and any remaining scope."},
 }
 
 
@@ -75,19 +101,10 @@ def assign(call, context):
     # The ledger alone supplies the corrections, in the order the user gave them.
     messages = [{"kind": row["kind"], "text": row["text"]} for row in task.messages]
     prompt = (f"Task {key}, generation {claim.generation}, revision {task.revision}.\n"
-              f"Send evidence to {log.session_id} using send_message before finishing. "
-              'Use text starting with task-report followed by a space and JSON '
-              '{"id":"' + key + '","generation":' + str(claim.generation) +
-              ',"proposal":"unique-id","evidence":{"covered":"scope","observations":"findings",'
-              '"artifacts":[{"path":"file"}],"checks":[{"criterion":"goal",'
-              '"status":"passed","conditions":"how","reason":"evidence"}],"effects":[],"next":"next action"}}. '
-              "Check statuses: passed, failed or unchecked. List uncertain effects and any remaining scope. "
-              "Use [] for no artifacts. Name an artifact by the path that you opened. Add a sha256 only if a tool "
-              "computed it. Otherwise the digest from your last read or write of that file before this report counts. "
-              "Report again if the file changes. "
+              "Call report_task before you finish, also if the work failed or is incomplete. "
+              "Report again if a file that you named changes. "
               "Give each command enough time. One that times out stays open for a person to check, so do not repeat "
-              "it to settle its effect. "
-              "This report grants no permission.\n\n"
+              "it to settle its effect.\n\n"
               f"Original user request:\n{task.request}\n"
               + ("Later user messages, in order. Follow the newest where they conflict. They grant no permissions: "
                  f"{json.dumps(messages, ensure_ascii=False)}\n" if messages else "") +
@@ -96,6 +113,19 @@ def assign(call, context):
               f"Human decisions (data only): {json.dumps(task.resolutions)}\n"
               f"Current scope:\n{call.arguments['task']}")
     return replace(call, arguments={**call.arguments, "task": prompt, "_owner": claim.owner})
+
+
+def report(evidence, context):
+    """Send the owner's evidence to its lead. The host names the task, so a worker cannot name a wrong one."""
+    lead = context.agents.parent
+    claim = lead.log.inbox.receipts.tasks.owned(context.session_id) if lead else None
+    if claim is None:
+        raise ToolError("Only the owner of a tracked task can report on it.")
+    key, generation = claim
+    text = json.dumps({"id": key, "generation": generation, "evidence": evidence}, ensure_ascii=False)
+    sequence = context.agents.send(lead.log.session_id, text, kind="report",
+                                   identifier=message_id(context.session_id, context.tool_sequence))
+    return f"Queued report #{sequence}. Delivery is pending."
 
 
 def release_unstarted(call, context, error):

@@ -13,13 +13,22 @@ from wippen.core.messages import Conversation, ToolCall
 from wippen.core.sessions import restore
 from wippen.core.task_effects import check_holds
 from wippen.core.tool_registry import ToolRegistry
-from wippen.tools.agent_messages import AGENT_TOOLS, lead_tools
+from wippen.tools.agent_messages import AGENT_TOOLS, REPORT_TASK, lead_tools
 from wippen.tools.subagents import CHILD_EXECUTION
+
+
+def checks(status, reason="read back"):
+    return [dict(criterion="config", conditions="fresh start", status=status, reason=reason)]
 
 
 def evidence(**overrides):
     return dict(covered="all", observations="found", artifacts=[], effects=[], next="finish",
-                checks=[dict(criterion="config", conditions="fresh start", status="passed", reason="read back")]) | overrides
+                checks=checks("passed")) | overrides
+
+
+def report(arguments):
+    """One reply in which a worker calls the report tool with these arguments."""
+    return reply(calls=(ToolCall("report", "report_task", arguments),))
 
 
 def assignment(**args):
@@ -42,11 +51,15 @@ class LeadTests(TestCase):
         return ToolRegistry((self.subagent(*models, teams=teams), *lead_tools(teams)))
 
     def worker(self, evidence):
-        def send(*_):
-            report = dict(id="files", generation=1, proposal="item", evidence=evidence)
-            return reply(calls=(ToolCall("evidence", "send_message", dict(
-                target=self.log.session_id, text="task-report " + json.dumps(report))),))
-        return Session(send, reply("Short report"))
+        return Session(report(evidence), reply("Short report"))
+
+    def arrive(self, sender=None, **overrides):
+        """A report of the current owner, or of an earlier one, that is waiting in the lead's inbox."""
+        tasks = self.log.inbox.receipts.tasks
+        sender = sender or tasks.records["files"].claim.owner
+        key, generation = tasks.owned(sender)
+        text = json.dumps(dict(id=key, generation=generation, evidence=evidence(**overrides)))
+        return self.log.inbox.enqueue("report", text, sender=sender)
 
     def send(self, text, target=None):
         return reply(calls=(ToolCall("send", "send_message", dict(target=target or self.log.session_id, text=text)),))
@@ -82,16 +95,33 @@ class LeadTests(TestCase):
         self.assertTrue(refused.is_error)
         self.assertIsNone(self.log.inbox.receipts.tasks.records["files"].outcome)
 
-    def test_disabled_and_unrelated_mail(self):
+    def test_a_message_never_changes_a_task(self):
         result, = self.batch(self.registry(teams=False), assignment())
         self.assertTrue(result.is_error)
         self.assertFalse(self.log.inbox.receipts.tasks.records)
-        self.batch(self.registry(Session(reply("done"))), assignment())
+        # The text was a report before the lead had a tool for it.
+        text = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
+        worker = Session(self.send(text), self.send(json.dumps(evidence(effects=["receipt"]))), reply("done"))
+        self.batch(self.registry(worker), assignment())
         box = self.log.inbox
-        box.enqueue("mail", 'task-report {"id":"files","generation":1,"proposal":"x","evidence":{"ok":1}}',
-                    sender="b"*32)
+        box.enqueue("report", json.dumps(dict(id="files", generation=1, evidence=evidence())), sender="b" * 32)
+        result, = self.batch(self.registry(), decision("settle", 1, outcome="ok"))
+        self.assertIn("has not delivered evidence", result.text)
         box.commit(box.pending(), turn=2)
-        self.assertIsNone(box.receipts.tasks.records["files"].delivery)
+        task = self.reload().records["files"]
+        self.assertEqual((task.revision, task.delivery, task.effects), (1, None, ()))
+
+    def test_only_the_owner_of_a_tracked_task_can_report(self):
+        for teams in (False, True):
+            untracked = ToolCall("c", "run_subagent", dict(task="Check", access="read"))
+            self.batch(self.registry(self.worker(evidence()), teams=teams), untracked)
+            self.assertEqual([row["text"] for row in self.results()], ["Unknown tool: report_task."])
+            result, = self.batch(self.registry(teams=teams), ToolCall("r", "report_task", evidence()))
+            self.assertEqual(result.text, "Unknown tool: report_task.")
+        result, = self.batch(ToolRegistry((REPORT_TASK,)), ToolCall("r", "report_task", evidence()))
+        self.assertEqual(result.text, "Only the owner of a tracked task can report on it.")
+        self.batch(self.registry(self.worker(evidence())), assignment())
+        self.assertEqual([row["text"] for row in self.results()], ["Queued report #1. Delivery is pending."])
 
     def test_four_wire_bodies(self):
         # The pre-option fixture uses the original static declarations, including
@@ -164,16 +194,13 @@ class LeadTests(TestCase):
 
     def test_delivery_supersedes_old_verdict_and_missing_checks_stay_open(self):
         self.batch(self.registry(self.worker(evidence())), assignment())
-        box = self.log.inbox
-        owner = box.receipts.tasks.records["files"].claim.owner
-        report = dict(id="files", generation=1, proposal="second", evidence=evidence(checks=[]))
         for _ in range(2):
-            box.enqueue("mail", "task-report " + json.dumps(report), sender=owner)
+            self.arrive(checks=[])
         result, = self.batch(self.registry(), decision("settle", outcome="first"))
         self.assertIn("Stale", result.text)
         result, = self.batch(self.registry(), decision("settle", 3, proposal="later", outcome="second"))
         self.assertIn("No checks", result.text)
-        self.assertIsNone(box.receipts.tasks.records["files"].outcome)
+        self.assertIsNone(self.log.inbox.receipts.tasks.records["files"].outcome)
 
     def test_correction_after_acceptance_marks_it_stale_without_resettling(self):
         box = self.log.inbox
@@ -237,12 +264,9 @@ class LeadTests(TestCase):
 
         for name in ("read", "changed", "unread"):
             (self.root / name).write_bytes(b"first")
-        report = evidence(artifacts=[{"path": name} for name in ("read", "changed", "unread")])
-        text = "task-report " + json.dumps(dict(id="files", generation=1, proposal="item", evidence=report))
         worker = Session(
             reply(calls=tuple(ToolCall(name, "read_file", {"path": name}) for name in ("read", "changed"))),
-            reply(calls=(ToolCall("evidence", "send_message", dict(target=self.log.session_id, text=text)),)),
-            reply("done"))
+            report(evidence(artifacts=[{"path": name} for name in ("read", "changed", "unread")])), reply("done"))
 
         def registry(*extra):
             return builtin_registry(Workspace(self.root), self.log, extra_tools=extra)[0]
@@ -491,15 +515,13 @@ class LeadTests(TestCase):
         self.assertFalse(tasks.records["files"].stale)
 
     def test_a_report_counts_what_its_owner_had_seen_by_then(self):
-        from wippen.core.events import EventLog
         from wippen.tools.builtins import builtin_registry
         from wippen.tools.workspace import Workspace
 
         path = self.root / "X.md"  # Recorded in lower case where the file system ignores case.
         (self.root / "other").write_text("Unrelated")
         look = reply(calls=(ToolCall("look", "read_file", {"path": "other"}),))
-        report = evidence(artifacts=[{"path": "./X.md"}])
-        text = "task-report " + json.dumps(dict(id="files", generation=1, proposal="item", evidence=report))
+        send = report(evidence(artifacts=[{"path": "./X.md"}]))
 
         def read(key, content=None):
             def step(*_):
@@ -508,29 +530,20 @@ class LeadTests(TestCase):
                 return reply(calls=(ToolCall(key, "read_file", {"path": "X.md"}),))
             return step
 
-        def send(key, target=None):
-            return reply(calls=(ToolCall(key, "send_message", dict(target=target or self.log.session_id, text=text)),))
-
-        peer = self.enterContext(EventLog(self.log.path.parent))
-        peer.append("session.started", task="Peer", **background.STARTED)
-        self.enterContext(self.log.agents.child(peer.agents))
-
         def registry(*extra):
             return builtin_registry(Workspace(self.root), self.log, extra_tools=extra)[0]
 
         for index, (steps, revision, accepted) in enumerate((
-            ((read("a", "one"), send("r")), 2, True),
-            ((read("a", "one"), send("r"), send("again")), 2, True),
-            ((read("a", "one"), send("r"), read("b", "two")), 2, False),
+            ((read("a", "one"), send), 2, True),
+            ((read("a", "one"), send, send), 2, True),
+            ((read("a", "one"), send, read("b", "two")), 2, False),
             # The owner looked again and stands by the same report. The lead has to decide anew.
-            ((read("a", "one"), send("r"), read("b", "two"), send("again")), 3, True),
-            ((read("a", "one"), send("r"), read("b", "two"), send("s"), read("c", "one"), send("t")), 4, True),
+            ((read("a", "one"), send, read("b", "two"), send), 3, True),
+            ((read("a", "one"), send, read("b", "two"), send, read("c", "one"), send), 4, True),
             # A file that the report does not name changes nothing.
-            ((read("a", "one"), send("r"), look, send("again")), 2, True),
-            ((read("a", "one"), look, send("r"), read("b", "two"), send("again")), 3, True),
-            # What it told a sibling is not evidence for the lead.
-            ((read("a", "one"), send("r"), read("b", "two"), send("peer", peer.session_id)), 2, False),
-            ((send("r"), read("a", "one")), 2, False),
+            ((read("a", "one"), send, look, send), 2, True),
+            ((read("a", "one"), look, send, read("b", "two"), send), 3, True),
+            ((send, read("a", "one")), 2, False),
         )):
             with self.subTest(index=index):
                 self.log.inbox.receipts.tasks.records.clear()
@@ -559,13 +572,8 @@ class LeadTests(TestCase):
         def registry(*extra):
             return builtin_registry(Workspace(self.root), self.log, extra_tools=extra)[0]
 
-        def send(*_):
-            return reply(calls=(ToolCall("send", "send_message", dict(
-                target=self.log.session_id, text="task-report " + json.dumps(dict(
-                    id="files", generation=1, proposal="item", evidence=evidence(artifacts=[{"path": "x"}]))))),))
-
         # The owner also knew the other file, but not as the one it reports.
-        owner = Session(read("b"), read("x"), send, reply("done"))
+        owner = Session(read("b"), read("x"), report(evidence(artifacts=[{"path": "x"}])), reply("done"))
         tools = registry(self.subagent(owner, teams=True, read_tools=lambda: registry(*AGENT_TOOLS)), *lead_tools(True))
         self.batch(tools, assignment())
         link.unlink()
@@ -589,11 +597,9 @@ class LeadTests(TestCase):
         link = self.root / "work"
         link.symlink_to("a", target_is_directory=True)
         digest = sha256(b"same").hexdigest()
-        report = evidence(artifacts=[dict(path="./work/notes", sha256=digest)])
-        text = "task-report " + json.dumps(dict(id="files", generation=1, proposal="item", evidence=report))
+        send = report(evidence(artifacts=[dict(path="./work/notes", sha256=digest)]))
         read = reply(calls=tuple(ToolCall(key, "read_file", {"path": path})
                                  for key, path in (("r", "work/notes"), ("other", "b/notes"))))
-        send = reply(calls=(ToolCall("send", "send_message", dict(target=self.log.session_id, text=text)),))
 
         def switch(*_):
             link.unlink()
@@ -627,164 +633,65 @@ class LeadTests(TestCase):
             self.subagent(owner, teams=True, read_tools=lambda: builtin_registry(Workspace(self.root), self.log)[0]),
             *lead_tools(True)))[0]
         self.batch(tools, assignment())
-        # Messages from before their ID named the record have a random one.
-        self.log.inbox.enqueue("mail", "task-report " + json.dumps(dict(
-            id="files", generation=1, proposal="item", evidence=evidence(artifacts=[{"path": "x"}]))),
-            sender=self.log.inbox.receipts.tasks.records["files"].claim.owner)
+        self.arrive(artifacts=[{"path": "x"}])
         self.log.inbox.record_reports()
         result, = self.batch(tools, decision("settle", outcome="ok"))
         self.assertRegex(result.text, "^Unsettled.*Artifact 1 has no digest")
 
-    def test_a_reused_report_id_with_new_content_is_a_new_report(self):
+    def test_only_an_unchanged_report_needs_no_new_decision(self):
         self.batch(self.registry(Session(reply("done"))), assignment())
-        box, tasks = self.log.inbox, self.log.inbox.receipts.tasks
-        owner = tasks.records["files"].claim.owner
+        tasks = self.log.inbox.receipts.tasks
 
-        def mail(**fields):
-            report = dict(id="files", generation=1, proposal="item", evidence=evidence(**fields))
-            box.enqueue("mail", "task-report " + json.dumps(report), sender=owner)
-            box.record_reports()
+        def arrived(**fields):
+            self.arrive(**fields)
+            self.log.inbox.record_reports()
             return tasks.records["files"]
 
-        self.assertEqual(mail().revision, 2)
-        self.assertEqual(mail().revision, 2)
-        held = mail(effects=["receipt"])
+        self.assertEqual(arrived().revision, 2)
+        self.assertEqual(arrived().revision, 2)
+        held = arrived(effects=["receipt"])
         self.assertEqual((held.revision, held.effects), (3, ("receipt",)))
-        self.assertEqual(mail(effects=["receipt"]), held)
+        self.assertEqual(arrived(effects=["receipt"]), held)
         tasks.apply(self.log, "files", "human/1", "resolve", 3, effect="receipt", decision="applied", proof="r-1")
         # The owner may have done it again since a person looked.
-        again = mail(effects=["receipt"])
+        again = arrived(effects=["receipt"])
         self.assertEqual((again.revision, again.effects), (5, ("receipt",)))
         self.assertEqual(restore(self.log.path, background.STARTED).receipts.tasks, tasks)
 
-    def test_a_worker_cannot_hide_a_failed_check_by_omitting_the_proposal(self):
+    def test_discarding_a_report_does_not_withdraw_it(self):
         self.batch(self.registry(self.worker(evidence())), assignment())
-        box = self.log.inbox
-        owner = box.receipts.tasks.records["files"].claim.owner
-        for index, fields in enumerate(({}, {"proposal": " "}), 1):
-            failed = evidence()
-            failed["checks"][0].update(status="failed", reason=f"attempt {index}")
-            report = dict(id="files", generation=1, evidence=failed, **fields)
-            number = box.enqueue("mail", "task-report " + json.dumps(report), sender=owner)
-            box.discard(number)
+        for revision in (3, 4):
+            failed = checks("failed", f"attempt {revision}")
+            self.log.inbox.discard(self.arrive(checks=failed))
             task = self.reload().records["files"]
-            self.assertEqual((task.revision, task.delivery), (2 + index, failed))
+            self.assertEqual((task.revision, task.delivery), (revision, evidence(checks=failed)))
         result, = self.batch(self.registry(), decision("settle", 4, outcome="ok"))
         self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
 
-    def test_a_report_that_cannot_be_read_does_not_leave_an_earlier_success_in_place(self):
-        failed = evidence()
-        failed["checks"][0]["status"] = "failed"
-        fields = dict(id="files", generation=1, proposal="again", evidence=failed)
-        text = json.dumps(fields)
-        cases = [text[:-3], text + "\nThe check failed.", f"```json\n{text}\n```", "[]", "", ": " + text] + [
-            json.dumps({key: value for key, value in fields.items() if key != name}) for name in ("id", "generation", "evidence")
-        ] + [json.dumps(fields | change) for change in (
-            {"id": 1}, {"id": "other"}, {"generation": "1"}, {"generation": True}, {"generation": 2}, {"evidence": {}},
-            {"evidence": "failed"}, *({"evidence": failed | {"effects": value}} for value in ("none", None, [""], [{}])),
-        )]
-        flat = json.dumps({"id": "files", "generation": 1} | failed)
-        cases = [text, f"Here it is: {text}", f"My report:\ntask-report {flat}", f"**Task-Report** {flat}",
-                 *("task-report " + case for case in cases)]
-        self.batch(self.registry(self.worker(evidence())), assignment())
-        box = self.log.inbox
-        owner = box.receipts.tasks.records["files"].claim.owner
-        for revision, case in enumerate(cases, 3):
-            with self.subTest(case):
-                box.discard(box.enqueue("mail", case, sender=owner))
-                task = self.reload().records["files"]
-                self.assertEqual((task.revision, task.delivery["text"]), (revision, case))
-                self.assertEqual(task.effects, ())
-        result, = self.batch(self.registry(), decision("settle", revision, outcome="ok"))
-        self.assertRegex(result.text, "^Unsettled.*last report could not be read. Expected effects")
-        # Other mail of the owner is no report, and nobody else can speak for it.
-        for sender, words in ((owner, "The task-report follows."), (owner, "task-reports: none"), ("c" * 32, "task-report ?")):
-            box.enqueue("mail", words, sender=sender)
-        # White space around a report is no reason to refuse it.
-        for index, words in enumerate(("task-report\n%s\n", " task-report%s"), 1):
-            report = json.dumps(fields | {"evidence": evidence(observations=str(index))})
-            box.enqueue("mail", words % report, sender=owner)
-            box.record_reports()
-            self.assertEqual(box.receipts.tasks.records["files"].revision, revision + 1 + index)
-        result, = self.batch(self.registry(), decision("settle", revision + 3, proposal="again", outcome="ok"))
-        self.assertFalse(result.is_error, result.text)
-        self.assertEqual(self.reload().records["files"].outcome, "ok")
-
-    def test_a_former_owner_that_cannot_be_read_does_not_disturb_its_successor(self):
-        self.batch(self.registry(self.worker(evidence())), assignment())
-        former = self.log.inbox.receipts.tasks.records["files"].claim.owner
-        self.log.inbox.record_reports()
-        result, = self.batch(self.registry(), decision("handoff", 2, proposal="pass"))
-        self.assertFalse(result.is_error, result.text)
-        self.batch(self.registry(Session(reply("done"))), assignment(revision=3, proposal="second", reason="next"))
-        current = self.log.inbox.receipts.tasks.records["files"].claim.owner
-        report = json.dumps(dict(id="files", generation=2, evidence=evidence()))
-        self.log.inbox.enqueue("mail", "task-report " + report, sender=current)
-        # It names the current generation, which is not its own.
-        report = json.dumps(dict(id="files", generation=2, evidence=evidence(observations="mine")))
-        self.log.inbox.enqueue("mail", "task-report " + report, sender=former)
-        self.log.inbox.record_reports()
-        task = self.reload().records["files"]
-        self.assertEqual((task.delivery, len(task.late), task.late[0]["generation"]), (evidence(), 1, 1))
-        self.assertIn("It names task files, generation 2.", task.late[0]["evidence"]["unreadable"])
-
-    def test_a_worker_learns_at_once_that_its_report_cannot_be_read(self):
-        good = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
-        wrong = "task-report " + json.dumps(dict(id="files", generation=2, evidence=evidence()))
-        twice = good.replace('"checks": ', '"checks": [], "checks": ')
-        elsewhere = good.replace('"status": ', '"effects": [], "status": ')
-        words = [good + " Done.", wrong, twice, elsewhere, "Almost there.", good]
-        worker = Session(*(self.send(text) for text in words), reply("done"))
+    def test_a_worker_learns_at_once_what_is_wrong_with_its_report(self):
+        good = evidence()
+        wrong = [({name: value for name, value in good.items() if name != "effects"}, "report_task requires an array effects"),
+                 (good | {"id": "files"}, "'id' was unexpected"), (good | {"covered": " "}, "does not match"),
+                 (good | {"effects": "none"}, "is not of type 'array'"), (good | {"effects": [""]}, "does not match"),
+                 (good | {"checks": []}, "should be non-empty"), (good | {"checks": checks("done")}, "is not one of"),
+                 (good | {"artifacts": ["a.txt"]}, "is not of type 'object'"),
+                 (good | {"artifacts": [{"path": "a", "sha256": "A" * 64}]}, "does not match"),
+                 (good | {"observations": "x" * 9000}, "up to 8 KiB"), (None, "must be a JSON object")]
+        worker = Session(*(report(arguments) for arguments, _ in wrong), report(good), reply("done"))
         self.batch(self.registry(worker), assignment())
-        self.assertEqual([row.text for row in self.log.inbox.pending()], words)
-        first, second, third, fourth, *others = self.results()
-        self.assertIn("cannot read this report. Expected one JSON object after task-report and no other text. Send", first["text"])
-        self.assertIn("cannot read this report. It names task files, generation 2. Send", second["text"])
-        self.assertIn("cannot read this report. Use each field only once. Send", third["text"])
-        self.assertIn("cannot read this report. Expected effects once, inside evidence", fourth["text"])
-        self.assertEqual([row["text"] for row in others], [f"Queued message #{n}. Delivery is pending." for n in (5, 6)])
-        result, = self.batch(self.registry(), decision("settle", 6, outcome="ok"))
+        *refused, accepted = self.results()
+        for row, (_, words) in zip(refused, wrong, strict=True):
+            self.assertTrue(row["is_error"])
+            self.assertIn(words, row["text"])
+        self.assertEqual((accepted["is_error"], len(self.log.inbox.pending())), (False, 1))
+        result, = self.batch(self.registry(), decision("settle", outcome="ok"))
         self.assertFalse(result.is_error, result.text)
-
-    def test_only_the_report_of_an_owner_to_its_lead_follows_the_protocol(self):
-        from wippen.core.events import EventLog
-
-        words = ["task-report.md is ready", "task-report-v2 is in docs", "./task-report is old", "task-reports: none",
-                 ".task-report is the output file", "task-report/ is empty",
-                 r"task-report\notes.txt is ready", r".\task-report is empty", "task-report\\ is a folder",
-                 r"task-report\n.txt changed", r"task-report\.gitignore changed", r"task-report\1\logs copied",
-                 "I checked the column 'evidence': all rows are populated.", 'The field "evidence": see the docs.',
-                 "The task-report follows.", "task-report missing. Send it again."]
-        sibling = self.enterContext(EventLog(self.log.path.parent))
-        sibling.append("session.started", task="Peer", **background.STARTED)
-        self.enterContext(self.log.agents.child(sibling.agents))
-        for teams, call, peer, count in (
-            (False, ToolCall("c", "run_subagent", dict(task="Check", access="read")), self.log, len(words)),
-            (True, ToolCall("d", "run_subagent", dict(task="Check", access="read")), self.log, len(words)),
-            (True, assignment(id="other", proposal="other"), sibling, len(words)),
-            (True, assignment(), self.log, len(words) - 1),
-        ):
-            with self.subTest(teams=teams, call=call.id, sibling=peer is sibling):
-                before = len(peer.inbox.pending())
-                worker = Session(*(self.send(text, peer.session_id) for text in words), reply("done"))
-                result, = self.batch(self.registry(worker, teams=teams), call)
-                self.assertFalse(result.is_error, result.text)
-                self.assertEqual([row.text for row in peer.inbox.pending()][before:], words)
-                self.assertEqual(sum("cannot read" not in row["text"] for row in self.results()), count)
-        self.batch(self.registry(), decision("inspect"))
-        records = self.log.inbox.receipts.tasks.records
-        self.assertIsNone(records["other"].delivery)
-        self.assertEqual(records["files"].delivery["text"], words[-1])
 
     def test_a_report_that_never_arrives_does_not_leave_an_earlier_success_in_place(self):
         from wippen.core.inbox import MAX_PENDING, InboxError
         from wippen.repl.team_view import resolve
 
-        failed = evidence(effects=["receipt"])
-        failed["checks"][0]["status"] = "failed"
-
-        def text(key, said):
-            return "task-report " + json.dumps(dict(id=key, generation=1, evidence=said))
+        failed = evidence(effects=["receipt"], checks=checks("failed"))
 
         def full(*_):
             for index in range(MAX_PENDING):
@@ -792,32 +699,30 @@ class LeadTests(TestCase):
                     self.log.inbox.enqueue("mail", "note", sender="c" * 32)
                 except InboxError:
                     break
+            return report(failed)
 
-        def send_to_self(key):
-            def step(*_):
-                owner = self.log.inbox.receipts.tasks.records[key].claim.owner
-                return self.send(text(key, failed), owner)
-            return step
+        def stopped(*_):
+            interrupted = patch.object(self.log.inbox, "enqueue", side_effect=KeyboardInterrupt)
+            interrupted.start()
+            self.addCleanup(interrupted.stop)
+            return report(failed)
 
         cases = {
-            "too long": lambda key: self.send(text(key, failed | {"observations": "x" * 9000})),
-            "unknown target": lambda key: self.send(text(key, failed), "d" * 32),
-            "self": send_to_self,
-            "inbox full": lambda key: lambda *_: full() or self.send(text(key, failed)),
-            "wrong field": lambda key: reply(calls=(ToolCall("s", "send_message", dict(
-                target=self.log.session_id, message=text(key, failed))),)),
-            "empty text": lambda key: reply(calls=(ToolCall("s", "send_message", dict(
-                target=self.log.session_id, text="", message=text(key, failed))),)),
-            "broken arguments": lambda key: reply(calls=(ToolCall("s", "send_message", None),)),
-            "turn limit": lambda key: self.send(text(key, failed)),
+            "too long": report(failed | {"observations": "x" * 9000}),
+            "inbox full": full,
+            "missing field": report({name: value for name, value in failed.items() if name != "next"}),
+            "broken arguments": report(None),
+            "turn limit": report(failed),
+            "cancelled": stopped,
         }
         for name, last in cases.items():
             with self.subTest(name):
                 key = name.replace(" ", "_")
-                worker = Session(self.send(text(key, evidence())), last(key), reply("done"))
+                worker = Session(report(evidence()), last, reply("done"))
                 limit = 2 if name == "turn limit" else None
                 tools = ToolRegistry((self.subagent(worker, teams=True, max_turns=limit), *lead_tools(True)))
                 self.batch(tools, assignment(id=key, proposal=key))
+                patch.stopall()
                 self.assertTrue(self.results()[-1]["is_error"])
                 self.batch(self.registry(), decision("inspect", id=key))
                 task = self.reload().records[key]
@@ -831,70 +736,54 @@ class LeadTests(TestCase):
                 for row in self.log.inbox.pending():
                     self.log.inbox.discard(row.sequence)
 
-    def report_in_many_forms(self, corrected):
-        failed = evidence(effects=["receipt"])
-        failed["checks"][0]["status"] = "failed"
-        for index, form in enumerate((
-            # A line break and quotes that the model escaped once too often, or another kind of quote.
-            lambda text, _: dict(text="task-report\\n" + json.dumps(text)[1:-1]),
-            lambda _, report: dict(text="task-report\\n\\n" + json.dumps(report | report.pop("evidence"))),
-            lambda text, _: dict(text=json.dumps("task-report " + text)),
-            lambda _, report: dict(text="task-report\\n" + json.dumps(report | report.pop("evidence"))),
-            lambda text, _: dict(text=json.dumps(text)[1:-1]),
-            lambda _, report: dict(text=repr(report)),
-            lambda text, _: dict(text="task-report " + json.dumps(text)),
-            # Wrong arguments, which the tool refuses.
-            lambda _, report: dict(text=report),
-            lambda _, report: dict(text={"report": report}),
-            lambda _, report: report,
-            lambda text, _: dict(content=text),
-            lambda text, _: dict(text="See details.", details=text),
-            lambda text, _: dict(text=text.replace('["receipt"]', "[]"), message=text),
-            lambda text, _: dict(text=[text]),
-            lambda text, _: dict(text=[{"type": "text", "text": "task-report " + text}]),
-            lambda text, _: dict(text=text.replace('["receipt"]', "[]"), effects=["receipt"]),
-        )):
-            with self.subTest(index):
-                key = f"files{index}"
-                report = dict(id=key, generation=1, evidence=failed)
-                said = {"target": self.log.session_id, **form(json.dumps(report), report)}
-                good = self.send("task-report " + json.dumps(dict(id=key, generation=1, evidence=evidence())))
-                steps = [good, reply(calls=(ToolCall("s", "send_message", said),))]
-                worker = Session(*(reversed(steps) if corrected else steps), reply("done"))
-                self.batch(self.registry(worker), assignment(id=key, proposal=key))
-                self.batch(self.registry(), decision("inspect", id=key))
-                task = self.reload().records[key]
-                self.assertEqual("unreadable" in task.delivery, not corrected)
-                self.assertEqual(task.effects, ("receipt",))
+    def test_a_refused_report_keeps_its_effects_wherever_they_stand(self):
+        held = evidence(effects=["receipt"], checks=checks("failed"))
+        rest = {name: value for name, value in held.items() if name != "effects"}
+        receipt = ("receipt",)
+        cases = [
+            (held | {"id": "files"}, receipt), ({"effects": ["receipt"]}, receipt),
+            ({"evidence": held}, receipt), ({"report": {"evidence": held}}, receipt), ({"reports": [held]}, receipt),
+            (rest | {"next": {"effects": ["receipt"]}}, receipt), (evidence() | {"extra": {"effects": ["receipt"]}}, receipt),
+            # The list, or all of it, as JSON text.
+            (rest | {"effects": '["receipt"]'}, receipt), ({"evidence": json.dumps(held)}, receipt),
+            ({"evidence": json.dumps({"report": json.dumps(held)})}, receipt),
+            (rest | {"effects": [" receipt ", {"name": "x"}, {}, " ", None]}, ("receipt", '{"name": "x"}')),
+            (rest | {"effects": ["first"], "more": {"effects": ["second"]}}, ("first", "second")),
+            (rest | {"effects": "none", "more": {"effects": ["receipt"]}}, receipt),
+            # These hold no list.
+            (rest, ()), (rest | {"effects": "receipt"}, ()), (rest | {"effects": None}, ()), (rest | {"effects": "["}, ()),
+            (rest | {"next": '"effects": ["receipt"]'}, ()), (rest | {"effects": "[" * 100_000}, ()), (None, ()),
+        ]
+        for index, (arguments, effects) in enumerate(cases):
+            for corrected in (False, True):
+                with self.subTest(index=index, corrected=corrected):
+                    key = f"files{index}{corrected}"
+                    steps = [report(evidence()), report(arguments)]
+                    worker = Session(*(reversed(steps) if corrected else steps), reply("done"))
+                    self.batch(self.registry(worker), assignment(id=key, proposal=key))
+                    self.batch(self.registry(), decision("inspect", id=key))
+                    task = self.reload().records[key]
+                    self.assertEqual((task.effects, "unreadable" in task.delivery), (effects, not corrected))
+                    result, = self.batch(self.registry(), decision(
+                        "settle", task.revision, id=key, proposal=key + "s", outcome="ok"))
+                    self.assertEqual(result.is_error, bool(effects) or not corrected, result.text)
+                    if result.is_error:  # Make room for the next case.
+                        tasks = self.log.inbox.receipts.tasks
+                        for number, effect in enumerate(effects):
+                            tasks.apply(self.log, key, f"{key}/{number}", "resolve", tasks.records[key].revision,
+                                        effect=effect, decision="applied", proof="Seen")
+                        tasks.apply(self.log, key, key + "/drop", "drop", tasks.records[key].revision, reason="Checked")
 
-    def test_a_failure_counts_however_the_worker_wrote_it(self):
-        self.report_in_many_forms(corrected=False)
-
-    def test_a_correction_keeps_the_effects_however_the_worker_wrote_them(self):
-        self.report_in_many_forms(corrected=True)
-
-    def test_a_writer_cannot_clear_a_list_by_resending_after_a_format_error(self):
-        for key, effects in (("pending", ["receipt"]), ("clear", []), ("wrapped", ["receipt"]), ("comma", ["receipt"])):
+    def test_a_writer_cannot_clear_a_list_with_its_next_report(self):
+        for key, effects in (("pending", ["receipt"]), ("clear", []), ("missing", None)):
             with self.subTest(key):
-                good = dict(id=key, generation=1, evidence=evidence())
-                first = json.dumps(good | {"evidence": evidence(effects=effects)})
-                if key == "wrapped":
-                    text = json.dumps({"data": first})
-                elif key == "comma":
-                    text = first.replace('["receipt"]', '["receipt",]')
-                else:
-                    text = json.dumps(first)
-                worker = Session(self.send("task-report " + text),
-                                 self.send("task-report " + json.dumps(good)), reply("done"))
-                call = assignment(id=key, proposal=key)
-                write = lambda: (background.read_file_tool(self.root), *AGENT_TOOLS)
-                tools = ToolRegistry((self.subagent(worker, teams=True, write=write), *lead_tools(True)))
-                self.batch(tools, replace(call, arguments=call.arguments | {"access": "write"}))
-                result, = self.batch(self.registry(), decision("settle", 3, id=key, proposal=key + "s", outcome="ok"))
+                refused = evidence(effects=effects, id=key)
+                worker = Session(report(refused), report(evidence()), reply("done"))
+                result, = self.batch(self.writer(worker), self.writing(key))
+                self.assertFalse(result.is_error, result.text)
+                result, = self.batch(self.registry(), decision("settle", 3 if effects else 2, id=key, proposal=key + "s", outcome="ok"))
                 task = self.reload().records[key]
-                self.assertEqual(task.effects, tuple(effects))
-                self.assertEqual(result.is_error, bool(effects))
-                self.assertEqual(task.outcome, None if effects else "ok")
+                self.assertEqual((task.effects, task.outcome), (tuple(effects or ()), None if effects else "ok"))
 
     def test_the_ledger_keeps_no_more_of_an_unsent_report_than_a_message_holds(self):
         from wippen.core.inbox import MAX_BYTES
@@ -904,53 +793,36 @@ class LeadTests(TestCase):
                                    ("many", dict(effects=["x" * 100_000]), "The report lists more uncertain effects"),
                                    ("wide_many", dict(effects=["界" * 2800]), "The report lists more uncertain effects")):
             with self.subTest(key):
-                report = "task-report " + json.dumps(dict(id=key, generation=1, evidence=evidence(**said)), ensure_ascii=False)
-                self.batch(self.registry(Session(self.send(report), reply("done"))), assignment(id=key, proposal=key))
+                arguments = evidence(**said)
+                self.batch(self.registry(self.worker(arguments)), assignment(id=key, proposal=key))
                 self.batch(self.registry(), decision("inspect", id=key))
                 task = self.reload().records[key]
                 kept = task.delivery["text"]
-                self.assertTrue(report.startswith(kept))
+                self.assertTrue(json.dumps(arguments, ensure_ascii=False).startswith(kept))
                 self.assertIn(len(kept.encode()), range(MAX_BYTES - 2, MAX_BYTES + 1))
                 effect, = task.effects
                 self.assertIn(effects, effect)
                 self.assertLess(len(effect), 100)
 
     def test_other_calls_that_fail_say_nothing_about_the_task(self):
-        from wippen.core.events import EventLog
-
-        sibling = self.enterContext(EventLog(self.log.path.parent))
-        sibling.append("session.started", task="Peer", **background.STARTED)
-        report = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
-        notes = [dict(message="Checking the docs."), dict(content="Checking the docs."), {}, dict(text=None), dict(text=5),
-                 dict(text={"note": "Checking the docs."}), dict(text="Checking the docs.", priority=2)]
-        worker = Session(self.send(report), self.send("note " * 2000), self.send(report, sibling.session_id),
-                         *(reply(calls=(ToolCall("s", "send_message", {"target": self.log.session_id, **note}),)) for note in notes),
-                         reply(calls=(ToolCall("r", "read_file", {"path": "task-report missing"}),)), reply("done"))
+        text = json.dumps(evidence(effects=["receipt"], checks=checks("failed")))
+        worker = Session(report(evidence()), self.send("note " * 2000), self.send(text, "d" * 32),
+                         reply(calls=(ToolCall("s", "send_message", {"report_task": text}),)),
+                         reply(calls=(ToolCall("r", "read_file", {"path": "report_task", "effects": ["receipt"]}),)), reply("done"))
         self.batch(self.registry(worker), assignment())
-        self.assertEqual([row["is_error"] for row in self.results()], [False] + [True] * (len(notes) + 3))
+        self.assertEqual([row["is_error"] for row in self.results()], [False] + [True] * 4)
         result, = self.batch(self.registry(), decision("settle", outcome="ok"))
         self.assertFalse(result.is_error, result.text)
 
-    def test_a_report_that_arrived_counts_once_even_if_the_owner_journal_does_not_show_it(self):
-        report = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
-        box = self.log.inbox
-        # The tool reported an error, or an older version chose the message ID.
-        for key, change in (("unsure", patch.object(box, "_sync_directory", side_effect=OSError)),
-                            ("older", patch("wippen.tools.agent_messages.message_id", return_value="e" * 32))):
-            with self.subTest(key):
-                worker = Session(self.send(report.replace("files", key)), reply("done"))
-                with change:
-                    self.batch(self.registry(worker), assignment(id=key, proposal=key))
-                self.assertEqual(self.results()[0]["is_error"], key == "unsure")
-                result, = self.batch(self.registry(), decision("settle", id=key, proposal=key + "s", outcome="ok"))
-                self.assertFalse(result.is_error, result.text)
+    def test_a_report_that_arrived_counts_even_if_its_tool_reported_an_error(self):
+        with patch.object(self.log.inbox, "_sync_directory", side_effect=OSError):
+            self.batch(self.registry(self.worker(evidence())), assignment())
+        self.assertTrue(self.results()[0]["is_error"])
+        result, = self.batch(self.registry(), decision("settle", outcome="ok"))
+        self.assertFalse(result.is_error, result.text)
 
-    def test_mail_that_arrives_while_the_owner_stops_comes_before_an_unsent_report(self):
-        def text(status, **said):
-            check = dict(criterion="config", conditions="fresh", status=status, reason="read back")
-            return "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence(checks=[check], **said)))
-
-        worker = Session(self.send(text("passed")), self.send(text("failed", observations="x" * 9000)), reply("done"))
+    def test_a_report_that_arrives_while_the_owner_stops_comes_before_an_unsent_one(self):
+        worker = Session(report(evidence()), report(evidence(checks=checks("failed"), observations="x" * 9000)), reply("done"))
         self.batch(self.registry(worker), assignment())
         box = self.log.inbox
         record, calls = box.record_reports, []
@@ -966,19 +838,15 @@ class LeadTests(TestCase):
         self.assertEqual((task.revision, task.delivery["unreadable"], task.gaps), (3, "It never reached the lead.", ()))
 
     def test_a_report_that_cannot_be_recorded_is_an_error(self):
-        long = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence(observations="x" * 9000)))
-        self.batch(self.registry(Session(self.send(long), reply("done"))), assignment())
+        self.batch(self.registry(self.worker(evidence(observations="x" * 9000))), assignment())
         with patch.object(self.log, "append", side_effect=OSError("disk full")), self.assertRaisesRegex(OSError, "disk full"):
             check_holds(self.log)
 
     def test_a_report_that_arrives_later_replaces_one_that_did_not(self):
-        report = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence()))
-        long = "task-report " + json.dumps(dict(id="files", generation=1, evidence=evidence(observations="x" * 9000)))
-        held = long.replace('"effects": []', '"effects": ["receipt"]')
-        for key, first, effects in (("files", long, ()), ("held", held, ("receipt",))):
+        for key, effects in (("files", ()), ("held", ("receipt",))):
             with self.subTest(key):
-                words = [text.replace('"files"', f'"{key}"') for text in (first, report)]
-                worker = Session(*(self.send(text) for text in words), reply("done"))
+                long = evidence(observations="x" * 9000, effects=list(effects))
+                worker = Session(report(long), report(evidence()), reply("done"))
                 self.batch(self.registry(worker), assignment(id=key, proposal=key))
                 self.batch(self.registry(), decision("inspect", id=key))
                 task = self.reload().records[key]
@@ -987,51 +855,29 @@ class LeadTests(TestCase):
                 self.batch(self.registry(), decision("inspect", id=key))
                 self.assertEqual(self.reload().records[key], task)
 
-    def test_a_report_keeps_its_uncertain_effects_when_nobody_can_read_the_rest(self):
-        held = evidence(effects=["receipt"])
-        fields = dict(id="files", generation=1, evidence=held)
-        for index, (words, effects) in enumerate((
-            (json.dumps({"report": fields}), ("receipt",)),
-            (json.dumps(fields | {"evidence": evidence(), "effects": ["receipt"]}), ("receipt",)),
-            (json.dumps(fields | {"effects": ["second"]}), ("receipt", "second")),
-            (json.dumps(fields | {"id": "typo"}), ("receipt",)), (json.dumps(fields | {"generation": 2}), ("receipt",)),
-            (json.dumps(fields) + " Done.", ("receipt",)), (json.dumps({"generation": 1} | held), ("receipt",)),
-            (json.dumps(fields | {"evidence": held | {"effects": ["receipt", {"name": "x"}, {}, " "]}}), ("receipt", '{"name": "x"}')),
-            (json.dumps(fields)[:-1], ("receipt",)), ("{files} " + json.dumps(fields), ("receipt",)),
-            (json.dumps({"data": {"report": fields}}), ("receipt",)), (json.dumps([fields]), ("receipt",)),
-            (json.dumps(fields)[:-2] + ', "effects": []}}', ("receipt",)),
-            (json.dumps({"effects": "none"} | fields), ("receipt",)),
-            (json.dumps(fields).split('"receipt"')[0], ()), (json.dumps(fields | {"evidence": held | {"effects": "receipt"}}), ()),
-        )):
-            with self.subTest(words):
-                key = f"files{index}"
-                words = words.replace('"id": "files"', f'"id": "{key}"')
-                good = json.dumps(dict(id=key, generation=1, evidence=evidence()))
-                worker = Session(self.send("task-report " + words), self.send("task-report " + good), reply("done"))
-                self.batch(self.registry(worker), assignment(id=key, proposal=key))
-                result, = self.batch(self.registry(), decision("settle", 3, id=key, proposal=key + "s", outcome="ok"))
-                task = self.reload().records[key]
-                self.assertEqual((task.effects, result.is_error, task.outcome), (effects, bool(effects), None if effects else "ok"))
+    def writer(self, worker):
+        write = lambda: (background.read_file_tool(self.root), *AGENT_TOOLS)
+        return ToolRegistry((self.subagent(worker, teams=True, write=write), *lead_tools(True)))
+
+    def writing(self, key):
+        call = assignment(id=key, proposal=key)
+        return replace(call, arguments=call.arguments | {"access": "write"})
 
     def test_a_person_checks_a_writer_whose_last_report_hides_its_effects(self):
-        for access, words, effects in (("write", '{"id":"files"', 1), ("write", '{"evidence":{"effects":[]}}', 0),
-                                       ("read", '{"id":"files"', 0),
-                                       ("write", '{"id":"files","generation":1,"evidence":{"covered":"all"}}', 1),
-                                       ("write", '{"evidence":{"effects":[]},"effects":"receipt"}', 1),
-                                       ("write", '{"evidence":{"effects":[]},"effects":["rec', 1)):
-            with self.subTest(access=access, words=words):
-                key = f"files{len(self.log.inbox.receipts.tasks.records)}"
-                words = words.replace('"id":"files"', f'"id":"{key}"')
-                call = assignment(id=key, proposal=key)
-                call = replace(call, arguments=call.arguments | {"access": access})
-                worker = Session(self.send("task-report " + words), reply("done"))
-                write = lambda: (background.read_file_tool(self.root), *AGENT_TOOLS)
-                tools = ToolRegistry((self.subagent(worker, teams=True, write=write), *lead_tools(True)))
-                result, = self.batch(tools, call)
+        nothing = evidence(id="files")
+        for index, (write, arguments, holds) in enumerate((
+            (True, None, 1), (False, None, 0), (True, nothing, 0), (True, nothing | {"effects": "[]"}, 0),
+            (True, {"covered": "all"}, 1), (True, nothing | {"effects": "none"}, 1),
+            (True, nothing | {"more": {"effects": "receipt"}}, 1),
+        )):
+            with self.subTest(index):
+                key = f"files{index}"
+                call = self.writing(key) if write else assignment(id=key, proposal=key)
+                result, = self.batch(self.writer(self.worker(arguments)), call)
                 self.assertFalse(result.is_error, result.text)
                 result, = self.batch(self.registry(), decision("retire", 2, id=key, proposal=key + "r", reason="Stopped"))
                 task = self.reload().records[key]
-                self.assertEqual((len(task.effects), result.is_error), (effects, bool(effects)))
+                self.assertEqual((len(task.effects), result.is_error), (holds, bool(holds)))
 
     def test_discard_cannot_remove_a_report_that_arrived_after_the_snapshot(self):
         from wippen.core.inbox import InboxError
@@ -1040,13 +886,10 @@ class LeadTests(TestCase):
         box = self.log.inbox
         first, = box.pending()
         pending = box.pending
-        failed = evidence()
-        failed["checks"][0]["status"] = "failed"
-        report = dict(id="files", generation=1, proposal="again", evidence=failed)
 
         def concurrent_send():
             rows = pending()
-            number = box.enqueue("mail", "task-report " + json.dumps(report), sender=first.sender)
+            number = self.arrive(checks=checks("failed"))
             self.assertEqual(number, first.sequence + 1)
             return rows
 
@@ -1060,48 +903,39 @@ class LeadTests(TestCase):
     def test_the_last_of_several_reports_counts(self):
         self.batch(self.registry(Session(reply("done"))), assignment())
         box = self.log.inbox
-        owner = box.receipts.tasks.records["files"].claim.owner
+        former = box.receipts.tasks.records["files"].claim.owner
 
-        def mail(status):
-            check = dict(criterion="smoke test", conditions="fresh", status=status, reason="ran it")
-            report = dict(id="files", generation=1, proposal="item", evidence=evidence(checks=[check]))
-            box.enqueue("mail", "task-report " + json.dumps(report), sender=owner)
+        def arrived(status, sender=former):
+            self.arrive(sender, checks=checks(status))
+            box.record_reports()
+            return box.receipts.tasks.records["files"]
 
-        # All of it is still waiting for the model, so every look sees every message again.
+        # All of it is still waiting for the model, so every look sees every report again.
         for status, revision in (("failed", 2), ("passed", 3), ("passed", 3), ("failed", 4)):
-            mail(status)
-            box.record_reports()
-            task = self.reload().records["files"]
-            box.record_reports()
+            task = arrived(status)
             self.assertEqual((task.revision, task.delivery["checks"][0]["status"]), (revision, status))
-            self.assertEqual(self.log.inbox.receipts.tasks.records["files"], task)
-        # A person can discard mail that the ledger already knows. The next report still follows it.
+            box.record_reports()
+            self.assertEqual(box.receipts.tasks.records["files"], task)
+            self.assertEqual(self.reload().records["files"], task)
+        # A person can discard one that the ledger already knows. The next report still follows it.
         for status, revision in (("passed", 5), ("failed", 6)):
             box.discard(box.pending()[-1].sequence)
-            mail(status)
-            box.record_reports()
-            task = box.receipts.tasks.records["files"]
+            task = arrived(status)
             self.assertEqual((task.revision, task.delivery["checks"][0]["status"]), (revision, status))
         result, = self.batch(self.registry(), decision("settle", 6, outcome="ok"))
         self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
         # A former owner that repeats itself is no news either.
         self.batch(self.registry(), decision("retire", 7, reason="Stopped"))
-        mail("failed")
-        box.record_reports()
-        self.assertEqual(self.reload().records["files"].revision, 8)
-        mail("passed")
-        box.record_reports()
-        task = self.reload().records["files"]
+        self.assertEqual(arrived("failed").revision, 8)
+        task = arrived("passed")
         self.assertEqual((task.revision, len(task.late), task.delivery), (9, 1, None))
         # The same words from the next owner are its own report.
         self.batch(self.registry(Session(reply("done"))), assignment(revision=9, proposal="second", reason="Continue"))
-        owner = self.log.inbox.receipts.tasks.records["files"].claim.owner
-        check = dict(criterion="smoke test", conditions="fresh", status="passed", reason="ran it")
-        report = dict(id="files", generation=2, proposal="item", evidence=evidence(checks=[check]))
-        self.log.inbox.enqueue("mail", "task-report " + json.dumps(report), sender=owner)
-        self.log.inbox.record_reports()
-        task = self.log.inbox.receipts.tasks.records["files"]
-        self.assertEqual((task.revision, task.delivery), (11, report["evidence"]))
+        task = arrived("passed", box.receipts.tasks.records["files"].claim.owner)
+        self.assertEqual((task.revision, task.delivery), (11, evidence()))
+        # A late one cannot replace it.
+        task = arrived("failed", former)
+        self.assertEqual((task.revision, len(task.late), task.delivery), (12, 2, evidence()))
 
     def test_a_reported_name_stands_for_the_file_that_its_owner_opened_by_it(self):
         from wippen.core.events import EventLog
@@ -1121,7 +955,7 @@ class LeadTests(TestCase):
                            file_version={"path": full(target), "sha256": digit * 64})
 
             def send():
-                log.append("tool.started", turn=1, call_id="s", name="send_message", arguments={})
+                log.append("tool.started", turn=1, call_id="s", name="report_task", arguments={})
                 return message_id(log.session_id, log.sequence)
 
             read("b", "b", "2")
@@ -1152,83 +986,21 @@ class LeadTests(TestCase):
             self.assertEqual(reported_files(log.path, log.session_id, first, {"artifacts": artifacts}), expected)
         self.assertEqual(reported_files(log.path, log.session_id, "0" * 32, {"artifacts": [{"path": "a"}]}), [unknown])
 
-    def test_an_older_log_that_left_out_reports_never_ends_on_an_earlier_one(self):
-        def build(*reports, discard=False, read=0):
-            """Mail as an older version recorded it: only the first report under each proposal ID."""
-            tasks = self.log.inbox.receipts.tasks
-            key = f"files{len(tasks.records)}"
-            result, = self.batch(self.registry(Session(reply("done"))), assignment(id=key, proposal=key))
-            self.assertFalse(result.is_error, result.text)
-            owner, used = tasks.records[key].claim.owner, set()
-            for proposal, status in reports:
-                check = dict(criterion="startup", conditions="fresh", status=status, reason=status)
-                report = evidence(checks=[check], effects=["receipt"] if proposal == "held" else [])
-                self.log.inbox.enqueue("mail", "task-report " + json.dumps(
-                    dict(id=key, generation=1, proposal=proposal, evidence=report)), sender=owner)
-                row = self.log.inbox.pending()[-1]
-                if proposal not in used:
-                    tasks.apply(self.log, key, f"owner/{owner}/{proposal}", "deliver", tasks.records[key].revision,
-                                owner=owner, generation=1, evidence=report, message=row.id)
-                used.add(proposal)
-            with patch.object(self.log.inbox, "record_reports"):
-                if discard:
-                    self.log.inbox.discard(self.log.inbox.pending()[-1].sequence)
-                if read:
-                    self.log.inbox.commit(self.log.inbox.pending()[:read], turn=1)
-            for _ in range(2):
-                self.reload()
-                self.log.inbox.record_reports()
-            task = self.log.inbox.receipts.tasks.records[key]
-            self.assertEqual(self.reload().records[key], task)
-            result, = self.batch(self.registry(), decision("settle", task.revision, id=key, proposal="settle" + key,
-                                                           outcome="ok"))
-            for row in self.log.inbox.pending():
-                self.log.append("inbox.discarded", id=row.id, sequence=row.sequence)
-            return task, result
-
-        first, passed, failed = ("retry", "failed"), ("retry", "passed"), ("final", "failed")
-        for reports in ((first, passed, failed), (first, passed, passed, failed),
-                        # The second one says the same as the last.
-                        (("retry", "unchecked"), first, passed, failed)):
-            with self.subTest(reports):
-                task, result = build(*reports)
-                self.assertEqual((task.delivery["checks"][0]["status"], len(task.late)), ("failed", len(reports) - 2))
-                self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
-        # The one that was left out is the last.
-        task, result = build(("retry", "passed"), ("final", "passed"), first)
-        self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
-        task, result = build(first, failed, passed)
-        self.assertFalse(result.is_error, result.text)
-        # The model has already read what the older version recorded last.
-        task, result = build(first, ("final", "passed"), first, read=2)
-        self.assertRegex(result.text, "^Unsettled.*Check 1 failed")
-        # Nothing shows any more where the discarded one stood.
-        for reports in ((first, passed, failed), (first, passed, passed, failed),
-                        (("retry", "unchecked"), first, passed, failed)):
-            with self.subTest(reports, discarded=True):
-                task, result = build(*reports, discard=True)
-                self.assertIsNone(task.delivery)
-                self.assertEqual(len(task.late), len(reports) - 1)
-                self.assertRegex(result.text, "not delivered evidence. An older log does not show")
-        task, _ = build(("held", "passed"), ("held", "failed"), failed)
-        self.assertEqual(task.effects, ("receipt",))
-
-    def test_an_older_log_does_not_count_its_pending_report_twice(self):
+    def test_a_recorded_text_report_still_counts_but_a_pending_one_is_a_message(self):
         self.batch(self.registry(Session(reply("done"))), assignment())
         box, tasks = self.log.inbox, self.log.inbox.receipts.tasks
         owner = tasks.records["files"].claim.owner
-        report = evidence(effects=["receipt missing"])
-        box.enqueue("mail", "task-report " + json.dumps(dict(id="files", generation=1, proposal="item", evidence=report)),
-                    sender=owner)
-        pending, = box.pending()
-        # An older version named the record after the worker's proposal.
-        tasks.apply(self.log, "files", f"owner/{owner}/item", "deliver", 1, owner=owner, generation=1, evidence=report,
-                    message=pending.id)
-        tasks.apply(self.log, "files", "human/1", "resolve", 2, effect="receipt missing", decision="applied", proof="r-1")
+        text = "task-report " + json.dumps(dict(id="files", generation=1, proposal="item", evidence=evidence()))
+        for _ in range(2):
+            box.enqueue("mail", text, sender=owner)
+        # An older version recorded the first one like this.
+        tasks.apply(self.log, "files", f"owner/{box.pending()[0].id}", "deliver", 1, owner=owner, generation=1,
+                    evidence=evidence(), message=box.pending()[0].id, sequence=1)
         before = self.reload().records["files"]
         self.log.inbox.record_reports()
         self.assertEqual(self.log.inbox.receipts.tasks.records["files"], before)
-        self.assertEqual((before.revision, before.effects), (3, ()))
+        result, = self.batch(self.registry(), decision("settle", outcome="ok"))
+        self.assertFalse(result.is_error, result.text)
 
     def test_an_unconfirmed_message_is_not_sent_again(self):
         from wippen.core.events import EventLog
