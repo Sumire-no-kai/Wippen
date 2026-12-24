@@ -280,8 +280,11 @@ class Installed(InstalledCase):
             finally:
                 if proc.poll() is None:
                     proc.kill()
-                self.server.release.set()
+                # In a virtual environment on Windows, python.exe starts the
+                # interpreter as a child that ends a moment later. The pipes
+                # close with it. Released earlier, it could log one more event.
                 proc.communicate(timeout=10)
+                self.server.release.set()
         self.assertNotEqual(proc.returncode, 0)
         files = list(self.logs.glob("*.jsonl"))
         lead, = [p for p in files if "parent_session_id" not in records(p)[0]["data"]]
