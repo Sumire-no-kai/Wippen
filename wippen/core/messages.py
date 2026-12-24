@@ -14,6 +14,24 @@ ProtocolName = str
 FINAL_TURN = "This is the last turn. Use the information you have, and say what is still missing."
 
 
+def _valid_text(value):
+    """Join split surrogate pairs and replace single halves with U+FFFD, at any depth.
+
+    A model or a file name can contain half a character. UTF-8 cannot encode it,
+    so in the history it would make every later request fail.
+    """
+    if isinstance(value, str):
+        try:
+            value.encode()
+        except UnicodeEncodeError:
+            return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    elif isinstance(value, dict):
+        return {_valid_text(key): _valid_text(item) for key, item in value.items()}
+    elif isinstance(value, (list, tuple)):
+        return type(value)([_valid_text(item) for item in value])
+    return value
+
+
 @dataclass(frozen=True)
 class ToolCall:
     """A call identified by the ID needed for its result."""
@@ -21,6 +39,10 @@ class ToolCall:
     id: str
     name: str
     arguments: object
+
+    def __post_init__(self) -> None:
+        for name in ("id", "name", "arguments"):
+            object.__setattr__(self, name, _valid_text(getattr(self, name)))
 
 
 @dataclass(frozen=True)
@@ -124,6 +146,9 @@ class NativeContent:
     protocol: ProtocolName
     items: tuple[dict, ...]
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "items", _valid_text(self.items))
+
     def for_protocol(self, protocol: ProtocolName) -> tuple[dict, ...]:
         """Check ownership before forwarding the opaque items without rewriting them."""
         if self.protocol != protocol:
@@ -159,9 +184,13 @@ def _without_empty_text(blocks: tuple[ContentBlock, ...]) -> tuple[ContentBlock,
 def _check_content(message: UserMessage | ToolResult) -> None:
     blocks = message.content_blocks
     if blocks == ():
+        object.__setattr__(message, "text", _valid_text(message.text))
         return
     if text_projection(blocks) != message.text:
         raise ValueError("The text projection must match its content blocks.")
+    blocks = tuple(replace(block, text=_valid_text(block.text)) if isinstance(block, TextBlock) else block for block in blocks)
+    object.__setattr__(message, "content_blocks", blocks)
+    object.__setattr__(message, "text", text_projection(blocks))
     if all(isinstance(block, TextBlock) for block in blocks):
         # Keep the original string representation for text-only requests and v1 logs.
         object.__setattr__(message, "content_blocks", ())
@@ -174,6 +203,9 @@ class AssistantMessage:
     text: str
     calls: tuple[ToolCall, ...] = ()
     native: NativeContent | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "text", _valid_text(self.text))
 
 
 @dataclass(frozen=True)
