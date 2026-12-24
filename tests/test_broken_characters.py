@@ -5,6 +5,7 @@ import json
 import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -12,10 +13,13 @@ import test_chat_completions
 import test_gemini_interactions
 import test_openai_responses
 from catalog_fixture import cli_main
+from test_resume import STARTED
 from wippen import cli
 from wippen.core.attachments import TextBlock
+from wippen.core.events import EventLog
 from wippen.core.messages import AssistantMessage, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, message_record
-from wippen.core.sessions import _message
+from wippen.core.saved_outputs import SavedOutput
+from wippen.core.sessions import ResumeError, _message, restore
 
 HALF, SPLIT = "a\ud83d", "\ud83d\ude00"
 
@@ -75,6 +79,53 @@ class BrokenCharacterTests(unittest.TestCase):
                 self.assertEqual(record["results"][0]["text"] if "results" in record else record["text"], expected)
         self.assertEqual(message.calls[0].arguments, {"path": ["😀"]})
         self.assertEqual(message.native.items, ({"type": "text", "text": "😀", "parts": ["a\ufffd", 1, None]},))
+
+    def test_adjacent_text_parts_keep_a_split_character(self):
+        blocks = TextBlock(HALF), TextBlock(SPLIT[1])
+        self.assertEqual(UserMessage.from_blocks(blocks).text, "a😀")
+        self.assertEqual(ToolResult.from_blocks("read", blocks).text, "a😀")
+
+    def test_legacy_call_ids_still_match_their_results_and_start_markers(self):
+        for finished in (True, False):
+            with self.subTest(finished=finished), TemporaryDirectory() as root:
+                with EventLog(Path(root)) as log:
+                    log.append("session.started", task="Read", **STARTED)
+                    log.append("turn.started", turn=1, allow_tools=True)
+                    call = {"id": HALF, "name": "read_file", "arguments": {"path": "example"}}
+                    log.append("model.finished", message={"role": "assistant", "text": "", "calls": [call], "native": None})
+                    log.append("tool.started", call_id=HALF)
+                    if finished:
+                        log.append("tool.finished", call_id=HALF, text="saved", is_error=False)
+                        log.append("turn.finished", turn=1)
+                messages = restore(log.path, STARTED).conversation.messages
+                result, = messages[-1].results
+                self.assertEqual(result.call_id, messages[-2].calls[0].id)
+                if finished:
+                    self.assertEqual(result.text, "saved")
+                else:
+                    self.assertIn("may or may not have run", result.text)
+
+    def test_legacy_output_mask_still_targets_the_repaired_id(self):
+        with TemporaryDirectory() as root:
+            with EventLog(Path(root)) as log:
+                log.append("session.started", task="Read", **STARTED)
+                log.append("turn.started", turn=1, allow_tools=True)
+                call = {"id": HALF, "name": "read_file", "arguments": {"path": "example"}}
+                log.append("model.finished", message={"role": "assistant", "text": "", "calls": [call], "native": None})
+                saved = SavedOutput("0" * 32, 4000, "0" * 64, False)
+                log.append("tool.finished", call_id=HALF, text="x" * 4000, is_error=False, saved_output=vars(saved))
+                log.append("turn.finished", turn=1)
+                log.append("turn.started", turn=2, allow_tools=True)
+                log.append("context.outputs_masked", masks=[{
+                    "message_index": 2, "result_index": 0, "call_id": HALF, "text": "summary",
+                }])
+            batch = restore(log.path, STARTED).conversation.messages[-1]
+            self.assertEqual(batch.results[0].text, "summary")
+
+    def test_repair_cannot_assign_two_distinct_results_to_the_same_id(self):
+        calls = [{"id": key, "name": "read_file", "arguments": {}} for key in (HALF, "a\ufffd")]
+        with self.assertRaisesRegex(ResumeError, "distinct"):
+            _message({"role": "assistant", "text": "", "calls": calls, "native": None})
 
     def test_a_session_that_already_holds_half_a_character_can_be_resumed(self):
         call = {"id": "read", "name": "read_file", "arguments": {"path": HALF}}
