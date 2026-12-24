@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import sleep
@@ -132,6 +133,16 @@ class Installed(unittest.TestCase):
         self.env = dict(PATH=os.environ["PATH"], HOME=str(root), XDG_CONFIG_HOME=str(config.parent),
                         XDG_STATE_HOME=str(root / "state"), XDG_CACHE_HOME=str(root / "cache"),
                         TERM="dumb", LANG="en_US.UTF-8", PYTHONUTF8="1")
+        if os.name == "nt":
+            # Keep the system paths, but never read the runner's settings or credentials.
+            for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "SYSTEMDRIVE",
+                        "PROGRAMFILES", "PROGRAMDATA", "PROCESSOR_ARCHITECTURE", "PSMODULEPATH"):
+                if key in os.environ:
+                    self.env[key] = os.environ[key]
+            self.env.update(USERPROFILE=str(root), APPDATA=str(root / "roaming"), LOCALAPPDATA=str(root / "local"))
+            for key in ("APPDATA", "LOCALAPPDATA"):
+                Path(self.env[key]).mkdir()
+            del self.env["TERM"]
         self.server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Fixture))
         self.server.received = []
         self.server.blocked, self.server.release = Event(), Event()
@@ -249,27 +260,47 @@ class Installed(unittest.TestCase):
             ("one", "claim"), ("two", "claim"), ("two", "deliver"), ("one", "retire"), ("one", "claim"),
             ("one", "deliver"), ("two", "settle"), ("one", "settle")])
 
+    def console(self, command, *, rows=24):
+        from windows_console import Console
+
+        terminal = Console(command, self.env, self.work, rows=rows)
+        self.addCleanup(terminal.close)
+        return terminal
+
     def kill_and_resume(self, *steps):
         self.server.steps = steps
         teams = len(steps) > 1
         command = self.command(teams=teams)
-        with subprocess.Popen([*command, "inspect"], cwd=self.work, env=self.env,
+        # On Windows pip's .exe is a launcher. Target the wheel's interpreter
+        # directly so Popen.kill (TerminateProcess) kills the journal writer.
+        start = [sys.executable, "-I", "-m", "wippen", *command[1:]] if os.name == "nt" else command
+        with subprocess.Popen([*start, "inspect"], cwd=self.work, env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
             try:
-                self.assertTrue(self.server.blocked.wait(20))
+                self.assertTrue(self.server.blocked.wait(40 if os.name == "nt" else 20))
+                self.assertIsNone(proc.poll())
             finally:
                 if proc.poll() is None:
                     proc.kill()
                 self.server.release.set()
                 proc.communicate(timeout=10)
+        self.assertNotEqual(proc.returncode, 0)
         files = list(self.logs.glob("*.jsonl"))
         lead, = [p for p in files if "parent_session_id" not in records(p)[0]["data"]]
         before = [r for path in files for r in records(path)]
         self.assertEqual(sum(r["event"] == "model.started" for r in before), len(steps))
         self.assertEqual(sum(r["event"] == "model.finished" for r in before), len(steps) - 1)
-        run = subprocess.run([*command, "--resume", lead.stem], env=self.env, cwd=self.work, timeout=30,
-                             input="\x15/tasks\n/exit\n", text=True, capture_output=True)
-        self.assertEqual(run.returncode, 0, run.stderr)
+        resume = [*command, "--resume", lead.stem]
+        if os.name == "nt":
+            terminal = self.console(resume)
+            terminal.wait("resumed session", "›")
+            terminal.send("\x15/tasks\r")
+            terminal.wait("Parent " + lead.stem)
+            terminal.quit()
+        else:
+            run = subprocess.run(resume, env=self.env, cwd=self.work, timeout=30,
+                                 input="\x15/tasks\n/exit\n", text=True, capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(len(self.server.received), len(steps))
         rows = records(lead)
         self.assertTrue(any(r["event"] == "session.resumed" for r in rows))

@@ -1,8 +1,7 @@
 # M4 evidence
 
-The author accepted M4 on 2026-12-18 on the evidence below. Recovery after a
-killed process has not been tried on native Windows yet. That check is part of
-the Windows qualification before the next release.
+The author accepted M4 on 2026-12-18 on the evidence below. Native Windows
+recovery is a separate qualification before the next release.
 
 The author chose the two kinds of
 evidence for the [milestone](plan.md#stages-and-milestones) below on 2026-12-17:
@@ -76,14 +75,25 @@ all 13 cases and both full suites on macOS 27.3 arm64 with Python 3.13.5, and th
 wheel job of [the pull request](https://github.com/Sumire-no-kai/Wippen/pull/456)
 repeats the 13 cases on Linux and macOS.
 
-No native Windows process-kill qualification was attempted. The native CLI
-uses a console input path that the POSIX pipe fixture does not exercise.
+### Native Windows recovery
+
+The [Windows workflow](../.github/workflows/windows.yml) builds and installs
+the wheel. The three kill cases start its module directly so TerminateProcess
+stops the writer instead of the pip launcher. Resume uses the installed
+command in ConPTY because redirected input does not exercise the console editor.
+
+| Platform | Installed fault cases | Evidence |
+| --- | --- | --- |
+| Windows x64 | 13 including three interrupted runs | Pending the native CI run |
+| Windows ARM64 | 13 including three interrupted runs | Pending the native CI run |
 
 To reproduce in a fresh Python 3.13 virtual environment, from the repository root:
 
     python -m pip wheel --no-deps --wheel-dir dist .
     python -m pip install dist/wippen-*.whl
     python -m pip check
+    # Windows only
+    python -m pip install pywinpty==3.1.2 pyte==0.8.2
     python bench/m4_installed.py -v
 
 ### Request compatibility
