@@ -3,6 +3,7 @@
 import _thread
 import io
 import json
+import sys
 from dataclasses import replace
 from threading import Event, current_thread, enumerate as threads
 from time import monotonic, sleep
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
@@ -31,6 +33,19 @@ from wippen.repl.composer import Composer
 from wippen.repl.session import Repl
 
 
+def live_repl(config, keyboard, *, display_output=None):
+    if sys.platform == "win32":
+        # Supply the keyboard as the console's own input. Passing it to Repl
+        # explicitly would exercise the redirected-input guard instead.
+        with create_app_session(input=keyboard, output=DummyOutput()), patch("sys.stdin") as stdin:
+            stdin.isatty.return_value = True
+            return Repl(replace(config, qualify_windows_input=True), output=DummyOutput(),
+                        display_output=display_output)
+    repl = Repl(config, input=keyboard, output=DummyOutput(), display_output=display_output)
+    repl.live_input = True
+    return repl
+
+
 class LiveInputTests(TestCase):
     def setUp(self):
         directory, root = workspace()
@@ -39,9 +54,8 @@ class LiveInputTests(TestCase):
         self.model = ScriptedSession(calling("c"), *[
             ModelReply(AssistantMessage("done"), "end_turn", "end_turn", {}, 1) for _ in range(3)
         ])
-        self.repl = Repl(settings(SimpleNamespace(session=lambda: self.model), root),
-                         input=self.keyboard, output=DummyOutput())
-        self.repl.live_input = True
+        self.repl = live_repl(settings(SimpleNamespace(session=lambda: self.model), root), self.keyboard)
+        self.assertTrue(self.repl.live_input)
         self.repl._open_session()
         self.addCleanup(self.repl._close_session)
 
@@ -518,8 +532,8 @@ class IdlePromptTests(TestCase):
                     return prepare(conversation, allow_tools=allow_tools)
 
                 self.model.prepare = first
-            repl = Repl(config, input=keyboard, output=DummyOutput(), display_output=PlainTextOutput(self.shown))
-            repl.live_input = True
+            repl = live_repl(config, keyboard, display_output=PlainTextOutput(self.shown))
+            self.assertTrue(repl.live_input)
             repl._clock = iter([0.0, 0.5, 2.0, 2.5]).__next__
 
             def prompt(*args, default, **kwargs):
