@@ -213,7 +213,9 @@ receives the original request of the task
 [isolation experiment](../bench/writer_isolation.md) for parallel writers is
 done, and Wippen keeps one writer at a time. [Task ownership and handoff](stage-4-teams.md)
 is opt-in with `--teams`. [M4 is reached](m4-acceptance.md). Next, native
-Windows is checked on a physical computer before the next release.
+Windows is checked on a physical computer before the next release. The switch for
+input during a run there ([#472](https://github.com/Sumire-no-kai/Wippen/issues/472))
+can follow later.
 
 The [one-shot answer schema](https://github.com/Sumire-no-kai/Wippen/issues/437)
 is put off.
@@ -416,3 +418,4 @@ Quotations marked "in my words" are English translations of what I said in Chine
 | 2026-12-17 | Put off the one-shot answer schema ([#437](https://github.com/Sumire-no-kai/Wippen/issues/437)). The issue stays open with the proposal. | In my words: "write it into the plan as suggested". The proposal checks the answer only after the run, which a calling script can do in a few lines, and nobody has asked for it yet. |
 | 2026-12-17 | Qualify native Windows on a physical computer before the next release instead of after the `gpt-6.2-sol` comparison. I go through a checklist of input, display, approvals, files, sessions and recovery after a killed process. CI also gets the [installed fault cases](../bench/m4_installed.py) on Windows. | In my words: "move it ahead of the release". The comparison waits for its budget and has no date, so Windows would have waited with it. CI runs the offline suite on Windows x64 and Arm, but nothing has covered a physical console, an input method or a killed process there. |
 | 2026-12-18 | M4 is reached. The [evidence](m4-acceptance.md) covers resuming after an interruption, faults that cause neither a crash nor endless retries, and a failed team member that leaves the others and the task intact, by scripted replay and by the installed command against a local fault server on macOS and Linux. | In my words: "M4 counts as reached". Every fault came from a scripted model, and recovery after a killed process has not been tried on native Windows. That check is part of the Windows qualification before the next release. No real model has used `--teams` yet. |
+| 2026-12-24 | The next release does not wait for the switch that allows input during a run on native Windows ([#472](https://github.com/Sumire-no-kai/Wippen/issues/472)). It still waits for the installed fault cases ([#470](https://github.com/Sumire-no-kai/Wippen/issues/470)), the terminal screens ([#471](https://github.com/Sumire-no-kai/Wippen/issues/471)), the skipped tests ([#473](https://github.com/Sumire-no-kai/Wippen/issues/473)) and my own check on a physical computer. | In my words: "yes, do not wait for the third item". The switch is off by default and only serves a later check, so no user would notice it. 0.1.0b6 has a Ctrl+C regression that is fixed on `master` and reaches users with the next release. |
