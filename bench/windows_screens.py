@@ -70,7 +70,9 @@ class Screens(InstalledCase):
         terminal.send("wait " + name + "\r")
         self.assertTrue(self.server.blocked.wait(20))
         terminal.send("\x03")
-        terminal.wait("stopped with ctrl+c", "Ask Wippen.", timeout=12)
+        screen = terminal.wait("with ctrl+c", "Ask Wippen.", timeout=12)
+        # The timing prefix can put the right margin inside "stopped".
+        self.assertIn("stopped with ctrl+c", screen.replace("\n", ""), screen)
         self.server.release.set()
         terminal.send("continue\r")
         terminal.wait("still working", "Ask Wippen.")
