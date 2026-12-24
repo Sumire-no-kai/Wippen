@@ -84,17 +84,18 @@ command in ConPTY because redirected input does not exercise the console editor.
 
 | Platform | Installed fault cases | Evidence |
 | --- | --- | --- |
-| Windows x64 | 13 including three interrupted runs | Pending the native CI run |
-| Windows ARM64 | 13 including three interrupted runs | Pending the native CI run |
+| Windows x64 | 13 passed including three interrupted runs | [Wheel at `d1eb447`](https://github.com/Sumire-no-kai/Wippen/actions/runs/51556411165/job/159340612036) |
+| Windows ARM64 | 13 passed including three interrupted runs | [Wheel at `d1eb447`](https://github.com/Sumire-no-kai/Wippen/actions/runs/51556411165/job/159340612512) |
 
 To reproduce in a fresh Python 3.13 virtual environment, from the repository root:
 
     python -m pip wheel --no-deps --wheel-dir dist .
     python -m pip install dist/wippen-*.whl
     python -m pip check
-    # Windows only
-    python -m pip install pywinpty==3.1.2 pyte==0.8.2
     python bench/m4_installed.py -v
+
+In PowerShell, use `python -m pip install (Get-Item dist/wippen-*.whl).FullName`
+for the wheel and install `pywinpty==3.1.2 pyte==0.8.2` before running the cases.
 
 ### Request compatibility
 

@@ -39,7 +39,9 @@ class Console:
                     continue
                 except EOFError:
                     pass
-            if not self.process.isalive():
+            # PtyProcess.isalive marks the wrapper closed before close()
+            # can release its sockets. Poll the underlying process instead.
+            if not self.process.pty.isalive():
                 if words or self.process.exitstatus != 0:
                     raise AssertionError(f"Exit {self.process.exitstatus} waiting for {words}:\n{screen}")
                 return screen
