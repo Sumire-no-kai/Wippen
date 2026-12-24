@@ -527,3 +527,10 @@ acceptance until the lead renews the claim. It does not stop a child or
 authorize a replacement.
 The transition is synced before listeners can acknowledge it. Branches start
 without ownership, while rewinding text leaves the ledger in place.
+
+Only a tracked owner can call `report_task`. The lead records delivered
+reports from its inbox and checks the owner's journal for failed or skipped
+calls before accepting the work. When a protocol rejects a terminal batch,
+the adapter passes the batch's call names and arguments to the loop for
+audit. The loop saves only refused reports, outside the replayable reply.
+Ordinary mail and final answers leave the task unchanged.

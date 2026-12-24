@@ -11,8 +11,9 @@ author on 2026-12-12:
 - The pending spool is one `pending.jsonl` snapshot per session, replaced
   atomically on each change, not an append-only file. The journal stays the
   append-only record.
-- A finished child is sealed. `send_message` reaches live sessions only, and
-  `run_subagent` with the child's session ID continues a finished one.
+- A finished child is sealed. `send_message` reaches live sessions only.
+  `run_subagent` can continue an untracked child by session ID. A tracked
+  task needs a [successor claim](stage-4-teams.md#reports).
 - Token and USD limits apply to a task, not to each message.
 - Interactive runs, like one-shot runs, wait for active background work at the
   final answer.
@@ -49,8 +50,8 @@ before replacing it on Windows. A bounded rewrite costs O(pending bytes)
 per enqueue but a torn temporary file leaves the previous generation readable.
 Never guess how to repair a corrupt published snapshot. Reject the operation
 and name the inbox. Each message holds up to 8 KiB. User input (Enter and
-Tab) and agent mail each have their own limit of 64 pending messages, so
-agent mail can never block the user. Completions use separate capacity,
+Tab) has room for 64 pending messages. Agent mail and task reports share
+another 64 slots, so neither can block the user. Completions use separate capacity,
 bounded by admitted background runs. The receipt index grows with
 delivered messages and rebuilds during ordinary replay.
 
@@ -163,9 +164,9 @@ Pipe tests exercise the opt-in but cannot qualify a physical input method.
 
 ## Who owns a delegated run?
 
-A task ID is a child session ID. A background run has a second random ID.
-The session may later accept a foreground follow-up, but a retry of the
-same completion must not acquire a second identity.
+The router identifies a child by session ID. A tracked task keeps its own
+ID across owners. A background run has a separate random ID, which stays
+the same on every retry of the completion notice.
 
 1. The parent serializes launches in [tool scheduling](../wippen/core/tool_batches.py).
    The [child runner](../wippen/tools/subagents.py) reserves an ordinary tree
@@ -200,7 +201,7 @@ permission. A capped or interrupted child may still have pending mail.
 A child settles its own background children before it decides whether to
 wake or close, so a late result can wake it. A completion it can no longer
 read passes to its parent with the same run ID, sender and trust.
-An explicit follow-up can continue a finished child.
+An explicit follow-up can continue a finished untracked child.
 
 ### Where does concurrency stop?
 
@@ -290,9 +291,10 @@ alone." A child is already running. Here is the trace through the system.
 | Rewind or branch | Select the instruction view of the retained prefix. Preserve local deduplication on rewind. A new branch has its own empty spool. |
 
 [Instructions and receipts](../wippen/core/inbox.py) keep different identifiers
-for different jobs. A message ID deduplicates one logical enqueue. It is random,
-except for `report_task`, where it derives from the sender and the sequence of
-its `tool.started` record, so a team lead can find the call in that journal. The
+for different jobs. A message ID deduplicates one logical enqueue. Ordinary
+mail uses a random ID. A completion uses the run ID. A `report_task` entry
+derives its ID from the sender and the sequence of its `tool.started`
+record, so a team lead can find the call in that journal. The
 inbox sequence orders pending items, and the journal sequence identifies
 the active instruction revision. Using a count of visible messages would
 reuse an old revision after a rewind. A new ordinary input or queued task

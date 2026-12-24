@@ -5,8 +5,17 @@ from pathlib import Path
 
 from .events import log_in_use
 from .inbox import MAX_BYTES, message_id
+from .messages import valid_text
 from .session_visibility import SESSION_ID
 from .sessions import ResumeError, _complete_lines, _records
+
+
+def _owner_records(stream, lead, owner):
+    records = _records(_complete_lines(stream))
+    first = next(records, None)
+    if not first or first["session_id"] != owner or first["data"].get("parent_session_id") != lead:
+        raise ResumeError("Missing owner linkage.")
+    return records
 
 
 def _uncertain(path, lead, owner):
@@ -16,11 +25,7 @@ def _uncertain(path, lead, owner):
     timed_out = []
     children = {}
     with path.open("rb") as stream:
-        records = _records(_complete_lines(stream))
-        first = next(records, None)
-        if not first or first["session_id"] != owner or first["data"].get("parent_session_id") != lead:
-            raise ResumeError("Missing owner linkage.")
-        for row in records:
+        for row in _owner_records(stream, lead, owner):
             data = row["data"]
             if row["event"] == "tool.started":
                 name = data["name"]
@@ -74,7 +79,11 @@ def reported_files(path, owner, message, evidence) -> list[tuple[str | None, str
                 elif row["event"] == "tool.started":
                     if message_id(owner, row["sequence"]) == message:
                         break
-                    calls[data.get("turn"), data["call_id"]] = data["arguments"].get("path")
+                    # A rejected call can have non-object arguments. It has
+                    # no path and says nothing about the owner's other reads.
+                    arguments = data["arguments"]
+                    if isinstance(arguments, dict):
+                        calls[data.get("turn"), data["call_id"]] = arguments.get("path")
                 elif row["event"] == "tool.finished" and isinstance(version := data.get("file_version"), dict):
                     digests[version["path"]] = version.get("sha256")
                     if isinstance(name := calls.get((data.get("turn"), data["call_id"])), str):
@@ -97,34 +106,35 @@ def reported_files(path, owner, message, evidence) -> list[tuple[str | None, str
 
 def _decoded(value):
     """A model sometimes sends a list or an object as its JSON text."""
-    if isinstance(value, str):
+    while isinstance(value, str):
         try:
             decoded = json.loads(value)
             json.dumps(decoded)
-            return decoded
         except (ValueError, RecursionError):
-            pass
+            break
+        value = decoded
     return value
 
 
 def _listed_effects(arguments) -> list[str] | None:
     """The uncertain effects that a call of `report_task` lists, also in a wrong place. None if nobody can tell."""
-    lists, values = [], [arguments]
-    for value in values:  # It grows, so this reaches every level.
+    lists, values = [], [(None, arguments)]
+    for name, value in values:  # A misplaced effects field can itself wrap a report.
         value = _decoded(value)
+        if name == "effects":
+            lists.append(value)
         if isinstance(value, dict):
-            lists += [_decoded(item) for name, item in value.items() if name == "effects"]
-            values += [item for name, item in value.items() if name != "effects"]
+            values.extend(value.items())
         elif isinstance(value, list):
-            values += value
+            values.extend((None, item) for item in value)
     said = [item.strip() if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
             for listed in lists if isinstance(listed, list) for item in listed if item]
-    effects = [text for text in said if text]
+    effects = [valid_text(text) for text in said if text]
     # Only complete lists can say that there are none.
     return effects if effects or (lists and all(isinstance(listed, list) for listed in lists)) else None
 
 
-def _reports(path, owner) -> list[tuple[str, object, bool]]:
+def _reports(path, lead, owner) -> list[tuple[str, object, bool]]:
     """The message ID and arguments of each report that this owner made, and whether the tool sent it.
 
     A call can be refused, cancelled or skipped at the turn limit. Then only
@@ -132,9 +142,16 @@ def _reports(path, owner) -> list[tuple[str, object, bool]]:
     """
     found = {}
     with path.open("rb") as stream:
-        for row in _records(_complete_lines(stream)):
+        for row in _owner_records(stream, lead, owner):
             data = row["data"]
             if row["event"] == "model.finished":
+                # A protocol can reject a whole batch before it has usable
+                # call IDs. The journal position still identifies each report.
+                if refused := data.get("refused_reports"):
+                    for index, arguments in enumerate(refused):
+                        identifier = f"{owner}/refused/{row['sequence']}/{index}"
+                        found[identifier] = [identifier, arguments, False]
+                    continue  # This includes any complete reports in the partial reply.
                 for call in (data.get("message") or {}).get("calls", ()):
                     if call["name"] == "report_task":
                         found[data["turn"], call["id"]] = [f"{owner}/{data['turn']}/{call['id']}", call["arguments"], False]
@@ -173,8 +190,9 @@ def _record_unsent(log, key, reports):
                     **({"superseded": True} if later else {}))
 
 
-def check_holds(log):
-    """Only the idle lead or its serial tool path may write these records."""
+def check_holds(log) -> set[str]:
+    """Reconcile stopped owners and return the tasks whose last report could not be checked."""
+    unchecked = set()
     log.inbox.record_reports()
     tasks = log.inbox.receipts.tasks
     for key, task in tuple(tasks.records.items()):
@@ -182,18 +200,24 @@ def check_holds(log):
         if not claim or log.agents.active(claim.owner):
             continue
         path = log.path.parent / (claim.owner + ".jsonl")
+        reports = None
         try:
             if log_in_use(path):
+                unchecked.add(key)
                 continue
-            reports = _reports(path, claim.owner)
+            reports = _reports(path, log.session_id, claim.owner)
             effects = _uncertain(path, log.session_id, claim.owner) if claim.writable else []
         except (OSError, ResumeError, KeyError, TypeError):
-            reports = []
             effects = ["Unable to establish the writer's outcome from its journal"] if claim.writable else []
-        _record_unsent(log, key, reports)
+        # A missing nested journal does not erase the owner's own reports.
+        if reports is None:
+            unchecked.add(key)
+        else:
+            _record_unsent(log, key, reports)
         task = tasks.records[key]
         if claim.writable and task.delivery and "effects" not in task.delivery:
             effects.append("The owner's last report did not give a readable list of uncertain effects")
         proposal = "audit/" + claim.owner
         if effects and proposal not in tasks.proposals:
             tasks.apply(log, key, proposal, "hold", task.revision, generation=claim.generation, effects=effects)
+    return unchecked

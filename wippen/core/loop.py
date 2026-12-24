@@ -126,6 +126,14 @@ class RunResult:
     rejected_media: MediaRejected | None = None
 
 
+def _report_audit(result: ModelReply | ModelError | KeyboardInterrupt) -> dict:
+    """Keep refused reports for the lead without putting a rejected batch in model history."""
+    if isinstance(result, KeyboardInterrupt) or not result.refused_calls:
+        return {}
+    reports = [arguments for name, arguments in result.refused_calls if name == "report_task"]
+    return {"refused_reports": reports} if reports else {}
+
+
 def _stop_children_on_error(operation):
     @wraps(operation)
     def guarded(session, log, workdir, **options):
@@ -425,6 +433,7 @@ def run(
                         elapsed_ns=monotonic_ns() - attempt_started, first_text_ns=None,
                         first_output_ns=first_output_ns - (attempt_started - model_started) if provisional else None,
                         **({"provisional_output": True} if provisional else {}),
+                        **_report_audit(exc),
                         **({"stream_error": exc.stream_error} if exc.stream_error else {}),
                         **({"transport_cause": exc.transport_cause} if exc.transport_cause is not None else {}),
                     )
@@ -457,6 +466,7 @@ def run(
                 log.append(
                     "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason=stop,
                     message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
+                    **_report_audit(exc),
                     billing=billing_failure(exc) if first_output_ns is None else "unknown",
                     elapsed_ns=monotonic_ns() - attempt_started - display_ns,
                     first_output_ns=first_output_ns - (attempt_started - model_started) if first_output_ns is not None else None,
@@ -510,6 +520,7 @@ def run(
                 **({"service_tier": reply.service_tier} if reply.service_tier is not None else {}),
                 tokens=reported_tokens,
                 message=message_record(message) if reply.replayable and not rejected else None,
+                **_report_audit(reply),
                 **({"partial_text": message.text} if not reply.replayable and message.text else {}),
                 context_edits=reply.context_edits,
                 elapsed_ns=monotonic_ns() - attempt_started - display_ns,

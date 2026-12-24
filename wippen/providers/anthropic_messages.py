@@ -347,7 +347,16 @@ class AnthropicSession(SessionMedia):
         reason = message.stop_reason
         if reason is None:
             raise ModelError("Anthropic did not report a stop reason.")
-        content = [block.to_dict() for block in message.content]
+
+        def invalid_batch(detail):
+            error = ModelError(detail)
+            error.refused_calls = tuple(
+                (block.name, "".join(tool_input_fragments.get(index, ())) or json.dumps(block.input))
+                for index, block in enumerate(message.content)
+                if block.type == "tool_use"
+            )
+            return error
+
         calls = []
         for index, block in enumerate(message.content):
             if block.type != "tool_use":
@@ -360,15 +369,16 @@ class AnthropicSession(SessionMedia):
                     fragments = "".join(tool_input_fragments.get(index, []))
                     arguments = validate_tool_arguments(json.loads(fragments) if fragments else block.input)
                 except (TypeError, ValueError) as exc:
-                    raise ModelError("Anthropic returned incomplete or invalid tool arguments.") from exc
+                    raise invalid_batch("Anthropic returned incomplete or invalid tool arguments.") from exc
             calls.append(ToolCall(block.id, block.name, arguments))
         if reason == "tool_use" and (
             not calls
             or any(not isinstance(call.id, str) or not call.id.strip() for call in calls)
             or len({call.id for call in calls}) != len(calls)
         ):
-            raise ModelError("Anthropic returned an invalid set of tool call IDs.")
+            raise invalid_batch("Anthropic returned an invalid set of tool call IDs.")
 
+        content = [block.to_dict() for block in message.content]
         usage = message.usage
         usage_data = usage.to_dict()
         edits = getattr(message, "context_management", None)

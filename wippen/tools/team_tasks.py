@@ -48,7 +48,7 @@ REPORT = {
     "artifacts": _rows(
         "Files that support the report, or [] for none. Name each by the path that you opened. Add sha256 only if a "
         "tool computed it. Otherwise the digest from your last read or write of that file before this report counts.",
-        {"path": _SAID}, optional={"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}),
+        {"path": _SAID}, optional={"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64}}),
     "checks": _rows(
         "Every criterion of the task, also those that failed or that you could not check.",
         {"criterion": _SAID, "status": {"type": "string", "enum": ["passed", "failed", "unchecked"]},
@@ -180,7 +180,9 @@ def decide(args, context):
             if log.agents.active(owner) or (path.exists() and log_in_use(path)):
                 raise ToolError("Wait for the owner to stop first.")
             # Mail can arrive between the first read and the owner stopping.
-            check_holds(log)
+            unchecked = check_holds(log)
+            if action == "settle" and key in unchecked and task.claim.report:
+                raise ToolError("Cannot confirm the last report. Check the owner's journal or hand off the task.")
         task = tasks.records[key]
         if task.effects:
             raise ToolError("Waiting for human reconciliation. Inspect the task and ask the user.")

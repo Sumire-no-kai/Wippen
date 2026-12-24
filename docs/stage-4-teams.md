@@ -122,18 +122,23 @@ because a field is wrong, the report is longer than a message or the inbox is
 full. It can also be cancelled, or skipped at the turn limit. The owner's journal
 still has it. Once the owner has stopped, the lead looks there for calls of
 `report_task` that failed or did not run. If the last one is among them, the task
-stays unsettled.
+stays unsettled. This includes a report wrapped in an array or sent as a JSON
+string that the protocol adapter refused before dispatch. The lead cannot
+accept an earlier success while it cannot read the owner's journal. A missing
+nested journal still leaves the owner's own reports in force.
 
 The uncertain effects that such a call lists still hold the task, also after a
 correction. The lead takes every list under the name `effects`, wherever it
-stands in the arguments, also when the list or the fields around it are JSON
-text. If the last report of a writer shows no complete list, a person has to
+stands in the arguments, even inside another `effects` field or several layers
+of JSON strings. If the last report of a writer shows no complete list, a person has to
 check the writer's actions. The ledger keeps no more of a report that never
 arrived than a message can hold. Two mistakes stay hidden from the lead. It sees
 no list if the arguments are not valid JSON, and only the last one if an object
-names `effects` twice.
+names `effects` twice. A stream cut off before the adapter identifies a
+terminal reply can also leave no call to audit.
 
-The `sha256` of an artifact is optional. A read-only owner has no tool that
+The `sha256` of an artifact is optional and must have exactly 64 lower-case
+hexadecimal digits when supplied. A read-only owner has no tool that
 computes one, so the lead falls back to the digest that the owner's journal
 recorded at its last read or write of the file before it sent this report.
 The lead finds that moment by the ID of the report. What the owner sees

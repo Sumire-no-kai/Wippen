@@ -146,6 +146,97 @@ class LeadTests(TestCase):
             self.assertIn(b"assignment", enabled)
             self.assertIn(b"decision", enabled)
 
+    def test_refused_report_arguments_survive_the_protocol_decoder(self):
+        import test_gemini_interactions as gemini
+        import test_tool_loading as loading
+
+        def stream(protocol, arguments, terminal):
+            if protocol == "anthropic":
+                return loading.messages_call("" if terminal else "rep", "report_task", arguments)
+            if protocol == "openai":
+                item = loading.response_call("rep", "report_task", arguments)
+                batch = [item, loading.response_call("rep", "read_file", {})] if terminal else [item]
+                return loading.sse(loading.terminal(batch))
+            if protocol == "chat-completions":
+                calls = [loading.chat_call(0, "rep", "report_task", arguments)]
+                return loading.chat_stream(loading.chat_chunk({"tool_calls": calls}),
+                                           loading.chat_chunk(finish="length" if terminal else "tool_calls"),
+                                           loading.chat_chunk(usage=loading.CHAT_USAGE))
+            end = gemini.completed("requires_action")
+            if terminal == "failed":
+                end = gemini.event("interaction.completed", interaction={"status": "failed", "error": {"code": "INVALID_ARGUMENT"}})
+            elif terminal == "partial":
+                end = gemini.completed("incomplete")
+            return gemini.stream(gemini.start(0, "function_call", id="rep", name="report_task", arguments={}),
+                                 gemini.delta(0, "arguments_delta", arguments=json.dumps(arguments)),
+                                 gemini.stop(0), end)
+
+        failed = evidence(checks=checks("failed"), effects=["receipt"])
+        for protocol in HISTORY:
+            cases = [([failed], None, True), (json.dumps(failed), None, True),
+                     ([failed | {"effects": []}], None, False), (failed, "failed", True)]
+            if protocol == "gemini":
+                cases.append(([failed], "partial", True))
+            for index, (arguments, terminal, correct) in enumerate(cases):
+                with self.subTest(protocol, index=index, terminal=terminal):
+                    client, prototype = adapter(protocol, lambda _: stream(protocol, arguments, terminal))
+                    self.addCleanup(client.close)
+                    model = type(prototype)(client, prototype._model, "Report", 512, tools=(REPORT_TASK.definition,))
+
+                    def send(*_):
+                        turn = model.prepare(Conversation.start("Report"), allow_tools=True)
+                        return turn.send(lambda: None, lambda _: None)
+
+                    key = f"{protocol}{index}"
+                    correction = [report(evidence())] if correct else []
+                    worker = Session(report(evidence()), send, *correction, reply("done"))
+                    result, = self.batch(self.registry(worker), assignment(id=key, proposal=key))
+                    # Chat can pair bad arguments with a tool error and go on.
+                    self.assertEqual(result.is_error, protocol != "chat-completions" or terminal is not None, result.text)
+                    self.batch(self.registry(), decision("inspect", id=key))
+                    task = self.reload().records[key]
+                    if correct:
+                        self.assertEqual(task.effects, ("receipt",))
+                    else:
+                        self.assertIn("unreadable", task.delivery)
+                    result, = self.batch(self.registry(), decision("settle", task.revision, id=key,
+                                                                   proposal=key + "done", outcome="ok"))
+                    self.assertTrue(result.is_error)
+                    # Free the task slot for the next case.
+                    tasks = self.log.inbox.receipts.tasks
+                    if task.effects:
+                        tasks.apply(self.log, key, key + "/resolve", "resolve", task.revision,
+                                    effect="receipt", decision="applied", proof="Seen")
+                    tasks.apply(self.log, key, key + "/drop", "drop", tasks.records[key].revision, reason="Checked")
+
+    def test_a_partial_batch_preserves_the_order_of_complete_and_omitted_reports(self):
+        import test_gemini_interactions as gemini
+
+        for partial_last in (False, True):
+            with self.subTest(partial_last=partial_last):
+                events = []
+                arguments = [evidence(), [{"covered": "partial"}]]
+                if not partial_last:
+                    arguments.reverse()
+                for i, value in enumerate(arguments):
+                    events.extend((
+                        gemini.start(i, "function_call", id=f"call{i}", name="report_task", arguments={}),
+                        gemini.delta(i, "arguments_delta", arguments=json.dumps(value)), gemini.stop(i),
+                    ))
+                client, prototype = adapter("gemini", lambda _: gemini.stream(*events, gemini.completed("incomplete")))
+                self.addCleanup(client.close)
+                model = type(prototype)(client, prototype._model, "Report", 512, tools=(REPORT_TASK.definition,))
+
+                def send(*_):
+                    return model.prepare(Conversation.start("Report"), allow_tools=True).send(lambda: None, lambda _: None)
+
+                key = f"writer{partial_last}"
+                self.batch(self.writer(Session(report(evidence()), send)), self.writing(key))
+                self.batch(self.registry(), decision("inspect", id=key))
+                task = self.reload().records[key]
+                self.assertIn("unreadable", task.delivery)
+                self.assertEqual(bool(task.effects), partial_last)
+
     def test_handoff_verifies_read_permissions_and_exact_file(self):
         from hashlib import sha256
         from wippen.safety.policy import PermissionPolicy, Rule
@@ -573,7 +664,8 @@ class LeadTests(TestCase):
             return builtin_registry(Workspace(self.root), self.log, extra_tools=extra)[0]
 
         # The owner also knew the other file, but not as the one it reports.
-        owner = Session(read("b"), read("x"), report(evidence(artifacts=[{"path": "x"}])), reply("done"))
+        broken_mail = reply(calls=(ToolCall("bad", "send_message", None),))
+        owner = Session(read("b"), read("x"), broken_mail, report(evidence(artifacts=[{"path": "x"}])), reply("done"))
         tools = registry(self.subagent(owner, teams=True, read_tools=lambda: registry(*AGENT_TOOLS)), *lead_tools(True))
         self.batch(tools, assignment())
         link.unlink()
@@ -609,7 +701,7 @@ class LeadTests(TestCase):
         def registry(*extra):
             return builtin_registry(Workspace(self.root), self.log, extra_tools=extra)[0]
 
-        worker = Session(read, send, switch, send, reply("done"))
+        worker = Session(read, report(None), send, switch, send, reply("done"))
         tools = registry(self.subagent(worker, teams=True, read_tools=lambda: registry(*AGENT_TOOLS)), *lead_tools(True))
         self.batch(tools, assignment())
         self.log.inbox.record_reports()
@@ -678,6 +770,7 @@ class LeadTests(TestCase):
                  (good | {"artifacts": ["a.txt"]}, "is not of type 'object'"), (good | {"artifacts": [{}]}, "requires a string path"),
                  (good | {"artifacts": [{"path": "a", "note": "b"}]}, "'note' was unexpected"),
                  (good | {"artifacts": [{"path": "a", "sha256": "A" * 64}]}, "does not match"),
+                 (good | {"artifacts": [{"path": "a", "sha256": "a" * 64 + "\n"}]}, "too long"),
                  (good | {"observations": "x" * 9000}, "up to 8 KiB"), (None, "must be a JSON object")]
         worker = Session(*(report(arguments) for arguments, _ in wrong), report(good), reply("done"))
         self.batch(self.registry(worker), assignment())
@@ -749,6 +842,10 @@ class LeadTests(TestCase):
             # The list, or all of it, as JSON text.
             (rest | {"effects": '["receipt"]'}, receipt), ({"evidence": json.dumps(held)}, receipt),
             ({"evidence": json.dumps({"report": json.dumps(held)})}, receipt),
+            ({"effects": held}, receipt), ({"effects": json.dumps(held)}, receipt),
+            ({"evidence": json.dumps(json.dumps(held))}, receipt),
+            (rest | {"effects": json.dumps(json.dumps(["receipt"]))}, receipt),
+            (rest | {"effects": json.dumps(["x\ud800"])}, ("x\ufffd",)),
             (rest | {"effects": [" receipt ", {"name": "x"}, {}, " ", None]}, ("receipt", '{"name": "x"}')),
             (rest | {"effects": ["first"], "more": {"effects": ["second"]}}, ("first", "second")),
             (rest | {"effects": "none", "more": {"effects": ["receipt"]}}, receipt),
@@ -838,6 +935,31 @@ class LeadTests(TestCase):
             self.batch(self.registry(), decision("inspect"))
         task = self.reload().records["files"]
         self.assertEqual((task.revision, task.delivery["unreadable"], task.gaps), (3, "It never reached the lead.", ()))
+
+    def test_a_missing_owner_journal_cannot_confirm_an_earlier_success(self):
+        worker = Session(report(evidence()), report(evidence(checks=checks("failed"), observations="x" * 9000)), reply("done"))
+        self.batch(self.registry(worker), assignment())
+        self.log.inbox.record_reports()
+        owner = self.reload().records["files"].claim.owner
+        journal = self.log.path.with_name(owner + ".jsonl")
+        moved = journal.rename(journal.with_suffix(".saved"))
+        result, = self.batch(self.registry(), decision("settle", outcome="accepted"))
+        self.assertTrue(result.is_error, result.text)
+        self.assertIn("journal", result.text)
+        moved.rename(journal)
+        self.batch(self.registry(), decision("inspect"))
+        self.assertIn("unreadable", self.reload().records["files"].delivery)
+
+    def test_a_failed_writer_audit_keeps_the_reports_it_could_read(self):
+        failed = evidence(effects=["receipt"], observations="x" * 9000)
+        worker = Session(report(evidence()), report(failed), reply("done"))
+        self.batch(self.writer(worker), self.writing("files"))
+        with patch("wippen.core.task_effects._uncertain", side_effect=OSError("missing nested journal")):
+            self.batch(self.registry(), decision("inspect"))
+        task = self.reload().records["files"]
+        self.assertIn("receipt", task.effects)
+        self.assertIn("unreadable", task.delivery)
+        self.assertTrue(any("journal" in effect for effect in task.effects))
 
     def test_a_report_that_cannot_be_recorded_is_an_error(self):
         self.batch(self.registry(self.worker(evidence(observations="x" * 9000))), assignment())
@@ -964,6 +1086,7 @@ class LeadTests(TestCase):
             read("link", "a", "1")
             read("README.md", "readme.md", "3")
             first = send()
+            log.append("tool.started", turn=1, call_id="bad", name="send_message", arguments=None)
             read("link", "b", "2")
             read("a", "a", "4")
             second = send()
