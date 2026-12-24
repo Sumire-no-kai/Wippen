@@ -185,8 +185,6 @@ class Report:
     task: str
     generation: int
     evidence: dict
-    # Whether it became the owner's current report when it was recorded.
-    current: bool
 
 
 @dataclass
@@ -219,8 +217,7 @@ class Tasks:
             updated = replace(updated, revision=revision + 1)
         if commit:
             if action == "deliver" and isinstance(details.get("message"), str):
-                self.reports[details["message"]] = Report(
-                    task_id, details["generation"], details["evidence"], not details.get("superseded"))
+                self.reports[details["message"]] = Report(task_id, details["generation"], details["evidence"])
             self.records[task_id] = updated
             self.proposals[proposal] = task_id, action, _asked(details), updated
         return updated
@@ -272,7 +269,7 @@ class Tasks:
         evidence = json.loads(row.text)["evidence"]
         details = dict(owner=row.sender, generation=generation, evidence=evidence, message=row.id)
         latest = next((item for item, known in reversed(self.reports.items())
-                       if known.current and (known.task, known.generation) == claim), None)
+                       if (known.task, known.generation) == claim), None)
         journal = log.path.with_name(row.sender + ".jsonl")
         # A report repeats the owner's latest one if it says the same about the
         # same files. Anything else needs a new decision, also when it returns

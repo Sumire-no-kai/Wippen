@@ -674,7 +674,9 @@ class LeadTests(TestCase):
                  (good | {"id": "files"}, "'id' was unexpected"), (good | {"covered": " "}, "does not match"),
                  (good | {"effects": "none"}, "is not of type 'array'"), (good | {"effects": [""]}, "does not match"),
                  (good | {"checks": []}, "should be non-empty"), (good | {"checks": checks("done")}, "is not one of"),
-                 (good | {"artifacts": ["a.txt"]}, "is not of type 'object'"),
+                 (good | {"checks": [{"criterion": "config", "status": "passed"}]}, "report_task requires a string conditions"),
+                 (good | {"artifacts": ["a.txt"]}, "is not of type 'object'"), (good | {"artifacts": [{}]}, "requires a string path"),
+                 (good | {"artifacts": [{"path": "a", "note": "b"}]}, "'note' was unexpected"),
                  (good | {"artifacts": [{"path": "a", "sha256": "A" * 64}]}, "does not match"),
                  (good | {"observations": "x" * 9000}, "up to 8 KiB"), (None, "must be a JSON object")]
         worker = Session(*(report(arguments) for arguments, _ in wrong), report(good), reply("done"))
