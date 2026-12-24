@@ -1,7 +1,5 @@
 import json
 import os
-import shlex
-import sys
 import unittest
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -225,41 +223,49 @@ class BuiltinToolsTests(unittest.TestCase):
         self.assertEqual(path.read_text(), "complete")
         self.assertEqual(list(self.extra.iterdir()), [path])
 
-    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_reports_exit_code_and_does_not_inherit_api_keys(self):
-        interpreter = shlex.quote(sys.executable)
-        script = shlex.quote("import os; print('key present', bool(os.getenv('WIPPEN_CHAT_API_KEY'))); raise SystemExit(7)")
+        if os.name == "nt":
+            command = "Write-Output ('key present ' + [bool]$env:WIPPEN_CHAT_API_KEY); exit 7"
+            sleep = "Start-Sleep -Seconds 5"
+        else:
+            command = "if [ -n \"$WIPPEN_CHAT_API_KEY\" ]; then echo 'key present True'; else echo 'key present False'; fi; exit 7"
+            sleep = "sleep 5"
         with patch.dict(os.environ, {"WIPPEN_CHAT_API_KEY": "test-fixture"}, clear=False):
-            result = self.call("run_command", {"command": f"{interpreter} -c {script}", "cwd": str(self.extra)})
+            result = self.call("run_command", {"command": command, "cwd": str(self.extra)})
         self.assertFalse(result.is_error)
         self.assertIn("Exit code: 7", result.text)
         self.assertIn("key present False", result.text)
-        sleeper = shlex.quote("import time; time.sleep(5)")
-        timed_out = self.call("run_command", {"command": f"{interpreter} -c {sleeper}", "timeout_seconds": 1})
+        timed_out = self.call("run_command", {"command": sleep, "timeout_seconds": 1})
         self.assertTrue(timed_out.is_error)
         self.assertIn("timed out", timed_out.text)
 
-    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
+    def shell_output(self, stdout, stderr=b""):
+        # Feed both shells the same bytes, without newline or code-page conversion.
+        (self.project / "out.bin").write_bytes(stdout)
+        (self.project / "err.bin").write_bytes(stderr)
+        if os.name == "nt":
+            command = ("[IO.File]::OpenRead('out.bin').CopyTo([Console]::OpenStandardOutput()); "
+                       "[IO.File]::OpenRead('err.bin').CopyTo([Console]::OpenStandardError())")
+        else:
+            command = "cat out.bin; cat err.bin >&2"
+        result = self.call("run_command", {"command": command})
+        self.assertFalse(result.is_error, result.text)
+        return result
+
     def test_shell_keeps_the_head_and_final_stderr_at_the_output_limit(self):
-        script = shlex.quote(f"import os; os.write(1, b'start\\n' + b'x' * {TEXT_LIMIT}); os.write(2, b'\\nfinal')")
-        result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
+        result = self.shell_output(b"start\n" + b"x" * TEXT_LIMIT, b"\nfinal")
         head, tail = result.text.removeprefix("Exit code: 0\n").split(
             "\n[Omitted 12 output bytes from the middle. Run a more specific command to see them.]\n",
         )
         self.assertEqual(head, "start\n" + "x" * (TEXT_LIMIT // 2 - 6))
         self.assertEqual(tail, "x" * (TEXT_LIMIT - TEXT_LIMIT // 2 - 6) + "\nfinal")
 
-    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_does_not_split_utf8_in_untruncated_output(self):
-        script = shlex.quote(f"print('x' * {TEXT_LIMIT // 2 - 1} + '\u00e9')")
-        result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
+        result = self.shell_output(("x" * (TEXT_LIMIT // 2 - 1) + "\u00e9\n").encode())
         self.assertEqual(result.text, "Exit code: 0\n" + "x" * (TEXT_LIMIT // 2 - 1) + "\u00e9\n")
 
-    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_counts_partial_utf8_characters_as_omitted_at_both_cuts(self):
-        script = shlex.quote(r"import os; os.write(1, b'>' + b'\xe2\x82\xac' * 4000 + b'<')")
-        result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
-        self.assertFalse(result.is_error)
+        result = self.shell_output(b">" + b"\xe2\x82\xac" * 4000 + b"<")
         self.assertEqual(
             result.text,
             "Exit code: 0\n>" + "\u20ac" * 1666
@@ -267,10 +273,8 @@ class BuiltinToolsTests(unittest.TestCase):
             + "\u20ac" * 1666 + "<",
         )
 
-    @unittest.skipIf(os.name == "nt", "uses POSIX shell syntax")
     def test_shell_keeps_a_binary_tail_made_of_continuation_bytes(self):
-        script = shlex.quote(f"import os; os.write(1, b'a' * {TEXT_LIMIT} + bytes([0x80]) * {TEXT_LIMIT})")
-        result = self.call("run_command", {"command": f"{shlex.quote(sys.executable)} -c {script}"})
+        result = self.shell_output(b"a" * TEXT_LIMIT + bytes([0x80]) * TEXT_LIMIT)
         tail = result.text.split("the middle. Run a more specific command to see them.]\n")[1]
         # At most three bytes can belong to a split character; the rest stays visible.
         self.assertEqual(tail, "\ufffd" * (TEXT_LIMIT - TEXT_LIMIT // 2 - 3))

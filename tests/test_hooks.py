@@ -154,25 +154,30 @@ class HookTests(unittest.TestCase):
         asked.assert_not_called()
         self.handler.assert_not_called()
 
-    @unittest.skipIf(sys.platform == "win32", "uses POSIX process fixtures")
-    def test_a_launcher_failure_is_not_recorded_as_a_veto(self):
+    def assert_launch_failed(self, launcher):
+        check = pre_tool_check(self.workspace, (self.hook,), None)
+        with patch("wippen.tools.shell_tool.offline_launch", launcher):
+            rows, _ = self.batch(ToolRegistry((self.tool,), pre_tool=check))
+        self.assertEqual(rows["hook.finished"]["failure"], "sandbox_startup_failed")
+        self.assertEqual(rows["tool.finished"]["text"], "Pre-tool hook could not start in the shell sandbox.")
+        self.assertEqual(rows["tool.finished"]["failure"], "hook_denied")
+        self.handler.assert_not_called()
+
+    @unittest.skipIf(sys.platform == "win32", "requires the POSIX hook startup marker and pipe selector")
+    def test_an_exit_before_the_hook_is_not_recorded_as_a_veto(self):
         @contextmanager
         def exits_before_the_hook(*args, **kwargs):
             yield ["/bin/sh", "-c", "exit 2"], {}, (), None
 
+        self.assert_launch_failed(exits_before_the_hook)
+
+    def test_a_launcher_failure_is_not_recorded_as_a_veto(self):
         @contextmanager
         def refuses_to_launch(*args, **kwargs):
             raise ToolError("A protected path crosses a writable symbolic link at /fixture/link.")
             yield
 
-        check = pre_tool_check(self.workspace, (self.hook,), None)
-        for launcher in (exits_before_the_hook, refuses_to_launch):
-            with self.subTest(launcher=launcher.__name__), patch("wippen.tools.shell_tool.offline_launch", launcher):
-                rows, _ = self.batch(ToolRegistry((self.tool,), pre_tool=check))
-                self.assertEqual(rows["hook.finished"]["failure"], "sandbox_startup_failed")
-                self.assertEqual(rows["tool.finished"]["text"], "Pre-tool hook could not start in the shell sandbox.")
-                self.assertEqual(rows["tool.finished"]["failure"], "hook_denied")
-        self.handler.assert_not_called()
+        self.assert_launch_failed(refuses_to_launch)
 
     @patch("wippen.tools.shell_tool.TemporaryFile", side_effect=OSError("synthetic stdin failure"))
     def test_an_os_error_before_the_hook_still_pairs_a_refusal(self, _):
