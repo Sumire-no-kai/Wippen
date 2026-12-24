@@ -41,5 +41,7 @@ jobs:
           python -m pip install --only-binary=:all: pywinpty==3.1.2 pyte==0.8.2
       - name: Exercise installed recovery against a loopback fault server
         run: python bench/m4_installed.py -v
+      - name: Check installed console screens at 80 by 24 and 80 by 10
+        run: python bench/windows_screens.py -v
       - name: Run the offline suite
         run: python -m unittest discover -s tests -v

@@ -118,7 +118,7 @@ def records(path):
     return [json.loads(line) for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b"\n")]
 
 
-class Installed(unittest.TestCase):
+class InstalledCase(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.logs = root / "logs"
@@ -156,6 +156,15 @@ class Installed(unittest.TestCase):
                 "--context-window", "64000", "--max-output-tokens", "512", "--log-dir", str(self.logs),
                 "--workdir", str(self.work), *(["--teams"] if teams else [])]
 
+    def console(self, command, *, rows=24):
+        from windows_console import Console
+
+        terminal = Console(command, self.env, self.work, rows=rows)
+        self.addCleanup(terminal.close)
+        return terminal
+
+
+class Installed(InstalledCase):
     def run_steps(self, *steps, protocol="chat-completions", teams=False):
         self.server.steps = steps
         run = subprocess.run([*self.command(protocol, teams), "inspect"], env=self.env, cwd=self.work,
@@ -256,13 +265,6 @@ class Installed(unittest.TestCase):
         self.assertEqual(changes, [
             ("one", "claim"), ("two", "claim"), ("two", "deliver"), ("one", "retire"), ("one", "claim"),
             ("one", "deliver"), ("two", "settle"), ("one", "settle")])
-
-    def console(self, command, *, rows=24):
-        from windows_console import Console
-
-        terminal = Console(command, self.env, self.work, rows=rows)
-        self.addCleanup(terminal.close)
-        return terminal
 
     def kill_and_resume(self, *steps):
         self.server.steps = steps
