@@ -24,7 +24,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
-      - run: python -m pip install .
+      - name: Build and install the wheel
+        run: |
+          python -m pip wheel --no-deps --wheel-dir dist .
+          python -m pip install (Get-Item dist/wippen-*.whl).FullName
+          python -m pip check
       - name: Check installed entry points
         working-directory: ${{ runner.temp }}
         run: |
@@ -32,5 +36,10 @@ jobs:
           wippen setup --help
           wippen --fake hello
           python -m wippen --fake hello
+      - name: Install test-only console driver
+        run: |
+          python -m pip install --only-binary=:all: pywinpty==3.1.2 pyte==0.8.2
+      - name: Exercise installed recovery against a loopback fault server
+        run: python bench/m4_installed.py -v
       - name: Run the offline suite
         run: python -m unittest discover -s tests -v
