@@ -291,7 +291,7 @@ alone." A child is already running. Here is the trace through the system.
 
 [Instructions and receipts](../wippen/core/inbox.py) keep different identifiers
 for different jobs. A message ID deduplicates one logical enqueue. It is random,
-except for `send_message`, where it derives from the sender and the sequence of
+except for `report_task`, where it derives from the sender and the sequence of
 its `tool.started` record, so a team lead can find the call in that journal. The
 inbox sequence orders pending items, and the journal sequence identifies
 the active instruction revision. Using a count of visible messages would

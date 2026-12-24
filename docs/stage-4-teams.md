@@ -129,15 +129,15 @@ correction. The lead takes every list under the name `effects`, wherever it
 stands in the arguments, also when the list or the fields around it are JSON
 text. If the last report of a writer shows no complete list, a person has to
 check the writer's actions. The ledger keeps no more of a report that never
-arrived than a message can hold. If the arguments are not valid JSON, or name
-`effects` twice in one object, the journal has no list or only the second one.
+arrived than a message can hold. Two mistakes stay hidden from the lead. It sees
+no list if the arguments are not valid JSON, and only the last one if an object
+names `effects` twice.
 
 The `sha256` of an artifact is optional. A read-only owner has no tool that
 computes one, so the lead falls back to the digest that the owner's journal
 recorded at its last read or write of the file before it sent this report.
-The lead finds that moment by the ID of the message it received, so a copy sent
-to another session proves nothing here. What the owner sees afterwards needs a
-new report. Without a digest the owner must have used the reported path itself,
+The lead finds that moment by the ID of the report. What the owner sees
+afterwards needs a new report. Without a digest the owner must have used the reported path itself,
 or reported the full path of the file. When the journal identifies the file,
 the path must still lead to it even if the owner supplied a digest. A link to
 a different file with identical content still leaves a gap.

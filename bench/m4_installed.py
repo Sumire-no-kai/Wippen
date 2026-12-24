@@ -4,7 +4,6 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -101,8 +100,6 @@ class Fixture(BaseHTTPRequestHandler):
         if isinstance(step, int):
             self.respond(step, "application/json", '{"error":{"message":"injected"}}')
             return
-        if callable(step):
-            step = step(body)
         self.respond(200, "text/event-stream", step)
 
     def respond(self, status, mime, text):
