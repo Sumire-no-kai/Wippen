@@ -151,6 +151,9 @@ class LeadTests(TestCase):
         import test_tool_loading as loading
 
         def stream(protocol, arguments, terminal):
+            if terminal == "malformed":
+                return loading.anthropic_stream({"type": "tool_use", "id": "rep", "name": "report_task", "input": {}},
+                                                "tool_use", partial_json='{"covered": "x",, "effects": ["receipt"]}')
             if protocol == "anthropic":
                 return loading.messages_call("" if terminal else "rep", "report_task", arguments)
             if protocol == "openai":
@@ -177,6 +180,8 @@ class LeadTests(TestCase):
                      ([failed | {"effects": []}], None, False), (failed, "failed", True)]
             if protocol == "gemini":
                 cases.append(([failed], "partial", True))
+            if protocol == "anthropic":  # Its SDK stops in the middle of the stream.
+                cases.append((None, "malformed", False))
             for index, (arguments, terminal, correct) in enumerate(cases):
                 with self.subTest(protocol, index=index, terminal=terminal):
                     client, prototype = adapter(protocol, lambda _: stream(protocol, arguments, terminal))

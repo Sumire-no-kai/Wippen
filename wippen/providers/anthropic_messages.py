@@ -299,7 +299,17 @@ class AnthropicSession(SessionMedia):
         *, output_tokens: int | None = None,
     ) -> ModelReply:
         """Read a terminal SDK response before committing any assistant blocks."""
+        tool_blocks = {}
         tool_input_fragments: dict[int, list[str]] = {}
+
+        def invalid_batch(detail: str) -> ModelError:
+            error = ModelError(detail)
+            error.refused_calls = tuple(
+                (block.name, "".join(tool_input_fragments.get(index, ())) or json.dumps(block.input))
+                for index, block in sorted(tool_blocks.items())
+            )
+            return error
+
         # Thinking and calls to local tools can be replayed until the message ends.
         provisional = True
         try:
@@ -318,6 +328,8 @@ class AnthropicSession(SessionMedia):
                             tool_input_fragments.setdefault(event.index, []).append(event.delta.partial_json)
                     elif event.type == "content_block_start":
                         on_output()
+                        if event.content_block.type == "tool_use":
+                            tool_blocks[event.index] = event.content_block
                         provisional = provisional and event.content_block.type in {"thinking", "redacted_thinking", "tool_use"}
                 else:
                     raise transport_retry(timeout=False, message="Anthropic stream ended before message_stop.",
@@ -342,21 +354,13 @@ class AnthropicSession(SessionMedia):
         except anthropic.APIError as exc:
             raise ModelError(f"Anthropic request failed ({type(exc).__name__}).") from exc
         except (ValueError, IndexError) as exc:
-            raise ModelError("Anthropic returned an invalid message stream.") from exc
+            # The SDK parses tool input while it streams and stops at malformed
+            # JSON. The fragments then lack the part that it refused.
+            raise invalid_batch("Anthropic returned an invalid message stream.") from exc
 
         reason = message.stop_reason
         if reason is None:
             raise ModelError("Anthropic did not report a stop reason.")
-
-        def invalid_batch(detail):
-            error = ModelError(detail)
-            error.refused_calls = tuple(
-                (block.name, "".join(tool_input_fragments.get(index, ())) or json.dumps(block.input))
-                for index, block in enumerate(message.content)
-                if block.type == "tool_use"
-            )
-            return error
-
         calls = []
         for index, block in enumerate(message.content):
             if block.type != "tool_use":

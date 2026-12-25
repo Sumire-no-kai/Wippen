@@ -123,7 +123,8 @@ when the owner stops, including any complete calls also present in the partial
 reply. The list adds no message to model history and never runs on replay.
 Each entry is identified by the owner, the literal `refused`, the
 `model.finished` record sequence and the zero-based index in this list, joined
-by slashes.
+by slashes. The Anthropic SDK stops at malformed JSON, so such a string lacks
+the part from there on.
 
 On an early stream end, a dropped connection, a read timeout or a transient stream error, `model.finished` may record `provisional_output: true`
 when the adapter observed only reasoning and calls to Wippen's own tools and the loop accepted a
