@@ -214,6 +214,30 @@ class LeadTests(TestCase):
                                     effect="receipt", decision="applied", proof="Seen")
                     tasks.apply(self.log, key, key + "/drop", "drop", tasks.records[key].revision, reason="Checked")
 
+    def test_a_refused_batch_counts_each_of_its_reports_and_no_other_call(self):
+        import test_tool_loading as loading
+
+        cases = (("report_task", evidence(effects=["receipt"]), evidence(), ("receipt",)),
+                 ("read_file", {"path": "a"}, {"effects": ["receipt"]}, ()))
+        for name, first, second, effects in cases:
+            with self.subTest(name):
+                # Two calls with one ID make the adapter refuse the batch.
+                batch = [loading.response_call("same", name, arguments) for arguments in (first, second)]
+                client, prototype = adapter("openai", lambda _: loading.sse(loading.terminal(batch)))
+                self.addCleanup(client.close)
+                model = type(prototype)(client, prototype._model, "Report", 512, tools=(REPORT_TASK.definition,))
+
+                def send(*_):
+                    return model.prepare(Conversation.start("Report"), allow_tools=True).send(lambda: None, lambda _: None)
+
+                self.batch(self.registry(Session(report(evidence()), send)), assignment(id=name, proposal=name))
+                self.batch(self.registry(), decision("inspect", id=name))
+                task = self.reload().records[name]
+                self.assertEqual(task.effects, effects)
+                result, = self.batch(self.registry(), decision("settle", task.revision, id=name, proposal=name + "-done",
+                                                               outcome="ok"))
+                self.assertEqual(result.is_error, bool(effects), result.text)
+
     def test_a_partial_batch_preserves_the_order_of_complete_and_omitted_reports(self):
         import test_gemini_interactions as gemini
 
@@ -951,7 +975,11 @@ class LeadTests(TestCase):
         result, = self.batch(self.registry(), decision("settle", outcome="accepted"))
         self.assertTrue(result.is_error, result.text)
         self.assertIn("journal", result.text)
-        moved.rename(journal)
+        # Nor does a journal that belongs to another lead.
+        journal.write_text(moved.read_text().replace(self.log.session_id, "0" * 32))
+        result, = self.batch(self.registry(), decision("settle", proposal="again", outcome="accepted"))
+        self.assertIn("journal", result.text)
+        moved.replace(journal)
         self.batch(self.registry(), decision("inspect"))
         self.assertIn("unreadable", self.reload().records["files"].delivery)
 
