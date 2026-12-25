@@ -73,29 +73,33 @@ class SecurityDecisionTests(unittest.TestCase):
         self.assertEqual(finished["failure"], "approval_unavailable")
         self.assertFalse((self.root / "value").exists())
 
-    @unittest.skipIf(sys.platform == "win32", "uses POSIX process fixtures")
-    def test_launch_status_timeout_and_command_status_are_distinct(self):
+    def test_timeout_and_command_status_are_distinct(self):
         approve = lambda _: ToolApproval(True, "--yes")
         call = ToolCall("shell", "run_command", {"command": "exit 23"})
         ordinary = self.batch(call, approve=approve)["tool.finished"]
         self.assertEqual(ordinary["failure"], "command_failed")
         self.assertEqual(ordinary["text"], "Exit code: 23\n")
 
+        sleep = "Start-Sleep -Seconds 5" if sys.platform == "win32" else "sleep 5"
+        deadline = ToolCall("shell", "run_command", {"command": sleep, "timeout_seconds": 1})
+        timed = self.batch(deadline, approve=approve)["tool.finished"]
+        self.assertEqual(timed["failure"], "command_timeout")
+        self.assertIn("timed out", timed["text"])
+
+    @unittest.skipIf(sys.platform == "win32", "requires the POSIX sandbox startup marker")
+    def test_an_exit_before_the_command_is_a_launch_failure(self):
+        call = ToolCall("shell", "run_command", {"command": "exit 23"})
+
         @contextmanager
         def broken_launcher(*args, **kwargs):
             yield ["/bin/sh", "-c", "exit 23"], {}, (), None, None
 
         with patch("wippen.tools.shell_tool.managed_launch", broken_launcher):
-            startup = self.batch(call, offline=True, approve=approve)["tool.finished"]
+            startup = self.batch(call, offline=True, approve=lambda _: ToolApproval(True, "--yes"))["tool.finished"]
         self.assertTrue(startup["is_error"])
         self.assertEqual(startup["failure"], "sandbox_startup_failed")
 
-        deadline = ToolCall("shell", "run_command", {"command": "sleep 5", "timeout_seconds": 1})
-        timed = self.batch(deadline, approve=approve)["tool.finished"]
-        self.assertEqual(timed["failure"], "command_timeout")
-        self.assertIn("timed out", timed["text"])
-
-    @unittest.skipIf(sys.platform == "win32", "uses POSIX process fixtures")
+    @unittest.skipIf(sys.platform == "win32", "requires the confined POSIX shell and its permission diagnostics")
     def test_confined_os_permission_errors_have_their_own_failure_category(self):
         @contextmanager
         def host_launcher(workspace, directory, command, managed):
@@ -115,9 +119,14 @@ class SecurityDecisionTests(unittest.TestCase):
             with self.subTest(output=output, status=status), \
                     patch("wippen.tools.shell_tool.managed_launch", host_launcher):
                 self.assertEqual(self.batch(call, offline=True, approve=approve)["tool.finished"].get("failure"), expected)
-        # A host shell is not confined, so its permission errors stay ordinary failures.
-        call = ToolCall("shell", "run_command", {"command": "echo 'Operation not permitted' >&2; exit 1"})
-        self.assertEqual(self.batch(call, approve=approve)["tool.finished"]["failure"], "command_failed")
+
+    def test_host_permission_errors_stay_ordinary_failures(self):
+        command = ("[Console]::Error.Write('Operation not permitted'); exit 1" if sys.platform == "win32"
+                   else "echo 'Operation not permitted' >&2; exit 1")
+        call = ToolCall("shell", "run_command", {"command": command})
+        finished = self.batch(call, approve=lambda _: ToolApproval(True, "--yes"))["tool.finished"]
+        self.assertIn("Operation not permitted", finished["text"])
+        self.assertEqual(finished["failure"], "command_failed")
 
     @unittest.skipIf(sys.platform == "win32", "uses the POSIX launcher")
     def test_backend_launch_messages_reach_the_model(self):
