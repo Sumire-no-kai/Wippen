@@ -354,6 +354,9 @@ class ApprovalTests(unittest.TestCase):
                     self.assertEqual((repl.terminal_input, repl.live_input), (tty, tty and live))
                     given = Repl(settings(MockAnthropic(), root), input=keyboard, output=DummyOutput())
                     self.assertFalse(given.terminal_input)
+                    qualify = replace(repl.settings, qualify_windows_input=True)
+                    self.assertEqual(Repl(qualify, output=DummyOutput()).live_input, tty)
+                    self.assertFalse(Repl(qualify, input=keyboard, output=DummyOutput()).live_input)
 
     def test_prompt_toolkit_typeahead_cannot_approve_or_leak_into_the_next_prompt(self):
         directory, root = workspace()
@@ -544,9 +547,13 @@ class CliTests(unittest.TestCase):
             patch("wippen.repl.session.Repl") as repl,
         ):
             repl.return_value.run.return_value = 0
-            code = cli_main(["--provider", "anthropic", "--workdir", str(root / "work"), "--log-dir", str(root / "logs")])
+            args = ["--provider", "anthropic", "--workdir", str(root / "work"), "--log-dir", str(root / "logs")]
+            self.assertEqual(cli_main([*args, "--qualify-windows-input"]), 0)
+            self.assertTrue(repl.call_args.args[0].qualify_windows_input)
+            code = cli_main(args)
         self.assertEqual(code, 0)
         chosen = repl.call_args.args[0]
+        self.assertFalse(chosen.qualify_windows_input)
         self.assertEqual((chosen.model, chosen.protocol, chosen.max_turns), ("claude-haiku-5-5", "anthropic", None))
         self.assertNotIn("test-key", json.dumps(chosen.started))
         with patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):

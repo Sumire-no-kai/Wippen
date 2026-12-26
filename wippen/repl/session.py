@@ -119,6 +119,7 @@ class ReplSettings:
     on_session_open: Callable[["Repl"], None] | None = None
     on_start: Callable[["Repl"], None] | None = None
     startup_selection: SessionSummary | None = None
+    qualify_windows_input: bool = False
 
     @property
     def has_task_budget(self) -> bool:
@@ -175,7 +176,7 @@ class Repl:
         self.settings = settings
         # Windows replaces a missing `input` below, so decide first whether the user types here.
         self.terminal_input = input is None and bool(sys.stdin and sys.stdin.isatty())
-        self.live_input = self.terminal_input and sys.platform != "win32"
+        self.live_input = self.terminal_input and (sys.platform != "win32" or settings.qualify_windows_input)
         self._composer: Composer | None = None
         if sys.platform == "win32":
             if output is None and sys.stdout is not None and not sys.stdout.isatty():

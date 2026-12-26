@@ -196,6 +196,8 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
     parser.add_argument("--max-cost", type=parse_cost_limit, metavar="USD",
                         help="Share this USD limit across a task and its automatic replies (default: no limit)")
     parser.add_argument("--teams", action="store_true", help="Enable lead task ownership and handoff")
+    parser.add_argument("--qualify-windows-input", action="store_true",
+                        help="Test Enter corrections and Tab queueing during replies on a Windows console")
     parser.add_argument("--child-max-turns", type=int, help="Set a turn limit for child sessions")
     parser.add_argument("--child-token-budget", type=int, help="Set a token budget for a child session")
     parser.add_argument("--child-timeout", type=int, help="Set a child session deadline in seconds")
@@ -1075,6 +1077,7 @@ def _run_provider(
                     prepare_input=lambda text: expand_references(workspace, text),
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
                     prepare_session=prepare_session, rules=rules, startup_selection=args.startup_selection,
+                    qualify_windows_input=args.qualify_windows_input,
                     on_session_open=(lambda session: memory_notice(session, memory, opening_notes()))
                     if config.memory.read != "off" or config.memory.write != "off" else None,
                     on_start=offer_dream,
