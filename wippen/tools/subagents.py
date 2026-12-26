@@ -24,7 +24,7 @@ from ..core.stopping import stoppable
 from ..core.session_visibility import SESSION_ID
 from ..core.sessions import ResumeError, restore_child, session_start
 from ..core.tool_registry import Capability, ToolContext, ToolDefinition, ToolError, ToolInterrupted, ToolRegistry
-from .agent_messages import AGENT_NAMES
+from .agent_messages import AGENT_NAMES, REPORT_TASK
 from .child_limits import ChildTree
 from .team_tasks import ASSIGNMENT, assign, extended, release_unstarted
 
@@ -280,6 +280,8 @@ class SubagentTool:
         tools = registry.restrict(names)
         if not (names & CHILD_TOOL_NAMES):
             raise ToolError("No read-only file tools are available to the child.")
+        if tracked:
+            tools = tools.with_tools((REPORT_TASK,))
         deadline = job.deadline if job else monotonic() + self._timeout if self._timeout is not None else None
         configuration = self._log_configuration().copy()
         if not writable and "workspace_roots" in configuration:

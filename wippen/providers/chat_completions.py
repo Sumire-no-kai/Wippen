@@ -67,7 +67,9 @@ class _CallFragments:
         except (ValueError, RecursionError):
             # A complete call still owns its ID. The registry rejects non-object
             # arguments before approval or execution and returns a paired error.
-            parsed = None
+            # Keep the argument string of a refused report for the lead's
+            # audit. A string cannot pass the registry's object check.
+            parsed = arguments if name == "report_task" else None
         return ToolCall(self.id, name, parsed), {
             "id": self.id, "type": "function", "function": {"name": name, "arguments": arguments},
         }
@@ -249,6 +251,8 @@ class ChatCompletionsSession(SessionMedia):
         return ModelReply(
             AssistantMessage(text, calls, NativeContent("chat-completions", (native,))),
             stop, finish_reason, usage, tokens, provider_detail=detail, service_tier=service_tier,
+            refused_calls=() if calls else tuple(("".join(call.names), "".join(call.arguments))
+                                                 for _, call in sorted(fragments.items())),
             input_tokens=usage.get("prompt_tokens") if usage is not None else None,
         )
 

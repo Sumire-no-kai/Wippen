@@ -368,7 +368,7 @@ the logged system prompt. Continuations reuse the recorded prompt. An output
 limit returns the child ID and a suggestion to check existing work and narrow
 the next step. It never automatically repeats the operation.
 
-`run_subagent` with `background: true` starts a fresh child and returns its ID at once. It requires a finite `--child-timeout`, and each background run takes a slot in the same tree limits. A finished run is recorded once in `subagent.linked` and reported to the parent as a completion notice. `send_message` sends data, never approval, to a live parent, direct child or sibling by exact session ID. `wait_agents` observes direct background children for up to 60 seconds, and `interrupt_agent` asks one of them to stop. [Session messaging](messaging.md) covers delivery, wakes and budgets.
+`run_subagent` with `background: true` starts a fresh child and returns its ID at once. It requires a finite `--child-timeout`, and each background run takes a slot in the same tree limits. A finished run is recorded once in `subagent.linked` and reported to the parent as a completion notice. `send_message` sends data, never approval, to a live parent, direct child or sibling by exact session ID. `wait_agents` observes direct background children for up to 60 seconds, and `interrupt_agent` asks one of them to stop. [Session messaging](messaging.md) covers delivery, wakes and budgets. With `--teams`, the owner of a tracked task also gets `report_task`, the only way to deliver evidence to the [task ledger](stage-4-teams.md#reports).
 
 `run_subagent` returns the child session ID. A follow-up passes this ID and a new task, verifies an existing `subagent.linked` record in the same parent's log, then reopens the finished child's own conversation under the current grants. The child uses only previously advertised handlers that remain available. The parent is charged only the follow-up's usage. The existing exclusive log lock protects concurrent follow-ups.
 
@@ -527,3 +527,10 @@ acceptance until the lead renews the claim. It does not stop a child or
 authorize a replacement.
 The transition is synced before listeners can acknowledge it. Branches start
 without ownership, while rewinding text leaves the ledger in place.
+
+Only a tracked owner can call `report_task`. The lead records delivered
+reports from its inbox and checks the owner's journal for failed or skipped
+calls before accepting the work. When a protocol rejects a terminal batch,
+the adapter passes the batch's call names and arguments to the loop for
+audit. The loop saves only refused reports, outside the replayable reply.
+Ordinary mail and final answers leave the task unchanged.

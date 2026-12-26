@@ -426,6 +426,8 @@ class ResponsesSession(SessionMedia):
             tokens=usage.total_tokens if usage is not None else None,
             input_tokens=usage.input_tokens if usage is not None else None,
             replayable=status != "failed" and not invalid_calls,
+            refused_calls=tuple((item.name, item.arguments) for item in function_calls)
+            if invalid_calls or status == "failed" else (),
         )
 
 

@@ -8,8 +8,8 @@ task now? What evidence will the next owner receive?
 
 The lead's session log is authoritative. A task has a stable ID, the original
 request, a revision and at most one current claim. A claim identifies the
-owner session, its generation and an expiry. A worker's [message](messaging.md)
-proposes a change. Only the lead may commit one, under the single writer
+owner session, its generation and an expiry. A worker's
+[report](#reports) proposes a change. Only the lead may commit one, under the single writer
 lock, against the current revision and generation. Persist the transition
 before acknowledging it or dispatching work. A repeated proposal ID returns
 the recorded outcome. No claim grants workspace access or tool approval.
@@ -27,7 +27,7 @@ the recorded outcome. No claim grants workspace access or tool approval.
 
 ## Handoff
 
-The current owner returns the task ID, generation, request covered, observations,
+The current owner returns the request covered, observations,
 artifact references with digests, checks and their conditions, failed or
 unperformed checks, outstanding effects and the next action. The lead verifies
 that references are readable under current grants. An inaccessible reference
@@ -86,9 +86,9 @@ Reusing an ID for a different change is an error. A stopped child
 cannot be continued outside the ledger. Background admission, usage, child
 limits, workspace leases and approvals stay on the existing paths.
 
-The child sends a `task-report` message to its parent with the host-assigned
-generation. The lead records authenticated deliveries before acknowledging
-mail. Inspect the task with `wait_agents`, using `targets=[]`, `timeout=0`
+The child reports with `report_task`, a tool that only the owner of a tracked
+task gets. The lead records each report before the model reads it.
+Inspect the task with `wait_agents`, using `targets=[]`, `timeout=0`
 and a `decision` containing `id` and `action=inspect`. Without `id` it lists the
 unsettled tasks, because compaction or a rewind can remove their IDs from the
 conversation. Changes also require the observed revision, generation and a
@@ -97,70 +97,67 @@ checking a stopped owner, `settle` with the terminal outcome, or `drop` with a
 reason. Expiry never triggers dispatch. The lead cannot renew while it waits
 for a foreground owner, so it can also renew after the claim expired.
 
-## Evidence format
+## Reports
 
-A worker sends text beginning with `task-report ` followed by one JSON object.
-The inbox supplies the sender, which alone decides whose report it is. The task
-ID and generation in the text must match it.
+`report_task` takes the evidence as fields. All are required, and no others are
+allowed.
 
-The owner's last report counts, even if nobody can read it. Otherwise a failure
-with a mistake in its format would leave an earlier success in place. A line that
-starts with `task-report`, or an `"evidence"` field with data, makes a message to
-the lead a report, also with quotes or line breaks that the model escaped by
-mistake. Paths such as `.task-report`, `task-report.md` and `task-report/` are
-ordinary text. If the lead cannot read a report, `send_message` says so and the
-worker can send a corrected one. Until then the task stays unsettled. The
-uncertain effects that such a report lists still hold the task, also after a
-correction.
+| Field | Content |
+| --- | --- |
+| `covered`, `observations`, `next` | Text |
+| `checks` | At least one, each with `criterion`, `status` (`passed`, `failed` or `unchecked`), `conditions` and `reason` |
+| `artifacts` | Files with their `path`, and `sha256` if a tool computed it, or `[]` |
+| `effects` | Operations that may or may not have taken effect, or `[]` |
 
-A report can fail to arrive if it is too long, the inbox is full, the target
-is wrong, or the run stops first. The owner's journal still has it. Once the
-owner has stopped, the lead reads that journal, and a last report that never
-arrived counts as one that nobody can read. Sending a report to oneself is a
-failed send. A copy addressed to another worker leaves the lead's report alone.
-A refused call without a report in its arguments does too. The ledger keeps no
-more of an undelivered report than a message can hold.
+The worker does not name the task, the generation or the lead. The host knows
+which session owns which task, so none of these can be wrong. A call with wrong
+fields fails at once like any other tool call, and the worker can correct it. A
+report reaches the lead as its own kind of inbox entry, under the same limits as
+other agent messages. What a worker writes with `send_message` never changes a
+task, and neither does its final answer.
 
-List outstanding effects once, under `evidence.effects`, using `[]` for none. The
-lead keeps every `"effects"` list of a report that it cannot read, wherever the
-list stands in the text or in the arguments of the call. This includes a JSON
-payload encoded twice and plain string lists with single quotes or a trailing
-comma. These reports still require correction. If a writer's last
-report shows no complete list, a person has to check the writer's actions. The
-lead reads the worker's final answer and ordinary messages separately from the
-task ledger.
+The owner's last report counts, even if it never arrived. Otherwise a failure
+that was refused would leave an earlier success in place. A call can be refused
+because a field is wrong, the report is longer than a message or the inbox is
+full. It can also be cancelled, or skipped at the turn limit. The owner's journal
+still has it. Once the owner has stopped, the lead looks there for calls of
+`report_task` that failed or did not run. If the last one is among them, the task
+stays unsettled. This includes a report wrapped in an array or sent as a JSON
+string that the protocol adapter refused before dispatch. The lead cannot
+accept an earlier success while it cannot read the owner's journal. A missing
+nested journal still leaves the owner's own reports in force.
 
-The `sha256` of an artifact is optional. A read-only owner has no tool that
+The uncertain effects that such a call lists still hold the task, also after a
+correction. The lead takes every list under the name `effects`, wherever it
+stands in the arguments, even inside another `effects` field or several layers
+of JSON strings. If the last report of a writer shows no complete list, a person has to
+check the writer's actions. The ledger keeps no more of a report that never
+arrived than a message can hold. Two mistakes stay hidden from the lead. It sees
+no list if the arguments are not valid JSON, and only the last one if an object
+names `effects` twice. A stream cut off before the adapter identifies a
+terminal reply can also leave no call to audit.
+
+The `sha256` of an artifact is optional and must have exactly 64 lower-case
+hexadecimal digits when supplied. A read-only owner has no tool that
 computes one, so the lead falls back to the digest that the owner's journal
 recorded at its last read or write of the file before it sent this report.
-The lead finds that moment by the ID of the message it received, so a copy sent
-to another session proves nothing here. What the owner sees afterwards needs a
-new report. Without a digest the owner must have used the reported path itself,
+The lead finds that moment by the ID of the report. What the owner sees
+afterwards needs a new report. Without a digest the owner must have used the reported path itself,
 or reported the full path of the file. When the journal identifies the file,
 the path must still lead to it even if the owner supplied a digest. A link to
 a different file with identical content still leaves a gap.
 
-Each message counts once, by its ID. A report repeats the owner's latest one if
-it has the same evidence and its artifacts still are the same files with the same
-versions. Other files do not matter. Every other report raises the
+Each report counts once, by its message ID. A report repeats the owner's latest
+one if it has the same evidence and its artifacts still are the same files with
+the same versions. Other files do not matter. Every other report raises the
 revision, so the lead has to decide again. That includes a return to an earlier
-statement, such as failed, passed and failed again, and a new message about an
-uncertain effect that a person has already settled. A worker's `proposal` is
-optional and ignored. The inbox supplies the message ID and the sender.
-Discarding mail does not withdraw the report from the ledger.
+statement, such as failed, passed and failed again, and a new report of an
+uncertain effect that a person has already settled. Discarding a report from the
+inbox does not withdraw it from the ledger.
 
-Logs from before this rule can lack a report that reused a `proposal`. If it is
-still pending, its place in the inbox decides whether it replaces the current
-report or is kept as a late one. If the current report has no known place,
-neither counts, and the task needs a successor.
-
-```json
-{"id":"startup","generation":1,"proposal":"sample","evidence":{
-  "covered":"default config","observations":"fixture was empty",
-  "artifacts":[{"path":"fixture.txt","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}],
-  "checks":[{"criterion":"fresh start","conditions":"empty fixture","status":"unchecked","reason":"process stopped"}],
-  "effects":[],"next":"run the cold start check"}}
-```
+Before this tool, a worker sent its report as text with `send_message`. Such
+reports that a development log already recorded still count. Those still waiting
+in its inbox are ordinary messages.
 
 A lead decision names the exact task revision. New evidence changes that
 revision. A correction to the request needs an owner that has received it before

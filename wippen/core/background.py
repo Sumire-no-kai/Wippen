@@ -181,7 +181,7 @@ class Agents:
         peer = self._peer(sender)
         return peer is not None and peer.log.untrusted
 
-    def send(self, target: str, text: str, *, identifier: str | None = None) -> int:
+    def send(self, target: str, text: str, *, kind: str = "mail", identifier: str | None = None) -> int:
         peer = self._peer(target)
         if peer is None:
             raise ToolError("Expected an exact live parent, child or sibling ID.")
@@ -189,7 +189,7 @@ class Agents:
             if peer._sealed:
                 raise ToolError("That task has finished. Use an explicit child follow-up.")
             try:
-                return peer.log.inbox.enqueue("mail", text, sender=self.log.session_id, untrusted=self.log.untrusted,
+                return peer.log.inbox.enqueue(kind, text, sender=self.log.session_id, untrusted=self.log.untrusted,
                                               identifier=identifier)
             except PublicationUnconfirmed as exc:
                 # Every tool call sends a new message, so a model cannot confirm this one.
