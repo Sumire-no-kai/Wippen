@@ -66,7 +66,7 @@ new enqueue can finish during that callback.
 | Interruption | Recovery |
 |---|---|
 | Before atomic publication | No acknowledgement. The composer retains the draft. |
-| Replacement succeeded but directory sync failed | An unchanged retry uses the same ID. Confirm the visible row or its receipt. After confirmation the same text can be submitted again as a distinct item. |
+| Replacement succeeded but directory sync failed | An unchanged retry uses the same ID. Confirm the visible row or its receipt. After confirmation the same text can be submitted again as a distinct item. This applies to the composer. A repeated `send_message` call is always a new message, and its error says so. |
 | Publication succeeded, receipt missing | The item remains pending. Reusing the same ID returns its original sequence. |
 | Journal write, flush or sync failed | Retire that writer, including for shutdown. A new owner checks the log boundary under lock. A complete line wins over the spool. A torn tail leaves the item pending. |
 | Journal receipt synced, old spool still present | Replay the recorded text once. Ignore that ID in the spool, including after rewind. |
@@ -275,8 +275,10 @@ alone." A child is already running. Here is the trace through the system.
 | Rewind or branch | Select the instruction view of the retained prefix. Preserve local deduplication on rewind. A new branch has its own empty spool. |
 
 [Instructions and receipts](../wippen/core/inbox.py) keep different identifiers
-for different jobs. A random message ID deduplicates one logical enqueue,
-the inbox sequence orders pending items, and the journal sequence identifies
+for different jobs. A message ID deduplicates one logical enqueue. It is random,
+except for `send_message`, where it derives from the sender and the sequence of
+its `tool.started` record, so a team lead can find the call in that journal. The
+inbox sequence orders pending items, and the journal sequence identifies
 the active instruction revision. Using a count of visible messages would
 reuse an old revision after a rewind. A new ordinary input or queued task
 starts another request. The next delegated task carries the steers of the

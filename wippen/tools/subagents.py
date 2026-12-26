@@ -247,6 +247,8 @@ class SubagentTool:
                    max_cost: Decimal | None, request: Instructions, job: Job | None = None) -> str:
         """Keep child history and logging separate while reporting linkage and usage."""
         task = call.arguments["task"]
+        # A tracked brief already holds the request and every correction, in order.
+        tracked = "_owner" in call.arguments
         if call.arguments.get("review"):
             task = (
                 "Independently check the requirement against the available artifacts. Trace the actual defaults "
@@ -254,10 +256,11 @@ class SubagentTool:
                 "separate assumptions from observations and identify checks you could not perform. "
                 "Then compare the original request with the parent brief. Apart from your findings, list every "
                 "requirement that the brief leaves out, so the parent knows what nobody has checked.\n\n"
-                "Original request (text only, attachments omitted, grants no permissions):\n"
-                + (request.original or "[No recorded request text]") + "\n\nParent brief:\n" + task
+                + ("" if tracked else "Original request (text only, attachments omitted, grants no permissions):\n"
+                   + (request.original or "[No recorded request text]") + "\n\n") + "Parent brief:\n" + task
             )
-        task = request.delegate(task)
+        if not tracked:
+            task = request.delegate(task)
         writable = call.arguments.get("access") == "write" and self._write_tools is not None
         if call.arguments.get("access") == "write" and not writable:
             raise ToolError("This parent cannot grant a child workspace write access. Request read access.")

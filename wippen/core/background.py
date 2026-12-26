@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from .cost import SessionCost, tokens_unknown
 from .events import EventLog, log_in_use
-from .inbox import InboxError, MAX_WAKES
+from .inbox import InboxError, MAX_WAKES, PublicationUnconfirmed
 from .messages import ToolResult
 from .tool_registry import SlotUnavailable, ToolError
 
@@ -181,7 +181,7 @@ class Agents:
         peer = self._peer(sender)
         return peer is not None and peer.log.untrusted
 
-    def send(self, target: str, text: str) -> int:
+    def send(self, target: str, text: str, *, identifier: str | None = None) -> int:
         peer = self._peer(target)
         if peer is None:
             raise ToolError("Expected an exact live parent, child or sibling ID.")
@@ -189,7 +189,12 @@ class Agents:
             if peer._sealed:
                 raise ToolError("That task has finished. Use an explicit child follow-up.")
             try:
-                return peer.log.inbox.enqueue("mail", text, sender=self.log.session_id, untrusted=self.log.untrusted)
+                return peer.log.inbox.enqueue("mail", text, sender=self.log.session_id, untrusted=self.log.untrusted,
+                                              identifier=identifier)
+            except PublicationUnconfirmed as exc:
+                # Every tool call sends a new message, so a model cannot confirm this one.
+                raise ToolError(f"Message #{exc.entry.sequence} is visible to the recipient, but a power loss could "
+                                "still remove it. Sending the text again adds a second message.") from exc
             except InboxError as exc:
                 raise ToolError(str(exc)) from exc
 
