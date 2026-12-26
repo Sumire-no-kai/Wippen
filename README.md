@@ -16,18 +16,20 @@
 </p>
 
 <p align="center">
-  <code>wippen</code> · said <em>WIP-en</em> · <a href="https://wippen.sumirenokai.com/">Website</a> · <a href="docs/plan.md">Plan</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/brand/">Brand</a>
+  <code>wippen</code> · said <em>WIP-en</em> · <a href="https://wippen.sumirenokai.com/">Website</a> · <a href="docs/plan.md">Plan</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/brand/">Brand</a> · <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 ---
 
 ## About Wippen
 
-Wippen is an open-source Python harness for running a coding agent locally from the terminal. It sends the task and available tool definitions to a language model, runs the tools the model requests, and feeds their results back into the conversation. The project aims to make each step inspectable, so you can see what the agent tried, resume a session, replay a run, and measure what happened.
+Wippen is an open-source coding agent for daily software development. It is written in Python and runs locally from the terminal. It sends the task and available tool definitions to a language model, runs the tools the model requests, and feeds their results back into the conversation. The project aims to make each step inspectable, so you can see what the agent tried, resume a session, replay a run, and measure what happened.
 
-The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, compatible Chat Completions endpoints and Gemini Interactions. Evaluation will use a fixed task set and measure success, token use, and cost, including runs under faults injected by Tapedeck.
+The core uses an append-only JSONL event log to record model and tool calls, tool results, stop reasons, token usage, and timings. It connects to model providers through separate adapters for Anthropic Messages, OpenAI Responses, compatible Chat Completions endpoints and Gemini Interactions. The planned evaluation runs Terminal-Bench 4.1 tasks and compares success, token use and cost with published runs of other harnesses on the same model.
 
-**In development · Stage 4.** Stage 3, safety, reached its milestone on 2026-12-06. The `wippen` package runs tasks through four protocols. By default it asks before edits and shell commands. On macOS and Linux, approved commands run in a sandbox by default and reach the network only through approved destinations. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
+**In development · Stage 4.** The reliability milestone, M4, was reached on 2026-12-18. With scripted models and injected faults, Wippen resumes after an interruption, stops retrying within its limits, and keeps a failed team member from affecting the rest of the work. [M4 evidence](docs/m4-acceptance.md) The safety milestone, M3, was reached on 2026-12-06. [M3 evidence](docs/m3-acceptance.md)
+
+The `wippen` package runs tasks through four protocols. By default it asks before edits and shell commands. On macOS and Linux, approved commands run in a sandbox by default and reach the network only through approved destinations. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
 
 Wippen 0.1.0b6 also includes the following features.
 
@@ -37,6 +39,13 @@ Wippen 0.1.0b6 also includes the following features.
 - Typed draft recovery, file checkpoints and interactive `/rewind` and `/branch`.
 - Steering and queueing while a reply runs on macOS and Linux terminals, a private session inbox, and background children with completion notices. [Session messaging](docs/messaging.md)
 - Container-trusted one-shot runs and an installed Harbor agent for Terminal-Bench 4.1.
+
+These changes are on `master` and will be in the next release.
+
+- Ctrl+C stops a reply while the model is still silent. In an interactive 0.1.0b6 session it takes effect only when the next data arrives.
+- The session picker filters as you type, previews the latest exchange and also opens on native Windows.
+- `/rewind` and `/branch` preview file changes before you confirm, and `/usage` shows cost by activity.
+- With `--teams`, off by default, the lead agent tracks who owns each piece of work and hands it over with its evidence. [Task ownership and handoff](docs/stage-4-teams.md)
 
 [User guide](docs/trying-wippen.md) · [Benchmark runbook](bench/harbor/README.md)
 
@@ -238,7 +247,7 @@ The model IDs and streaming behavior were checked against the official docs on 2
 [OpenAI Responses reasoning](https://developers.openai.com/api/docs/guides/reasoning)
 
 [Core code walkthrough and context measurements](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/core-walkthrough.md) ·
-[Unified messages and JSONL v1](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/session-format.md)
+[Unified messages and event log](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/session-format.md)
 
 ## Running an interactive session
 
@@ -294,13 +303,13 @@ Wippen applies explicit flags, project settings, user settings, and built-in def
 }
 ```
 
-The scalar keys are `provider` or `preset`, `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, and `anthropic_prompt_cache`. An MCP entry uses either `transport: "stdio"` with `command` and optional `args`, or `transport: "streamable-http"` with `url`. Repeating `--mcp-server NAME=JSON` overrides named entries. The highest layer that supplies a directory list replaces that list. File-relative directory paths start at the directory containing `config.json`. CLI overrides `--skill-dir` and `--command-dir` are relative to `--workdir`. Omitted lists use `skills` and `commands` under both the user and project configuration directories. The project settings file and project-defined extension directories must resolve inside the selected workspace.
+The scalar keys are `provider` or `preset`, `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `child_depth`, `child_concurrency`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, and `anthropic_prompt_cache`. Set `child_depth` and `child_concurrency` in user settings, not project settings. The [user guide](docs/trying-wippen.md) covers permission, sandbox, network, hook and memory settings. An MCP entry uses either `transport: "stdio"` with `command` and optional `args`, or `transport: "streamable-http"` with `url`. Repeating `--mcp-server NAME=JSON` overrides named entries. The highest layer that supplies a directory list replaces that list. File-relative directory paths start at the directory containing `config.json`. CLI overrides `--skill-dir` and `--command-dir` are relative to `--workdir`. Omitted lists use `skills` and `commands` under both the user and project configuration directories. The project settings file and project-defined extension directories must resolve inside the selected workspace.
 
 With `--load-dir-config`, settings and named MCP definitions from added directories override user settings in `--add-dir` order. The primary project and explicit CLI flags have higher precedence. Each added directory contributes its own skill and command folders before those of the primary project. An explicit CLI directory list replaces discovery for that extension type. Project configuration and discovery folders resolve within the project directory that supplied them.
 
 Use `workspace_dirs` to add file-access directories relative to the configuration file. A project-declared folder requires per-invocation consent through `--allow-project-folder PATH` or the interactive prompt. Missing directories are skipped with a warning.
 
-Give each project MCP server startup consent for the current run with `--allow-project-mcp NAME`. Project-provided API endpoints are announced on stderr. If the project endpoint changes the API origin, pass `--allow-project-base-url` after reviewing it or supply an explicit `--base-url`. A user-level base URL applies to its configured provider or preset. If the user settings omit that choice, select it explicitly on the command line to use the user-level URL. Put API keys in the environment, the development checkout's `.env`, or the saved settings from `wippen setup` and `/settings`. Saved keys apply only to the provider's official endpoint. The v1 transcript records the effective run options and redacts endpoint paths, queries, and MCP command arguments.
+Give each project MCP server startup consent for the current run with `--allow-project-mcp NAME`. Project-provided API endpoints are announced on stderr. If the project endpoint changes the API origin, pass `--allow-project-base-url` after reviewing it or supply an explicit `--base-url`. A user-level base URL applies to its configured provider or preset. If the user settings omit that choice, select it explicitly on the command line to use the user-level URL. Put API keys in the environment, the development checkout's `.env`, or the saved settings from `wippen setup` and `/settings`. Saved keys apply only to the provider's official endpoint. The event log records the effective run options and redacts endpoint paths, queries, and MCP command arguments.
 
 Wippen discovers the tools of eligible MCP servers before the first model request. Tool names use the server namespace, such as `mcp__local-docs__lookup`. Every MCP tool call requires `--yes` in non-interactive mode, independently of startup consent. A failed server does not prevent built-in tools and other servers from running. Use stdio servers you trust because they run as local processes. Server results can carry text and images. Images follow the selected endpoint’s tool-result capabilities and input limits.
 
