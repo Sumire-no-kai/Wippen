@@ -29,6 +29,7 @@ from .session_visibility import deletion_marker, is_archived, is_hidden
 from .file_versions import UNREAD_VERSION, FileVersion, earlier_file_versions
 from .messages import (
     AssistantMessage, Conversation, Message, NativeContent, ToolCall, ToolMessage, ToolResult, UserMessage, replace_tool_media,
+    valid_text,
 )
 from .output_masking import OutputMask, apply_masks
 from .saved_outputs import SavedOutput
@@ -705,7 +706,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 if conversation is None:
                     raise ResumeError("Masked tool output has no preceding input.")
                 try:
-                    masks = tuple(OutputMask(**item) for item in _field(data, "masks", list))
+                    masks = tuple(OutputMask(**valid_text(item)) for item in _field(data, "masks", list))
                     if not masks:
                         raise ValueError("A masking batch must replace at least one result.")
                     conversation = apply_masks(conversation, masks)
@@ -772,7 +773,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 conversation = conversation.append(message)
                 calls = message.calls
             elif event == "tool.started":
-                started_calls.add(_field(data, "call_id", str))
+                started_calls.add(valid_text(_field(data, "call_id", str)))
             elif event == "tool.finished":
                 withdrawable = None
                 result = ToolResult(
@@ -826,7 +827,7 @@ def _restore(path: Path, stream: BinaryIO, started: dict, *, price: PriceCall | 
                 legacy_recovery = None
             elif event == "tool.result_replaced":
                 item = _field(data, "result", dict)
-                call_id = _field(item, "call_id", str)
+                call_id = valid_text(_field(item, "call_id", str))
                 target = pending_tool_batch(conversation, delivery) if conversation is not None else None
                 if (target is None or call_id not in media_sequences
                         or item.get("is_error") is not True or data.get("tool_sequence") != media_sequences[call_id]
@@ -1073,10 +1074,15 @@ def _message(record: object) -> Message:
     if role == "user":
         return UserMessage(_field(record, "text", str), _field(record, "kind", str), record.get("content_blocks", ()))
     if role == "assistant":
+        saved_calls = _field(record, "calls", list)
         calls = tuple(
             ToolCall(_field(call, "id", str), _field(call, "name", str), _field(call, "arguments"))
-            for call in _field(record, "calls", list)
+            for call in saved_calls
         )
+        # Results are indexed by ID. Never let a replacement character
+        # silently assign one saved result to two different calls.
+        if len(calls) > 1 and len({call.id for call in calls}) < len({call["id"] for call in saved_calls}):
+            raise ResumeError("Repairing the text would combine distinct tool call IDs.")
         return AssistantMessage(_field(record, "text", str), calls, _native(_field(record, "native", dict, NoneType)))
     if role == "tool":
         return ToolMessage(
