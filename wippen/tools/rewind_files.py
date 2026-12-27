@@ -13,6 +13,7 @@ from ..core.events import EventLog
 from ..core.file_checkpoints import FILE_COPY_LIMIT, FileCheckpoints, FileCopyStore
 from ..core.rewind import FileRestore, RestorePoint, file_restore_plan, requires_confirmation
 from ..core.tool_registry import ToolError
+from ..paths import quoted_path
 from .file_tools import FileTools, read_snapshot, replace_file_bytes
 from .workspace import ReadError, Workspace
 
@@ -103,7 +104,7 @@ def _restore_file(item: FileRestore, workspace: Workspace, checkpoints: FileChec
     path, previous = change.path, change.previous
     current, desired = change.current, change.desired
     if change.conflict:
-        if not confirm(f"{str(path)!r} changed since the recorded write.\n{_difference(current, desired)}"):
+        if not confirm(f"{quoted_path(path)} changed since the recorded write.\n{_difference(current, desired)}"):
             return "kept the current file"
     outcome = checkpoints.capture(write.version.path, len(current) if current is not None else None, lambda: current)
     if outcome not in {"absent", "copied"}:
@@ -146,7 +147,7 @@ def restore_files(log: EventLog, workspace: Workspace, point: RestorePoint, *,
         else:
             eligible.append(item)
             description = change.describe()
-        notice(f"{item.first_write.version.path!r} · {description}")
+        notice(f"{quoted_path(item.first_write.version.path)} · {description}")
         del change
     if not approve(bool(eligible)):
         return False
@@ -160,5 +161,5 @@ def restore_files(log: EventLog, workspace: Workspace, point: RestorePoint, *,
             message = _restore_file(item, workspace, checkpoints, confirm)
         except (OSError, ValueError, KeyError, ReadError, ToolError) as exc:
             message = f"could not restore the file. {exc}"
-        notice(f"{item.first_write.version.path!r} · {message}")
+        notice(f"{quoted_path(item.first_write.version.path)} · {message}")
     return True

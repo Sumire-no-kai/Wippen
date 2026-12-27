@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 
+from ..paths import quoted_path
 from .file_checkpoints import shell_change_candidates
 from .file_versions import FileVersion
 from .sessions import ResumeError, _complete_lines, _records
@@ -346,7 +347,7 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
                                "Its file changes cannot be checked.")
         for sequence, before in copies.items():
             if sequence not in finished and (run.input_sequence if run else before["input_sequence"]) >= point.sequence:
-                notices.append(f"{before['path']!r} has a pre-write record without a confirmed write.")
+                notices.append(f"{quoted_path(before['path'])} has a pre-write record without a confirmed write.")
         shell_inputs = shell_change_candidates(records)
         for sequence, candidates in shell_inputs.items():
             if (run.input_sequence if run else sequence) >= point.sequence and not point.undo:
@@ -358,7 +359,7 @@ def file_restore_plan(path: Path, point: RestorePoint) -> FileRestorePlan:
     writes.sort(key=lambda write: write.position)
     selected = select_file_restores(writes, point)
     unordered = _unordered_paths(writes, point)
-    notices.extend(f"{item.first_write.version.path!r} was written by overlapping sessions in an older log, "
+    notices.extend(f"{quoted_path(item.first_write.version.path)} was written by overlapping sessions in an older log, "
                    "which does not say in which order. It cannot be restored."
                    for item in selected if item.first_write.version.path in unordered)
     return FileRestorePlan(tuple(item for item in selected if item.first_write.version.path not in unordered),

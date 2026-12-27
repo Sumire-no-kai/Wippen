@@ -152,7 +152,7 @@ class RewindTests(unittest.TestCase):
             self.assertIn("Conversation", shown)
             self.assertIn("Replace notes", shown)
             self.assertIn("shell", shown)
-            self.assertIn("restore ·", shown)
+            self.assertIn(f"'{self.path}' · restore ·", shown)
             self.assertEqual(repl.log.path.read_bytes(), before)
             self.assertEqual(repl.conversation, conversation)
             self.assertEqual(self.path.read_bytes(), b"agent")
