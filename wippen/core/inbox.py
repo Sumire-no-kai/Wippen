@@ -40,7 +40,7 @@ class Entry:
         if (not isinstance(self.id, str) or not SESSION_ID.fullmatch(self.id)
                 or type(self.sequence) is not int or self.sequence < 1
                 or not isinstance(self.sender, str) or not SESSION_ID.fullmatch(self.sender)
-                or self.kind not in ("steer", "queue", "mail", "completion")
+                or self.kind not in ("steer", "queue", "mail", "report", "completion")
                 or type(self.untrusted) is not bool
                 or self.target is not None and (self.kind != "steer" or type(self.target) is not int or self.target < 0)):
             raise InboxError("Invalid message envelope.")
@@ -67,7 +67,7 @@ class PublicationUnconfirmed(InboxError):
 
 
 def message_id(sender: str, tool_sequence: int) -> str:
-    """Name a message after the `send_message` record in its sender's journal, so the reader can find it there."""
+    """Name a report after the `report_task` record in its sender's journal, so the lead can find it there."""
     return sha256(f"{sender}:{tool_sequence}".encode()).hexdigest()[:32]
 
 
@@ -374,15 +374,10 @@ class Inbox:
         if not self.receipts.tasks.records:
             return
         for row in self.pending() if rows is None else rows:
-            if row.kind == "mail" and self.receipts.tasks.read(row.sender, row.text):
+            if row.kind == "report":
                 if row.untrusted or self.log.agents.marked(row.sender):
                     self.log.mark_untrusted(row.id, "child")
                 self.receipts.tasks.receive(self.log, row)
-
-    def place(self, identifier: str) -> int | None:
-        """The sequence of a delivered or pending message. Discarded mail leaves none."""
-        rows = {row.id: row.sequence for row in self.pending()}
-        return self.receipts.delivered.get(identifier, rows.get(identifier))
 
     def discard(self, sequence: int) -> None:
         """Only the idle owner discards. Never hold the producer lock across a journal callback."""

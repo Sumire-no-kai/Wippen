@@ -24,7 +24,7 @@ from wippen.tools.agent_messages import lead_tools
 FIRST, SECOND = "a"*32, "b"*32
 DIGEST = sha256(b"verified fixture").hexdigest()
 REPORT = evidence(artifacts=[dict(path="output", sha256=DIGEST)], next="verify second root")
-MAIL = "task-report " + json.dumps(dict(id="read", generation=1, proposal="result", evidence=REPORT))
+MAIL = json.dumps(dict(id="read", generation=1, evidence=REPORT))
 # Expected owner, revision, claim count and terminal count after each operation.
 TRACE = [
     ("first", FIRST, 1, 1, 0),
@@ -69,7 +69,7 @@ class ReplayTests(TestCase):
                     commit("claim", revision - 1, request="Check both roots", owner=owner, input_revision=0,
                            seconds=90, reason="check the second root")
                 elif name in ("publish", "repeat"):
-                    box.enqueue("mail", MAIL, identifier="d"*32, sender=FIRST)
+                    box.enqueue("report", MAIL, identifier="d"*32, sender=FIRST)
                 elif name == "deliver":
                     box.record_reports()
                 elif name == "ack":
@@ -175,8 +175,8 @@ class ContainmentTests(TestCase):
         self.batch(tools, assignment(revision=2, proposal="replace", reason="outstanding read"))
         second = tasks.records["files"].claim.owner
         for key, sender, generation in (("files", first, 1), ("files", second, 2), ("other", other, 1)):
-            report = dict(id=key, generation=generation, proposal="report", evidence=evidence())
-            self.log.inbox.enqueue("mail", "task-report " + json.dumps(report), sender=sender)
+            report = dict(id=key, generation=generation, evidence=evidence())
+            self.log.inbox.enqueue("report", json.dumps(report), sender=sender)
         self.log.inbox.record_reports()
         for key, generation, revision in (("files", 2, 5), ("other", 1, 2)):
             self.batch(tools, decision("settle", revision, generation=generation, id=key,

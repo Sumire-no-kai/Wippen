@@ -184,9 +184,13 @@ class GeminiSession(SessionMedia):
                         raise error
                     if kind == "interaction.completed":
                         interaction = payload.get("interaction")
-                        if isinstance(interaction, dict) and interaction.get("status") == "failed" and interaction.get("error"):
-                            raise _provider_error(interaction["error"])
-                        return _finish(steps, interaction)
+                        try:
+                            if isinstance(interaction, dict) and interaction.get("status") == "failed" and interaction.get("error"):
+                                raise _provider_error(interaction["error"])
+                            return _finish(steps, interaction)
+                        except ModelError as exc:
+                            exc.refused_calls = _refused_calls(steps)
+                            raise
                     if kind not in ("step.start", "step.delta", "step.stop"):
                         _LOG.debug("Skipping unknown Gemini stream event: %r", _error_code(kind))
                         continue
@@ -319,6 +323,14 @@ def _output_content(item: dict) -> list[dict]:
     return content
 
 
+def _refused_calls(steps: dict[int, _Step]) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (step.item.get("name"), "".join(step.fragments) or json.dumps(step.item.get("arguments")))
+        for _, step in sorted(steps.items())
+        if step.item["type"] == "function_call" and isinstance(step.item.get("name"), str)
+    )
+
+
 def _finish(steps: dict[int, _Step], interaction: object) -> ModelReply:
     """Expose complete ordered steps and the provider's reported metering exactly once."""
     if not isinstance(interaction, dict) or not isinstance(interaction.get("status"), str):
@@ -353,6 +365,9 @@ def _finish(steps: dict[int, _Step], interaction: object) -> ModelReply:
         AssistantMessage(text, calls, NativeContent("gemini", items)), stop, status, usage,
         tokens if type(tokens) is int and tokens >= 0 else None,
         service_tier=tier,
+        # None of this partial batch runs. Keep the original order across
+        # complete and omitted calls, even when only the former can replay.
+        refused_calls=_refused_calls(steps) if len(items) != len(steps) else (),
         input_tokens=usage.get("total_input_tokens") if usage is not None else None,
     )
 

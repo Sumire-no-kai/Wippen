@@ -213,9 +213,11 @@ receives the original request of the task
 [isolation experiment](../bench/writer_isolation.md) for parallel writers is
 done, and Wippen keeps one writer at a time. [Task ownership and handoff](stage-4-teams.md)
 is opt-in with `--teams`. [M4 is reached](m4-acceptance.md). Next, native
-Windows is checked on a physical computer before the next release. The switch for
-input during a run there ([#472](https://github.com/Sumire-no-kai/Wippen/issues/472))
-can follow later.
+Windows is checked on a physical computer before the next release. That release
+also brings the switch for input during a run there
+([#472](https://github.com/Sumire-no-kai/Wippen/issues/472)) and the tool with
+which a worker reports a tracked task
+([#469](https://github.com/Sumire-no-kai/Wippen/issues/469)).
 
 The [one-shot answer schema](https://github.com/Sumire-no-kai/Wippen/issues/437)
 is put off.
@@ -419,3 +421,5 @@ Quotations marked "in my words" are English translations of what I said in Chine
 | 2026-12-17 | Qualify native Windows on a physical computer before the next release instead of after the `gpt-6.2-sol` comparison. I go through a checklist of input, display, approvals, files, sessions and recovery after a killed process. CI also gets the [installed fault cases](../bench/m4_installed.py) on Windows. | In my words: "move it ahead of the release". The comparison waits for its budget and has no date, so Windows would have waited with it. CI runs the offline suite on Windows x64 and Arm, but nothing has covered a physical console, an input method or a killed process there. |
 | 2026-12-18 | M4 is reached. The [evidence](m4-acceptance.md) covers resuming after an interruption, faults that cause neither a crash nor endless retries, and a failed team member that leaves the others and the task intact, by scripted replay and by the installed command against a local fault server on macOS and Linux. | In my words: "M4 counts as reached". Every fault came from a scripted model, and recovery after a killed process has not been tried on native Windows. That check is part of the Windows qualification before the next release. No real model has used `--teams` yet. |
 | 2026-12-24 | The next release does not wait for the switch that allows input during a run on native Windows ([#472](https://github.com/Sumire-no-kai/Wippen/issues/472)). It still waits for the installed fault cases ([#470](https://github.com/Sumire-no-kai/Wippen/issues/470)), the terminal screens ([#471](https://github.com/Sumire-no-kai/Wippen/issues/471)), the skipped tests ([#473](https://github.com/Sumire-no-kai/Wippen/issues/473)) and my own check on a physical computer. | In my words: "yes, do not wait for the third item". The switch is off by default and only serves a later check, so no user would notice it. 0.1.0b6 has a Ctrl+C regression that is fixed on `master` and reaches users with the next release. |
+| 2026-12-24 | The switch for input during a run on native Windows ships with the next release after all ([#479](https://github.com/Sumire-no-kai/Wippen/pull/479)). It stays off by default. The release still does not wait for a check with a physical input method. | In my words: "merge them together", when all six open pull requests had passed review. The switch was finished sooner than expected, and I can use it in my own check of the release. |
+| 2026-12-24 | A worker reports a tracked task with its own tool, `report_task`, instead of a text in `send_message` ([#469](https://github.com/Sumire-no-kai/Wippen/issues/469)). Only the owner of a tracked task gets it. Ordinary messages never change a task, and the code that recognised reports in text is removed. There is no reminder yet for a worker that stops without a report. | In my words: "after the merge, change it to a dedicated tool". Each review of [#468](https://github.com/Sumire-no-kai/Wippen/pull/468) found another way to write a report that the lead took for a message, or the reverse. A tool call is a report by definition, and its schema shows the worker a mistake at once. `--teams` has not been part of a release, so no published format changes. |

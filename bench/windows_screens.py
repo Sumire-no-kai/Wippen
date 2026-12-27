@@ -23,7 +23,7 @@ class Screens(InstalledCase):
             chat(tool="read_file", arguments={"path": name}),
             chat(tool="edit_file", arguments={"path": name, "old_text": "second", "new_text": "edited"}),
             chat("edit complete"),
-            assignment(), lambda body: report(body, [receipt]), chat("ready"), chat("team complete"),
+            assignment(), report([receipt]), chat("ready"), chat("team complete"),
             "block", chat("still working"),
         ]
         terminal = self.console(self.command(teams=True), rows=rows)

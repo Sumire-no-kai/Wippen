@@ -89,6 +89,8 @@ class ModelError(Exception):
     # A transport error or a status embedded in a successful stream is
     # different from an actual HTTP rejection.
     http_rejected = False
+    # Names and argument strings omitted from the reply, for audit only.
+    refused_calls: tuple[tuple[str, str], ...] = ()
     stream_error: dict[str, str | bool | None] | None = None
 
     def rejected_http(self) -> "ModelError":
@@ -272,6 +274,7 @@ class ModelReply:
     service_tier: str | None = None
     input_tokens: int | None = None
     replayable: bool = True  # False when the native reply cannot be sent on a subsequent request.
+    refused_calls: tuple[tuple[str, str], ...] = ()
 
 
 def content_fields(message: UserMessage | ToolResult, store: AttachmentStore | None, *, key: str = "content_blocks") -> dict:

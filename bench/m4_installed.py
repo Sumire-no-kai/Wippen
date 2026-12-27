@@ -4,7 +4,6 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -73,13 +72,10 @@ def decision(action, key, revision, generation, **details):
         id=key, action=action, revision=revision, generation=generation, proposal=f"{action}-{key}", **details)))
 
 
-def report(body, effects, artifacts=(), key="member", generation=1):
-    parent = re.search(r"Send evidence to ([0-9a-f]{32})", json.dumps(body))[1]
-    evidence = dict(covered="fixture", observations="record present", artifacts=list(artifacts), next="review",
-                    effects=effects, checks=[dict(criterion="exists", status="passed",
-                                                  conditions="fixture", reason="present")])
-    message = dict(id=key, generation=generation, proposal="check", evidence=evidence)
-    return chat(tool="send_message", arguments=dict(target=parent, text="task-report " + json.dumps(message)))
+def report(effects, artifacts=()):
+    return chat(tool="report_task", arguments=dict(
+        covered="fixture", observations="record present", artifacts=list(artifacts), next="review", effects=effects,
+        checks=[dict(criterion="exists", status="passed", conditions="fixture", reason="present")]))
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -239,16 +235,16 @@ class Installed(InstalledCase):
         (self.work / "fixture.txt").write_text("record", encoding="utf-8")
         result, rows = self.run_steps(
             assignment(), chat(tool="read_file", arguments={"path": "fixture.txt"}),
-            lambda body: report(body, [], [{"path": "fixture.txt"}]), chat("ready"), settle, chat("done"), teams=True)
+            report([], [{"path": "fixture.txt"}]), chat("ready"), settle, chat("done"), teams=True)
         self.assertEqual(result["waiting_tasks"], {})
         self.assertEqual([r["data"]["action"] for r in rows if r["event"] == "task.changed"],
                          ["claim", "deliver", "settle"])
-        self.assertIn("task-report", json.dumps(self.server.received[4][1]))
+        self.assertIn("Agent report from", json.dumps(self.server.received[4][1]))
         verified, = [r["data"]["details"]["verified"] for r in rows if r["data"].get("action") == "settle"]
         self.assertEqual([row["path"] for row in verified], ["fixture.txt"])
 
     def test_team_hold(self):
-        result, rows = self.run_steps(assignment(), lambda body: report(body, ["receipt-9"]), chat("ready"),
+        result, rows = self.run_steps(assignment(), report(["receipt-9"]), chat("ready"),
                                       chat("done"), teams=True)
         self.assertEqual(result["waiting_tasks"], {"member": ["receipt-9"]})
         self.assertEqual([r["data"]["action"] for r in rows if r["event"] == "task.changed"], ["claim", "deliver"])
@@ -257,10 +253,10 @@ class Installed(InstalledCase):
         result, rows = self.run_steps(
             # The first member's only request is refused, so it stops without a report.
             assignment("one", proposal="one"), 400,
-            assignment("two", proposal="two"), lambda body: report(body, [], key="two"), chat("ready"),
+            assignment("two", proposal="two"), report([]), chat("ready"),
             decision("retire", "one", 1, 1, reason="Its request failed before any work"),
             assignment("one", 2, "one-again", reason="The first owner stopped"),
-            lambda body: report(body, [], key="one", generation=2), chat("ready"),
+            report([]), chat("ready"),
             decision("settle", "two", 2, 1, outcome="accepted"),
             decision("settle", "one", 4, 2, outcome="accepted"), chat("done"), teams=True)
         self.assertEqual(result["waiting_tasks"], {})
@@ -284,8 +280,11 @@ class Installed(InstalledCase):
             finally:
                 if proc.poll() is None:
                     proc.kill()
-                self.server.release.set()
+                # In a virtual environment on Windows, python.exe starts the
+                # interpreter as a child that ends a moment later. The pipes
+                # close with it. Released earlier, it could log one more event.
                 proc.communicate(timeout=10)
+                self.server.release.set()
         self.assertNotEqual(proc.returncode, 0)
         files = list(self.logs.glob("*.jsonl"))
         lead, = [p for p in files if "parent_session_id" not in records(p)[0]["data"]]
@@ -316,7 +315,7 @@ class Installed(InstalledCase):
         self.assertEqual([r["action"] for r in changes], ["claim"])
 
     def test_kill_after_report_before_ack(self):
-        changes = self.kill_and_resume(assignment(), lambda body: report(body, ["receipt-9"]), "block")
+        changes = self.kill_and_resume(assignment(), report(["receipt-9"]), "block")
         self.assertEqual([r["action"] for r in changes], ["claim", "deliver"])
         self.assertEqual(changes[-1]["details"]["evidence"]["effects"], ["receipt-9"])
 

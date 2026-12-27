@@ -202,6 +202,7 @@ class ChatCompletionsTests(unittest.TestCase):
         })
         self.assertEqual((sibling["tool_call_id"], sibling["content"]), ("sibling", "name,score\na,78.75\n"))
         self.assertFalse(any(row["event"] == "tool.approval" for row in events))
+        self.assertIsNone(next(row["data"]["arguments"] for row in events if row["event"] == "tool.started"))
         finished = [row["data"] for row in events if row["event"] == "tool.finished"]
         self.assertEqual([(row["call_id"], row["is_error"]) for row in finished],
                          [("broken", True), ("sibling", False), ("read-1", False)])
