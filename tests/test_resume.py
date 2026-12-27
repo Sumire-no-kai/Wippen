@@ -805,7 +805,7 @@ class CliTests(unittest.TestCase):
                                            "--resume", path.stem[:8]]), 0)
                 self.assertEqual(summarize.call_count, 1)
             self.assertEqual(resumed.requests[0]["model"], original.requests[0]["model"])
-        self.assertIn("resuming in", stderr.getvalue())
+        self.assertIn(f"resuming in '{root / 'work'}'.", stderr.getvalue())
         self.assertEqual(resumed.requests[0]["messages"][:1], original.requests[0]["messages"])
         self.assertEqual({row["session_id"] for row in events_of(path)}, {path.stem})
     def test_global_prefix_prefers_unique_current_directory_and_reports_missing_saved_directory(self):

@@ -1,4 +1,4 @@
-"""User directories for configuration, session state and caches."""
+"""User directories for configuration, session state and caches, and how a message shows a path."""
 
 import os
 import sys
@@ -31,6 +31,13 @@ def home_directory() -> Path:
         free.argtypes = (W.LPVOID,)
         free.restype = None
         free(name)
+
+
+def quoted_path(path: str | Path) -> str:
+    """Quote a path for a message and escape characters that could control the terminal."""
+    quoted = repr(str(path))
+    # repr doubles every backslash. In a Windows path each one is a separator, so show it once.
+    return quoted.replace("\\\\", "\\") if sys.platform == "win32" else quoted
 
 
 def user_directory(kind: str) -> Path:

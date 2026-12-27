@@ -20,7 +20,7 @@ from .config import (
 from .core.attachments import TextBlock
 from .core.context import MAX_DEFAULT_OUTPUT, UNKNOWN_MODEL_OUTPUT, DEFAULT_OUTPUT_TOKENS, ContextLimits, ContextPolicy
 from .core.events import EventLog
-from .paths import user_directory
+from .paths import quoted_path, user_directory
 from .tools.extensions import CommandCatalog, ExtensionError, SkillCatalog
 from .core.loop import run
 from .core.media_submission import UnreadyAttachmentInput, validate_user_media
@@ -260,7 +260,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
                 original_start = args.workdir
                 args.workdir = Path(saved["workdir"])
                 if not args.workdir.is_dir():
-                    parser.error(f"The saved working directory {str(args.workdir)!r} no longer exists or is not a directory.")
+                    parser.error(f"The saved working directory {quoted_path(args.workdir)} no longer exists or is not a directory.")
                 args.resume = candidate.session_id
                 args.startup_selection = candidate
         try:
@@ -274,7 +274,7 @@ def _main(argv: Sequence[str], session_keys: dict[str, str], relaunch: _Relaunch
             if saved is not None and workspace.primary != Path(saved["workdir"]):
                 raise ReadError("The saved directory now resolves elsewhere.")
             if saved is not None and original_start.resolve() != workspace.primary:
-                print(f"wippen: resuming in {str(workspace.primary)!r}.", file=sys.stderr)
+                print(f"wippen: resuming in {quoted_path(workspace.primary)}.", file=sys.stderr)
         except ReadError as exc:
             parser.error(f"Invalid --workdir or --add-dir: {exc}")
         try:
@@ -819,7 +819,7 @@ def _run_provider(
         entries = "\n".join(f"{hook.tool}: {json.dumps(hook.argv)}" for hook in definitions)
         try:
             return confirm(
-                "Trust these project hooks?", f"{json.dumps(str(workdir))}\n{entries}",
+                "Trust these project hooks?", f"{quoted_path(workdir)}\n{entries}",
                 "Trust for this launch", "Skip hooks", default_no=True,
             )
         except (EOFError, KeyboardInterrupt):
@@ -1249,11 +1249,11 @@ def _add_configured_folders(args: argparse.Namespace, config: RuntimeConfig, wor
     configured = [(path.resolve(), source) for path, source in config.workspace_dirs]
     declared = {path for path, source in configured if source == "project"}
     if missing := approved - declared:
-        names = ", ".join(repr(str(path)) for path in sorted(missing))
+        names = ", ".join(quoted_path(path) for path in sorted(missing))
         raise ConfigError(f"--allow-project-folder must name a folder declared by the project: {names}.")
     for canonical, source in configured:
         if not canonical.exists():
-            print(f"wippen: configured workspace folder {str(canonical)!r} no longer exists; skipped.", file=sys.stderr)
+            print(f"wippen: configured workspace folder {quoted_path(canonical)} no longer exists; skipped.", file=sys.stderr)
             continue
         if any(root.path == canonical for root in workspace.roots):
             continue
@@ -1261,12 +1261,12 @@ def _add_configured_folders(args: argparse.Namespace, config: RuntimeConfig, wor
             accepted = False
             if args.task is None and sys.stdin.isatty():
                 try:
-                    answer = input(f"Allow file access to project folder {str(canonical)!r}? [y/N] ")
+                    answer = input(f"Allow file access to project folder {quoted_path(canonical)}? [y/N] ")
                     accepted = answer.strip().lower() in {"y", "yes"}
                 except (EOFError, KeyboardInterrupt):
                     pass
             if not accepted:
-                print(f"wippen: project folder {str(canonical)!r} requires --allow-project-folder; skipped.", file=sys.stderr)
+                print(f"wippen: project folder {quoted_path(canonical)} requires --allow-project-folder; skipped.", file=sys.stderr)
                 continue
         root = WorkspaceRoot.from_path(canonical)
         if root.path != canonical:
