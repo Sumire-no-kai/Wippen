@@ -482,7 +482,7 @@ A custom command is a Markdown file such as `commands/review.md`. `/review src/a
 
 `mcp_servers` maps a name (letters, digits, `-` and `_`) to one of:
 
-- `{"transport": "stdio", "command": "...", "args": ["..."]}`: a local process started in `--workdir` with your permissions;
+- `{"transport": "stdio", "command": "...", "args": ["..."]}`: a local process started in `--workdir`, in the shell sandbox by default on macOS, Linux and WSL;
 - `{"transport": "streamable-http", "url": "http://localhost:8000/mcp"}`: a URL with no credentials, query or fragment.
 
 Servers from the user file and from `--mcp-server NAME=JSON` start without a flag. Project servers need `--allow-project-mcp NAME`. Wippen connects before the first request. Confined local servers use the shell workspace and credential boundary and can connect only through their own broker. They restart when the REPL changes session or workspace scope. Native Windows and explicit host mode start local servers with the account's permissions and display that fact. A server that fails is reported on stderr, and the other tools still work. Every MCP call asks first, and a one-shot run needs `--yes` for it. MCP text and images can travel together. Wippen resizes eligible new images before recording the tool result. An unsupported or oversized image becomes paired tool error text when it cannot fit. An attributed first-send rejection replaces only the offending result part without rerunning the tool. On some models and endpoints, the model first sees a catalog of MCP tools and calls `load_tool` to get a tool's schema.
