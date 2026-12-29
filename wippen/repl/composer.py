@@ -1,8 +1,9 @@
 """Run a cancellable session worker while the terminal thread owns input."""
 
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from contextvars import copy_context
 from queue import Empty, SimpleQueue
 from threading import Event, Thread, current_thread, main_thread
@@ -91,12 +92,27 @@ class Composer:
         self.draft = ""
 
     def _show(self, operation):
-        app = self.prompt.app
-        app.renderer.erase()
+        """Run an operation that prints. The display clears the editor for each print."""
         try:
             return operation()
         finally:
-            app.invalidate()
+            self.prompt.app.invalidate()
+
+    @contextmanager
+    def _cleared(self) -> Iterator[None]:
+        """Take the editor off the screen while the display prints in its place."""
+        renderer = self.prompt.app.renderer
+        renderer.erase()
+        yield
+        # The key hints stay hidden until the rows below the editor are known.
+        renderer.request_absolute_cursor_position()
+
+    def _message(self):
+        """The line the reply is writing, above the input. It is printed once it is complete."""
+        size = self.prompt.app.output.get_size()
+        line = self.repl.display.open_line(size.columns, max(1, size.rows // 2))
+        # The line keeps its own colours, not the prompt's.
+        return [*((f"fg:default {style}", text) for style, text in line), ("", "  running > ")]
 
     def _wake(self):
         loop = self.prompt.app.loop
@@ -154,10 +170,11 @@ class Composer:
         try:
             while not self._ended.is_set() or not self._requests.empty():
                 try:
-                    request = self.prompt.prompt(
-                        "  running > ", default=self.draft, pre_run=self._wake,
-                        bottom_toolbar="Enter steer   Tab queue   /tasks status   Ctrl+C stop",
-                    )
+                    with self.repl.display.above_editor(self._cleared):
+                        request = self.prompt.prompt(
+                            self._message, default=self.draft, pre_run=self._wake,
+                            bottom_toolbar="Enter steer   Tab queue   /tasks status   Ctrl+C stop",
+                        )
                 except (KeyboardInterrupt, EOFError):
                     self.cancelled.set()
                     if not self._ended.is_set():

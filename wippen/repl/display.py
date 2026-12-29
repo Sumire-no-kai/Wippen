@@ -5,13 +5,16 @@ text, so another renderer could replace it without touching the core.
 """
 
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 
 from prompt_toolkit import print_formatted_text
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.output import Output
+from prompt_toolkit.renderer import print_formatted_text as print_now
 from prompt_toolkit.styles import Style
+from prompt_toolkit.utils import get_cwidth
 
 from .interaction import ApprovalRequest
 
@@ -135,6 +138,10 @@ class TerminalDisplay:
         self.output = output
         self._at_line_start = True
         self._open_step = False
+        # Clears the editor drawn below the output for a print, while there is one.
+        self._cleared: Callable[[], AbstractContextManager] | None = None
+        # The line still being written, while the editor shows it.
+        self._open_line: Fragments = []
         self._step = 0
         self._names: dict[str, str] = {}
 
@@ -296,12 +303,70 @@ class TerminalDisplay:
         self._open_step = False
         self._at_line_start = True
 
+    @contextmanager
+    def above_editor(self, cleared: Callable[[], AbstractContextManager]) -> Iterator[None]:
+        """Print above an editor, which shows `open_line` itself.
+
+        An editor redraws from the start of its row. Printed there, a line that
+        is still being written would be erased with it. So only whole lines are
+        printed, each while `cleared` keeps the editor off the screen.
+        """
+        self._close()
+        self._cleared = cleared
+        try:
+            yield
+        finally:
+            self._cleared = None
+            if self._open_line:
+                self._write([])
+
+    def open_line(self, columns: int, rows: int) -> Fragments:
+        """The line still being written, wrapped to the terminal and cut to its last rows."""
+        # Skip most of a very long line first, in whole rows of narrow characters.
+        skipped = max(0, sum(len(text) for _, text in self._open_line) // columns - rows) * columns
+        wrapped: list[Fragments] = [[]]
+        width = 0
+        for style, text in self._open_line:
+            for char in text[skipped:]:
+                width += get_cwidth(char)
+                if width > columns:
+                    wrapped.append([])
+                    width = get_cwidth(char)
+                wrapped[-1].append((style, char))
+            skipped = max(0, skipped - len(text))
+        return [fragment for row in wrapped[-rows:] for fragment in (*row, ("", "\n"))] if self._open_line else []
+
     def _write(self, fragments: Fragments, *, end: str = "") -> None:
-        print_formatted_text(
-            FormattedText(fragments), end=end, style=STYLE, output=self.output,
-            include_default_pygments_style=False,
-        )
-        self.output.flush()
+        fragments, self._open_line = [*self._open_line, *fragments, ("", end)], []
+        if self._cleared is None:
+            print_formatted_text(
+                FormattedText(fragments), end="", style=STYLE, output=self.output,
+                include_default_pygments_style=False,
+            )
+            self.output.flush()
+            return
+        fragments, self._open_line = _split_last_line(fragments)
+        if fragments:
+            # While an application runs, the function above prints later. The
+            # editor would be redrawn before that without the finished line.
+            with self._cleared():
+                print_now(self.output, FormattedText(fragments), STYLE)
+
+
+def _split_last_line(fragments: Fragments) -> tuple[Fragments, Fragments]:
+    """Separate whole lines from the start of the next one."""
+    whole: Fragments = []
+    last: Fragments = []
+    for style, text in fragments:
+        head, newline, tail = text.rpartition("\n")
+        if newline:
+            whole += [*last, (style, head + newline)]
+            last = []
+        if tail and last and last[-1][0] == style:
+            last[-1] = (style, last[-1][1] + tail)
+        elif tail:
+            last.append((style, tail))
+    return whole, last
 
 
 def _logo_row(row: str) -> Fragments:

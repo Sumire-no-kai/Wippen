@@ -3,7 +3,9 @@
 import _thread
 import io
 import json
+import re
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
 from threading import Event, current_thread, enumerate as threads
 from time import monotonic, sleep
@@ -12,9 +14,12 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from prompt_toolkit.application import create_app_session
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
+from prompt_toolkit.output.vt100 import Vt100_Output
+from prompt_toolkit.utils import get_cwidth
 
 from test_repl import ScriptedSession, calling, events_of, settings, workspace
 from wippen.core.attachments import ImageBlock
@@ -30,6 +35,7 @@ from wippen.core.stopping import stop_requested
 from wippen.providers.media import WireMedia
 from wippen.repl import session as session_module
 from wippen.repl.composer import Composer
+from wippen.repl.interaction import ApprovalRequest
 from wippen.repl.session import Repl
 
 
@@ -44,6 +50,46 @@ def live_repl(config, keyboard, *, display_output=None):
     repl = Repl(config, input=keyboard, output=DummyOutput(), display_output=display_output)
     repl.live_input = True
     return repl
+
+
+class Screen(io.StringIO):
+    """What a terminal shows, for the few control codes the editor and the display send."""
+
+    def __init__(self, columns: int):
+        super().__init__()
+        self.columns, self.cells, self.row, self.column = columns, {}, 0, 0
+
+    def write(self, data: str) -> int:
+        for code, count, action, char in re.findall(r"(\x1b\[\??(\d*)[\d;]*([A-Za-z]))|([^\x1b])", data):
+            steps = int(count or 1)
+            if action == "A":
+                self.row = max(0, self.row - steps)
+            elif action == "C":
+                self.column = min(self.columns - 1, self.column + steps)
+            elif action == "D":
+                self.column = max(0, self.column - steps)
+            elif action in ("J", "K"):
+                self.cells = {at: cell for at, cell in self.cells.items() if at < (self.row, self.column)}
+            elif char == "\r":
+                self.column = 0
+            elif char == "\n":
+                self.row += 1
+            elif char:
+                if self.column + get_cwidth(char) > self.columns:
+                    self.row, self.column = self.row + 1, 0
+                self.cells[self.row, self.column] = char
+                self.column += get_cwidth(char)
+        return len(data)
+
+    def text(self) -> str:
+        rows = []
+        for row in range(max(at[0] for at in self.cells) + 1):
+            line, column = "", 0
+            while column < self.columns:
+                char = self.cells.get((row, column), " ")
+                line, column = line + char, column + get_cwidth(char)
+            rows.append(line.rstrip())
+        return "\n".join(rows)
 
 
 class LiveInputTests(TestCase):
@@ -169,6 +215,58 @@ class LiveInputTests(TestCase):
 
         composer.run(work)
         self.assertEqual([(row.kind, row.text) for row in self.repl.log.inbox.pending()], [("queue", "review @src/ap")])
+
+    def test_a_reply_that_arrives_in_pieces_is_printed_whole(self):
+        # Each redraw of the editor clears its rows. Text on the same row was lost with them.
+        screen = Screen(60)
+        output = Vt100_Output(screen, lambda: Size(rows=20, columns=60), enable_cpr=False)
+        self.repl._prompt.app.output, self.repl.display.output = output, output
+        composer, display = Composer(self.repl), self.repl.display
+        rendered = Event()
+        composer.prompt.app.after_render += lambda _app: rendered.set()
+        long = "0123456789 " * 9
+        seen = []
+
+        def show(operation):
+            # Cleared on the terminal thread, so only a later redraw counts.
+            composer.call(lambda: (operation(), rendered.clear()))
+            self.assertTrue(rendered.wait(3))
+            seen.append(screen.text())
+
+        def work():
+            for chunk in ("Fir", "st **li", "ne**.\nSec", "ond 重", "点 line"):
+                show(lambda: display.text(chunk))
+            show(lambda: display.event("tool.started", {"call_id": "a", "name": "read", "arguments": {"path": "a.py"}}))
+            show(lambda: display.event("tool.finished", {"call_id": "a", "name": "read", "text": "x", "elapsed_ns": 1}))
+            for word in long.split(" "):
+                show(lambda: display.text(word + " "))
+            composer.call(lambda: display.approval(
+                ApprovalRequest("b", "run_shell", "Run a command", "ls", "Runs once.")), modal=True)
+            show(lambda: display.text("After the question."))
+
+        composer.run(work)
+        display.line()
+        # The line being written is visible at once, above the input.
+        self.assertIn("    Fir\n  running >", seen[0])
+        self.assertIn("    First **line**.\n    Sec\n  running >", seen[2])
+        self.assertIn("read  a.py\n  running >", seen[5])
+        printed = screen.text()
+        self.assertNotIn("running >", printed)
+        self.assertIn("    First **line**.\n    Second 重点 line\n", printed)
+        self.assertRegex(printed, r"read  a\.py  ✓ .*\n")
+        self.assertIn(("    " + long).rstrip(), printed.replace("\n0", "0").replace("\n1", "1"))
+        self.assertTrue(printed.endswith("\n    After the question."), printed)
+
+    def test_a_long_open_line_shows_its_last_rows(self):
+        display = self.repl.display
+        with display.above_editor(nullcontext):
+            for _ in range(500):
+                display.text("0123456789")
+            rows = "".join(text for _, text in display.open_line(40, 6)).split("\n")
+            self.assertEqual([len(row) for row in rows], [40] * 5 + [4, 0])
+            self.assertTrue("".join(rows).endswith("0123456789"))
+            display.text("\n重点重点")
+            self.assertEqual("".join(text for _, text in display.open_line(8, 6)), "    重点\n重点\n")
 
     def test_stop_reaches_worker(self):
         composer = Composer(self.repl)
