@@ -230,7 +230,7 @@ class TerminalDisplay:
         """Print what the formatter still holds back once a message is over."""
         held = self._markdown.finish() if self._formats else []
         self._markdown = ReplyMarkdown()
-        if interrupted and any(text for _, text in held):
+        if interrupted and not self._at_line_start and any(text for _, text in held):
             # The terminal may have echoed ^C after the text.
             self._line_ends += 1
         self._print_text(held)
