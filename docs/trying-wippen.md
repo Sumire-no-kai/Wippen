@@ -1,6 +1,6 @@
 # Trying Wippen
 
-This guide takes you from a fresh checkout to using Wippen every day in your own repositories. It covers 0.1.0b8. The [README](../README.md) explains each option in more detail.
+This guide takes you from a fresh checkout to using Wippen every day in your own repositories. It covers 0.1.0b9. The [README](../README.md) explains each option in more detail.
 
 ## What you need
 

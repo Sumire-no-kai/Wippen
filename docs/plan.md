@@ -214,11 +214,9 @@ receives the original request of the task
 done, and Wippen keeps one writer at a time. [Task ownership and handoff](stage-4-teams.md)
 is opt-in with `--teams`. [M4 is reached](m4-acceptance.md). Native
 Windows was checked on a physical computer on 2026-12-29 with a simulated
-model. After 0.1.0b8, text beside a symbol also stays in place in the legacy
-console with a Chinese font
-([#484](https://github.com/Sumire-no-kai/Wippen/issues/484)). 0.1.0b7 was
-released on 2026-12-29. It brought the switch for input during a run on
-Windows ([#472](https://github.com/Sumire-no-kai/Wippen/issues/472)) and the
+model. 0.1.0b7 was released on 2026-12-29. It brought the switch for input
+during a run on Windows
+([#472](https://github.com/Sumire-no-kai/Wippen/issues/472)) and the
 tool with which a worker reports a tracked task
 ([#469](https://github.com/Sumire-no-kai/Wippen/issues/469)). 0.1.0b8
 followed on the same day. It fixed replies that lost text on macOS and Linux
@@ -227,7 +225,14 @@ parallel tool calls on the wrong line
 ([#494](https://github.com/Sumire-no-kai/Wippen/issues/494)). It added a notice
 about newer versions
 ([#488](https://github.com/Sumire-no-kai/Wippen/issues/488)) and formatted
-replies ([#489](https://github.com/Sumire-no-kai/Wippen/issues/489)).
+replies ([#489](https://github.com/Sumire-no-kai/Wippen/issues/489)). 0.1.0b9
+comes next, with three fixes. On macOS, a finished command is no longer
+reported as failed
+([#500](https://github.com/Sumire-no-kai/Wippen/issues/500)). A notice no longer
+cuts the line of a reply that is being written
+([#498](https://github.com/Sumire-no-kai/Wippen/issues/498)). In the legacy
+Windows console with a Chinese font, text beside a symbol stays in place
+([#484](https://github.com/Sumire-no-kai/Wippen/issues/484)).
 
 The [one-shot answer schema](https://github.com/Sumire-no-kai/Wippen/issues/437)
 is put off.
