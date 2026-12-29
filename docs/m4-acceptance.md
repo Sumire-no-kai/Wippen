@@ -1,7 +1,7 @@
 # M4 evidence
 
 The author accepted M4 on 2026-12-18 on the evidence below. Native Windows
-recovery is a separate qualification before the next release.
+recovery was qualified separately before 0.1.0b7 ([#470](https://github.com/Sumire-no-kai/Wippen/issues/470)).
 
 The author chose the two kinds of
 evidence for the [milestone](plan.md#stages-and-milestones) below on 2026-12-17:

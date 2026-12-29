@@ -31,7 +31,7 @@ The core uses an append-only JSONL event log to record model and tool calls, too
 
 The `wippen` package runs tasks through four protocols. By default it asks before edits and shell commands. On macOS and Linux, approved commands run in a sandbox by default and reach the network only through approved destinations. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
 
-Wippen 0.1.0b6 also includes the following features.
+Wippen 0.1.0b7 also includes the following features.
 
 - Personal rules, cross-project recall, approved memory inherited by children and confirmed background dreaming.
 - Archive, restore and confirmed deletion of closed sessions and their derived logs.
@@ -40,11 +40,12 @@ Wippen 0.1.0b6 also includes the following features.
 - Steering and queueing while a reply runs on macOS and Linux terminals, a private session inbox, and background children with completion notices. [Session messaging](docs/messaging.md)
 - Container-trusted one-shot runs and an installed Harbor agent for Terminal-Bench 4.1.
 
-These changes are on `master` and will be in the next release.
+These changes are new in 0.1.0b7.
 
-- Ctrl+C stops a reply while the model is still silent. In an interactive 0.1.0b6 session it takes effect only when the next data arrives.
+- Ctrl+C stops a reply while the model is still silent. In an interactive 0.1.0b6 session it took effect only when the next data arrived.
 - The session picker filters as you type, previews the latest exchange and also opens on native Windows.
-- `/rewind` and `/branch` preview file changes before you confirm, and `/usage` shows cost by activity.
+- `/rewind` and `/branch` preview file changes before you confirm, and `/usage` shows cost by activity. `/rewind` also restores the right version of a file that a background child wrote.
+- A session stays usable after the model writes half a Unicode character.
 - Alt+V attaches a clipboard image, as Ctrl+V does. Windows Terminal keeps Ctrl+V for its own text paste.
 - With `--teams`, off by default, the lead agent tracks who owns each piece of work and hands it over with its evidence. [Task ownership and handoff](docs/stage-4-teams.md)
 
@@ -61,13 +62,13 @@ One command installs Wippen with uv and a managed Python 3.13, so Python does no
 **macOS, Linux and WSL**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b6/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b7/install.sh | sh
 ```
 
 **Native Windows PowerShell**
 
 ```powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b6/install.ps1')))
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b7/install.ps1')))
 ```
 
 Run `wippen` afterward. Open a new terminal first if the executable directory was just added to `PATH`. Run the same installer again to upgrade, or set `WIPPEN_VERSION` to install an exact version. Linux and WSL need the distribution's `bubblewrap` package for the confined shell. The scripts print its install command when it is missing.
