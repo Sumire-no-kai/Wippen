@@ -18,13 +18,15 @@ if sys.platform != "win32":
 import anthropic
 import httpx2
 from prompt_toolkit.application import Application, create_app_session
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.input.typeahead import store_typeahead
 if sys.platform != "win32":
     from prompt_toolkit.input.vt100 import Vt100Input
 from prompt_toolkit.key_binding import KeyPress
-from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output import ColorDepth, DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
+from prompt_toolkit.output.vt100 import Vt100_Output
 
 from catalog_fixture import cli_main
 from wippen import cli
@@ -559,6 +561,23 @@ class CliTests(unittest.TestCase):
         with patch("sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit):
             cli_main(["--fake"])
         self.assertIn("--fake needs a task", stderr.getvalue())
+
+
+class TranscriptStyleTests(unittest.TestCase):
+    def test_submitted_input_is_bold_and_the_timings_are_dimmed(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        shown = io.StringIO()
+        output = Vt100_Output(shown, lambda: Size(rows=24, columns=80), default_color_depth=ColorDepth.DEPTH_4_BIT)
+        with create_pipe_input() as keyboard:
+            keyboard.send_text("Say hello.\r/exit\r")
+            repl = Repl(settings(MockAnthropic(sse("end_turn", text="Hello there.")), root), input=keyboard,
+                        output=output, display_output=output)
+            self.assertEqual(repl.run(), 0)
+        text = shown.getvalue()
+        self.assertIn("\x1b[0;1mSay hello.", text)
+        self.assertIn("\x1b[0m    Hello there.", text)
+        self.assertIn(f"\x1b[0;90m    ─ {repl.last_timing.describe()} · 25 tok\x1b[0m", text)
 
 
 class ReplyTimingTests(unittest.TestCase):

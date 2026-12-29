@@ -27,6 +27,8 @@ STYLE = Style.from_dict({
     "bad": "ansired",
     "accent": "ansiyellow",
     "bold": "bold",
+    # prompt_toolkit gives this class to a prompt once its input is submitted.
+    "accepted": "bold",
     "prompt": "ansibrightblack",
     "placeholder": "ansibrightblack",
     "bottom-toolbar": "noreverse bg:default fg:default",
@@ -249,7 +251,7 @@ class TerminalDisplay:
         """Close a reply with its timings, token use and why it stopped."""
         if stop_reason == "cancelled":
             self.after_interrupt()
-        summary = [("class:dim", f"{INDENT}─ "), ("", f"{timing.describe()} · {_tokens(tokens)}")]
+        summary = [("class:dim", f"{INDENT}─ {timing.describe()} · {_tokens(tokens)}")]
         note = _STOP_NOTES.get(stop_reason)
         if note is None:
             self.line(summary)
