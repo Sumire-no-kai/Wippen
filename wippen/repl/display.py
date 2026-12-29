@@ -6,13 +6,14 @@ text, so another renderer could replace it without touching the core.
 
 import json
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 
 from prompt_toolkit import print_formatted_text
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.output import Output
 from prompt_toolkit.output.plain_text import PlainTextOutput
+from prompt_toolkit.renderer import print_formatted_text as print_now
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
@@ -146,8 +147,8 @@ class TerminalDisplay:
         # What was printed last, "text" or "tools". An empty line separates them.
         self._block = ""
         self._open_step = False
-        # Clears the editor drawn below the output, while there is one.
-        self._erase_editor: Callable[[], None] | None = None
+        # Clears the editor drawn below the output for a print, while there is one.
+        self._cleared: Callable[[], AbstractContextManager] | None = None
         # The line still being written, while the editor shows it.
         self._open_line: Fragments = []
         self._step = 0
@@ -349,19 +350,19 @@ class TerminalDisplay:
         self._at_line_start = True
 
     @contextmanager
-    def above_editor(self, erase: Callable[[], None]) -> Iterator[None]:
+    def above_editor(self, cleared: Callable[[], AbstractContextManager]) -> Iterator[None]:
         """Print above an editor, which shows `open_line` itself.
 
         An editor redraws from the start of its row. Printed there, a line that
         is still being written would be erased with it. So only whole lines are
-        printed, and `erase` clears the editor before each of them.
+        printed, each while `cleared` keeps the editor off the screen.
         """
         self._close()
-        self._erase_editor = erase
+        self._cleared = cleared
         try:
             yield
         finally:
-            self._erase_editor = None
+            self._cleared = None
             if self._open_line:
                 self._write([])
 
@@ -382,18 +383,20 @@ class TerminalDisplay:
         return [fragment for row in wrapped[-rows:] for fragment in (*row, ("", "\n"))] if self._open_line else []
 
     def _write(self, fragments: Fragments, *, end: str = "") -> None:
-        fragments, self._open_line = [*self._open_line, *fragments], []
-        if self._erase_editor is not None:
-            if not end:
-                fragments, self._open_line = _split_last_line(fragments)
-                if not fragments:
-                    return
-            self._erase_editor()
-        print_formatted_text(
-            FormattedText(fragments), end=end, style=STYLE, output=self.output,
-            include_default_pygments_style=False,
-        )
-        self.output.flush()
+        fragments, self._open_line = [*self._open_line, *fragments, ("", end)], []
+        if self._cleared is None:
+            print_formatted_text(
+                FormattedText(fragments), end="", style=STYLE, output=self.output,
+                include_default_pygments_style=False,
+            )
+            self.output.flush()
+            return
+        fragments, self._open_line = _split_last_line(fragments)
+        if fragments:
+            # While an application runs, the function above prints later. The
+            # editor would be redrawn before that without the finished line.
+            with self._cleared():
+                print_now(self.output, FormattedText(fragments), STYLE)
 
 
 def _split_last_line(fragments: Fragments) -> tuple[Fragments, Fragments]:
