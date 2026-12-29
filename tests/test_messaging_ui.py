@@ -257,6 +257,42 @@ class LiveInputTests(TestCase):
         self.assertIn(("    " + long).rstrip(), printed.replace("\n0", "0").replace("\n1", "1"))
         self.assertTrue(printed.endswith("\n    After the question."), printed)
 
+    def test_a_notice_from_the_keyboard_does_not_cut_the_line_being_written(self):
+        screen = Screen(60)
+        output = Vt100_Output(screen, lambda: Size(rows=20, columns=60), enable_cpr=False)
+        self.repl._prompt.app.output, self.repl.display.output = output, output
+        composer, display = Composer(self.repl), self.repl.display
+        shown = Event()
+        notice = display.notice
+        display.notice = lambda text: (notice(text), shown.set())
+
+        def press(keys):
+            shown.clear()
+            self.keyboard.send_text(keys)
+            self.assertTrue(shown.wait(3))
+
+        def work():
+            composer.call(lambda: display.text("First line.\nNext ste"))
+            press("one\t")
+            composer.call(lambda: display.text("ps\n"))
+            # The line has ended, so the next notice belongs below it.
+            press("two\t")
+            composer.call(lambda: display.text("Last line."))
+            composer.call(lambda: display.event(
+                "tool.started", {"call_id": "a", "name": "read", "arguments": {"path": "a.py"}}))
+            press("three\t")
+            composer.call(lambda: display.event(
+                "tool.finished", {"call_id": "a", "name": "read", "text": "x", "elapsed_ns": 1}))
+
+        composer.run(work)
+        display.line()
+        rows = [line.strip() for line in screen.text().splitlines() if line.strip()]
+        self.assertEqual(rows[:6], [
+            "First line.", "#1 queued after this answer", "Next steps", "#2 queued after this answer", "Last line.",
+            "#3 queued after this answer",
+        ])
+        self.assertRegex(rows[6], r"read  a\.py  ✓ 1 line")
+
     def test_a_long_open_line_shows_its_last_rows(self):
         display = self.repl.display
         with display.above_editor(nullcontext):

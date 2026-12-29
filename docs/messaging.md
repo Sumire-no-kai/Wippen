@@ -100,6 +100,7 @@ including the gap while a modal owns the terminal.
 The running editor redraws from the start of its row, so only whole lines are
 printed above it. The line a reply is still writing belongs to the editor,
 which shows its last rows above the input and hands it back when it closes.
+What a key press reports, such as a queued message, goes above that line.
 
 Enter steers at a complete batch boundary. Tab defers a separate task.
 Capture the running task's original input sequence on Enter. Service its

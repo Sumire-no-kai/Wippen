@@ -382,6 +382,20 @@ class TerminalDisplay:
             if self._open_line:
                 self._write([])
 
+    @contextmanager
+    def above_open_line(self) -> Iterator[None]:
+        """Print whole lines above the line an editor shows, so what the user does there never cuts it."""
+        if not self._open_line or self._line_ends:
+            # No line is open, or its end has arrived and only waits for more text.
+            yield
+            return
+        kept = self._open_line, self._at_line_start, self._open_step
+        self._open_line, self._at_line_start, self._open_step = [], True, False
+        try:
+            yield
+        finally:
+            self._open_line, self._at_line_start, self._open_step = kept
+
     def open_line(self, columns: int, rows: int) -> Fragments:
         """The line still being written, wrapped to the terminal and cut to its last rows."""
         # Skip most of a very long line first, in whole rows of narrow characters.
