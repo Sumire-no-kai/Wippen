@@ -134,6 +134,42 @@ class ReplyLayoutTests(unittest.TestCase):
             "    Done.", "", "    Two parts.", f"    ─ {ReplyTiming().describe()} · 10 tok", "", "",
         ])
 
+    def test_each_result_stays_with_its_own_step(self):
+        def started(display, *names):
+            for name in names:
+                display.event("tool.started", {"call_id": name, "name": name, "arguments": {"path": f"{name}.py"}})
+
+        def finished(display, name, **data):
+            display.event("tool.finished", {"call_id": name, "text": name, "elapsed_ns": 1_000_000, **data})
+
+        def in_order(display):
+            started(display, "a", "b", "c")
+            finished(display, "a")
+            finished(display, "b", is_error=True)
+            finished(display, "c")
+
+        def out_of_order(display):
+            started(display, "a", "b")
+            finished(display, "b", is_error=True)
+            finished(display, "a")
+
+        def after_a_question(display):
+            started(display, "a")
+            display.notice("A question.")
+            finished(display, "a")
+
+        done = "✓ 1 line · 1.0 ms"
+        for steps, expected in (
+            (in_order, [f"↺ 1 ● a  a.py  {done}", "↺ 2 ● b  b.py  ✗ b", f"↺ 3 ● c  c.py  {done}"]),
+            # The first line was already on the screen, so it comes again with its result.
+            (out_of_order, ["↺ 1 ● a  a.py", "↺ 2 ● b  b.py  ✗ b", f"↺ 1 ● a  a.py  {done}"]),
+            (after_a_question, ["↺ 1 ● a  a.py", "    A question.", f"      {done}"]),
+        ):
+            with self.subTest(steps=steps.__name__):
+                display, written = self.display(plain=True)
+                steps(display)
+                self.assertEqual(self.lines(written), [*expected, ""])
+
     def test_a_terminal_shows_styles_and_other_output_the_words_as_written(self):
         source = "## Result\n**Two** files:\n```python\nx = 1\n```"
         display, written = self.display()
