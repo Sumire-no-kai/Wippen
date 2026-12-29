@@ -128,7 +128,7 @@ Each item below says whom it follows. How each harness does it was checked on 20
 
 - Supported types: images (PNG, JPEG, GIF, WebP) and PDF. These are what Claude Code, Codex and OpenCode all support. Audio, video and Office documents are left out for now.
 - Ways to add one, as many as possible and none needing to be learned:
-  - paste an image from the clipboard (`Ctrl+V`), shown in the input box as a marker like `[Image 1]`, as in Claude Code;
+  - paste an image from the clipboard (`Ctrl+V`, or `Alt+V` where the terminal keeps `Ctrl+V`), shown in the input box as a marker like `[Image 1]`, as in Claude Code;
   - drag a file in, or paste an image path, and it is recognised as an attachment automatically, as in Codex;
   - reference an image or PDF with `@`;
   - in non-interactive mode, `--image FILE`, which can be given several times, taken from Codex. Evaluations and Tapedeck both depend on it.

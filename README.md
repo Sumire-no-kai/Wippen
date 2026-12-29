@@ -45,6 +45,7 @@ These changes are on `master` and will be in the next release.
 - Ctrl+C stops a reply while the model is still silent. In an interactive 0.1.0b6 session it takes effect only when the next data arrives.
 - The session picker filters as you type, previews the latest exchange and also opens on native Windows.
 - `/rewind` and `/branch` preview file changes before you confirm, and `/usage` shows cost by activity.
+- Alt+V attaches a clipboard image, as Ctrl+V does. Windows Terminal keeps Ctrl+V for its own text paste.
 - With `--teams`, off by default, the lead agent tracks who owns each piece of work and hands it over with its evidence. [Task ownership and handoff](docs/stage-4-teams.md)
 
 [User guide](docs/trying-wippen.md) · [Benchmark runbook](bench/harbor/README.md)
