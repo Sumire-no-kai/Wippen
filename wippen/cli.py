@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
+from ssl import PROTOCOL_TLS_CLIENT, SSLContext
 
 from dotenv import load_dotenv
 
@@ -424,6 +425,10 @@ def _run_provider(
             args, parser, f"{selected} requires {key_name}. Set it in the environment or open /settings.",
             session_keys, previous=args.preset or args.provider, previous_model=model,
         )
+    # The price refresh and the update check connect in background threads while
+    # this one creates the client. On Windows, creating a TLS context can fail if
+    # two threads use OpenSSL for the first time at once (#497). Use it here first.
+    SSLContext(PROTOCOL_TLS_CLIENT)
     snapshot = configure_model_catalog(refresh=args.model_catalog_refresh)
     if snapshot:
         print(f"wippen: using the bundled models.dev prices from {snapshot}.", file=sys.stderr)
