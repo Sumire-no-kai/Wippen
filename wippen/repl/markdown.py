@@ -62,7 +62,7 @@ class ReplyMarkdown:
     def _end_line(self, line: str, newline: str) -> Fragments:
         """Format the rest of a line. A line that is only a fence is not printed."""
         if self._line_start and self._fence:
-            mark = line.strip(" \t")
+            mark = line.strip()
             if len(mark) >= len(self._fence) and not mark.strip(self._fence[0]):
                 self._fence = ""
                 return []
@@ -77,7 +77,7 @@ class ReplyMarkdown:
     def _advance(self, text: str, *, ended: bool) -> tuple[Fragments, str]:
         """Format the part of a line whose meaning is certain and return the rest."""
         if self._line_start:
-            if not ended and (not text.strip(" \t" + self._fence[0]) if self._fence else _UNDECIDED.fullmatch(text)):
+            if not ended and (not text.strip(" \t\r" + self._fence[0]) if self._fence else _UNDECIDED.fullmatch(text)):
                 return [], text
             self._line_start = False
             if self._fence:

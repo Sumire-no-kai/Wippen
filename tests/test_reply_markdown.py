@@ -57,6 +57,7 @@ class ReplyMarkdownTests(unittest.TestCase):
             ("~~~sh\n```\necho\n~~~\nafter", "<dim>sh</dim>\n  ```\n  echo\nafter"),
             ("````md\n```\ninner\n```\n````\nafter", "<dim>md</dim>\n  ```\n  inner\n  ```\nafter"),
             ("1. Step:\n   ```bash\n   ls\n   ```\n2. Next", "1. Step:\n<dim>bash</dim>\n     ls\n2. Next"),
+            ("```js\r\nx\r\n```\r\n**b**", "<dim>js</dim>\n  x\r\n<b>b</b>"),
             ("```js\nnever closed", "<dim>js</dim>\n  never closed"),
             ("```inline``` text\n**b**", "```inline``` text\n<b>b</b>"),
         ):
@@ -65,7 +66,7 @@ class ReplyMarkdownTests(unittest.TestCase):
 
     def test_the_cut_into_chunks_does_not_matter(self):
         random.seed(489)
-        pieces = ["**", "*", "`", "```", "```py\n", "~~~\n", "# ", "#", "\n", "\n\n", " ", "  ", "word", "é", "重点", "。",
+        pieces = ["**", "*", "`", "```", "```py\n", "\r\n", "~~~\n", "# ", "#", "\n", "\n\n", " ", "  ", "word", "é", "重点", "。",
                   "(", ")", ".", "\\", "_", "1", "x" * 90, "**bold**", "`code`"]
         for _ in range(4000):
             source = "".join(random.choices(pieces, k=random.randint(1, 24)))
@@ -76,7 +77,7 @@ class ReplyMarkdownTests(unittest.TestCase):
             self.assertEqual(shown(parts), whole, repr(parts))
             # Only markers may go missing.
             kept = whole.replace("<b>", "").replace("</b>", "").replace("<dim>", "").replace("</dim>", "")
-            strip = str.maketrans("", "", "*`~# \n")
+            strip = str.maketrans("", "", "*`~# \r\n")
             self.assertEqual(kept.translate(strip), source.translate(strip), repr(source))
 
     def test_only_an_open_marker_holds_text_back(self):
