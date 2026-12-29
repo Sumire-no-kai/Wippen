@@ -12,11 +12,13 @@ from dataclasses import dataclass
 from prompt_toolkit import print_formatted_text
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.output import Output
+from prompt_toolkit.output.plain_text import PlainTextOutput
 from prompt_toolkit.renderer import print_formatted_text as print_now
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
 from .interaction import ApprovalRequest
+from .markdown import Fragments, ReplyMarkdown
 
 # Brand colours map to the standard ANSI names (docs/brand/README.md), so the
 # user's terminal theme decides the exact shades. Anything the user needs to
@@ -62,7 +64,6 @@ LOGO = (
     "   ██    ██   ",
 )
 INDENT = "    "
-Fragments = list[tuple[str, str]]
 
 _STOP_NOTES = {
     "max_turns": "stopped at the turn limit",
@@ -137,7 +138,14 @@ class TerminalDisplay:
     def __init__(self, output: Output):
         """Write to `output`; a test passes a plain-text output."""
         self.output = output
+        # Plain output cannot show bold text, so a reply stays as it was written.
+        self._formats = not isinstance(output, PlainTextOutput)
+        self._markdown = ReplyMarkdown()
         self._at_line_start = True
+        # Line ends of the reply, printed only once more text follows them.
+        self._line_ends = 0
+        # What was printed last, "text" or "tools". An empty line separates them.
+        self._block = ""
         self._open_step = False
         # Clears the editor drawn below the output for a print, while there is one.
         self._cleared: Callable[[], AbstractContextManager] | None = None
@@ -198,8 +206,9 @@ class TerminalDisplay:
             self.line()
             self.line([("class:dim", " ›  "), ("class:bold", _head(user))])
             lines = reply.splitlines()
-            for text in lines[:4]:
-                self.line([("", INDENT + text)])
+            self._start_reply()
+            self.text("\n".join(lines[:4]))
+            self._finish_text()
             if len(lines) > 4:
                 self.hint("…")
         self.line()
@@ -207,33 +216,63 @@ class TerminalDisplay:
     def begin_reply(self) -> None:
         """Separate a reply from the input above it."""
         self.line()
+        self._start_reply()
+
+    def _start_reply(self) -> None:
+        self._markdown = ReplyMarkdown()
+        self._block, self._line_ends = "", 0
 
     def text(self, chunk: str) -> None:
-        """Stream model text, indenting each new line."""
-        if self._open_step:
-            self._close()
-        fragments: Fragments = []
-        for index, piece in enumerate(chunk.split("\n")):
-            if index:
-                fragments.append(("", "\n"))
-                self._at_line_start = True
-            if piece:
+        """Stream model text, as far as its Markdown is certain."""
+        self._print_text(self._markdown.feed(chunk) if self._formats else [("", chunk)])
+
+    def _finish_text(self, *, interrupted: bool = False) -> None:
+        """Print what the formatter still holds back once a message is over."""
+        held = self._markdown.finish() if self._formats else []
+        self._markdown = ReplyMarkdown()
+        if interrupted and not self._at_line_start and any(text for _, text in held):
+            # The terminal may have echoed ^C after the text.
+            self._line_ends += 1
+        self._print_text(held)
+
+    def _print_text(self, fragments: Fragments) -> None:
+        """Print reply text, indenting each new line and dropping empty lines around it."""
+        shown: Fragments = []
+        for style, text in fragments:
+            for index, piece in enumerate(text.split("\n")):
+                self._line_ends += bool(index)
+                if not piece:
+                    continue
+                if self._block != "text":
+                    self._separate("text")
+                if self._line_ends:
+                    shown.append(("", "\n" * self._line_ends))
+                    self._line_ends, self._at_line_start = 0, True
                 if self._at_line_start:
-                    fragments.append(("", INDENT))
+                    shown.append(("", INDENT))
                     self._at_line_start = False
-                fragments.append(("", piece))
-        self._write(fragments)
+                shown.append((style, piece))
+        if shown:
+            self._write(shown)
+
+    def _separate(self, block: str) -> None:
+        """Leave one empty line between the reply's text and its tool steps."""
+        self._close()
+        if self._block and self._block != block:
+            self.line()
+        self._block, self._line_ends = block, 0
 
     def event(self, name: str, data: dict) -> None:
         """Show what a logged event means for the user."""
         if name == "model.finished":
+            self._finish_text(interrupted=data.get("normalized_stop_reason") == "cancelled")
             message = data.get("message")
             for call in (message or {}).get("calls", ()):
                 self._names[call["id"]] = call["name"]
             if message is None and data.get("normalized_stop_reason") != "cancelled":
                 self.error(f"model call failed: {data.get('error')}")
         elif name == "tool.started":
-            self._close()
+            self._separate("tools")
             self._step += 1
             self._names[data["call_id"]] = data["name"]
             self._write([
@@ -274,9 +313,11 @@ class TerminalDisplay:
     def after_interrupt(self) -> None:
         """Start a new line, since the terminal may have echoed ^C after the output."""
         self._at_line_start = False
+        self._finish_text(interrupted=True)
 
     def approval(self, request: ApprovalRequest) -> None:
         """Show what a tool is about to do. The accent marks the only thing waiting for the user."""
+        self._separate("tools")
         self.line([("", INDENT), ("class:accent", "? "), ("class:bold", request.title)])
         self.line([("", f"{INDENT}  {request.subject}")])
         self.line([("", f"{INDENT}  {request.effect}")])
@@ -286,6 +327,7 @@ class TerminalDisplay:
         text = data.get("text") or ""
         if data.get("status") == "skipped":
             name = self._names.get(data.get("call_id"), "tool")
+            self._separate("tools")
             self.notice(f"· {name} not run: {text}")
             return
         if data.get("is_error"):
@@ -303,6 +345,7 @@ class TerminalDisplay:
         """End a partial line before printing something else."""
         if self._open_step or not self._at_line_start:
             self._write([], end="\n")
+            self._line_ends = max(0, self._line_ends - 1)
         self._open_step = False
         self._at_line_start = True
 

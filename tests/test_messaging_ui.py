@@ -248,11 +248,11 @@ class LiveInputTests(TestCase):
         display.line()
         # The line being written is visible at once, above the input.
         self.assertIn("    Fir\n  running >", seen[0])
-        self.assertIn("    First **line**.\n    Sec\n  running >", seen[2])
+        self.assertIn("    First line.\n    Sec\n  running >", seen[2])
         self.assertIn("read  a.py\n  running >", seen[5])
         printed = screen.text()
         self.assertNotIn("running >", printed)
-        self.assertIn("    First **line**.\n    Second 重点 line\n", printed)
+        self.assertIn("    First line.\n    Second 重点 line\n\n", printed)
         self.assertRegex(printed, r"read  a\.py  ✓ .*\n")
         self.assertIn(("    " + long).rstrip(), printed.replace("\n0", "0").replace("\n1", "1"))
         self.assertTrue(printed.endswith("\n    After the question."), printed)

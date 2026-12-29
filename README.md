@@ -53,6 +53,7 @@ These changes are on `master` and will be in the next release.
 
 - An interactive session says when PyPI has a newer version. It installs nothing by itself.
 - Fixed: on macOS and Linux, 0.1.0b6 and 0.1.0b7 lose parts of a reply from the screen while it arrives. The session log has the whole text.
+- A reply shows headings and `**bold**` in bold and indents code blocks. An empty line separates its text from the tool steps.
 
 [User guide](docs/trying-wippen.md) · [Benchmark runbook](bench/harbor/README.md)
 
