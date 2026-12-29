@@ -1,8 +1,9 @@
 """Run a cancellable session worker while the terminal thread owns input."""
 
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from contextvars import copy_context
 from queue import Empty, SimpleQueue
 from threading import Event, Thread, current_thread, main_thread
@@ -91,11 +92,20 @@ class Composer:
         self.draft = ""
 
     def _show(self, operation):
-        """Run an operation that prints. The display clears the editor when it needs to."""
+        """Run an operation that prints. The display clears the editor for each print."""
         try:
             return operation()
         finally:
             self.prompt.app.invalidate()
+
+    @contextmanager
+    def _cleared(self) -> Iterator[None]:
+        """Take the editor off the screen while the display prints in its place."""
+        renderer = self.prompt.app.renderer
+        renderer.erase()
+        yield
+        # The key hints stay hidden until the rows below the editor are known.
+        renderer.request_absolute_cursor_position()
 
     def _message(self):
         """The line the reply is writing, above the input. It is printed once it is complete."""
@@ -160,7 +170,7 @@ class Composer:
         try:
             while not self._ended.is_set() or not self._requests.empty():
                 try:
-                    with self.repl.display.above_editor(self.prompt.app.renderer.erase):
+                    with self.repl.display.above_editor(self._cleared):
                         request = self.prompt.prompt(
                             self._message, default=self.draft, pre_run=self._wake,
                             bottom_toolbar="Enter steer   Tab queue   /tasks status   Ctrl+C stop",

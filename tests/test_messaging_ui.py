@@ -5,6 +5,7 @@ import io
 import json
 import re
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
 from threading import Event, current_thread, enumerate as threads
 from time import monotonic, sleep
@@ -258,7 +259,7 @@ class LiveInputTests(TestCase):
 
     def test_a_long_open_line_shows_its_last_rows(self):
         display = self.repl.display
-        with display.above_editor(lambda: None):
+        with display.above_editor(nullcontext):
             for _ in range(500):
                 display.text("0123456789")
             rows = "".join(text for _, text in display.open_line(40, 6)).split("\n")
