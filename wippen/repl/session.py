@@ -120,6 +120,8 @@ class ReplSettings:
     on_start: Callable[["Repl"], None] | None = None
     startup_selection: SessionSummary | None = None
     qualify_windows_input: bool = False
+    # A version on PyPI that is newer than this one, if the last check found one.
+    newer_version: str | None = None
 
     @property
     def has_task_budget(self) -> bool:
@@ -1319,6 +1321,7 @@ class Repl:
             installed, self.settings.model, self.settings.protocol, _home(self.settings.workdir),
             self.settings.instructions, self._log.session_id[:8],
             self.settings.rules.totals() if self.settings.rules is not None else None,
+            self.settings.newer_version,
         )
 
     def _input_height(self) -> Dimension:

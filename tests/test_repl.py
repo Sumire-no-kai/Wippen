@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if sys.platform != "win32":
     import pty
@@ -540,6 +540,28 @@ class ApprovalWiringTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_only_a_session_at_a_terminal_looks_for_updates(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        config = root / "config" / "wippen"
+        config.mkdir(parents=True)
+        for tty, enabled, expected in ((True, True, "9.9.9"), (False, True, None), (True, False, None)):
+            (config / "config.json").write_text(json.dumps({"update_check": enabled}), encoding="utf-8")
+            with (
+                self.subTest(tty=tty, enabled=enabled),
+                patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root / "config"),
+                                        "XDG_STATE_HOME": str(root), "XDG_CACHE_HOME": str(root)}, clear=True),
+                patch.object(cli, "load_dotenv"), patch.object(cli, "configure_model_catalog", return_value=None),
+                patch("sys.stdin", Mock(isatty=lambda: tty)),
+                patch("wippen.update_notice.newer_version", return_value="9.9.9") as check,
+                patch("wippen.repl.session.Repl") as repl,
+            ):
+                repl.return_value.run.return_value = 0
+                self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
+                                           "--log-dir", str(root / "logs")]), 0)
+                self.assertEqual(repl.call_args.args[0].newer_version, expected)
+                self.assertEqual(check.called, expected is not None)
+
     def test_no_task_starts_the_repl_and_fake_needs_a_task(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
