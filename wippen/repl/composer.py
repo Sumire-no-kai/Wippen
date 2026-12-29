@@ -45,16 +45,16 @@ class Composer:
             if not text:
                 return
             if text == "/tasks" or text.startswith("/tasks stop "):
-                self._show(lambda: repl.run_command(text))
+                self._answer(lambda: repl.run_command(text))
             elif text.startswith("/"):
-                self._show(lambda: repl.display.hint("Use commands at the idle prompt. Ctrl+C stops this run."))
+                self._answer(lambda: repl.display.hint("Use commands at the idle prompt. Ctrl+C stops this run."))
                 return
             else:
                 kind = "queue" if event.key_sequence[-1].key == Keys.ControlI else "steer"
                 if kind == "queue" and _in_reference(buf.document.text_before_cursor):
                     # At the idle prompt this Tab would complete a path. Do not
                     # queue a fragment the user probably meant to finish.
-                    self._show(lambda: repl.display.hint(
+                    self._answer(lambda: repl.display.hint(
                         "@ references are not completed or expanded while running. "
                         "Type a space first to queue the text as it is."))
                     return
@@ -68,11 +68,11 @@ class Composer:
                 except InboxError as exc:
                     if isinstance(exc, PublicationUnconfirmed):
                         self._unconfirmed = exc.entry
-                    self._show(lambda: repl.display.error(str(exc)))
+                    self._answer(lambda: repl.display.error(str(exc)))
                     return
                 self._unconfirmed = None
                 when = "after this answer" if kind == "queue" else "before the next request"
-                self._show(lambda: repl.display.notice(f"#{number} queued {when}"))
+                self._answer(lambda: repl.display.notice(f"#{number} queued {when}"))
             buf.reset()
 
         @bindings.add("escape", "enter")
@@ -83,7 +83,7 @@ class Composer:
         @bindings.add("c-c", eager=True)
         def stop(event):
             self.cancelled.set()
-            self._show(lambda: repl.display.notice("Stopping after the current operation."))
+            self._answer(lambda: repl.display.notice("Stopping after the current operation."))
 
         self.prompt = PromptSession(
             input=repl._prompt.app.input, output=repl._prompt.app.output, key_bindings=bindings,
@@ -97,6 +97,11 @@ class Composer:
             return operation()
         finally:
             self.prompt.app.invalidate()
+
+    def _answer(self, operation):
+        """Show what a key press did, above the line the reply is still writing."""
+        with self.repl.display.above_open_line():
+            return self._show(operation)
 
     @contextmanager
     def _cleared(self) -> Iterator[None]:
