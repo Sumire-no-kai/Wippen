@@ -30,5 +30,6 @@ def cli_main(*args, **kwargs):
         TemporaryDirectory() as root,
         patch.dict(os.environ, missing | private_user_directories(root)),
         patch("wippen.cli.configure_model_catalog", return_value=None),
+        patch("wippen.update_notice.newer_version", return_value=None),
     ):
         return cli.main(*args, **kwargs)

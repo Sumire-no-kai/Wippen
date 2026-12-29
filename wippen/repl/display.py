@@ -93,6 +93,7 @@ class BannerInfo:
     instructions: str
     session: str
     rules: str | None = None
+    newer_version: str | None = None
 
 
 @dataclass
@@ -184,6 +185,8 @@ class TerminalDisplay:
         self.line()
         if info.rules is not None:
             self.line([("", "  " + info.rules)])
+        if info.newer_version is not None:
+            self.line([("", f"  wippen {info.newer_version} is available"), ("class:dim", " · quit and run wippen update")])
         self.line([("class:dim", "  /help lists commands · ctrl+c stops a turn · ctrl+c twice or /exit quits")])
         self.line()
 

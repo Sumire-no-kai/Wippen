@@ -40,7 +40,7 @@ def update(argv: Sequence[str]) -> int:
         print(f"This installation is managed by pipx. Run: pipx upgrade wippen{args}")
         return 2
     if (prefix / "uv-receipt.toml").is_file():
-        managed = _installer_requirement(prefix)
+        managed = installer_requirement(prefix)
         if managed is not None:
             return _update_installed_tool(prefix, current, managed)
         args = " --prerelease allow" if preview else ""
@@ -96,7 +96,7 @@ def _update_after_exit(command: list[str], environment: dict[str, str], waiter: 
     return 0
 
 
-def _installer_requirement(prefix: Path) -> str | None:
+def installer_requirement(prefix: Path) -> str | None:
     """Recognize our marker next to uv's environment, outside the upgrade."""
     if prefix.name.lower() != "wippen":
         return None

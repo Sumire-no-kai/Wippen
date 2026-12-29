@@ -916,6 +916,7 @@ def _run_provider(
 
     if args.task is None:
         from .repl.session import Repl, ReplSettings
+        from .update_notice import newer_version
         from .credentials import edit_settings
         from .repl.features import connect_features
         from .repl.interaction import Command
@@ -932,6 +933,7 @@ def _run_provider(
         from time import time as current_time
 
         relaunch = None
+        suggested = newer_version() if config.update_check and sys.stdin.isatty() else None
 
         @contextmanager
         def dream_model(prompt, output):
@@ -1078,6 +1080,7 @@ def _run_provider(
                     resume_session=resume_session, price=price_call, max_cost=args.max_cost,
                     prepare_session=prepare_session, rules=rules, startup_selection=args.startup_selection,
                     qualify_windows_input=args.qualify_windows_input,
+                    newer_version=suggested,
                     on_session_open=(lambda session: memory_notice(session, memory, opening_notes()))
                     if config.memory.read != "off" or config.memory.write != "off" else None,
                     on_start=offer_dream,
