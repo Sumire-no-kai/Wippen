@@ -549,7 +549,9 @@ class CliTests(unittest.TestCase):
             (config / "config.json").write_text(json.dumps({"update_check": enabled}), encoding="utf-8")
             with (
                 self.subTest(tty=tty, enabled=enabled),
-                patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "XDG_CONFIG_HOME": str(root / "config"),
+                # On Windows the SDK needs USERPROFILE to find the home directory.
+                patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "USERPROFILE": str(root),
+                                        "XDG_CONFIG_HOME": str(root / "config"),
                                         "XDG_STATE_HOME": str(root), "XDG_CACHE_HOME": str(root)}, clear=True),
                 patch.object(cli, "load_dotenv"), patch.object(cli, "configure_model_catalog", return_value=None),
                 patch("sys.stdin", Mock(isatty=lambda: tty)),
