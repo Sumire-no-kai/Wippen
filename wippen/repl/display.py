@@ -152,6 +152,9 @@ class TerminalDisplay:
         # The line still being written, while the editor shows it.
         self._open_line: Fragments = []
         self._step = 0
+        # The line of each step without a result, and the call whose line was printed last.
+        self._step_lines: dict[str, Fragments] = {}
+        self._shown_step: str | None = None
         self._names: dict[str, str] = {}
 
     def line(self, fragments: Iterable[tuple[str, str]] = ()) -> None:
@@ -272,15 +275,16 @@ class TerminalDisplay:
             if message is None and data.get("normalized_stop_reason") != "cancelled":
                 self.error(f"model call failed: {data.get('error')}")
         elif name == "tool.started":
-            self._separate("tools")
             self._step += 1
             self._names[data["call_id"]] = data["name"]
-            self._write([
+            self._step_lines[data["call_id"]] = [
                 ("class:dim", f"↺ {self._step} "), ("", f"● {data['name']}  "),
                 ("", _describe_arguments(data.get("arguments"))),
-            ])
-            self._open_step = True
-            self._at_line_start = False
+            ]
+            # Calls that ran in parallel are logged once all have ended. Each
+            # further line waits for its result, which follows at once.
+            if not self._open_step:
+                self._show_step(data["call_id"])
         elif name == "tool.finished":
             self._tool_finished(data)
         elif name == "context.compacted":
@@ -334,12 +338,24 @@ class TerminalDisplay:
             result = [("class:bad", "✗ "), ("", _first_line(text))]
         else:
             result = [("class:ok", "✓ "), ("", f"{_size(text)} · {_duration(data.get('elapsed_ns'))}")]
-        if not self._open_step:
+        call_id = data.get("call_id")
+        if self._shown_step != call_id:
+            self._show_step(call_id)
+        elif not self._open_step:
+            # A question or a notice ended the line.
             self._close()
             self._write([("", INDENT)])
+        self._step_lines.pop(call_id, None)
         self._write([("", "  "), *result], end="\n")
         self._open_step = False
         self._at_line_start = True
+
+    def _show_step(self, call_id: str | None) -> None:
+        """Print a step's line and leave it open for the result."""
+        self._separate("tools")
+        self._write(self._step_lines.get(call_id, [("", INDENT)]))
+        self._shown_step = call_id
+        self._open_step, self._at_line_start = True, False
 
     def _close(self) -> None:
         """End a partial line before printing something else."""
