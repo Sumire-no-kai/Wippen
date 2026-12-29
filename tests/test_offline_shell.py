@@ -25,7 +25,7 @@ from wippen.core.messages import ToolCall
 from wippen.core.tool_registry import ToolDefinition, ToolError, ToolInterrupted
 from wippen.safety.git_entries import new_git_entries
 from wippen.safety.offline_shell import sandbox_problem
-from wippen.tools.shell_tool import ShellTool, run_command
+from wippen.tools.shell_tool import ShellTool, _execute, _kill_group, run_command
 from wippen.safety.linux_shell import linux_launch
 from wippen.tools.workspace import ReadError, Workspace
 
@@ -270,6 +270,51 @@ class OfflineConfigTests(unittest.TestCase):
             with patch("wippen.safety.offline_shell.sys.platform", "unsupported"), self.assertRaises(ToolError):
                 run_command(ws, {"command": "touch accidental"}, offline=True)
             self.assertFalse((ws.primary / "accidental").exists())
+
+
+# The shell leaves one background process that exited in its group. That
+# process stays uncollected, because its parent left the group and waits.
+EXITED_IN_GROUP = """
+import os, sys
+ready, tell = os.pipe()
+if os.fork():
+    os.read(ready, 1)
+    print("done", flush=True)
+    os._exit(0)
+child = os.fork()
+if not child:
+    os._exit(0)
+os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+os.setsid()
+os.close(1)
+os.close(2)
+os.write(tell, b"x")
+os.read(int(sys.argv[1]), 1)
+"""
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Darwin refuses to signal a group that has exited")
+class ExitedGroupTests(unittest.TestCase):
+    def setUp(self):
+        # The waiting parent ends when the test closes its end of the pipe.
+        self.hold, release = os.pipe()
+        self.addCleanup(os.close, release)
+        self.addCleanup(os.close, self.hold)
+        self.argv = [sys.executable, "-c", EXITED_IN_GROUP, str(self.hold)]
+
+    def test_exited_background_process_does_not_fail_a_finished_command(self):
+        result = _execute(self.argv, os.getcwd(), None, 10, offline=True, descriptors=(self.hold,),
+                          deadline=time.monotonic() + 10)
+        self.assertEqual(result, "Exit code: 0\ndone\n")
+
+    def test_running_process_that_refuses_the_signal_is_still_an_error(self):
+        with subprocess.Popen(self.argv, stdout=subprocess.PIPE, start_new_session=True,
+                              pass_fds=(self.hold,)) as process:
+            process.stdout.read()
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            with patch("wippen.tools.shell_tool.os.kill", side_effect=PermissionError), \
+                    self.assertRaises(PermissionError):
+                _kill_group(process.pid)
 
 
 @unittest.skipUnless(os.getenv("WIPPEN_TEST_SANDBOX") == "1", "requires an enabled operating-system sandbox")

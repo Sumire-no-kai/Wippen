@@ -442,16 +442,29 @@ def _kill_group(leader: int) -> None:
     except ProcessLookupError:
         pass
     except PermissionError:
-        # Darwin reports EPERM when only the unreaped leader is left.
-        if sys.platform != "darwin" or not _only_group_member(leader):
+        # Darwin reports EPERM as well when every member has exited.
+        if sys.platform != "darwin" or not _group_has_exited(leader):
             raise
 
 
-def _only_group_member(leader: int) -> bool:
-    """The child's unreaped PID pins its group while libproc enumerates it."""
+def _group_has_exited(leader: int) -> bool:
+    """Tell a group that has only exited members from one that refuses the signal.
+
+    A background process can exit just before the shell and still wait for its
+    parent to collect it. Signal 0 succeeds for it and is refused only by a
+    process that runs. The child's unreaped PID pins its group meanwhile.
+    """
     import ctypes
 
-    members = (ctypes.c_int * 2)()
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    # Without a buffer, libproc returns a number that is large enough.
+    members = (ctypes.c_int * max(1, libproc.proc_listpgrppids(leader, None, 0)))()
     count = libproc.proc_listpgrppids(leader, members, ctypes.sizeof(members))
-    return count == 1 and members[0] == leader
+    for member in members[:max(0, count)]:
+        try:
+            os.kill(member, 0)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            return False
+    return count > 0
