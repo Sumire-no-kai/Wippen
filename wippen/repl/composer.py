@@ -91,12 +91,18 @@ class Composer:
         self.draft = ""
 
     def _show(self, operation):
-        app = self.prompt.app
-        app.renderer.erase()
+        """Run an operation that prints. The display clears the editor when it needs to."""
         try:
             return operation()
         finally:
-            app.invalidate()
+            self.prompt.app.invalidate()
+
+    def _message(self):
+        """The line the reply is writing, above the input. It is printed once it is complete."""
+        size = self.prompt.app.output.get_size()
+        line = self.repl.display.open_line(size.columns, max(1, size.rows // 2))
+        # The line keeps its own colours, not the prompt's.
+        return [*((f"fg:default {style}", text) for style, text in line), ("", "  running > ")]
 
     def _wake(self):
         loop = self.prompt.app.loop
@@ -154,10 +160,11 @@ class Composer:
         try:
             while not self._ended.is_set() or not self._requests.empty():
                 try:
-                    request = self.prompt.prompt(
-                        "  running > ", default=self.draft, pre_run=self._wake,
-                        bottom_toolbar="Enter steer   Tab queue   /tasks status   Ctrl+C stop",
-                    )
+                    with self.repl.display.above_editor(self.prompt.app.renderer.erase):
+                        request = self.prompt.prompt(
+                            self._message, default=self.draft, pre_run=self._wake,
+                            bottom_toolbar="Enter steer   Tab queue   /tasks status   Ctrl+C stop",
+                        )
                 except (KeyboardInterrupt, EOFError):
                     self.cancelled.set()
                     if not self._ended.is_set():
