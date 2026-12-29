@@ -32,6 +32,7 @@ from prompt_toolkit.layout import Dimension, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import Output, create_output
 from prompt_toolkit.output.plain_text import PlainTextOutput
+from prompt_toolkit.utils import get_cwidth
 
 from ..core.attachments import MediaBlock, TextBlock
 from ..core.compaction import compact_context, without_trailing_reminder
@@ -40,6 +41,7 @@ from ..core.context import ContextLimits, ContextMeter, ContextPolicy
 from .session_picker import pick
 from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
 from .composer import Composer
+from .console_width import follow_console
 from ..core.inbox import MAX_WAKES, Entry, InboxError, rendered, starts_task
 from ..core.events import EventLog, LogUnavailable
 from .interaction import (
@@ -180,6 +182,8 @@ class Repl:
         self.terminal_input = input is None and bool(sys.stdin and sys.stdin.isatty())
         self.live_input = self.terminal_input and (sys.platform != "win32" or settings.qualify_windows_input)
         self._composer: Composer | None = None
+        if self.terminal_input:
+            follow_console()
         if sys.platform == "win32":
             if output is None and sys.stdout is not None and not sys.stdout.isatty():
                 # prompt_toolkit's Windows output requires a console screen buffer.
@@ -1334,7 +1338,7 @@ class Repl:
         return self._prompt.output.get_size().columns
 
     def _prompt_message(self) -> FormattedText:
-        return FormattedText([("class:dim", "─" * self._columns() + "\n"), ("class:prompt", "› ")])
+        return FormattedText([("class:dim", _rule(self._columns())), ("class:prompt", "› ")])
 
     def _status(self) -> FormattedText:
         """One line under the input: model, context, tokens, the last reply's timings, todos."""
@@ -1361,8 +1365,8 @@ class Repl:
         if "settings" in self.commands:
             right = "/settings /help " if columns >= 52 else "/settings "
         left = _fit(" " + " · ".join(parts), columns - len(right) - 1)
-        gap = max(1, columns - len(left) - len(right))
-        fragments = [("class:dim", "─" * columns + "\n")]
+        gap = max(1, columns - get_cwidth(left) - len(right))
+        fragments = [("class:dim", _rule(columns))]
         for index, part in enumerate(left.split(" · ")):
             fragments += [("class:dim", " · ")] if index else []
             fragments.append(("", part))
@@ -1428,7 +1432,19 @@ def _describe_call(arguments: object) -> str:
 
 def _fit(text: str, width: int) -> str:
     """Cut a line that does not fit, keeping its start."""
-    return text if len(text) <= width else text[:max(0, width - 1)] + "…"
+    if sum(map(get_cwidth, text)) <= width:
+        return text
+    room = width - get_cwidth("…")
+    for end, char in enumerate(text):
+        room -= get_cwidth(char)
+        if room < 0:
+            break
+    return text[:end] + "…"
+
+
+def _rule(columns: int) -> str:
+    """A line across the terminal."""
+    return "─" * (columns // get_cwidth("─")) + "\n"
 
 
 def _home(path: Path) -> str:
