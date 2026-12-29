@@ -5,14 +5,12 @@ import unittest
 
 from prompt_toolkit import utils
 from prompt_toolkit.data_structures import Size
-from prompt_toolkit.formatted_text import fragment_list_width
 from prompt_toolkit.input import DummyInput
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.utils import get_cwidth
 
 from test_repl import MockAnthropic, settings, workspace
 from wippen.repl.console_width import count_with, follow_console
-from wippen.repl.display import LOGO, _logo_row
 from wippen.repl.session import Repl, _fit
 
 
@@ -52,7 +50,6 @@ class ConsoleWidthTests(unittest.TestCase):
                 self.assertEqual((get_cwidth(rule), get_cwidth(status)), (60, 60))
                 self.assertTrue(status.endswith("/help "), status)
                 self.assertEqual(get_cwidth(_fit("重点" * 40, 20)), 20 if cells == 2 else 19)
-                self.assertEqual({fragment_list_width(_logo_row(row)) for row in LOGO}, {14})
 
     @unittest.skipUnless(sys.platform == "win32", "measures a Windows console")
     def test_the_console_is_measured(self):

@@ -5,7 +5,7 @@ This guide takes you from a fresh checkout to using Wippen every day in your own
 ## What you need
 
 - Python 3.13 or newer. The macOS sandbox uses `os.waitid`, which CPython exposes on macOS from 3.13.
-- macOS, Linux (including WSL), or native Windows. Native Windows needs `0.1.0b2` or later; `0.1.0b1` runs on Windows only inside WSL. Use Windows Terminal: in the legacy console with a Chinese font, some symbols cover the next character ([#484](https://github.com/Sumire-no-kai/Wippen/issues/484)).
+- macOS, Linux (including WSL), or native Windows. Native Windows needs `0.1.0b2` or later; `0.1.0b1` runs on Windows only inside WSL. Windows Terminal is recommended: with a Chinese font, the legacy console draws some symbols wider than their space.
 - An API key for one of the supported services: Anthropic, OpenAI, Google Gemini, DeepSeek, Kimi (Moonshot), or another Chat Completions endpoint.
 
 Windows uses `%APPDATA%\wippen` for user configuration and `%LOCALAPPDATA%\wippen` for logs and caches. Saved provider keys use Windows Credential Manager. macOS and Linux retain their XDG locations. An explicit absolute XDG directory or `--log-dir` can override the applicable default.

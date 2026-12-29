@@ -433,9 +433,8 @@ def _split_last_line(fragments: Fragments) -> tuple[Fragments, Fragments]:
 
 def _logo_row(row: str) -> Fragments:
     """Colour the third key, the one being pressed, with the accent."""
-    # A key is two cells wide. Some consoles fill them with a single block.
-    left, middle, right = (part.replace("██", "█" * (2 // get_cwidth("█"))) for part in (row[:6], row[6:8], row[8:]))
-    return [("", left), ("class:accent" if middle.strip() else "", middle), ("", right)]
+    middle = row[6:8]
+    return [("", row[:6]), ("class:accent" if middle.strip() else "", middle), ("", row[8:])]
 
 
 def _fit_end(text: str, width: int) -> str:

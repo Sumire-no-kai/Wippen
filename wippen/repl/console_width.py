@@ -1,9 +1,9 @@
 """Count characters as wide as the Windows console draws them.
 
-Unicode leaves the width of symbols such as `·`, `─` and `“` open. prompt_toolkit
-counts one cell. The legacy console asks its font, and Chinese fonts draw most
-of them two cells wide. Text after such a symbol was then placed one cell off
-and covered what stood there.
+Unicode leaves the width of symbols such as `·` and `“` open, and prompt_toolkit
+counts one cell. With a Chinese font, the legacy console gives many of them two,
+but not all: with NSimSun, `·` takes two and `─` one. Counted wrong, later text
+lands beside its place and covers what stood there.
 """
 
 import sys
