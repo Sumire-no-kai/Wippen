@@ -232,6 +232,8 @@ class Repl:
             # Match prompt_toolkit's handling for normal multiline terminal paste.
             event.current_buffer.insert_text(event.data.replace("\r\n", "\n").replace("\r", "\n"))
 
+        # Windows Terminal keeps Ctrl+V for its own text paste by default.
+        @bindings.add("escape", "v")
         @bindings.add("c-v")
         def _paste_image(event) -> None:
             try:
