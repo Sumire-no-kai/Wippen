@@ -564,6 +564,25 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(repl.call_args.args[0].newer_version, expected)
                 self.assertEqual(check.called, expected is not None)
 
+    def test_tls_is_set_up_before_anything_connects_in_the_background(self):
+        directory, root = workspace()
+        self.addCleanup(directory.cleanup)
+        steps = []
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "USERPROFILE": str(root),
+                                    "XDG_CONFIG_HOME": str(root / "config"),
+                                    "XDG_STATE_HOME": str(root), "XDG_CACHE_HOME": str(root)}, clear=True),
+            patch.object(cli, "load_dotenv"), patch("sys.stdin", Mock(isatty=lambda: True)),
+            patch.object(cli, "SSLContext", side_effect=lambda _: steps.append("tls")),
+            patch.object(cli, "configure_model_catalog", side_effect=lambda **_: steps.append("prices")),
+            patch("wippen.update_notice.newer_version", side_effect=lambda: steps.append("updates")),
+            patch("wippen.repl.session.Repl") as repl,
+        ):
+            repl.return_value.run.return_value = 0
+            self.assertEqual(cli.main(["--provider", "anthropic", "--workdir", str(root / "work"),
+                                       "--log-dir", str(root / "logs")]), 0)
+        self.assertEqual(steps, ["tls", "prices", "updates"])
+
     def test_no_task_starts_the_repl_and_fake_needs_a_task(self):
         directory, root = workspace()
         self.addCleanup(directory.cleanup)
