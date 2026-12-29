@@ -212,9 +212,11 @@ receives the original request of the task
 ([#436](https://github.com/Sumire-no-kai/Wippen/pull/436)). The
 [isolation experiment](../bench/writer_isolation.md) for parallel writers is
 done, and Wippen keeps one writer at a time. [Task ownership and handoff](stage-4-teams.md)
-is opt-in with `--teams`. [M4 is reached](m4-acceptance.md). Next, native
-Windows is checked on a physical computer before the next release. That release
-also brings the switch for input during a run there
+is opt-in with `--teams`. [M4 is reached](m4-acceptance.md). Native
+Windows was checked on a physical computer on 2026-12-29 with a simulated
+model. The legacy console with a Chinese font still misplaces some symbols
+([#484](https://github.com/Sumire-no-kai/Wippen/issues/484)). 0.1.0b7 comes
+next. It also brings the switch for input during a run on Windows
 ([#472](https://github.com/Sumire-no-kai/Wippen/issues/472)) and the tool with
 which a worker reports a tracked task
 ([#469](https://github.com/Sumire-no-kai/Wippen/issues/469)).
