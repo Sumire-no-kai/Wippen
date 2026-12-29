@@ -31,7 +31,7 @@ The core uses an append-only JSONL event log to record model and tool calls, too
 
 The `wippen` package runs tasks through four protocols. By default it asks before edits and shell commands. On macOS and Linux, approved commands run in a sandbox by default and reach the network only through approved destinations. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
 
-Wippen 0.1.0b7 also includes the following features.
+Wippen 0.1.0b8 also includes the following features.
 
 - Personal rules, cross-project recall, approved memory inherited by children and confirmed background dreaming.
 - Archive, restore and confirmed deletion of closed sessions and their derived logs.
@@ -39,20 +39,16 @@ Wippen 0.1.0b7 also includes the following features.
 - Typed draft recovery, file checkpoints and interactive `/rewind` and `/branch`.
 - Steering and queueing while a reply runs on macOS and Linux terminals, a private session inbox, and background children with completion notices. [Session messaging](docs/messaging.md)
 - Container-trusted one-shot runs and an installed Harbor agent for Terminal-Bench 4.1.
+- Ctrl+C that stops a reply even while the model is still silent.
+- A session picker that filters as you type and previews the latest exchange.
+- File changes shown by `/rewind` and `/branch` before you confirm, and cost by activity in `/usage`.
+- Clipboard images with Ctrl+V or Alt+V. Windows Terminal keeps Ctrl+V for its own text paste.
+- With `--teams`, off by default, a lead agent that tracks who owns each piece of work and hands it over with its evidence. [Task ownership and handoff](docs/stage-4-teams.md)
 
-These changes are new in 0.1.0b7.
+These changes are new in 0.1.0b8.
 
-- Ctrl+C stops a reply while the model is still silent. In an interactive 0.1.0b6 session it took effect only when the next data arrived.
-- The session picker filters as you type, previews the latest exchange and also opens on native Windows.
-- `/rewind` and `/branch` preview file changes before you confirm, and `/usage` shows cost by activity. `/rewind` also restores the right version of a file that a background child wrote.
-- A session stays usable after the model writes half a Unicode character.
-- Alt+V attaches a clipboard image, as Ctrl+V does. Windows Terminal keeps Ctrl+V for its own text paste.
-- With `--teams`, off by default, the lead agent tracks who owns each piece of work and hands it over with its evidence. [Task ownership and handoff](docs/stage-4-teams.md)
-
-These changes are on `master` and will be in the next release.
-
+- Fixed: on macOS and Linux, interactive sessions in 0.1.0b6 and 0.1.0b7 lost parts of a reply from the screen while it arrived. The session logs have the whole text.
 - An interactive session says when PyPI has a newer version. It installs nothing by itself.
-- Fixed: on macOS and Linux, 0.1.0b6 and 0.1.0b7 lose parts of a reply from the screen while it arrives. The session log has the whole text.
 - A reply shows headings and `**bold**` in bold and indents code blocks. An empty line separates its text from the tool steps.
 - Fixed: the results of tool calls that ran in parallel appear on the lines of their own steps.
 
@@ -69,13 +65,13 @@ One command installs Wippen with uv and a managed Python 3.13, so Python does no
 **macOS, Linux and WSL**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b7/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b8/install.sh | sh
 ```
 
 **Native Windows PowerShell**
 
 ```powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b7/install.ps1')))
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b8/install.ps1')))
 ```
 
 Run `wippen` afterward. Open a new terminal first if the executable directory was just added to `PATH`. Run the same installer again to upgrade, or set `WIPPEN_VERSION` to install an exact version. Linux and WSL need the distribution's `bubblewrap` package for the confined shell. The scripts print its install command when it is missing.
@@ -113,7 +109,7 @@ provider and model. [Provider key names](https://github.com/Sumire-no-kai/Wippen
 Run `wippen update` to upgrade an installation made by the Wippen scripts or by pip. A pip installation outside a virtual environment is updated in that shared Python, which can also change Wippen's dependencies, such as `anthropic` and `openai`, for other programs that use it. On native Windows the update waits for Wippen to exit before replacing its launcher and saves the result to `update.log` in Wippen's state directory. An exact version chosen with `WIPPEN_VERSION` stays pinned until you rerun the installer without it. For pipx, manual uv installs and source checkouts, the command reports the applicable update method. To pass a literal task named
 `setup` or `update`, use `wippen -- setup` or `wippen -- update`.
 
-After 0.1.0b7, an interactive session at a terminal also shows when a newer version is available. At most once a day it requests PyPI's public page for `wippen` in the background and shows the result from the next start on. The request says nothing about you, your project or your installed version. One-shot runs, source checkouts and pinned installations never check. Set `"update_check": false` in your user configuration to turn it off.
+From 0.1.0b8 on, an interactive session at a terminal also shows when a newer version is available. At most once a day it requests PyPI's public page for `wippen` in the background and shows the result from the next start on. The request says nothing about you, your project or your installed version. One-shot runs, source checkouts and pinned installations never check. Set `"update_check": false` in your user configuration to turn it off.
 
 On macOS, Linux and WSL, approved shell commands use confinement by default. Native Windows uses PowerShell with your account's permissions and gives child agents no shell tool. Wippen describes the available backend at startup. See the [shell qualification](docs/stage-3-shell-qualification.md) for the tested platforms and known limits.
 

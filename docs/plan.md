@@ -216,12 +216,14 @@ is opt-in with `--teams`. [M4 is reached](m4-acceptance.md). Native
 Windows was checked on a physical computer on 2026-12-29 with a simulated
 model. The legacy console with a Chinese font still misplaces some symbols
 ([#484](https://github.com/Sumire-no-kai/Wippen/issues/484)). 0.1.0b7 was
-released on 2026-12-29. It also brings the switch for input during a run on
+released on 2026-12-29. It brought the switch for input during a run on
 Windows ([#472](https://github.com/Sumire-no-kai/Wippen/issues/472)) and the
 tool with which a worker reports a tracked task
-([#469](https://github.com/Sumire-no-kai/Wippen/issues/469)). The next release
-fixes replies that lost text on macOS and Linux
-([#490](https://github.com/Sumire-no-kai/Wippen/issues/490)). It adds a notice
+([#469](https://github.com/Sumire-no-kai/Wippen/issues/469)). 0.1.0b8 comes
+next. It fixes replies that lost text on macOS and Linux
+([#490](https://github.com/Sumire-no-kai/Wippen/issues/490)) and results of
+parallel tool calls on the wrong line
+([#494](https://github.com/Sumire-no-kai/Wippen/issues/494)). It adds a notice
 about newer versions
 ([#488](https://github.com/Sumire-no-kai/Wippen/issues/488)) and formats
 replies ([#489](https://github.com/Sumire-no-kai/Wippen/issues/489)).
