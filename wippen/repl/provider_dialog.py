@@ -11,6 +11,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import Dimension, DynamicContainer, HSplit, Layout
 from prompt_toolkit.widgets import Button, Checkbox, Dialog, Label, RadioList, TextArea
 
+from .console_width import follow_console
 from .display import STYLE
 
 _PROVIDER_NAMES = {
@@ -84,6 +85,7 @@ def _keys() -> KeyBindings:
 def _application(container, keys: KeyBindings, focused=None) -> Application:
     # Mouse reporting stays off. Movement reported while the screen closes
     # would otherwise reach the next prompt as text, as seen on Windows.
+    follow_console()
     return Application(layout=Layout(container, focused_element=focused), key_bindings=keys, style=STYLE,
                        full_screen=True)
 
