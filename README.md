@@ -49,6 +49,10 @@ These changes are new in 0.1.0b7.
 - Alt+V attaches a clipboard image, as Ctrl+V does. Windows Terminal keeps Ctrl+V for its own text paste.
 - With `--teams`, off by default, the lead agent tracks who owns each piece of work and hands it over with its evidence. [Task ownership and handoff](docs/stage-4-teams.md)
 
+These changes are on `master` and will be in the next release.
+
+- An interactive session says when PyPI has a newer version. It installs nothing by itself.
+
 [User guide](docs/trying-wippen.md) · [Benchmark runbook](bench/harbor/README.md)
 
 ## The name
@@ -105,6 +109,8 @@ provider and model. [Provider key names](https://github.com/Sumire-no-kai/Wippen
 
 Run `wippen update` to upgrade an installation made by the Wippen scripts or by pip. A pip installation outside a virtual environment is updated in that shared Python, which can also change Wippen's dependencies, such as `anthropic` and `openai`, for other programs that use it. On native Windows the update waits for Wippen to exit before replacing its launcher and saves the result to `update.log` in Wippen's state directory. An exact version chosen with `WIPPEN_VERSION` stays pinned until you rerun the installer without it. For pipx, manual uv installs and source checkouts, the command reports the applicable update method. To pass a literal task named
 `setup` or `update`, use `wippen -- setup` or `wippen -- update`.
+
+After 0.1.0b7, an interactive session at a terminal also shows when a newer version is available. At most once a day it requests PyPI's public page for `wippen` in the background and shows the result from the next start on. The request says nothing about you, your project or your installed version. One-shot runs, source checkouts and pinned installations never check. Set `"update_check": false` in your user configuration to turn it off.
 
 On macOS, Linux and WSL, approved shell commands use confinement by default. Native Windows uses PowerShell with your account's permissions and gives child agents no shell tool. Wippen describes the available backend at startup. See the [shell qualification](docs/stage-3-shell-qualification.md) for the tested platforms and known limits.
 

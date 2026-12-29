@@ -85,6 +85,7 @@ class RuntimeConfig:
     policy: PermissionPolicy = PermissionPolicy()
     private_paths: tuple[Path, ...] = ()
     shell_sandbox: bool = True
+    update_check: bool = True
     network_allow: tuple[Destination, ...] = ()
     project_network_allow: tuple[tuple[Path, tuple[Destination, ...]], ...] = ()
 
@@ -302,6 +303,7 @@ def load_config(
     user_base_url = None
     workspace_dirs: list[tuple[Path, Source]] = []
     shell_sandbox = True
+    update_check = True
     mode = "default"
     rules: list[Rule] = []
     private_paths: list[Path] = []
@@ -325,7 +327,7 @@ def load_config(
     layers.append(("cli", workdir, overrides))
     for source, directory, layer in layers:
         extra = layer.keys() - _RUN_DEFAULTS.keys() - _EXTENSION_FOLDERS.keys() - {
-            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "shell_sandbox", "offline_shell", "network_allow", "hooks", "memory",
+            "mcp_servers", "workspace_dirs", "permission_mode", "permission_rules", "private_paths", "shell_sandbox", "offline_shell", "update_check", "network_allow", "hooks", "memory",
         }
         if extra:
             raise ConfigError(f"Unsupported settings in the {source} layer. See the documented setting names.")
@@ -345,6 +347,10 @@ def load_config(
                     raise ConfigError("Set shell_sandbox to true or false in the user configuration.")
                 if key == "shell_sandbox" or "shell_sandbox" not in layer:
                     shell_sandbox = value
+            elif key == "update_check":
+                if source != "user" or type(value) is not bool:
+                    raise ConfigError("Set update_check to true or false in the user configuration.")
+                update_check = value
             elif key == "memory":
                 if (source != "user" or not isinstance(value, dict)
                         or value.keys() - {"recall_past_sessions", "read", "write"}
@@ -437,7 +443,7 @@ def load_config(
     return RuntimeConfig(
         options, sources, user_base_url, tuple(servers.values()), extension_dirs["skill_dirs"],
         extension_dirs["command_dirs"], tuple(workspace_dirs), PermissionPolicy(mode, tuple(rules)), tuple(private_paths), shell_sandbox,
-        network_allow, tuple(project_network_allow), user_hooks, project_hooks, memory,
+        update_check, network_allow, tuple(project_network_allow), user_hooks, project_hooks, memory,
     )
 
 
