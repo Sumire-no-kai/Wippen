@@ -49,6 +49,10 @@ These changes are new in 0.1.0b7.
 - Alt+V attaches a clipboard image, as Ctrl+V does. Windows Terminal keeps Ctrl+V for its own text paste.
 - With `--teams`, off by default, the lead agent tracks who owns each piece of work and hands it over with its evidence. [Task ownership and handoff](docs/stage-4-teams.md)
 
+These changes are on `master` and will be in the next release.
+
+- Fixed: on macOS and Linux, 0.1.0b6 and 0.1.0b7 lose parts of a reply from the screen while it arrives. The session log has the whole text.
+
 [User guide](docs/trying-wippen.md) · [Benchmark runbook](bench/harbor/README.md)
 
 ## The name

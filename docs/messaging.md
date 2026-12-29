@@ -97,6 +97,10 @@ could consume an approval as a user message.
 The callbacks wake the application loop and recheck the queue on re-entry,
 including the gap while a modal owns the terminal.
 
+The running editor redraws from the start of its row, so only whole lines are
+printed above it. The line a reply is still writing belongs to the editor,
+which shows its last rows above the input and hands it back when it closes.
+
 Enter steers at a complete batch boundary. Tab defers a separate task.
 Capture the running task's original input sequence on Enter. Service its
 late corrections before starting queued work, even if Tab came first.
