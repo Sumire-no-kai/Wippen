@@ -1,6 +1,6 @@
 # Trying Wippen
 
-This guide takes you from a fresh checkout to using Wippen every day in your own repositories. It covers 0.1.0b7. The [README](../README.md) explains each option in more detail.
+This guide takes you from a fresh checkout to using Wippen every day in your own repositories. It covers 0.1.0b8. The [README](../README.md) explains each option in more detail.
 
 ## What you need
 
@@ -224,7 +224,7 @@ Use `workspace_dirs` in user or project configuration for fixed file-access fold
 
 The status line under the input shows the model, the context use (`ctx`), the session's total tokens, the last reply's duration and the todo progress. The duration and the timings that close each reply leave out time spent waiting for you to approve a tool call or answer the model's questions; that wait is shown on its own after them, as `waiting for you`. `ctx` appears once the provider has counted the input, which Chat Completions does not do.
 
-After 0.1.0b7, a session at a terminal shows the headings and `**bold**` text of a reply in bold, without their marks, and indents fenced code under the name of its language. Lists, tables, links and inline code appear as the model wrote them. The session log and the output of a one-shot task keep the original text.
+A session at a terminal shows the headings and `**bold**` text of a reply in bold, without their marks, and indents fenced code under the name of its language. Lists, tables, links and inline code appear as the model wrote them. The session log and the output of a one-shot task keep the original text.
 
 By default a task has no turn or token limit: the model works until it answers, you press Ctrl+C, or the context window runs out (automatic compaction helps with the last). `--max-turns` bounds each run. `--token-budget` and `--max-cost` bound a task, which its corrections, agent mail and automatic replies share; a prompt sent at idle or an item queued with Tab starts a new task. The matching configuration keys do the same. With a turn limit, the last turn has tools switched off and the model answers with what it has.
 
@@ -422,7 +422,7 @@ From lowest to highest precedence: built-in defaults, the user file, added direc
 
 The keys are `provider` or `preset` (one of the two per file), `model`, `base_url`, `max_turns`, `token_budget`, `child_max_turns`, `child_token_budget`, `child_timeout`, `max_cost`, `model_catalog_refresh`, `max_output_tokens`, `context_window`, `compact_after_turn`, `compact_at`, `clear_old_at`, `anthropic_prompt_cache` (true or false; unset caches on Anthropic's own endpoint only), `skill_dirs` and `command_dirs` (lists of paths), `workspace_dirs`, `permission_mode`, `permission_rules`, `private_paths`, `hooks`, `mcp_servers`, and user-only `memory` and `update_check`. An unknown or repeated key stops Wippen with an error.
 
-After 0.1.0b7, an interactive session says when PyPI has a newer version. It checks in the background at most once a day, shows what it found from the next start on, and never installs anything itself: quit and run `wippen update`. A failed check shows nothing, and the next start tries again. Set `"update_check": false` in the user file to turn the check off.
+From 0.1.0b8 on, an interactive session says when PyPI has a newer version. It checks in the background at most once a day, shows what it found from the next start on, and never installs anything itself: quit and run `wippen update`. A failed check shows nothing, and the next start tries again. Set `"update_check": false` in the user file to turn the check off.
 
 Choose `default`, `auto-accept-edits`, or `plan` with `permission_mode` in the user file. Auto-accept applies to in-scope `edit_file` and `write_file`. Plan mode refuses side-effecting tools, including the host shell and MCP tools. It still permits the agent's session todo list.
 
