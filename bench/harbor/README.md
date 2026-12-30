@@ -507,6 +507,47 @@ This is a diagnostic of Wippen's context management on long tasks, not part
 of the comparison: the leaderboard rows record no such count, and a task that
 runs long enough to compact is also harder.
 
+### Offline comparison report
+
+Use [report.py](report.py) once per cohort after the run. Supply the exact
+section 3 row ID list and its extracted job directory containing the trial
+directories. Keep the output private. No fetch or model call is involved.
+
+```sh
+python -m bench.harbor.report --part held-out --model openai/gpt-6.2-sol \
+  --wippen-version "$WIPPEN_VERSION" --checkpoint "$OUTPUT/comparison.json" \
+  --row "$ROW_JOB_DIRECTORY" --row-ids row-trials.txt > held-out.json
+```
+
+Repeat with `--part regular` and a different output. For existing Wippen
+Harbor jobs of a single pinned install, replace `--checkpoint FILE` with
+one `--wippen-job DIRECTORY` per job. The frozen checkpoint is preferred
+because it also binds the dataset and checkout. Confirm the dataset and
+absence of overrides separately for raw jobs. The reader selects only
+[Harbor's task-prefixed trial directories](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/models/trial/config.py#L603-L606)
+for this cohort and reads only `result.json`. It checks row membership,
+job, agent, model and effort. Inspect coverage before interpreting results.
+A different layout or an empty intersection can leave every trial missing.
+Duplicate IDs or more than five selected trials for any task are errors.
+
+Means are per trial. Token columns are input (including cache), cached
+input and output. Each column gives the sum of fully known entries and
+how many are missing. USD is decimal text. Missing prices suppress the
+mean, including when only part of a trial is priced. Errors take priority
+over rewards and timeouts are a subset of errors. Missing outcomes suppress
+both rates and differences in the affected task and its containing groups.
+Observed pass^5 counts tasks with all five trials successful. The two
+differences use independent Jeffreys posteriors per task, fixed task
+weights and 95% credible intervals. The intervals describe sampling
+uncertainty under that model. They can be wide or prior-sensitive at five
+trials and do not capture task selection or service changes.
+
+For regular tasks the diagnostic groups observed Wippen trials by whether
+they compacted and counts unknowns separately. For held-out tasks the field
+is null because the checkpoint excludes that information. Neither group
+comparison establishes causation. The request notes describe the captures
+in #330. They cannot reconstruct the settings of an individual row trial.
+
 ### Compaction threshold control
 
 Claude Haiku 5.5 charges higher rates for a whole request when its prompt,

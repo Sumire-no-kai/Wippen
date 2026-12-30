@@ -42,12 +42,12 @@ def outcome(result: dict) -> tuple[int | None, str | None]:
     return None, None
 
 
-def summarize(result: dict, task: str, *, held_out: bool) -> dict:
+def summarize(result: dict, task: str, *, held_out: bool, require_outcome: bool = True) -> dict:
     """Read the trial's result.json, never its log, agent output or exception message."""
     if result.get("task_name") not in (task, "terminal-bench/" + task):
         raise ValueError("unexpected task")
     reward, error = outcome(result)
-    if reward is None:
+    if require_outcome and reward is None:
         raise ValueError("missing reward or error")
     duration = None
     if result.get("started_at") and result.get("finished_at"):
