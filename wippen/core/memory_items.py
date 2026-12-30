@@ -12,6 +12,7 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from .memory_privacy import redact_memory
+from .session_visibility import SESSION_ID, is_hidden
 
 ITEM_LIMIT = 1_000
 LOADED_LIMIT = 10_000
@@ -112,9 +113,44 @@ class MemoryLoad:
 class MemoryStore:
     """One private database with atomic moves between pending and approved."""
 
-    def __init__(self, directory: Path, secrets: tuple[str, ...] = ()):
+    def __init__(self, directory: Path, secrets: tuple[str, ...] = (), *, log_dir: Path | None = None):
         self.path = directory / "memory.sqlite3"
         self.secrets = secrets
+        self.log_dir = log_dir
+
+    def _source(self, identifier: str) -> Path | None:
+        """Look the log up by path, because an open handle can outlive a deleted log."""
+        if self.log_dir is None or not SESSION_ID.fullmatch(identifier):
+            return None
+        path = self.log_dir / f"{identifier}.jsonl"
+        try:
+            return path if stat.S_ISREG(path.lstat().st_mode) and not is_hidden(path) else None
+        except OSError:
+            return None
+
+    def _unchanged(self, identifier: str, stamp: str) -> bool:
+        """Whether the log is still the one that a dream request was built from."""
+        from ..tools.recall_index import revision
+        from ..tools.recall_past import _open_history
+
+        path = self._source(identifier)
+        if path is None:
+            return False
+        try:
+            # Discovery recorded the revision from an open file. On Windows a
+            # lookup by path can report other values while a writer is open.
+            with _open_history(path) as stream:
+                return revision(os.fstat(stream.fileno())) == stamp.partition(" ")[0]
+        except (OSError, ValueError):
+            return False
+
+    def _available(self, item: MemoryItem) -> bool:
+        """Whether a proposal's source can still be read.
+
+        A log only grows, so a session that was continued still holds the text
+        a waiting proposal came from.
+        """
+        return item.dream_id is None or self._source(item.session_id) is not None
 
     @contextmanager
     def _connect(self, *, write=False):
@@ -146,7 +182,9 @@ class MemoryStore:
                     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             yield db
 
-    def items(self, table: str, *, source: str | None = None) -> tuple[MemoryItem, ...]:
+    def items(self, table: str, *, source: str | None = None,
+              unavailable: list[str] | None = None) -> tuple[MemoryItem, ...]:
+        """Return reviewable rows and optionally collect IDs that only allow rejection."""
         if table not in ("pending", "approved"):
             raise ValueError("Unknown memory queue.")
         try:
@@ -159,7 +197,14 @@ class MemoryStore:
                     query += " WHERE session_id = ?"
                     args = (source,)
                 query += " ORDER BY added_at DESC, id"
-                return tuple(MemoryItem(*row) for row in db.execute(query, args))
+                items = []
+                for row in db.execute(query, args):
+                    item = MemoryItem(*row)
+                    if table != "pending" or self._available(item):
+                        items.append(item)
+                    elif unavailable is not None:
+                        unavailable.append(item.id)
+                return tuple(items)
         except FileNotFoundError:
             return ()
 
@@ -225,6 +270,8 @@ class MemoryStore:
             if row is None:
                 raise MemoryItemError("No memory item has that ID.")
             item = MemoryItem(*row)
+            if table == "pending" and verb in ("approve", "edit") and not self._available(item):
+                raise MemoryItemError("The session this proposal came from is archived or missing.")
             if verb == "approve":
                 if value and value not in ("all", "project"):
                     raise MemoryItemError("Approval scope must be all or project.")
@@ -271,6 +318,9 @@ class MemoryStore:
                      proposals: list[tuple[str, str, str]]) -> tuple[str, ...]:
         """Save the batch's deduplicated candidates and consolidation stamps together."""
         with self._connect(write=True) as db:
+            for identifier, (_, stamp) in sources.items():
+                if not self._unchanged(identifier, stamp):
+                    raise MemoryItemError("A source changed while dreaming.")
             count, = db.execute("SELECT count(*) FROM pending").fetchone()
             identifiers = []
             for session_id, scope, text in proposals:

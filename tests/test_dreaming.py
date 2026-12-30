@@ -26,12 +26,13 @@ from wippen.core.context import PreparedTurn
 from wippen.core.dreaming import (
     IDLE_SECONDS, MAX_PROPOSALS, OUTPUT_TOKENS, PROMPT, DreamRun, plan_dream, proposals_from, select_sources,
 )
-from wippen.core.events import EventLog
+from wippen.core.events import EventLog, _lock_writer
 from wippen.core.loop import ModelSession
-from wippen.core.memory_items import ITEM_LIMIT, PENDING_LIMIT, MemoryStore, project_key
+from wippen.core.memory_items import ITEM_LIMIT, PENDING_LIMIT, MemoryItemError, MemoryStore, project_key
 from wippen.core.memory_privacy import redact_memory
 from wippen.core.messages import AssistantMessage, ModelReply
-from wippen.core.session_visibility import archive_marker
+from wippen.core.session_lifecycle import LifecycleError, archive, delete
+from wippen.core.session_visibility import archive_marker, deletion_marker
 from wippen.providers.pricing import estimate_request_cost, price_call
 from wippen.repl.audit import audit_rows
 from wippen.repl.session import Repl
@@ -41,7 +42,7 @@ class DreamTests(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.logs = self.root / "logs"
-        self.store = MemoryStore(self.root / "config", ("fixture-private-key",))
+        self.store = MemoryStore(self.root / "config", ("fixture-private-key",), log_dir=self.logs)
         self.now = time()
         self.fields = {"provider": "fixture", "model": "fake", "workdir": str(self.root)}
         self.project = project_key(str(self.root))
@@ -286,6 +287,93 @@ class DreamTests(TestCase):
             stream.write(json.dumps(next_row).encode() + b"\n")
         os.utime(source, (self.now - IDLE_SECONDS - 1,) * 2)
         self.assertEqual([item.path for item in self.selection()], [source])
+
+    def proposal(self, source, text="Use small batches."):
+        answer = json.dumps([{"session_id": source.stem, "scope": "project", "text": text}])
+        return ModelReply(AssistantMessage(answer), "end_turn", "fixture", {"input_tokens": 15}, 20)
+
+    def test_lifecycle_operations_cannot_race_a_claimed_source(self):
+        source = self.add()
+
+        def respond(*_):
+            with self.assertRaises(LifecycleError):
+                archive(source)
+            with self.assertRaises(LifecycleError):
+                delete(source, self.store, (), frozenset())
+            return self.proposal(source)
+
+        run = self.dream_run(respond)
+        run.run()
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(len(self.store.items("pending")), 1)
+        self.assertEqual(self.store.loaded(self.project, "all"), ())
+        delete(source, self.store, (), frozenset())
+        self.assertEqual(self.store.items("pending"), ())
+
+    def test_changed_sources_while_the_model_runs_never_commit(self):
+        for change in ("append", "archive", "delete"):
+            with self.subTest(change=change):
+                source = self.add()
+
+                def respond(*_):
+                    # External programs can ignore the advisory writer lock.
+                    if change == "append":
+                        with source.open("ab") as stream:
+                            stream.write(b"new content")
+                    elif change == "delete" and os.name != "nt":
+                        source.unlink()
+                    else:
+                        # Windows denies unlink while a handle is open.
+                        marker = archive_marker(source) if change == "archive" else deletion_marker(source)
+                        marker.parent.mkdir(exist_ok=True)
+                        marker.touch()
+                    return self.proposal(source)
+
+                self.dream_run(respond).run()
+                self.assertNotIn(source.stem, self.store.revisions())
+                self.assertEqual(self.store.items("pending", source=source.stem), ())
+                self.assertEqual(self.store.loaded(self.project, "all"), ())
+
+    def test_reopened_queue_checks_source_again_on_display_and_approval(self):
+        for change in ("archive", "delete"):
+            with self.subTest(change=change):
+                source = self.add()
+                self.dream_run(lambda *_: self.proposal(source, text=change)).run()
+                restarted = MemoryStore(self.root / "config", log_dir=self.logs)
+                pending, = restarted.items("pending", source=source.stem)
+                if change == "archive":
+                    archive(source)
+                else:
+                    source.unlink()
+                with self.assertRaises(MemoryItemError):
+                    restarted.change("approve", pending.id)
+                unavailable = []
+                self.assertEqual(restarted.items("pending", source=source.stem, unavailable=unavailable), ())
+                self.assertEqual(unavailable, [pending.id])
+                self.assertEqual(restarted.loaded(self.project, "all"), ())
+                if change == "archive":
+                    archive(source, restore=True)
+                    self.assertEqual(restarted.items("pending", source=source.stem), (pending,))
+                else:
+                    restarted.change("reject", pending.id)
+
+    def test_continuing_the_source_session_keeps_its_waiting_proposal(self):
+        source = self.add()
+        self.dream_run(lambda *_: self.proposal(source)).run()
+        old, = self.store.items("pending")
+        for event, fields in (("session.resumed", {}), ("user.message", {"text": "Use larger batches."})):
+            self.append(source, event, fields)
+            self.assertEqual(self.store.items("pending"), (old,))
+        # The writer of the continued session holds its lock during the review.
+        with source.open("ab") as writer:
+            _lock_writer(writer.fileno())
+            self.store.change("approve", old.id)
+        self.dream_run(lambda *_: self.proposal(source, "Use larger batches.")).run()
+        fresh, = self.store.items("pending")
+        self.assertEqual(fresh.text, "Use larger batches.")
+        self.store.change("approve", fresh.id)
+        archive(source)
+        self.assertEqual({item.id for item in self.store.loaded(self.project, "all")}, {old.id, fresh.id})
 
     def test_a_reply_received_after_close_is_still_committed(self):
         source = self.add()
@@ -588,7 +676,9 @@ class DreamStartupTests(TestCase):
     def test_no_paid_run_is_offered_when_the_approval_list_cannot_take_its_reply(self):
         store = MemoryStore(self.config)
         project = project_key(str(self.work))
-        for number in range(PENDING_LIMIT - MAX_PROPOSALS + 1):
+        # A hidden candidate still occupies a slot until rejected.
+        store.propose("Unavailable source.", "project", project, "0" * 32, dream_id="1" * 32)
+        for number in range(PENDING_LIMIT - MAX_PROPOSALS):
             store.propose(f"Fixture candidate {number}.", "project", project, "source", sequence=1)
         with EventLog(self.logs) as source:
             source.append("session.started", task="Check the signed manifest.", workdir=str(self.work),
@@ -642,7 +732,7 @@ class DreamStartupTests(TestCase):
         self.assertNotIn("tool_choice", request)
         self.assertEqual(request["max_tokens"], OUTPUT_TOKENS)
         self.assertEqual(request["output_config"], {"effort": "low"})
-        pending, = MemoryStore(self.config).items("pending")
+        pending, = MemoryStore(self.config, log_dir=self.logs).items("pending")
         self.assertEqual(pending.text, "Check the signed manifest first.")
         dreamed, = (json.loads(line) for path in self.logs.glob("*.jsonl") for line in path.read_text().splitlines()
                     if json.loads(line)["event"] == "memory.dreamed")
