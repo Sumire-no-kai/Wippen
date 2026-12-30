@@ -35,6 +35,7 @@ from wippen.core.stopping import stop_requested
 from wippen.providers.media import WireMedia
 from wippen.repl import session as session_module
 from wippen.repl.composer import Composer
+from wippen.repl.display import TerminalDisplay
 from wippen.repl.interaction import ApprovalRequest
 from wippen.repl.session import Repl
 
@@ -299,8 +300,20 @@ class LiveInputTests(TestCase):
             display.event("tool.started", {"call_id": "a", "name": "read", "arguments": {"path": "a.py"}})
             step = display.open_line(80, 3)
             self.assertTrue(step)
-            display.notice("Shell is still working.")
+            display.step_notice("Shell is still working.")
             self.assertEqual(display.open_line(80, 3), step)
+
+    def test_other_notices_stay_below_the_text_before_them(self):
+        # The last line of a finished message stays open until something follows it.
+        printed = io.StringIO()
+        display = TerminalDisplay(PlainTextOutput(printed))
+        with display.above_editor(nullcontext):
+            display.text("First message.")
+            display.event("model.finished", {"normalized_stop_reason": "end_turn", "message": {}})
+            display.notice("Between them.")
+            display.text("Second message.")
+        self.assertEqual([line.strip() for line in printed.getvalue().splitlines()],
+                         ["First message.", "Between them.", "Second message."])
 
     def test_failed_print_preserves_an_ended_line_until_it_can_be_shown(self):
         display = self.repl.display

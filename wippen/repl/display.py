@@ -165,9 +165,12 @@ class TerminalDisplay:
 
     def notice(self, text: str) -> None:
         """Print an indented line of information."""
-        # The shell can report a notice through the worker, without a key press.
+        self.line([("", INDENT + text)])
+
+    def step_notice(self, text: str) -> None:
+        """Print a notice from a running tool above its step, which still waits for the result."""
         with self.above_open_line():
-            self.line([("", INDENT + text)])
+            self.notice(text)
 
     def hint(self, text: str) -> None:
         """Print an indented hint about keys or commands."""
