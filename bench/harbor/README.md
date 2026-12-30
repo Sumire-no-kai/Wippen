@@ -455,29 +455,46 @@ One job with five samples saves four launches, but the next sample can start
 before a supervisor reads the previous charge. Harbor's
 [resume matching](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/job.py#L315-L424)
 uses completed results and [the CLI normally removes cancellations](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/jobs.py#L2481-L2504).
-Instead run one task, one sample, one worker. Complete one pass through
-the part before repeating it. No resource, timeout or retry overrides.
-There is at most one more trial's spend beyond the last check. Its cost
-has no fixed upper bound in USD. The limit uses the recorded ledger, not an
-invoice. Any unknown price or inconsistent total stops dispatch.
+Each job runs one task, one sample and one worker. The supervisor admits
+jobs in schedule order, cycling through all tasks before repeating them.
+No resource, timeout or retry overrides. Use `--concurrency N` to admit
+up to N jobs at once (default 1). Size the host for all N environments
+and verifiers. When the cumulative limit is reached, admission stops and
+the remaining jobs finish. Spend can exceed the last check by at most N
+trials. There is no fixed USD bound on the cost of those trials.
 
-**Restart and privacy.** The runner never uploads jobs. It passes a literal
-environment template to Harbor. Both parts keep only the allowed statistics
-in `comparison.json` alongside their run identity and checkpoint, with
-compaction counts only for regular tasks. No prompts, task material, raw
-errors or launch transcripts belong in the report. The runner drops console
-output from Harbor. Harbor itself needs temporary working files, including
-raw trial logs. Use an isolated host with sufficient volatile space at
-`/dev/shm`, no persistent swap and private access. Never browse, copy or
-publish staging data. The runner removes staging after the atomic checkpoint.
+**Incomplete charges.** Without an additional option an unpriced trial
+pauses dispatch, even on resume. After reviewing the exposure, repeat the
+command with `--reserve-unpriced USD` to add a positive reserve **per
+unpriced trial** to that trial's known subtotal for admission only. The
+amount applies again to the same trials on every budget calculation,
+including across both parts. Supply the option on each restart. No
+reserve is written as a charge. The trial's total stays null. A low
+reserve may understate actual spending independently of the N in-flight
+jobs. An inconsistent ledger still needs reconciliation.
 
-Interrupt once to stop between trials. A surviving child holds the lock. On
-restart a pending trial with a unique completed result is imported first.
-An interrupted launch with no usable result, a lost RAM volume or a missing
-charge requires operator reconciliation. Preserve the checkpoint. Do not
-remove the pending marker or start a replacement trial on the assumption
-that the attempt was free. A nonzero job exit with a valid trial saves that
-trial and pauses. Checkpoint writes occur before the next dispatch.
+**Restart and privacy.** Use private, durable local storage with enough
+space for every job. The supervisor passes a literal environment template
+to Harbor, suppresses its console output and never uploads jobs. The
+owner-only output directory holds the lock and `comparison.json`. Each
+array follows the dispatch order. A null slot means pending. A completed
+slot contains only the permitted statistics, with compaction counts
+only for regular tasks. Completion order cannot change task assignment.
+
+Harbor writes directly into a permanent, private trial directory (mode
+0700), for example `$OUTPUT/held-out/0001/jobs/sample/` under slot
+`0001`. The runner never removes the raw evidence. It reads only a
+trial's `result.json` for settlement. Keep all raw artifacts private.
+Do not open held-out logs before the report is final. Never include
+prompts, task material or raw errors in reports or shared files.
+
+Interrupt once to stop admitting jobs. Every surviving child holds the
+lock until it exits. On restart the runner imports all available finished
+results before dispatch, including later slots when an earlier one is
+missing. A missing, ambiguous or unusable result keeps its pending slot
+and blocks new work until reconciled. Never replay it on the assumption
+that it was free. A nonzero exit with a valid result saves the trial and
+pauses. A failure before the process starts can be retried.
 
 ## 8. Compare
 

@@ -1,17 +1,17 @@
-"""Run the frozen comparison one complete Harbor trial at a time on Linux."""
+"""Run the frozen comparison with private, resumable Harbor jobs on Linux."""
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from decimal import Decimal, InvalidOperation
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from .comparison import COHORTS, MODELS, SAMPLES, summarize, tasks
 from .launch import start_run
@@ -20,7 +20,6 @@ from .wiring import HARBOR_VERSION, install_requirement
 ROOT = Path(__file__).resolve().parents[2]
 DATASET = "terminal-bench/terminal-bench"
 TAG = DATASET + "@4.1.0"
-RAM = Path("/dev/shm")
 
 
 class Paused(Exception):
@@ -81,47 +80,162 @@ def save(path: Path, state: dict) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(stream.name, path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def schedule(part: str):
     return tasks(part) * SAMPLES
 
 
-def spent(state: dict) -> Decimal:
+def spent(state: dict, reserve: Decimal | None = None) -> Decimal:
+    """Admission estimate only. Never fill a missing price in the result."""
     amount = Decimal()
     for part in COHORTS:
         plan = schedule(part)
         for index, row in enumerate(state[part]):
+            if row is None:  # A slot was dispatched but has not settled yet.
+                continue
             if plan[index] != row["task"]:
                 raise Paused("Trial order changed.")
-            total = row["cost"]["total_usd"]
-            if total is None:
-                raise Paused("An unpriced trial requires reconciliation.")
-            amount += money(total)
+            cost = row["cost"]
+            if cost["invalid_trials"]:
+                raise Paused("An inconsistent ledger requires reconciliation.")
+            if cost["total_usd"] is None:
+                if reserve is None:
+                    raise Paused("An unpriced trial requires --reserve-unpriced or reconciliation.")
+                amount += money(cost["known_usd"]) + reserve
+            else:
+                amount += money(cost["total_usd"])
     return amount
 
 
-def settle(path: Path, state: dict, scratch: Path) -> None:
-    """Import exactly once, even after the supervisor died before the checkpoint."""
-    part = state["pending"]
-    task = schedule(part)[len(state[part])]
-    files = list((scratch / "jobs" / "sample").glob("*/result.json"))
-    if len(files) != 1:
-        raise Paused("Pending trial has no unique result. Check its charge before continuing.")
-    row = summarize(json.loads(files[0].read_bytes()), task, held_out=part == "held-out")
-    state[part].append(row)
-    state["pending"] = None
+def private_dir(directory: Path) -> None:
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_mode & 0o077:
+        raise Paused("Use a private output directory.")
+
+
+def trial_dir(output: Path, part: str, index: int) -> Path:
+    return output / part / f"{index + 1:04d}"
+
+
+def settle(path: Path, state: dict, part: str, index: int) -> bool:
+    """Only a unique result can replace the pending slot. Retain the whole job."""
+    folder = trial_dir(path.parent, part, index)
+    if folder.is_symlink() or not folder.is_dir() or folder.stat().st_mode & 0o077:
+        return False
+    job = folder / "jobs" / "sample"
+    if job.parent.is_symlink() or job.is_symlink():
+        return False
+    files = list(job.glob("*/result.json"))
+    if len(files) != 1 or files[0].parent.is_symlink() or files[0].is_symlink() or not files[0].is_file():
+        return False
+    task = schedule(part)[index]
+    try:
+        result = json.loads(files[0].read_bytes())
+        row = summarize(result, task, held_out=part == "held-out")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, InvalidOperation, OverflowError):
+        # A torn file must not hide other completed trials on recovery.
+        return False
+    state[part][index] = row
     save(path, state)
-    shutil.rmtree(scratch)
+    return True
+
+
+MISSING = "Pending trial has no unique usable result. Check its charge before continuing."
+
+
+def recover(path: Path, state: dict) -> None:
+    # Children inherit the lock. Once this supervisor acquires it, any hole
+    # without a result is ambiguous and cannot safely be run a second time.
+    missing = False
+    for part in COHORTS:
+        if state[part]:
+            private_dir(path.parent / part)
+        for index, row in enumerate(state[part]):
+            if row is None and not settle(path, state, part, index):
+                missing = True
+    if missing:
+        raise Paused(MISSING)
+
+
+def dispatch(path, state, part, limit, reserve, concurrency, stdin_key, stop, lock):
+    pin = state["pin"]
+    key = MODELS[pin["model"]]
+    secret = None
+    plan = schedule(part)
+    rows = state[part]
+    active = {}
+    pause = None
+    # Only the supervisor mutates the checkpoint. Waiters do nothing except
+    # reap their own child, so slow trials never hold up faster results.
+    with ThreadPoolExecutor(max_workers=concurrency) as waiters:
+        while True:
+            if pause is None:
+                try:
+                    amount = spent(state, reserve)
+                except Paused as exc:
+                    pause = exc
+            while (pause is None and len(active) < concurrency and len(rows) < len(plan)
+                   and not stop()):
+                if amount >= limit:
+                    pause = Paused("Spending limit reached.")
+                    break
+                if checkout() != pin["checkout"] or inspect("harbor", "--version") != HARBOR_VERSION:
+                    pause = Paused("Host changed during comparison.")
+                    break
+                if secret is None:
+                    if stdin_key and sys.stdin.isatty():
+                        raise Paused("Use a pipe for standard input.")
+                    secret = (sys.stdin.readline() if stdin_key else os.environ.get(key, "")).strip()
+                    if not secret:
+                        raise Paused("Missing provider key.")
+                if stop() or any(f.done() for f in active):
+                    break
+                index = len(rows)
+                folder = trial_dir(path.parent, part, index)
+                if folder.exists() or folder.is_symlink():
+                    raise Paused("Trial directory already exists. Preserve the previous evidence.")
+                rows.append(None)
+                save(path, state)
+                try:
+                    process = start_run(folder, arguments(pin, plan[index]),
+                                        env=public_environment() | {key: secret},
+                                        quiet=True, pass_fds=(lock.fileno(),))
+                except OSError:
+                    # Popen failed. No other launch failure permits a retry.
+                    rows.pop()
+                    save(path, state)
+                    raise
+                active[waiters.submit(process.wait)] = index
+            if not active:
+                if pause is not None:
+                    raise pause
+                return
+            finished, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in finished:
+                index = active.pop(future)
+                code = future.result()
+                if not settle(path, state, part, index):
+                    pause = Paused(MISSING)
+                elif code and pause is None:
+                    pause = Paused("Harbor exited unsuccessfully after saving a trial.")
 
 
 def run(output: Path, part: str, version: str, model: str, limit: Decimal,
-        *, stdin_key: bool = False, stop=lambda: False) -> None:
+        *, stdin_key: bool = False, stop=lambda: False, concurrency: int = 1,
+        reserve: Decimal | None = None) -> None:
     import fcntl
 
-    output.mkdir(mode=0o700, exist_ok=True)
-    if output.is_symlink() or output.stat().st_mode & 0o077:
-        raise Paused("Use a private output directory.")
+    if type(concurrency) is not int or concurrency < 1:
+        raise ValueError("Concurrency must be a positive integer.")
+    if reserve is not None and (not reserve.is_finite() or reserve <= 0):
+        raise ValueError("The reserve must be positive.")
+    private_dir(output)
     path = output / "comparison.json"
     with (output / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -130,53 +244,16 @@ def run(output: Path, part: str, version: str, model: str, limit: Decimal,
             state = json.loads(path.read_bytes())
             if state["pin"] != pin:
                 raise Paused("Comparison identity changed.")
+            if state.get("pending") is not None:
+                raise Paused("Reconcile the legacy pending trial before continuing.")
+            recover(path, state)
         else:
-            state = dict(pin=pin, scratch=uuid4().hex, pending=None, **{name: [] for name in COHORTS})
+            state = dict(pin=pin, **{name: [] for name in COHORTS})
             save(path, state)
-        scratch = RAM / ("wippen-" + UUID(state["scratch"]).hex)
-        if state["pending"] is not None:
-            settle(path, state, scratch)
-        elif scratch.exists():
-            # Crash after save, before removal. The results are already safe.
-            shutil.rmtree(scratch)
-
         if part == "regular" and len(state["held-out"]) != len(schedule("held-out")):
             raise Paused("Finish the held-out part first.")
-        key = MODELS[model]
-        secret = None
-        while True:
-            total = spent(state)
-            remaining = schedule(part)[len(state[part]):]
-            if not remaining or stop():
-                return
-            if total >= limit:
-                raise Paused("Spending limit reached.")
-            if checkout() != pin["checkout"] or inspect("harbor", "--version") != HARBOR_VERSION:
-                raise Paused("Host changed during comparison.")
-            if secret is None:
-                if stdin_key and sys.stdin.isatty():
-                    raise Paused("Use a pipe for standard input.")
-                secret = (sys.stdin.readline() if stdin_key else os.environ.get(key, "")).strip()
-                if not secret:
-                    raise Paused("Missing provider key.")
-            state["pending"] = part
-            save(path, state)
-            # Harbor itself writes raw agent and verifier artifacts. Keep
-            # them only in private volatile staging, never in the output.
-            try:
-                process = start_run(scratch, arguments(pin, remaining[0]),
-                                    env=public_environment() | {key: secret},
-                                    quiet=True, pass_fds=(lock.fileno(),))
-            except OSError:
-                # No child started. Once Popen returns, only a result can
-                # clear pending, even if waiting or importing fails.
-                state["pending"] = None
-                save(path, state)
-                raise
-            code = process.wait()
-            settle(path, state, scratch)
-            if code:
-                raise Paused("Harbor exited unsuccessfully after saving a trial.")
+        private_dir(output / part)
+        dispatch(path, state, part, limit, reserve, concurrency, stdin_key, stop, lock)
 
 
 def main() -> int:
@@ -186,10 +263,15 @@ def main() -> int:
     parser.add_argument("--wippen-version", required=True)
     parser.add_argument("--model", choices=MODELS, required=True)
     parser.add_argument("--limit", type=money, required=True, help="Cumulative USD across both parts")
+    parser.add_argument("--concurrency", type=int, default=1, help="Maximum simultaneous single-trial jobs")
+    parser.add_argument("--reserve-unpriced", type=money,
+                        help="Extra USD per unpriced trial for the spending limit only")
     parser.add_argument("--stdin-key", action="store_true")
     args = parser.parse_args()
-    if not sys.platform.startswith("linux") or not RAM.is_dir():
-        parser.error("Run on Linux with private volatile staging available under /dev/shm.")
+    if not sys.platform.startswith("linux"):
+        parser.error("Run on Linux.")
+    if args.concurrency < 1 or (args.reserve_unpriced is not None and args.reserve_unpriced <= 0):
+        parser.error("Concurrency and the optional reserve must be positive.")
     stopping = False
 
     def stop_after_trial(*_):
@@ -200,7 +282,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, stop_after_trial)
     try:
         run(args.output, args.part, args.wippen_version, args.model, args.limit,
-            stdin_key=args.stdin_key, stop=lambda: stopping)
+            stdin_key=args.stdin_key, stop=lambda: stopping,
+            concurrency=args.concurrency, reserve=args.reserve_unpriced)
     except Paused as exc:
         print(exc, file=sys.stderr)
         return 2
