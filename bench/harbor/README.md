@@ -473,9 +473,21 @@ reserve is written as a charge. The trial's total stays null. A low
 reserve may understate actual spending independently of the N in-flight
 jobs. An inconsistent ledger still needs reconciliation.
 
+**Lost trials.** A trial has no result when the host restarts, or when
+Harbor stops before it writes `result.json`. Its slot stays pending and
+blocks dispatch. Check the end of `harbor.log` in the slot's directory for
+the cause, and the provider's usage page for the charge. Stop containers
+that the trial left running, as their agent can still spend. Then repeat the
+command with `--reserve-unpriced USD --rerun-lost`. The directory is kept as
+`0003.lost-1`, the checkpoint lists the attempt under `lost`, the reserve
+counts for it, and the slot runs again. Report the number of lost attempts
+with the results. A trial with a readable result, including an error, is
+never run again.
+
 **Restart and privacy.** Use private, durable local storage with enough
 space for every job. The supervisor passes a literal environment template
-to Harbor, suppresses its console output and never uploads jobs. The
+to Harbor, keeps its console output only in `harbor.log` (mode 0600) in the
+slot's directory and never uploads jobs. The
 owner-only output directory holds the lock and `comparison.json`. Each
 array follows the dispatch order. A null slot means pending. A completed
 slot contains only the permitted statistics, with compaction counts
@@ -485,16 +497,17 @@ Harbor writes directly into a permanent, private trial directory (mode
 0700), for example `$OUTPUT/held-out/0001/jobs/sample/` under slot
 `0001`. The runner never removes the raw evidence. It reads only a
 trial's `result.json` for settlement. Keep all raw artifacts private.
-Do not open held-out logs before the report is final. Never include
+Do not open held-out logs before the report is final. The `harbor.log` of a
+lost trial is the exception, since that trial has no outcome. Never include
 prompts, task material or raw errors in reports or shared files.
 
 Interrupt once to stop admitting jobs. Every surviving child holds the
 lock until it exits. On restart the runner imports all available finished
 results before dispatch, including later slots when an earlier one is
 missing. A missing, ambiguous or unusable result keeps its pending slot
-and blocks new work until reconciled. Never replay it on the assumption
-that it was free. A nonzero exit with a valid result saves the trial and
-pauses. A failure before the process starts can be retried.
+and blocks new work until you decide. Never assume that it was free. A
+nonzero exit with a valid result saves the trial and pauses. A failure
+before the process starts can be retried.
 
 ## 8. Compare
 

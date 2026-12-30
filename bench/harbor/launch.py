@@ -1,7 +1,6 @@
 """Start one Harbor run with private results and traversable verifier staging."""
 
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
 import os
 from pathlib import Path
 import subprocess
@@ -9,7 +8,7 @@ import sys
 
 
 def start_run(output: Path, arguments: Sequence[str], *, harbor: str = "harbor",
-              env: Mapping[str, str] | None = None, quiet: bool = False,
+              env: Mapping[str, str] | None = None, supervised: bool = False,
               pass_fds: tuple[int, ...] = ()) -> subprocess.Popen:
     """Create a fresh, owner-only output tree. Only Harbor inherits mask 022."""
     if any(arg.split("=", 1)[0] == "--jobs-dir" for arg in arguments):
@@ -18,24 +17,23 @@ def start_run(output: Path, arguments: Sequence[str], *, harbor: str = "harbor",
     output.mkdir(mode=0o700)
     jobs = output / "jobs"
     jobs.mkdir(mode=0o700)
+    log_path = output / "harbor.log"
     # Harbor reconstructs directory modes when transferring nested sources
     # to a separate verifier user. A supervisor's 077 would block traversal.
-    # Even startup errors may quote a task. The comparison runs one trial in
-    # its own session and passes the lock through to Harbor until it exits.
-    destination = nullcontext(subprocess.DEVNULL) if quiet else open(
-        output / "harbor.log", "xb", opener=lambda path, flags: os.open(path, flags, 0o600)
-    )
-    with destination as log:
+    with open(log_path, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as log:
         try:
+            # The comparison runs each trial in its own session, so an
+            # interrupt reaches only the supervisor.
             return subprocess.Popen(
                 [harbor, "run", "--jobs-dir", str(jobs), *arguments], env=env,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, umask=0o022,
-                pass_fds=pass_fds, start_new_session=quiet,
+                pass_fds=pass_fds, start_new_session=supervised,
             )
         except OSError:
-            # A failed exec leaves the comparison slot reusable. Only undo
-            # our empty directories. Never remove a job or a launch log.
-            if quiet:
+            # Nothing ran, so the comparison can use this slot again. Only
+            # undo our empty tree. Never remove a job or a log with content.
+            if supervised:
+                log_path.unlink()
                 jobs.rmdir()
                 output.rmdir()
             raise

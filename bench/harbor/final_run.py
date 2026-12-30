@@ -1,6 +1,7 @@
 """Run the frozen comparison with private, resumable Harbor jobs on Linux."""
 
 import argparse
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from decimal import Decimal, InvalidOperation
 import json
@@ -91,9 +92,16 @@ def schedule(part: str):
     return tasks(part) * SAMPLES
 
 
+UNPRICED = "An unpriced trial requires --reserve-unpriced or reconciliation."
+
+
 def spent(state: dict, reserve: Decimal | None = None) -> Decimal:
     """Admission estimate only. Never fill a missing price in the result."""
     amount = Decimal()
+    if state["lost"]:
+        if reserve is None:
+            raise Paused(UNPRICED)
+        amount += reserve * len(state["lost"])
     for part in COHORTS:
         plan = schedule(part)
         for index, row in enumerate(state[part]):
@@ -106,7 +114,7 @@ def spent(state: dict, reserve: Decimal | None = None) -> Decimal:
                 raise Paused("An inconsistent ledger requires reconciliation.")
             if cost["total_usd"] is None:
                 if reserve is None:
-                    raise Paused("An unpriced trial requires --reserve-unpriced or reconciliation.")
+                    raise Paused(UNPRICED)
                 amount += money(cost["known_usd"]) + reserve
             else:
                 amount += money(cost["total_usd"])
@@ -146,19 +154,41 @@ def settle(path: Path, state: dict, part: str, index: int) -> bool:
     return True
 
 
-MISSING = "Pending trial has no unique usable result. Check its charge before continuing."
+def release(path: Path, state: dict, part: str, index: int) -> bool:
+    """Free the slot of a trial that ended without a result. Keep its evidence."""
+    folder = trial_dir(path.parent, part, index)
+    if not os.path.lexists(folder):  # Created before Harbor starts, so nothing ran.
+        return True
+    if folder.is_symlink():
+        return False
+    for file in folder.glob("jobs/sample/*/result.json"):
+        try:
+            json.loads(file.read_bytes())
+        except ValueError:  # The host stopped while Harbor wrote it.
+            continue
+        return False  # An outcome exists. Never replace it with another attempt.
+    # Record the attempt before moving it. Stopping in between can only
+    # reserve too much.
+    state["lost"].append({"part": part, "slot": index + 1})
+    save(path, state)
+    folder.rename(folder.with_name(f"{folder.name}.lost-{len(state['lost'])}"))
+    return True
 
 
-def recover(path: Path, state: dict) -> None:
-    # Children inherit the lock. Once this supervisor acquires it, any hole
-    # without a result is ambiguous and cannot safely be run a second time.
+MISSING = ("Pending trial has no unique usable result. Check its harbor.log and charge, "
+           "then use --rerun-lost or reconcile it.")
+
+
+def recover(path: Path, state: dict, rerun_lost: bool) -> None:
+    # Children inherit the lock. Once this supervisor acquires it, no trial is
+    # running, and only the operator can decide about one without a result.
     missing = False
     for part in COHORTS:
         if state[part]:
             private_dir(path.parent / part)
         for index, row in enumerate(state[part]):
             if row is None and not settle(path, state, part, index):
-                missing = True
+                missing |= not (rerun_lost and release(path, state, part, index))
     if missing:
         raise Paused(MISSING)
 
@@ -169,6 +199,8 @@ def dispatch(path, state, part, limit, reserve, concurrency, stdin_key, stop, lo
     secret = None
     plan = schedule(part)
     rows = state[part]
+    # Released slots come first, then the rest of the plan in order.
+    todo = deque(i for i in range(len(plan)) if i >= len(rows) or rows[i] is None)
     active = {}
     pause = None
     # Only the supervisor mutates the checkpoint. Waiters do nothing except
@@ -180,8 +212,7 @@ def dispatch(path, state, part, limit, reserve, concurrency, stdin_key, stop, lo
                     amount = spent(state, reserve)
                 except Paused as exc:
                     pause = exc
-            while (pause is None and len(active) < concurrency and len(rows) < len(plan)
-                   and not stop()):
+            while pause is None and len(active) < concurrency and todo and not stop():
                 if amount >= limit:
                     pause = Paused("Spending limit reached.")
                     break
@@ -196,21 +227,24 @@ def dispatch(path, state, part, limit, reserve, concurrency, stdin_key, stop, lo
                         raise Paused("Missing provider key.")
                 if stop() or any(f.done() for f in active):
                     break
-                index = len(rows)
+                index = todo[0]
                 folder = trial_dir(path.parent, part, index)
                 if folder.exists() or folder.is_symlink():
                     raise Paused("Trial directory already exists. Preserve the previous evidence.")
-                rows.append(None)
-                save(path, state)
+                if index == len(rows):
+                    rows.append(None)
+                    save(path, state)
                 try:
                     process = start_run(folder, arguments(pin, plan[index]),
                                         env=public_environment() | {key: secret},
-                                        quiet=True, pass_fds=(lock.fileno(),))
+                                        supervised=True, pass_fds=(lock.fileno(),))
                 except OSError:
                     # Popen failed. No other launch failure permits a retry.
-                    rows.pop()
-                    save(path, state)
+                    if index == len(rows) - 1:
+                        rows.pop()
+                        save(path, state)
                     raise
+                todo.popleft()
                 active[waiters.submit(process.wait)] = index
             if not active:
                 if pause is not None:
@@ -228,13 +262,15 @@ def dispatch(path, state, part, limit, reserve, concurrency, stdin_key, stop, lo
 
 def run(output: Path, part: str, version: str, model: str, limit: Decimal,
         *, stdin_key: bool = False, stop=lambda: False, concurrency: int = 1,
-        reserve: Decimal | None = None) -> None:
+        reserve: Decimal | None = None, rerun_lost: bool = False) -> None:
     import fcntl
 
     if type(concurrency) is not int or concurrency < 1:
         raise ValueError("Concurrency must be a positive integer.")
     if reserve is not None and (not reserve.is_finite() or reserve <= 0):
         raise ValueError("The reserve must be positive.")
+    if rerun_lost and reserve is None:
+        raise ValueError("Rerunning a lost trial needs a reserve for its charge.")
     private_dir(output)
     path = output / "comparison.json"
     with (output / "lock").open("a") as lock:
@@ -246,11 +282,12 @@ def run(output: Path, part: str, version: str, model: str, limit: Decimal,
                 raise Paused("Comparison identity changed.")
             if state.get("pending") is not None:
                 raise Paused("Reconcile the legacy pending trial before continuing.")
-            recover(path, state)
+            recover(path, state, rerun_lost)
         else:
-            state = dict(pin=pin, **{name: [] for name in COHORTS})
+            state = dict(pin=pin, lost=[], **{name: [] for name in COHORTS})
             save(path, state)
-        if part == "regular" and len(state["held-out"]) != len(schedule("held-out")):
+        held_out = state["held-out"]
+        if part == "regular" and (None in held_out or len(held_out) != len(schedule("held-out"))):
             raise Paused("Finish the held-out part first.")
         private_dir(output / part)
         dispatch(path, state, part, limit, reserve, concurrency, stdin_key, stop, lock)
@@ -265,13 +302,17 @@ def main() -> int:
     parser.add_argument("--limit", type=money, required=True, help="Cumulative USD across both parts")
     parser.add_argument("--concurrency", type=int, default=1, help="Maximum simultaneous single-trial jobs")
     parser.add_argument("--reserve-unpriced", type=money,
-                        help="Extra USD per unpriced trial for the spending limit only")
+                        help="Extra USD per unpriced or lost trial for the spending limit only")
+    parser.add_argument("--rerun-lost", action="store_true",
+                        help="Run trials again that ended without a result, for example after a host restart")
     parser.add_argument("--stdin-key", action="store_true")
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
         parser.error("Run on Linux.")
     if args.concurrency < 1 or (args.reserve_unpriced is not None and args.reserve_unpriced <= 0):
         parser.error("Concurrency and the optional reserve must be positive.")
+    if args.rerun_lost and args.reserve_unpriced is None:
+        parser.error("--rerun-lost needs --reserve-unpriced for the charge of each lost trial.")
     stopping = False
 
     def stop_after_trial(*_):
@@ -283,7 +324,7 @@ def main() -> int:
     try:
         run(args.output, args.part, args.wippen_version, args.model, args.limit,
             stdin_key=args.stdin_key, stop=lambda: stopping,
-            concurrency=args.concurrency, reserve=args.reserve_unpriced)
+            concurrency=args.concurrency, reserve=args.reserve_unpriced, rerun_lost=args.rerun_lost)
     except Paused as exc:
         print(exc, file=sys.stderr)
         return 2

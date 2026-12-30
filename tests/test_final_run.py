@@ -160,6 +160,7 @@ class FinalRunTests(unittest.TestCase):
         with patch.object(runner, "start_run", missing), self.assertRaises(FileNotFoundError):
             self.invoke()
         self.assertEqual(json.loads(self.state.read_text())["held-out"], [])
+        self.assertEqual(list((self.output / "held-out").iterdir()), [])
         self.invoke()
         self.assertEqual(len(json.loads(self.state.read_text())["held-out"]), 2)
 
@@ -168,6 +169,70 @@ class FinalRunTests(unittest.TestCase):
             self.invoke()
         with self.assertRaisesRegex(runner.Paused, "unique"):
             self.invoke()
+        # The console is the only trace of a launch that failed this early.
+        log = self.output / "held-out/0001/harbor.log"
+        self.assertEqual(log.read_text(), "fixture-private\n")
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    def test_lost_trial_runs_again_on_request_and_its_charge_is_reserved(self):
+        with patch.dict(os.environ, SCENARIO="no-result"), self.assertRaisesRegex(runner.Paused, "unique"):
+            self.invoke()
+        # The host can also stop while Harbor writes the result.
+        torn = next((self.output / "held-out/0001/jobs/sample").iterdir()) / "result.json"
+        torn.write_text('{"task_name": "terminal-b')
+        with self.assertRaises(ValueError):
+            self.invoke(rerun_lost=True)
+        again = dict(reserve=Decimal("0.5"), rerun_lost=True)
+        with self.assertRaisesRegex(runner.Paused, "limit"):
+            self.invoke(limit="0.5", **again)
+        # The slot is free now, but only the same request runs it.
+        with self.assertRaisesRegex(runner.Paused, "unique"):
+            self.invoke(reserve=Decimal("0.5"))
+        missing = partial(runner.start_run, harbor=str(self.root / "missing"))
+        with patch.object(runner, "start_run", missing), self.assertRaises(FileNotFoundError):
+            self.invoke(**again)
+        self.invoke(**again)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["lost"], [{"part": "held-out", "slot": 1}])
+        self.assertEqual([r["task"] for r in state["held-out"]], ["x", "x"])
+        self.assertEqual(runner.spent(state, Decimal("0.5")), Decimal("2"))
+        self.assertEqual(len(list((self.output / "held-out/0001.lost-1").glob("jobs/sample/*/agent.log"))), 1)
+        with self.assertRaisesRegex(runner.Paused, "unpriced"):
+            self.invoke("regular")
+
+    def test_rerun_fills_only_the_lost_slot(self):
+        with patch.dict(runner.COHORTS, {"held-out": {"A": ["x", "z"]}}):
+            with patch.dict(os.environ, SCENARIO="partial"), patch.object(
+                    runner, "settle", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                self.invoke(concurrency=3)
+            with self.assertRaisesRegex(runner.Paused, "unique"):
+                self.invoke()
+            again = dict(reserve=Decimal("0.5"), rerun_lost=True, limit="100")
+            before = json.loads(self.state.read_text())["held-out"]
+            self.assertEqual([r and r["task"] for r in before], [None, "z", "x"])
+            self.invoke(concurrency=2, **again)
+            after = json.loads(self.state.read_text())["held-out"]
+            self.assertEqual([r["task"] for r in after], ["x", "z", "x", "z"])
+            self.assertEqual(after[1:3], before[1:])
+
+    def test_regular_part_waits_for_a_released_slot(self):
+        self.invoke()
+        state = json.loads(self.state.read_text())
+        state["held-out"][0] = None
+        self.state.write_text(json.dumps(state))
+        folder = self.output / "held-out/0001"
+        result, = folder.glob("jobs/sample/*/result.json")
+        again = dict(reserve=Decimal("0.5"), rerun_lost=True)
+        # A readable outcome is never replaced by another attempt.
+        result.write_text(json.dumps(dict(task_name="another")))
+        with self.assertRaisesRegex(runner.Paused, "unique"):
+            self.invoke(**again)
+        self.assertTrue(folder.is_dir())
+        result.unlink()
+        with self.assertRaisesRegex(runner.Paused, "held-out"):
+            self.invoke("regular", **again)
+        self.invoke(**again)
+        self.invoke("regular", reserve=Decimal("0.5"))
 
     def test_redaction_and_input_pipe(self):
         del os.environ["OPENAI_API_KEY"]
