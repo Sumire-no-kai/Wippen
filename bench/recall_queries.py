@@ -2,12 +2,10 @@
 
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
-from functools import partial
 import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -52,33 +50,9 @@ def fixture(directory, count):
     return current, probes
 
 
-def characters(text):
-    return " ".join(f"{ord(char):x}" for char in text)
-
-
-class CharacterIndex(sqlite3.Connection):
-    """Encode only FTS inputs. Source verification still uses the original folded query."""
-
-    def executemany(self, sql, rows):
-        if sql.startswith("INSERT INTO searchable "):
-            rows = ((characters(text), *rest) for text, *rest in rows)
-        return super().executemany(sql, rows)
-
-    def execute(self, sql, parameters=()):
-        if "searchable MATCH ?" in sql:
-            phrase, *rest = parameters
-            query = phrase[1:-1].replace('""', '"')
-            parameters = ('"' + characters(query) + '"', *rest)
-        return super().execute(sql, parameters)
-
-
 @contextmanager
 def tokenizer(mode):
-    if mode == "character":
-        connect = partial(sqlite3.connect, factory=CharacterIndex)
-        with patch.object(index, "TOKENIZER", "ascii"), patch.object(sqlite3, "connect", connect):
-            yield
-    elif mode == "word":
+    if mode == "word":
         with patch.object(index, "TOKENIZER", "unicode61"):
             yield
     else:
@@ -108,6 +82,8 @@ def measure(mode, count=260, repeats=3):
                 database = root / index.INDEX_NAME
                 database.unlink(missing_ok=True)
                 start = perf_counter()
+                if mode == "character":
+                    index.set_character_index(root, enabled=True)
                 with closing(index._database(root)) as db:
                     total = rounds = 0
                     while total < count:
