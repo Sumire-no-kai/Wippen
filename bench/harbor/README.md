@@ -423,6 +423,92 @@ Code row, and only as a two-task pilot.
 [Job resume](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/jobs.py#L2481-L2700) ·
 [Existing trials](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/job.py#L296-L428)
 
+### Resumable comparison with a cumulative spending limit
+
+For the final series use [final_run.py](final_run.py) from a clean, committed
+host checkout on Linux. The host needs the code here and the Wippen
+dependencies. Install Harbor as in section 1. Complete the dataset, reference
+and runtime checks above first. The new entry point invokes real jobs.
+Keep a separate private output directory per model, outside the checkout.
+Set `WIPPEN_VERSION` to an exact published version and `LIMIT_USD` to the
+approved cumulative amount. Supply the provider key in the environment or
+pipe one line to standard input with `--stdin-key`. Never pass a key as an
+argument. Example for the first part:
+
+```sh
+python -m bench.harbor.final_run "$OUTPUT" --part held-out \
+  --wippen-version "$WIPPEN_VERSION" --model openai/gpt-6.2-sol --limit "$LIMIT_USD"
+```
+
+Repeat the same command to resume. Change only `--part` to `regular` after
+the first part completes. The cumulative limit includes both parts. The other
+model is `anthropic/claude-haiku-5-5`. Both use max effort. The runner pins
+the dataset ID and digest returned for 4.1.0, runs by digest and checks the
+tag again at resume. It checks Harbor 0.28.0 and the host revision before
+each dispatch. The adapter installs the specified distribution in every
+fresh trial. A different pin needs a new series.
+
+**Why five jobs per task.** Checked 2026-12-30 in Harbor 0.28.0:
+[`-k` sets the sample count](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/jobs.py#L471-L482).
+[The plan expands all samples up front](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/job_plan.py#L145-L172).
+One job with five samples saves four launches, but the next sample can start
+before a supervisor reads the previous charge. Harbor's
+[resume matching](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/job.py#L315-L424)
+uses completed results and [the CLI normally removes cancellations](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/jobs.py#L2481-L2504).
+Each job runs one task, one sample and one worker. The supervisor admits
+jobs in schedule order, cycling through all tasks before repeating them.
+No resource, timeout or retry overrides. Use `--concurrency N` to admit
+up to N jobs at once (default 1). Size the host for all N environments
+and verifiers. When the cumulative limit is reached, admission stops and
+the remaining jobs finish. Spend can exceed the last check by at most N
+trials. There is no fixed USD bound on the cost of those trials.
+
+**Incomplete charges.** Without an additional option an unpriced trial
+pauses dispatch, even on resume. After reviewing the exposure, repeat the
+command with `--reserve-unpriced USD` to add a positive reserve **per
+unpriced trial** to that trial's known subtotal for admission only. The
+amount applies again to the same trials on every budget calculation,
+including across both parts. Supply the option on each restart. No
+reserve is written as a charge. The trial's total stays null. A low
+reserve may understate actual spending independently of the N in-flight
+jobs. An inconsistent ledger still needs reconciliation.
+
+**Lost trials.** A trial has no result when the host restarts, or when
+Harbor stops before it writes `result.json`. Its slot stays pending and
+blocks dispatch. Check the end of `harbor.log` in the slot's directory for
+the cause, and the provider's usage page for the charge. Stop containers
+that the trial left running, as their agent can still spend. Then repeat the
+command with `--reserve-unpriced USD --rerun-lost`. The directory is kept as
+`0003.lost-1`, the checkpoint lists the attempt under `lost`, the reserve
+counts for it, and the slot runs again. Report the number of lost attempts
+with the results. A trial with a readable result, including an error, is
+never run again.
+
+**Restart and privacy.** Use private, durable local storage with enough
+space for every job. The supervisor passes a literal environment template
+to Harbor, keeps its console output only in `harbor.log` (mode 0600) in the
+slot's directory and never uploads jobs. The
+owner-only output directory holds the lock and `comparison.json`. Each
+array follows the dispatch order. A null slot means pending. A completed
+slot contains only the permitted statistics, with compaction counts
+only for regular tasks. Completion order cannot change task assignment.
+
+Harbor writes directly into a permanent, private trial directory (mode
+0700), for example `$OUTPUT/held-out/0001/jobs/sample/` under slot
+`0001`. The runner never removes the raw evidence. It reads only a
+trial's `result.json` for settlement. Keep all raw artifacts private.
+Do not open held-out logs before the report is final. The `harbor.log` of a
+lost trial is the exception, since that trial has no outcome. Never include
+prompts, task material or raw errors in reports or shared files.
+
+Interrupt once to stop admitting jobs. Every surviving child holds the
+lock until it exits. On restart the runner imports all available finished
+results before dispatch, including later slots when an earlier one is
+missing. A missing, ambiguous or unusable result keeps its pending slot
+and blocks new work until you decide. Never assume that it was free. A
+nonzero exit with a valid result saves the trial and pauses. A failure
+before the process starts can be retried.
+
 ## 8. Compare
 
 For each task, a harness's success rate is the mean reward of its trials on

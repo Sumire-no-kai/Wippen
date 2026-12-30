@@ -1,0 +1,68 @@
+{
+  "held-out": {
+    "Science": [
+      "gsea-proteomics",
+      "glycan-ms2-elucidation",
+      "atrx-vep-crispr",
+      "foodstuff-beta-activity",
+      "coq-block-bound",
+      "biped-contact-dynamics",
+      "protein-autointerp-disulfide"
+    ],
+    "ML": [
+      "batched-eval-parity",
+      "embedding-drift-monitor",
+      "mp-checkpoint-consolidation",
+      "sglang-qwen-burst"
+    ],
+    "Hardware": [
+      "freecad-spring-clip",
+      "freecad-platform-drawing",
+      "retro-console-soc"
+    ],
+    "Media": [
+      "satb-audio-transcription",
+      "layout-config-recreation"
+    ]
+  },
+  "regular": {
+    "Software": [
+      "bun-sourcemap-leak",
+      "cumulative-layout-shift",
+      "data-anonymization",
+      "distributed-dedup",
+      "kv-live-surgery",
+      "live-database-cutover",
+      "mvcc-lsm-compaction",
+      "nextjs-performance",
+      "ontology-kg-querying",
+      "payments-pipeline-fix",
+      "photonic-waveguide-routing",
+      "react-lead-form",
+      "rs-archive-clone",
+      "session-window-debug",
+      "telecom-entity-resolution",
+      "vba-userform-port",
+      "vf2-speedup-networkx",
+      "wal-recovery-ordering"
+    ],
+    "Operations": [
+      "cargo-flight-dispatch",
+      "ctr-optimization",
+      "fin-saccr-rwa",
+      "freight-dispatch-shift",
+      "heat-pump-warranty",
+      "intrastat-meldung",
+      "legacy-utility-triage",
+      "medical-claims-processing",
+      "production-planning"
+    ],
+    "Security": [
+      "formal-crypto",
+      "html-js-filter",
+      "interleaved-vigenere",
+      "shadow-relay",
+      "uefi-bootkit"
+    ]
+  }
+}
