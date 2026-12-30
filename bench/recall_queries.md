@@ -27,22 +27,28 @@ another after archive.
 ## Results
 
 Measured on 2026-12-30, macOS arm64, Python 3.13, SQLite 3.49.1, at
-6b802f7. Three fresh builds per index. Each cell gives verified hits
+6b802f7 on an idle machine. Three fresh builds per index. Each cell gives verified hits
 out of 12 and median warm lookup time in milliseconds. Rebuild times
-and sizes are medians. A build can need several production refreshes.
+and sizes are medians. Every build here took one production refresh.
 
 | Path | Two characters | Filename | Version | Mixed | Rebuild (ms) | Bytes |
 |---|---:|---:|---:|---:|---:|---:|
-| Current | 9 / 870.39 | 12 / 19.87 | 12 / 16.47 | 12 / 16.34 | 1,108.80 | 23,457,792 |
-| Scan | 9 / 753.55 | 9 / 821.78 | 9 / 864.47 | 9 / 835.30 | n/a | 0 |
-| Word | 0 / 40.79 | 6 / 35.49 | 6 / 36.45 | 6 / 33.57 | 1,822.45 | 9,859,072 |
-| Character | 12 / 37.23 | 12 / 40.80 | 12 / 38.71 | 12 / 34.23 | 3,735.23 | 33,644,544 |
+| Current | 9 / 467.75 | 12 / 8.30 | 12 / 7.74 | 12 / 7.74 | 669.27 | 23,457,792 |
+| Scan | 9 / 469.36 | 9 / 471.71 | 9 / 471.43 | 9 / 470.73 | n/a | 0 |
+| Word | 0 / 7.57 | 6 / 7.71 | 6 / 7.63 | 6 / 7.59 | 537.15 | 9,859,072 |
+| Character | 12 / 7.75 | 12 / 8.03 | 12 / 8.04 | 12 / 7.94 | 1,012.00 | 32,550,912 |
 
 All repetitions returned the same references in this run. Source and
 archive checks passed. The bounded scan missed the oldest probes.
-Results near its one-second deadline vary with machine load. A pilot
-also lost a younger short probe. Word boundaries lost embedded terms.
-Characters found every probe, but each rebuild took two refreshes and
-the median was 3.37 times the current build time. Keep the current
-path. If short probes prove common, measure a separate short-query
-index on a wider range of histories before reconsidering.
+Word boundaries lost embedded terms. Characters found every probe,
+answered short ones about 60 times faster, and took 1.51 times the build
+time and 1.39 times the size of the current index. Nine more builds of
+each index, taken in turns, gave 1.49 times at 260 logs and 1.42 times at
+520. The character index therefore meets the rule and is a candidate to
+replace the current one.
+
+Timings depend strongly on load. A first run beside other work measured
+3.37 times the build time, with two refreshes per rebuild, and a pilot
+lost a younger short probe near the scan's one-second deadline. Before
+changing the default, repeat this on real histories, on a slower disk and
+with the upgrade of an existing index.
