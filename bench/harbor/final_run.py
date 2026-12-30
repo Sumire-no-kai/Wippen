@@ -163,8 +163,16 @@ def run(output: Path, part: str, version: str, model: str, limit: Decimal,
             save(path, state)
             # Harbor itself writes raw agent and verifier artifacts. Keep
             # them only in private volatile staging, never in the output.
-            process = start_run(scratch, arguments(pin, remaining[0]), env=public_environment() | {key: secret},
-                                quiet=True, pass_fds=(lock.fileno(),))
+            try:
+                process = start_run(scratch, arguments(pin, remaining[0]),
+                                    env=public_environment() | {key: secret},
+                                    quiet=True, pass_fds=(lock.fileno(),))
+            except OSError:
+                # No child started. Once Popen returns, only a result can
+                # clear pending, even if waiting or importing fails.
+                state["pending"] = None
+                save(path, state)
+                raise
             code = process.wait()
             settle(path, state, scratch)
             if code:

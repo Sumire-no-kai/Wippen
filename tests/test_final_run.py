@@ -132,6 +132,13 @@ class FinalRunTests(unittest.TestCase):
         self.assertEqual(cost["known_usd"], "0.75")
         self.assertIsNone(cost["total_usd"])
 
+    def test_failure_before_spawn_is_safe_to_resume(self):
+        with patch.object(runner, "start_run", side_effect=FileNotFoundError), self.assertRaises(OSError):
+            self.invoke()
+        self.assertIsNone(json.loads(self.state.read_text())["pending"])
+        self.invoke()
+        self.assertEqual(len(json.loads(self.state.read_text())["held-out"]), 2)
+
     def test_no_result_is_not_permission_to_replay(self):
         with patch.dict(os.environ, SCENARIO="no-result"), self.assertRaisesRegex(runner.Paused, "unique"):
             self.invoke()
