@@ -26,11 +26,19 @@ def start_run(output: Path, arguments: Sequence[str], *, harbor: str = "harbor",
         output / "harbor.log", "xb", opener=lambda path, flags: os.open(path, flags, 0o600)
     )
     with destination as log:
-        return subprocess.Popen(
-            [harbor, "run", "--jobs-dir", str(jobs), *arguments], env=env,
-            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, umask=0o022,
-            pass_fds=pass_fds, start_new_session=quiet,
-        )
+        try:
+            return subprocess.Popen(
+                [harbor, "run", "--jobs-dir", str(jobs), *arguments], env=env,
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, umask=0o022,
+                pass_fds=pass_fds, start_new_session=quiet,
+            )
+        except OSError:
+            # A failed exec leaves the comparison slot reusable. Only undo
+            # our empty directories. Never remove a job or a launch log.
+            if quiet:
+                jobs.rmdir()
+                output.rmdir()
+            raise
 
 
 if __name__ == "__main__":

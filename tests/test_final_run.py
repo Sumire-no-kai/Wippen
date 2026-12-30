@@ -2,6 +2,7 @@
 
 import contextlib
 from decimal import Decimal
+from functools import partial
 import io
 import json
 import os
@@ -42,15 +43,38 @@ else:
     print('fixture-private', file=sys.stderr)
     task = option('-i')
     case = os.environ.get('SCENARIO')
-    dest = Path(option('--jobs-dir')) / option('--job-name') / 'trial'
+    root = Path(option('--jobs-dir')).parent
+    dest = root / 'jobs' / option('--job-name') / (task.split('/')[-1] + '__' + root.name)
     dest.mkdir(parents=True)
+    (dest / 'agent.log').write_text('fixture-private')
     if case == 'no-result':
         sys.exit(1)
+    if case in ('concurrent', 'partial'):
+        # Rendezvous makes the overlap deterministic, even on a busy host.
+        import time
+        (root / 'ready').touch()
+        deadline = time.monotonic() + 10
+        def ready():
+            if case == 'partial':
+                return (root.parent / '0003/ready').exists()
+            if root.name == '0002':
+                return (root.parent / '0001/ready').exists()
+            state = json.loads((root.parent.parent / 'comparison.json').read_bytes())
+            return len(state['held-out']) == 2 and state['held-out'][1] is not None
+        while not ready():
+            if time.monotonic() >= deadline:
+                sys.exit(1)
+            time.sleep(.01)
+        if case == 'partial' and root.name == '0001':
+            sys.exit(1)
     unknown = case == 'unknown'
     cost = dict(currency='USD', priced_calls=1, unpriced_calls=int(unknown),
                 known_usd='0.75', total_usd=None if unknown else '0.75',
                 status='partial' if unknown else 'complete')
-    result = dict(task_name=task, agent_result=dict(metadata=dict(
+    result = dict(id='sample-' + root.name, task_name=task, agent_info=dict(name='wippen'),
+        config=dict(agent=dict(model_name=option('-m'), kwargs=dict(
+            reasoning_effort=option('--effort'), wippen_version=option('--ak').split('=')[1]))),
+        agent_result=dict(metadata=dict(
         wippen_cost=cost, wippen_compactions=2, note='fixture-private'),
         n_output_tokens=9, cost_usd=None if unknown else 0.75),
         verifier_result=dict(rewards=dict(reward=1)))
@@ -93,7 +117,6 @@ class FinalRunTests(unittest.TestCase):
         executable.chmod(0o700)
         self.enterContext(patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
                                      OPENAI_API_KEY="fixture-secret"))
-        self.enterContext(patch.object(runner, "RAM", self.root))
         self.revision = self.enterContext(patch.object(runner, "checkout", return_value="a" * 40))
         self.enterContext(patch.dict(runner.COHORTS, {"held-out": {"A": ["x"]}, "regular": {"B": ["y"]}}))
         self.enterContext(patch.object(runner, "SAMPLES", 2))
@@ -133,9 +156,10 @@ class FinalRunTests(unittest.TestCase):
         self.assertIsNone(cost["total_usd"])
 
     def test_failure_before_spawn_is_safe_to_resume(self):
-        with patch.object(runner, "start_run", side_effect=FileNotFoundError), self.assertRaises(OSError):
+        missing = partial(runner.start_run, harbor=str(self.root / "missing"))
+        with patch.object(runner, "start_run", missing), self.assertRaises(FileNotFoundError):
             self.invoke()
-        self.assertIsNone(json.loads(self.state.read_text())["pending"])
+        self.assertEqual(json.loads(self.state.read_text())["held-out"], [])
         self.invoke()
         self.assertEqual(len(json.loads(self.state.read_text())["held-out"]), 2)
 
@@ -154,8 +178,103 @@ class FinalRunTests(unittest.TestCase):
         row = json.loads(self.state.read_text())["held-out"][0]
         self.assertEqual((row["reward"], row["error_type"]), (0, "OtherError"))
         self.assertFalse(list(self.root.glob("wippen-*")))
-        for text in [out.getvalue(), *(p.read_text() for p in self.output.rglob("*") if p.is_file())]:
+        for text in [out.getvalue(), self.state.read_text(), (self.output / "lock").read_text()]:
             self.assertNotIn("fixture-", text)
+        for file in self.output.rglob("*"):
+            if file.is_file():
+                self.assertNotIn("fixture-secret", file.read_text())
+
+    def test_unpriced_reserve_is_added_to_known_cost_only_for_admission(self):
+        with patch.dict(os.environ, SCENARIO="unknown"), self.assertRaisesRegex(runner.Paused, "unpriced"):
+            self.invoke()
+        initial = self.state.read_bytes()
+        with self.assertRaisesRegex(runner.Paused, "limit"):
+            self.invoke(limit="1", reserve=Decimal("0.25"))
+        self.assertEqual(self.state.read_bytes(), initial)
+        with patch.dict(os.environ, SCENARIO="unknown"):
+            self.invoke(limit="2", reserve=Decimal("0.25"))
+        state = json.loads(self.state.read_text())
+        self.assertEqual(runner.spent(state, Decimal("0.25")), Decimal("2"))
+        self.assertEqual([r["cost"]["total_usd"] for r in state["held-out"]], [None, None])
+        with self.assertRaisesRegex(runner.Paused, "unpriced"):
+            self.invoke("regular")
+        with self.assertRaisesRegex(runner.Paused, "limit"):
+            self.invoke("regular", limit="2", reserve=Decimal("0.25"))
+
+    def test_retained_evidence_is_private_and_not_replaced_on_resume(self):
+        self.invoke()
+        for index in (1, 2):
+            folder = self.output / "held-out" / f"{index:04d}"
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(folder.parent.stat().st_mode & 0o777, 0o700)
+            log, = folder.glob("jobs/sample/*/agent.log")
+            self.assertEqual(log.read_text(), "fixture-private")
+            self.assertNotIn("fixture-private", self.state.read_text())
+            before = log.stat()
+            self.invoke()
+            self.assertTrue(os.path.samestat(before, log.stat()))
+
+    def test_concurrent_jobs_drain_at_the_limit_without_starting_another(self):
+        with patch.dict(runner.COHORTS, {"held-out": {"A": ["x", "z"]}}):
+            with patch.dict(os.environ, SCENARIO="concurrent"), self.assertRaisesRegex(runner.Paused, "limit"):
+                self.invoke(limit="0.5", concurrency=2)
+            rows = json.loads(self.state.read_text())["held-out"]
+            self.assertEqual([row["task"] for row in rows], ["x", "z"])
+            self.assertEqual(len(list(self.output.rglob("agent.log"))), 2)
+            self.invoke()
+            self.assertEqual(len(list(self.output.rglob("agent.log"))), 4)
+
+    def test_restart_imports_every_finished_slot_even_after_an_unfinished_one(self):
+        with patch.dict(runner.COHORTS, {"held-out": {"A": ["x", "z"]}}):
+            with patch.dict(os.environ, SCENARIO="partial"), patch.object(
+                    runner, "settle", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                self.invoke(concurrency=3)
+            with self.assertRaisesRegex(runner.Paused, "unique"):
+                self.invoke(concurrency=2)
+            rows = json.loads(self.state.read_text())["held-out"]
+            self.assertEqual([r and r["task"] for r in rows], [None, "z", "x"])
+            self.assertEqual(len(list(self.output.rglob("agent.log"))), 3)
+            # Restore the previously missing result from synthetic evidence.
+            folder = self.output / "held-out"
+            fixture, = (folder / "0003").glob("jobs/sample/*/result.json")
+            missing, = (folder / "0001").glob("jobs/sample/*/agent.log")
+            missing.with_name("result.json").write_bytes(fixture.read_bytes())
+            self.invoke()
+            self.assertEqual([r["task"] for r in json.loads(self.state.read_text())["held-out"]],
+                             ["x", "z", "x", "z"])
+            self.assertEqual(len(list(self.output.rglob("agent.log"))), 4)
+
+    def test_reject_non_positive_options_before_launch(self):
+        for options in (dict(concurrency=0), dict(concurrency=-1), dict(reserve=Decimal(0)),
+                        dict(reserve=Decimal("-1"))):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.invoke(**options)
+        self.assertFalse(self.state.exists())
+
+    def test_reserve_does_not_authorize_an_inconsistent_ledger(self):
+        with self.assertRaisesRegex(runner.Paused, "limit"):
+            self.invoke(limit="0.1")
+        state = json.loads(self.state.read_text())
+        state["held-out"][0]["cost"].update(invalid_trials=1, total_usd=None)
+        self.state.write_text(json.dumps(state))
+        with self.assertRaisesRegex(runner.Paused, "inconsistent"):
+            self.invoke(reserve=Decimal("0.1"))
+        self.assertEqual(len(list(self.output.rglob("agent.log"))), 1)
+
+    def test_refuse_exposed_directory_and_preserve_unexpected_evidence(self):
+        folder = self.output / "held-out"
+        self.output.mkdir(mode=0o700)
+        folder.mkdir()
+        folder.chmod(0o755)
+        with self.assertRaisesRegex(runner.Paused, "private"):
+            self.invoke()
+        folder.chmod(0o700)
+        (folder / "0001").mkdir()
+        marker = folder / "0001" / "receipt"
+        marker.write_text("keep")
+        with self.assertRaisesRegex(runner.Paused, "exists"):
+            self.invoke()
+        self.assertEqual(marker.read_text(), "keep")
 
     def test_freeze_all_inputs_and_enforce_order(self):
         with self.assertRaisesRegex(runner.Paused, "held-out"):
