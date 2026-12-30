@@ -423,6 +423,62 @@ Code row, and only as a two-task pilot.
 [Job resume](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/jobs.py#L2481-L2700) ·
 [Existing trials](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/job.py#L296-L428)
 
+### Resumable comparison with a cumulative spending limit
+
+For the final series use [final_run.py](final_run.py) from a clean, committed
+host checkout on Linux. The host needs the code here and the Wippen
+dependencies. Install Harbor as in section 1. Complete the dataset, reference
+and runtime checks above first. The new entry point invokes real jobs.
+Keep a separate private output directory per model, outside the checkout.
+Set `WIPPEN_VERSION` to an exact published version and `LIMIT_USD` to the
+approved cumulative amount. Supply the provider key in the environment or
+pipe one line to standard input with `--stdin-key`. Never pass a key as an
+argument. Example for the first part:
+
+```sh
+python -m bench.harbor.final_run "$OUTPUT" --part held-out \
+  --wippen-version "$WIPPEN_VERSION" --model openai/gpt-6.2-sol --limit "$LIMIT_USD"
+```
+
+Repeat the same command to resume. Change only `--part` to `regular` after
+the first part completes. The cumulative limit includes both parts. The other
+model is `anthropic/claude-haiku-5-5`. Both use max effort. The runner pins
+the dataset ID and digest returned for 4.1.0, runs by digest and checks the
+tag again at resume. It checks Harbor 0.28.0 and the host revision before
+each dispatch. The adapter installs the specified distribution in every
+fresh trial. A different pin needs a new series.
+
+**Why five jobs per task.** Checked 2026-12-30 in Harbor 0.28.0:
+[`-k` sets the sample count](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/jobs.py#L471-L482).
+[The plan expands all samples up front](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/job_plan.py#L145-L172).
+One job with five samples saves four launches, but the next sample can start
+before a supervisor reads the previous charge. Harbor's
+[resume matching](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/job.py#L315-L424)
+uses completed results and [the CLI normally removes cancellations](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/cli/jobs.py#L2481-L2504).
+Instead run one task, one sample, one worker. Complete one pass through
+the part before repeating it. No resource, timeout or retry overrides.
+There is at most one more trial's spend beyond the last check. Its cost
+has no fixed upper bound in USD. The limit uses the recorded ledger, not an
+invoice. Any unknown price or inconsistent total stops dispatch.
+
+**Restart and privacy.** The runner never uploads jobs. It passes a literal
+environment template to Harbor. Both parts keep only the allowed statistics
+in `comparison.json` alongside their run identity and checkpoint, with
+compaction counts only for regular tasks. No prompts, task material, raw
+errors or launch transcripts belong in the report. The runner drops console
+output from Harbor. Harbor itself needs temporary working files, including
+raw trial logs. Use an isolated host with sufficient volatile space at
+`/dev/shm`, no persistent swap and private access. Never browse, copy or
+publish staging data. The runner removes staging after the atomic checkpoint.
+
+Interrupt once to stop between trials. A surviving child holds the lock. On
+restart a pending trial with a unique completed result is imported first.
+An interrupted launch with no usable result, a lost RAM volume or a missing
+charge requires operator reconciliation. Preserve the checkpoint. Do not
+remove the pending marker or start a replacement trial on the assumption
+that the attempt was free. A nonzero job exit with a valid trial saves that
+trial and pauses. Checkpoint writes occur before the next dispatch.
+
 ## 8. Compare
 
 For each task, a harness's success rate is the mean reward of its trials on
