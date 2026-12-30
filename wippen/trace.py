@@ -52,7 +52,7 @@ def _finish(span: dict, end: int, failure: str | None = None) -> None:
 @dataclass(frozen=True)
 class _Child:
     identifier: str
-    parent: str
+    parent: str | None  # None when the link was copied into a branch
     turn: int
     call: str
     span: dict
@@ -92,7 +92,7 @@ class _Trace:
             source = first["session_id"]
             if child is not None:
                 data = first["data"]
-                if (source != child.identifier or data.get("parent_session_id") != child.parent
+                if (source != child.identifier or child.parent not in (None, data.get("parent_session_id"))
                         or data.get("parent_turn") != child.turn or data.get("parent_call_id") != child.call):
                     raise ValueError("Mismatched child session.")
             self.seen.add(source)
@@ -101,6 +101,9 @@ class _Trace:
     def session(self, source: str, first: dict, rows, parent: dict | None) -> None:
         end = _time(first)
         root = self.span("session", parent, end, 1)
+        # A branch copies the links of the session it came from, whose children
+        # name that session, or an earlier one, as their parent.
+        owner = None if first["data"].get("forked_from_session_id") else source
         turn = model = last_attempt = None
         pending = {}
         tools = {}
@@ -144,7 +147,7 @@ class _Trace:
                 if (isinstance(identifier, str) and SESSION_ID.fullmatch(identifier)
                         and type(number) is int and isinstance(call, str)):
                     origin = tools.get((number, call), container)
-                    self.children.append(_Child(identifier, source, number, call, origin, end, record))
+                    self.children.append(_Child(identifier, owner, number, call, origin, end, record))
                 else:
                     raise ValueError("Invalid child reference.")
                 continue

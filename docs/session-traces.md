@@ -41,7 +41,8 @@ start ends at the last record before the next run or at the log's end
 with `error.type=incomplete`. A legacy finish or skipped tool without a
 start becomes a point with `wippen.start=missing`. The exporter follows
 only linked session IDs in the same log directory. It includes a child
-once across launch, settlement and follow-ups. Missing or archived child
+once across launch, settlement and follow-ups. A branch also includes the
+children it inherited from the session it came from. Missing or archived child
 logs appear as an `unavailable` session at the parent record.
 
 ## Privacy and format

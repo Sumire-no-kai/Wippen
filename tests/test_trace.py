@@ -8,7 +8,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from wippen.core.branching import fork_session
 from wippen.core.events import EventLog
+from wippen.core.input_draft import InputDraft
 from wippen.core.session_visibility import archive_marker
 from wippen.trace import export_trace, main
 
@@ -130,6 +132,17 @@ class TraceTests(TestCase):
         root, = spans(log.path)
         self.assertEqual(root["startTimeUnixNano"], "1800000000000123000")
         self.assertEqual(root["endTimeUnixNano"], root["startTimeUnixNano"])
+
+    def test_a_branch_includes_the_children_of_the_session_it_came_from(self):
+        path, _ = sample(self.directory)
+        expected = [span["name"] for span in spans(path)]
+        # A branch of a branch still links to children of the first session.
+        for _ in range(2):
+            size, count = path.stat().st_size, len(path.read_bytes().splitlines())
+            with EventLog.reopen(path, path.stem, count, size) as log:
+                log.append("user.message", text="Next")
+                path = fork_session(log, log.sequence, InputDraft("Next"))
+            self.assertEqual([span["name"] for span in spans(path)], expected)
 
     def test_missing_or_hidden_child_has_one_unavailable_span(self):
         parent, child = sample(self.directory)
