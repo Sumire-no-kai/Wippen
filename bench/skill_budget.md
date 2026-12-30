@@ -28,15 +28,15 @@ wins the collision.
 
 ## Results
 
-Measured on 2026-12-30 at 6b802f7, macOS arm64, Python 3.13. Entries
+Measured on 2026-12-30 at 6b802f7 on an idle machine, macOS arm64, Python 3.13. Entries
 give **full / limited** values. Extra loads are per description probe,
 including probes with no extra reads.
 
 | Skills | Bytes | Median startup (ms) | Immediate description hits | Mean extra loads |
 |---:|---:|---:|---:|---:|
-| 10 | 1,345 / 1,345 | 7.22 / 6.22 | 10 / 10 | 0 / 0 |
-| 50 | 5,925 / 3,650 | 33.79 / 29.88 | 50 / 24 | 0 / 6.5 |
-| 200 | 23,100 / 7,700 | 125.04 / 122.12 | 200 / 24 | 0 / 77 |
+| 10 | 1,345 / 1,345 | 1.73 / 1.74 | 10 / 10 | 0 / 0 |
+| 50 | 5,925 / 3,650 | 7.73 / 7.85 | 50 / 24 | 0 / 6.5 |
+| 200 | 23,100 / 7,700 | 30.37 / 30.17 | 200 / 24 | 0 / 77 |
 
 Every name remained available, including the local override. All
 description probes eventually resolved. At 200 skills the smaller
