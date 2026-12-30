@@ -209,6 +209,23 @@ def run(
     def over_budget() -> bool:
         return token_budget is not None and tokens >= token_budget
 
+    def account(count: int | None) -> int | None:
+        nonlocal tokens
+        if type(count) is not int or count < 0:
+            return None
+        tokens += count
+        if on_usage is not None:
+            on_usage(tokens)
+        return count
+
+    def failed_usage(exc: BaseException) -> dict:
+        report = getattr(exc, "reported_usage", None)
+        if report is None:
+            billing = billing_failure(exc) if first_output_ns is None else "unknown"
+            return {"usage": None, "tokens": None, "billing": billing}
+        return {"usage": report.usage, "tokens": account(report.tokens),
+                **({"service_tier": report.service_tier} if report.service_tier is not None else {})}
+
     def cost_stop() -> str | None:
         nonlocal model_error
         if max_cost is None:
@@ -423,13 +440,16 @@ def run(
                     provisional = exc.provisional_output and first_output_ns is not None and first_text_ns is None
                     if delay is None or recovered_output or (first_output_ns is not None and not provisional):
                         raise
-                    # The lost attempt reports no usage, so a token or USD
-                    # limit could not count what it spent.
-                    if provisional and (attempt != 1 or token_budget is not None or max_cost is not None):
+                    # No recovery after provisional output under a budget. A
+                    # metered failure also spends budget even before output.
+                    if provisional and attempt != 1:
+                        raise
+                    metered = getattr(exc, "reported_usage", None) is not None
+                    if (provisional or metered) and (token_budget is not None or max_cost is not None):
                         raise
                     log.append(
                         "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason="error",
-                        message=None, partial_text="", usage=None, tokens=None, error=str(exc), billing=billing_failure(exc),
+                        message=None, partial_text="", error=str(exc), **failed_usage(exc),
                         elapsed_ns=monotonic_ns() - attempt_started, first_text_ns=None,
                         first_output_ns=first_output_ns - (attempt_started - model_started) if provisional else None,
                         **({"provisional_output": True} if provisional else {}),
@@ -444,7 +464,7 @@ def run(
                         # A cancelled run, such as a child past its deadline,
                         # sends no retry, so it records none.
                         raise KeyboardInterrupt
-                    if not exc.http_rejected:
+                    if not exc.http_rejected and not metered:
                         retried_unpriced += 1
                     if cost_stop():
                         raise ModelError(model_error or "The cost limit was reached.") from exc
@@ -465,9 +485,8 @@ def run(
                 stream_error = exc.stream_error if isinstance(exc, ModelError) else None
                 log.append(
                     "model.finished", turn=turn, attempt=attempt, stop_reason=None, normalized_stop_reason=stop,
-                    message=None, partial_text="".join(displayed_text), usage=None, tokens=None, error=str(exc),
+                    message=None, partial_text="".join(displayed_text), error=str(exc), **failed_usage(exc),
                     **_report_audit(exc),
-                    billing=billing_failure(exc) if first_output_ns is None else "unknown",
                     elapsed_ns=monotonic_ns() - attempt_started - display_ns,
                     first_output_ns=first_output_ns - (attempt_started - model_started) if first_output_ns is not None else None,
                     first_text_ns=first_text_ns - (attempt_started - model_started) if first_text_ns is not None else None,
@@ -497,13 +516,7 @@ def run(
         else:
             meter.observe(conversation, reply.input_tokens)
             model_ns = monotonic_ns() - model_started - display_ns
-            reported_tokens = reply.tokens
-            if type(reported_tokens) is not int or reported_tokens < 0:
-                reported_tokens = None
-            else:
-                tokens += reported_tokens
-                if on_usage is not None:
-                    on_usage(tokens)
+            reported_tokens = account(reply.tokens)
             message = reply.message
             rejected = reply.stop_reason == "context_limit" and first_output_ns is None and not (message.text or message.calls)
             # The model's stop reason and the harness's eventual stop reason

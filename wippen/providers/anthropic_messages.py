@@ -12,7 +12,7 @@ import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, CompactedTurn, InputCount, PreparedTurn
-from .retries import http_retry, stream_retry, transport_retry
+from .retries import StreamUsage, http_retry, stream_retry, transport_retry
 from .media import MESSAGES_INPUTS, SessionMedia, WireMedia
 from .media_rejection import classify_messages_media_rejection
 from .reasoning import OPENROUTER_BENCHMARK_MODELS, OPENROUTER_MESSAGES_URL
@@ -299,6 +299,13 @@ class AnthropicSession(SessionMedia):
         *, output_tokens: int | None = None,
     ) -> ModelReply:
         """Read a terminal SDK response before committing any assistant blocks."""
+        with StreamUsage() as report:
+            return self._read(request, media, on_output, on_text, output_tokens, report)
+
+    def _read(
+        self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
+        output_tokens: int | None, report: StreamUsage,
+    ) -> ModelReply:
         tool_blocks = {}
         tool_input_fragments: dict[int, list[str]] = {}
 
@@ -315,6 +322,13 @@ class AnthropicSession(SessionMedia):
         try:
             with self._messages_api(request).stream(max_tokens=output_tokens or self._output_tokens, **request) as stream:
                 for event in stream:
+                    if event.type == "message_delta" and event.delta.stop_reason is not None:
+                        # The SDK snapshot combines input at message_start with the
+                        # cumulative output count. An initial estimate alone is not final.
+                        usage = stream.current_message_snapshot.usage.to_dict()
+                        if all(type(usage.get(key)) is int for key in ("input_tokens", "output_tokens")):
+                            report.usage = usage
+                            report.tokens = _usage_tokens(usage)
                     if event.type == "message_stop":
                         message = getattr(event, "message", None)
                         if message is None:

@@ -3,13 +3,30 @@
 import errno
 import socket
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from math import isfinite
 
 import httpx2
 
-from ..core.messages import RetryableModelError
+from ..core.messages import ModelError, RetryableModelError
+
+
+@dataclass
+class StreamUsage:
+    """Keep a terminal usage report even if the stream fails before it closes."""
+
+    usage: dict | None = None
+    tokens: int | None = None
+    service_tier: str | None = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, traceback):
+        if self.usage is not None and isinstance(error, (ModelError, KeyboardInterrupt)):
+            error.reported_usage = self
 
 
 _DNS_ERRORS = {value: name for name, value in vars(socket).items()

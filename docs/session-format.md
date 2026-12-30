@@ -128,8 +128,9 @@ the part from there on.
 
 On an early stream end, a dropped connection, a read timeout or a transient stream error, `model.finished` may record `provisional_output: true`
 when the adapter observed only reasoning and calls to Wippen's own tools and the loop accepted a
-single recovery. The first signal retains its latency. The attempt has unknown
-billing and no replayable assistant message. Only a later terminal response
+single recovery. The first signal retains its latency. A failed attempt keeps
+its terminal usage report if one arrived before the failure. Otherwise billing
+remains unknown. It has no replayable assistant message. Only a later terminal response
 can supply a tool call. The optional marker is for audit only.
 
 For stream errors, `model.finished` may carry an audit-only `stream_error`.

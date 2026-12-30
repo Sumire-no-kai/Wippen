@@ -11,7 +11,7 @@ import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
-from .retries import http_retry, transport_retry
+from .retries import StreamUsage, http_retry, transport_retry
 from .media import SessionMedia, WireMedia, inline_url, pdf_name
 from .media_rejection import classify_media_rejection
 from ..core.messages import (
@@ -148,21 +148,28 @@ class ChatCompletionsSession(SessionMedia):
         self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
     ) -> ModelReply:
         """Read one terminal choice and its usage trailer before exposing tool calls."""
+        with StreamUsage() as report:
+            return self._read(request, media, on_output, on_text, report)
+
+    def _read(
+        self, request: dict, media: WireMedia, on_output: Callable[[], None], on_text: Callable[[str], None],
+        report: StreamUsage,
+    ) -> ModelReply:
         content: list[str] = []
         reasoning: list[str] = []
         refusals: list[str] = []
         fragments: dict[int, _CallFragments] = {}
         finish_reason = None
-        usage = None
-        service_tier = None
         try:
             with self._client.chat.completions.create(**request) as stream:
                 for chunk in stream:
                     if chunk.service_tier is not None:
-                        service_tier = chunk.service_tier
+                        report.service_tier = chunk.service_tier
+                    if chunk.usage is not None and (finish_reason is not None or
+                            len(chunk.choices) == 1 and chunk.choices[0].finish_reason is not None):
+                        report.usage = chunk.usage.to_dict()
+                        report.tokens = report.usage.get("total_tokens")
                     if not chunk.choices:
-                        if finish_reason is not None and chunk.usage is not None:
-                            usage = chunk.usage.to_dict()
                         continue
                     if len(chunk.choices) != 1 or chunk.choices[0].index != 0 or finish_reason is not None:
                         raise ModelError("Chat Completions returned an unexpected choice.")
@@ -189,8 +196,6 @@ class ChatCompletionsSession(SessionMedia):
                             fragments.setdefault(call.index, _CallFragments()).add(call)
                             on_output()
                     finish_reason = choice.finish_reason
-                    if finish_reason is not None and chunk.usage is not None:
-                        usage = chunk.usage.to_dict()
         except openai.APIStatusError as exc:
             retry = http_retry(exc.status_code, exc.response.headers)
             if retry is not None:
@@ -220,7 +225,7 @@ class ChatCompletionsSession(SessionMedia):
             native["reasoning_content"] = "".join(reasoning)
         if refusals:
             native["refusal"] = "".join(refusals)
-        tokens = usage.get("total_tokens") if usage is not None else None
+        usage, tokens = report.usage, report.tokens
         if type(tokens) is not int or tokens < 0:
             tokens = None
         calls: tuple[ToolCall, ...] = ()
@@ -250,7 +255,7 @@ class ChatCompletionsSession(SessionMedia):
             stop, detail = "error", "unexpected_finish_reason"
         return ModelReply(
             AssistantMessage(text, calls, NativeContent("chat-completions", (native,))),
-            stop, finish_reason, usage, tokens, provider_detail=detail, service_tier=service_tier,
+            stop, finish_reason, usage, tokens, provider_detail=detail, service_tier=report.service_tier,
             refused_calls=() if calls else tuple(("".join(call.names), "".join(call.arguments))
                                                  for _, call in sorted(fragments.items())),
             input_tokens=usage.get("prompt_tokens") if usage is not None else None,
