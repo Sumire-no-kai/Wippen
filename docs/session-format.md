@@ -62,7 +62,7 @@ The Anthropic checkpoint contains a signed summary, and the current window still
 
 ## v1 events
 
-The outer fields are `version: 1`, `session_id`, `sequence`, `event`, UTC `time` and `data`. The start and end of one turn's generation are matched by `session_id` and `turn`; tool events add `call_id`. All durations are in nanoseconds.
+The outer fields are `version` (1 until the first committed media reference, then 2), `session_id`, `sequence`, `event`, UTC `time` and `data`. The start and end of one turn's generation are matched by `session_id` and `turn`; tool events add `call_id`. All durations are in nanoseconds.
 
 | Event | Data and meaning | Replay effect |
 |---|---|---|
@@ -272,7 +272,7 @@ nobody to approve, it is refused with a tool error and `source:
 window or the next request. Logs written before the field record no unknown
 outcome for a completed result.
 
-Each session log holds an exclusive lock (`flock`) while it is being written, so a session has only one writer at a time. A session that another process is writing does not appear in the list, and forcing a resume raises an error. On reopening, the file length is also checked, and resume is refused if it differs from the length at read time. Child sessions (whose `session.started` has `parent_session_id`) do not appear in the list.
+Each session log holds an exclusive lock (`flock` on POSIX, `msvcrt.locking` on Windows) while it is being written, so a session has only one writer at a time. A session that another process is writing does not appear in the list, and forcing a resume raises an error. On reopening, the file length is also checked, and resume is refused if it differs from the length at read time. Child sessions (whose `session.started` has `parent_session_id`) do not appear in the list.
 
 The list is read from the logs without replaying them. A row shows the latest `session.renamed` name, or else the first line of the first input. Its age is the time of the last record other than a rename. It also shows the number of inputs, the recorded cost, the `git_branch` of the latest `session.started` or `session.resumed`, and `interrupted` when that last process wrote no `session.finished`. In a branch, only records after the copied prefix count for `interrupted`. The cost includes the copied calls, as it does after resume. Calls in older logs that carry no `cost` field show as unknown in the list, though resume can still price them. Sessions in the same directory that need another provider, preset or model are shown dimmed with the route they started with, and they cannot be chosen. `--continue` and `--resume ID` select only sessions that match.
 

@@ -10,7 +10,7 @@ Stage 4 asks for checkpoints and rollback, and for fork and rerun with `/branch`
 
 ## Wippen today
 
-Read at `4336dca`.
+This section records the baseline at `4336dca`. See [implementation status](#implementation-status) for the shipped behaviour.
 
 **In place:**
 - **Append-only log.** One writer under `flock`. Compaction replaces the active window, but older events stay, so the log can be replayed to any earlier `user.message`, including one before a compaction ([session format](session-format.md), [restore](../wippen/core/sessions.py)).
@@ -78,7 +78,7 @@ The author accepted every recommendation on 2026-12-06 (decision record in the [
    - Put the chosen input back in the input box, so rerunning it, edited or not, is one step.
    - Keep the protocol and model, as resume does. Ask again for approvals remembered for a session, as after resume.
    - The untrusted marker follows the copied history: the branch is marked if the copied part already was.
-   - Isolating a branch in its own Git worktree is decided with parallel writing subagents.
+   - Separate worktrees were deferred with [parallel writers](../bench/writer_isolation.md).
 
 **With the context management work.** Rewind and branch replay the log to a point, so events added by the context management layers are replayed with everything else. Neither needs changes to the compaction code.
 
@@ -86,7 +86,7 @@ The author accepted every recommendation on 2026-12-06 (decision record in the [
 
 The stage 4 checkpoint work captures built-in edits as file pre-images and confirmed write digests in private sibling archives. Each file copy is bounded at 16 MiB. The initial session cap is 64 MiB pending measurements. Run `python -m scripts.measure_file_copies` from this checkout to measure local logs. The script counts observed digest drift after shell execution, because shell tool results cannot identify every path or its writer. Close the session and delete the JSONL and its archive directories as a unit.
 
-File restoration commits one path at a time and records inverse copies. A path is skipped if the current state cannot be copied, so every completed mutation has an undo record. A killed process can leave a pre-write record without a confirmed digest. That record alone is insufficient to claim that the write took place.
+[Rewind preview](minimax-code-follow-ups.md#rewind-preview) shows the conversation boundary and planned file operations before confirmation. File restoration commits one path at a time and records inverse copies. A path is skipped if the current state cannot be copied, so every completed mutation has an undo record. A killed process can leave a pre-write record without a confirmed digest. That record alone is insufficient to claim that the write took place.
 
 Conversation rewind retains cumulative usage, turn numbers and the sticky untrusted marker. Branching keeps the copied history and creates fresh approvals. Each branch archives the blobs directly referenced by its copied records. Linked child sessions retain their original parent ownership. The optional file restore when branching reads the original lineage and journals its effects in the branch. Worktree isolation remains deferred.
 

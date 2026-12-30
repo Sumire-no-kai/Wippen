@@ -32,7 +32,7 @@ are separate from opt-in memory and asynchronous review gating.
 The baseline includes source inspection and offline function checks. It covers
 the public CLI and local runtime. Live model quality, desktop UI behaviour and
 cloud services remain unverified. The implementation update below uses
-[Wippen at 7b45023](https://github.com/Sumire-no-kai/Wippen/commit/7b4502323d2d07dec120b449e75554e9591ed064).
+[Wippen at 6b802f7](https://github.com/Sumire-no-kai/Wippen/commit/6b802f79eb38f55b2b94069e619b3dc1c1d54429).
 The original comparison and measurements still refer to c0d8431.
 
 ## Stage 4 reliability
@@ -47,23 +47,25 @@ The original comparison and measurements still refer to c0d8431.
 - [#404](https://github.com/Sumire-no-kai/Wippen/pull/404) runs foreground
   writers in one batch one after another and sets the default child depth to one.
 - [#408](https://github.com/Sumire-no-kai/Wippen/pull/408) added an optional
-  read-only review by a fresh child. It is not tied to a delivered revision.
+  read-only review by a fresh child. [#436](https://github.com/Sumire-no-kai/Wippen/pull/436) gives it the original request.
+  This review is separate from team acceptance.
 - [#410](https://github.com/Sumire-no-kai/Wippen/pull/410) ends a wait when a
   background child finishes or needs an approval.
 
 The table separates implemented behaviour from remaining work across the twelve P0 comparisons.
 
-| Status at 7b45023 | Comparison IDs | Evidence and next check |
+| Status at 6b802f7 | Comparison IDs | Evidence and next check |
 |---|---|---|
-| Implemented for session messaging | 2, 45, 46, 53 | Keep [terminal input](../tests/test_messaging_ui.py), [receipt replay](../tests/test_inbox.py) and [background recovery](../tests/test_background.py) as regression tests. Physical console qualification remains open. |
-| Partly implemented | 17, 55, 57 | Delivered corrections survive delegation and replay. [The task view](../wippen/repl/session.py) shows live progress. Team dependencies, objective acceptance and a structured record of missing evidence remain open. |
-| Design only | 44, 54, 47, 48, 50 | The existing child limits, shared writer lease and optional review are the starting point. Isolate writes and verify integration first, then add team claims and acceptance against a particular revision. |
+| Implemented for session messaging | 2, 45, 46, 53 | Keep [terminal input](../tests/test_messaging_ui.py), [receipt replay](../tests/test_inbox.py) and [background recovery](../tests/test_background.py) as regression tests. Windows input during a reply still needs an explicit opt-in. |
+| Delivered revisions | 55 | A correction makes the previous objective stale for [team acceptance](stage-4-teams.md). |
+| Partly implemented | 17, 57 | Delivered instructions survive delegation and replay. [The task view](../wippen/repl/session.py) shows ownership and holds. Inferring open questions and scheduling dependencies remain outside the protocol. |
+| Opt-in teams | 44, 47, 48, 50 | The lead assigns and settles work against a specific report. Evidence can go stale. The lead still judges the content. |
+| Experiment only | 54 | One writer at a time. No automatic worktree integration. |
 
-Follow the [stage 4 order of work](stage-4-research.md#order-of-work), after
-the cleanups and measurements that the [plan](plan.md#work-from-the-minimax-code-comparison) puts first.
-Keep the [session journal](session-format.md) authoritative for what the model
-saw. The cases below describe both regressions to prevent and checks still
-needed for M4. M4 acceptance remains open.
+The author accepted [M4](m4-acceptance.md) on 2026-12-18 after journal replay
+and installed-CLI fault tests. Keep the [session journal](session-format.md)
+authoritative for what the model saw. The cases below include regression
+targets and proposals beyond that evidence.
 
 ### Active requirements
 
@@ -71,13 +73,13 @@ needed for M4. M4 acceptance remains open.
 carry a stable task sequence and a changing input revision. Compaction, resume,
 branch and rewind retain the corrections for the selected history. The
 [child runner](../wippen/tools/subagents.py) passes them to new delegations.
-The next step is to connect these records to [retained user input](context-management.md#user-input-after-compaction)
+A richer view could connect these records to [retained user input](context-management.md#user-input-after-compaction)
 and the [artifact index](../wippen/core/compaction_artifacts.py) when checking a team's work.
 
 | Work | Current behaviour and follow-up | Acceptance case |
 |---|---|---|
 | [17. Current instructions](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/working-state/contracts.ts#L7) | Derive a view of active constraints, corrections, open questions and missing evidence from delivered inputs. Retain the source of each item and the input that superseded it. Keep ambiguous corrections visible for clarification. | Ask to edit two files, then withdraw permission to edit one. Compact, resume and delegate. The child gets the remaining scope and can trace the correction. Recall can still find the original words. |
-| [55. Changed objectives](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/agent-modules/goal/src/types.ts#L5) | The host treats Enter during a run as a correction, even for a question. `/tasks` leaves the revision intact. Bind future team acceptance to the applicable revision without guessing intent from prose. | Switch from implementation to review only while a child is working. Preserve its output and charge, stop new writes under the old objective and refuse stale acceptance. A pending, undelivered message stays outside the model window. |
+| [55. Changed objectives](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/agent-modules/goal/src/types.ts#L5) | The host treats Enter during a run as a correction, even for a question. `/tasks` leaves the revision intact. Team settlement checks the applicable revision without guessing intent from prose. | Switch from implementation to review only while a child is working. Preserve its output and charge, stop new writes under the old objective and refuse stale acceptance. A pending, undelivered message stays outside the model window. |
 
 Replay the same fixture after a branch and a rewind. Each retained input prefix
 must produce the corresponding view. Never rewrite previously sent messages or
@@ -89,8 +91,9 @@ treat the resulting summary as a new permission grant.
 records the original design. The [implemented protocol](messaging.md) uses
 a [private inbox](../wippen/core/inbox.py) and a single journal writer per
 session. The [composer](../wippen/repl/composer.py) accepts running input on
-interactive macOS and Linux terminals. Windows and redirected input retain
-synchronous editing.
+interactive macOS and Linux terminals. Windows defaults to synchronous editing, with
+[an opt-in for console testing](messaging.md) via `--qualify-windows-input`.
+Redirected input remains synchronous.
 
 A cancelled reply keeps automatic delivery paused after a restart. A direct prompt
 or `/tasks resume` releases it. The [two-wake limit](messaging.md#when-does-a-task-get-a-new-budget)
@@ -104,40 +107,33 @@ its own allowance even when the preceding task has exhausted its budget.
 | [45. Durable delivery](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/turn-system/queue.dispatcher.test.ts#L245) | Reconcile message IDs and delivery receipts on reopen. Keep the session owner as the only journal writer. | Interrupt after enqueue, after journal commit and before pruning. Race cancellation with dispatch and drop a wake hint. A committed delivery appears once in reconstructed history. Pending mail remains visible. |
 | [46. Grouped notices](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/assignment/orchestration/report.service.ts#L849) | Keep one receipt per completed run. Combine display updates and eligible wake-ups while preserving the result, sender and cost of each child. Questions and approvals remain individually addressable. | Finish six children together while a user input waits. Serve the user first. Recover all six receipts after restart. Check the limit of two consecutive automatic replies across the restart. |
 | [53. Background recovery](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime/src/background-task/startup-recovery.ts#L86) | Require a finite deadline at launch. On resume, follow unsettled descendant links, count known usage once and keep unknown cost visible. Stop only the requested subtree. | Interrupt a launch, lose a worker and cancel a parent with active children. An uncertain external result stays unresolved. One-shot output waits for bounded cleanup and includes each child's usage once. |
-| [57. Task status](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/tui/src/tui/features/queue/panel.ts#L184) | `/tasks` shows the parent, child IDs, input revisions, queue time, progress, remaining time and pending messages. Extend it to distinguish team ownership, blocked dependencies and cancellation scope. | Distinguish waiting for an answer, approval, an execution slot and a dependency. Reopen with a missing worker and verify the view against the journals. |
+| [57. Task status](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/tui/src/tui/features/queue/panel.ts#L184) | `/tasks` shows the parent, child IDs, input revisions, queue time, progress, remaining time and pending messages. With teams on, it also shows the owner and holds. Dependency scheduling is deferred. | Distinguish waiting for an answer, approval, an execution slot and a dependency. Reopen with a missing worker and verify the view against the journals. |
 
 ### Parallel writers and team acceptance
 
 On 2026-12-17 the author put off parallel writers after the
 [isolation experiment](../bench/writer_isolation.md) and settled
-[task ownership and handoff](stage-4-teams.md), which replaces the team part of
-the earlier draft below.
-
-[Draft #369 at 2f5571a](https://github.com/Sumire-no-kai/Wippen/blob/2f5571ae05346ec29a2db9961cef599942dbf412/docs/stage-4-teams.md#L104)
-already proposes a fixed lead, dependencies, claim generations, isolated
-worktrees and three-way integration. Keep that division of work. Record
-evidence against the claim so the lead can distinguish execution, review,
-acceptance and integration without adding another task scheduler.
+[task ownership and handoff](stage-4-teams.md). With `--teams` off, ordinary
+delegation is unchanged. With it on, a fixed lead assigns a task to one owner
+at a time. The owner's last `report_task` call counts, even if delivery failed.
+After the owner stops, the lead reconciles the journal before settlement.
+Uncertain effects need human confirmation even after a corrected report.
+Separate worktrees, automatic integration and dependencies remain proposals.
 
 | Work | Behaviour to add or verify | Acceptance case |
 |---|---|---|
 | [44. Admission](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/assignment/orchestration/assignment-queue.ts#L123) | Track ownership, execution slots, write leases and cost reservations separately. Retain [tree-wide limits](../wippen/tools/child_limits.py) for foreground and background work together. | Fill the tree, request approval in one child, queue another and cancel a sibling. No duplicate admission, abandoned reservation or wait cycle. An unresolved cost stays unknown. |
-| [54. Worktree baseline](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/assignment/orchestration/execution-location.ts#L132) | Show the recorded base, worktree identity and which parent changes the child cannot see. Recheck preimages and permissions during [integration](https://github.com/Sumire-no-kai/Wippen/blob/2f5571ae05346ec29a2db9961cef599942dbf412/docs/stage-4-teams.md#L68). | Cover an uncommitted subdirectory, setup failure, a concurrent parent edit, a conflict and an interrupted application. Retain unique work and report exactly which paths changed. |
-| [47. Delivery evidence](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/assignment/review-target-reader.ts#L71) | Bind the original goal and criteria to the task ID, objective revision, claim generation, child run, base and delivered change. Include artifact references and verification records. Read the original task when reviewing a shortened child report. | Truncate a child answer and omit one requirement from its summary. The reviewer still finds the requirement, the relevant diff and the recorded test outcome. |
-| [48. Checks per criterion](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/assignment/review-checks/done-checks.ts#L217) | Report passed, failed or unchecked with evidence and a reason. Prefer existing test records, saved artifacts and diffs. Mark criteria requiring human judgement. | A required file known to be absent fails an existence check. A content check without readable evidence stays unchecked. Test matching, mismatching, missing and oversized inputs. No missing check silently passes. |
-| [50. Review freshness](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/assignment/verdict/verdict-gate.ts#L54) | Bind a review and the lead's acceptance to the delivered revision. Invalidate that acceptance when the relevant goal, claim or change is replaced. Keep prior evidence. | Review A, receive B, then deliver A's verdict late. Restart between each step. B still needs review. An accepted change that conflicts during integration stays visibly unintegrated. |
+| [54. Worktree baseline](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/assignment/orchestration/execution-location.ts#L132) | Deferred. Show the recorded base, worktree identity and which parent changes the child cannot see. Recheck preimages and permissions during [integration](https://github.com/Sumire-no-kai/Wippen/blob/2f5571ae05346ec29a2db9961cef599942dbf412/docs/stage-4-teams.md#L68). | Cover an uncommitted subdirectory, setup failure, a concurrent parent edit, a conflict and an interrupted application. Retain unique work and report exactly which paths changed. |
+| [47. Delivery evidence](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/assignment/review-target-reader.ts#L71) | Check the task, revision, owner generation and latest report. Recheck file identity when recorded and compare the digest supplied or recovered from the owner's journal. | Truncate a child answer and omit one requirement from its summary. The reviewer still finds the requirement, the relevant diff and the recorded test outcome. |
+| [48. Checks per criterion](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/assignment/review-checks/done-checks.ts#L217) | Require evidence per criterion. Failed, missing or unchecked items block acceptance. The lead still needs to assess whether the evidence establishes the claim. | A required file known to be absent fails an existence check. A content check without readable evidence stays unchecked. Test matching, mismatching, missing and oversized inputs. No missing check silently passes. |
+| [50. Review freshness](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/assignment/verdict/verdict-gate.ts#L54) | The lead names the current report when accepting. A stale objective, owner or report cannot settle the task. | Review A, receive B, then deliver A's verdict late. Restart between each step. B still needs review. |
 
-Start with deterministic checks and explicit lead acceptance. A second model
-is an [experiment](#experiments-before-changing-defaults). The optional
-[MiniMax verdict gate](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/config/src/bunny-config.ts#L521) checks whether the
-coordinator read the current verdict. Wippen also needs to show whether the
-parent actually applied the reviewed change. Add these cases to the
-[M4 acceptance draft](https://github.com/Sumire-no-kai/Wippen/blob/2f5571ae05346ec29a2db9961cef599942dbf412/docs/m4-acceptance.md)
-when implementing the corresponding feature.
+A second model for team review remains an [experiment](#delegation-and-review).
+It cannot replace the lead's judgement or resolve an uncertain external effect.
 
 ### Rewind preview
 
-**P1, [63. File preview](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime/src/turns/diff-rewind.ts#L39)** can proceed independently of messaging.
+**P1, [63. File preview](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime/src/turns/diff-rewind.ts#L39)** is implemented.
 It landed in [#429](https://github.com/Sumire-no-kai/Wippen/pull/429) on 2026-12-17. The cases below are its regression checks.
 Reuse [rewind](../wippen/core/rewind.py) and the existing
 [checkpoint scope](stage-4-checkpoints.md#decisions). For each path, show
@@ -164,7 +160,7 @@ Keep [Tapedeck's CLI boundary](plan.md#design-principles) and use the
 |---|---|---|
 | [78. Offline regressions](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/scripts/perf/run.mjs#L71) | Use a simulated model and fixed workspaces. Pair baseline and candidate runs after warm-up, alternating their order. Record the revision, platform, fixture digest, startup latency, records parsed, request bytes, CPU time and peak memory. | Compare an empty start, short and long histories, exact-ID resume among many unrelated logs, and a large tool set. Changing the distractor count should reveal any extra scans. Verify the same reconstructed state before comparing timings. |
 | [10. Request prefix](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/local-runtime-v2/src/service/llm-context-inspector/prefix-comparator.ts#L65) | At each adapter's test transport classify identical, append-only, unexpected change, incomparable and new model or session. Link intended changes to [context boundaries](architecture.md#two-constraints-on-context). Diagnostics need the first changed path, lengths and cause only. | Exercise all four adapters with normal continuation, tool loading, changed instructions, compaction, resume and model switch. A tool rename and an edited old message must be distinguishable. Compare provider cache counts separately. |
-| [11. Whole-task cost](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/tui/src/headless/contract.ts#L35) | The [Harbor results reader](../bench/harbor/results.py) now sums known charges for every trial, including interrupted ones. Extend the [existing ledger](../wippen/core/cost.py) and reports with a breakdown by logical request, attempts, children, compaction and review. Retain the original usage source and uncertainty. | Simulate a failed attempt followed by success, an interrupted child and an unpriced call. Reconcile known charges once after resume. Show unknown use or missing prices explicitly. Include failed work in cost per pass. |
+| [11. Whole-task cost](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/tui/src/headless/contract.ts#L35) | The [Harbor results reader](../bench/harbor/results.py) now sums known charges for every trial, including interrupted ones. The [ledger](../wippen/core/cost.py) separates primary, child, compaction, review and failed charges. Check attempt-level attribution and keep missing usage visible, including on older logs. | Simulate a failed attempt followed by success, an interrupted child and an unpriced call. Reconcile known charges once after resume. Show unknown use or missing prices explicitly. Include failed work in cost per pass. |
 | [71. One-shot answer schema](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/packages/tui/src/headless/contract.ts#L62) | Add optional validation of the answer inside the [existing CLI result](../wippen/cli.py). Keep answer validity, tool outcome and run stop reason distinct. Decide supported schema features and failure signalling before exposing the option. | With the option absent, existing consumers see unchanged JSON. With it enabled, distinguish valid, empty, invalid JSON and valid JSON of the wrong shape. Preserve the answer and log. Never repeat an external write to repair formatting. |
 
 ### Tool discovery and results
@@ -269,7 +265,7 @@ with its recorded revision and cooldown before extending it to other tasks.
 1. **Check correctness first.** Use fixed logs, simulated transports and deterministic verifiers. Record the input, expected durable events and final state. Run the same checks after restart, compaction and cancellation where applicable. A lost correction, duplicate effect or stale acceptance disqualifies the change.
 2. **Compare matched runs.** Freeze the task, environment, model snapshot, reasoning effort, price schedule, time limit, tools and verifier. Vary one factor. Report paired outcomes, failures, timeouts, trial counts and uncertainty. Track elapsed time, cache reads, uncached input, output, model requests and tool calls separately.
 3. **Include unsuccessful work.** Divide total cost across all attempts by the number of passes. With zero passes the ratio is undefined. If charges are missing, give the known subtotal and missing count. Report omissions from any time or usage denominator.
-4. **Keep M5 comparable.** Follow the [Harbor runbook](../bench/harbor/README.md) for the 32 selected tasks with at least five trials each. Preserve the model, effort and per-task limits of the row under comparison. Keep held-out Tapedeck faults for the final run. Record any new default and its evidence in the [decision record](plan.md#decision-record).
+4. **Keep M5 comparable.** Follow the [Harbor runbook](../bench/harbor/README.md) and the [evaluation plan](plan.md). Run the 16 held-out tasks first, then the selected 32, with at least five trials each. Report the two sets separately. Preserve the model, effort and per-task limits of the row under comparison. Keep held-out Tapedeck faults for the final run. Record any new default and its evidence in the [decision record](plan.md#decision-record).
 
 ### What the published experiments establish
 
