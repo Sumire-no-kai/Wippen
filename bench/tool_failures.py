@@ -51,7 +51,7 @@ class Call:
     name: str
     args: object
     text: str
-    failed: bool
+    failed: bool | None  # A cancelled, skipped or user-denied call did not complete.
 
     @property
     def invalid(self):
@@ -131,6 +131,8 @@ def calls(records, counts):
     for row in records:
         event, data = row["event"], row["data"]
         if event == "tool.started":
+            if data["call_id"] in started:
+                raise ValueError("Duplicate tool start.")
             started[data["call_id"]] = data
         elif event == "tool.approval" and not data["approved"] and data["by"] == "user":
             denied.add(data["call_id"])
@@ -138,11 +140,13 @@ def calls(records, counts):
             digests[data["path"]] = data["sha256"]
         elif event == "tool.finished":
             key = data["call_id"]
+            if key in finished:
+                raise ValueError("Duplicate tool finish.")
             request = started[key]
             call = Call(request["turn"], request["name"], request["arguments"], data["text"],
-                        data["is_error"] and key not in denied and data["status"] == "completed")
+                        data["is_error"] if key not in denied and data["status"] == "completed" else None)
             finished[key] = call
-            if call.name in ("edit_file", "write_file"):
+            if call.failed is not None and call.name in ("edit_file", "write_file"):
                 track_file(call, files, digests, counts)
             elif call.name in ("run_command", "run_subagent"):
                 # A later edit can re-establish the digest after a command.
@@ -167,8 +171,8 @@ def invalid_followup(batch, i, counts):
         counts["no later same tool"] += 1
         return
     counts["same tool turns elapsed"] += retry.turn - call.turn
-    counts["same tool succeeded"] += not retry.failed
-    counts["next call succeeded on same tool"] += retry is following[0] and not retry.failed
+    counts["same tool succeeded"] += retry.failed is False
+    counts["next call succeeded on same tool"] += retry is following[0] and retry.failed is False
     # Preserve every shared field as a conservative proxy for unchanged intent.
     if isinstance(call.args, dict) and isinstance(retry.args, dict):
         shared = call.args.keys() & retry.args.keys()
@@ -183,6 +187,8 @@ def analyse(batch, counts):
         counts["edit attempts"] += call.name == "edit_file"
         if call.invalid:
             invalid_followup(batch, i, counts)
+        if call.failed is None:
+            continue
         if not call.failed:
             counts["ordinary nonzero exits"] += bool(call.name == "run_command" and re.match(r"Exit code: -?[1-9]", call.text))
             continue
@@ -201,7 +207,7 @@ def analyse(batch, counts):
             counts[kind + " unresolved"] += 1
         else:
             c = batch[i+1]
-            repeat = c.failed and c.name == b.name and (b.args == c.args if kind == "identical" else b.text == c.text)
+            repeat = c.failed is True and c.name == b.name and (b.args == c.args if kind == "identical" else b.text == c.text)
             counts[kind + (" continued" if repeat else " false alarm")] += 1
             if c.turn > b.turn:
                 counts[kind + (" actionable continuation" if repeat else " actionable false alarm")] += 1
@@ -214,7 +220,7 @@ def analyse(batch, counts):
                 counts["alternating unresolved"] += 1
             else:
                 d = batch[i+1]
-                repeat = d.failed and (d.name, d.args) == (b.name, b.args)
+                repeat = d.failed is True and (d.name, d.args) == (b.name, b.args)
                 counts["alternating " + ("continued" if repeat else "false alarm")] += 1
                 if d.turn > c.turn:
                     counts["alternating " + ("actionable continuation" if repeat else "actionable false alarm")] += 1

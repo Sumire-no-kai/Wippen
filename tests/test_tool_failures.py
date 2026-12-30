@@ -67,6 +67,28 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(tally["next call succeeded on same tool"], 1)
         self.assertEqual(tally["same shared arguments"], 0)
 
+    def test_interrupted_or_denied_retry_is_not_a_correction(self):
+        for status in ("cancelled", "completed"):
+            tally = Counter()
+            records = [
+                record("tool.started", call_id="a", name="read_file", turn=1, arguments={}),
+                record("tool.finished", call_id="a", status="completed", is_error=True,
+                       text="read_file requires a string path."),
+                record("tool.started", call_id="b", name="read_file", turn=2, arguments={"path": "b"}),
+            ]
+            if status == "completed":
+                records.append(record("tool.approval", call_id="b", approved=False, by="user"))
+            records.append(record("tool.finished", call_id="b", status=status, is_error=True, text="stopped"))
+            analyse(calls(records, tally), tally)
+            self.assertEqual(tally["same tool succeeded"], 0)
+            self.assertEqual(tally["next call succeeded on same tool"], 0)
+
+    def test_duplicate_id_cannot_silently_replace_a_call(self):
+        start = record("tool.started", call_id="a", name="read_file", turn=1, arguments={})
+        finish = record("tool.finished", call_id="a", status="completed", is_error=False, text="")
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            calls([start, finish, start, finish], Counter())
+
     def test_unapproved_selection_is_rejected_before_opening_logs(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
