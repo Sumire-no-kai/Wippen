@@ -1,15 +1,18 @@
 """Only artificial trial directories and trial identifiers."""
 
 from contextlib import redirect_stdout, redirect_stderr
+from decimal import Decimal
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from bench.harbor import report
+from bench.harbor import final_run, report
+from test_final_run import FAKE
 
 MODEL = "openai/gpt-6.2-sol"
 VERSION = "1.2.3"
@@ -127,6 +130,40 @@ class ComparisonReportTests(unittest.TestCase):
         with redirect_stderr(out), self.assertRaises(SystemExit):
             self.cli("--checkpoint", state)
         self.assertNotIn("private-fixture", out.getvalue())
+
+    def test_unsettled_slots_are_missing_even_when_later_results_are_ready(self):
+        self.write_trial(self.job, "selected", "a")
+        path = self.directory / "comparison.json"
+        snapshot = {"pin": dict(model=MODEL, effort="max", dataset=report.TAG, wippen_version=VERSION),
+                    "regular": [None, sample("y", 1), sample("z", 0)]}
+        path.write_text(json.dumps(snapshot))
+        result = self.cli("--checkpoint", path)
+        self.assertEqual(result["overall"]["wippen"]["observed"], 2)
+        self.assertEqual(result["tasks"]["x"]["wippen"]["observed"], 0)
+        self.assertIsNone(result["overall"]["wippen_minus_row"])
+
+    @unittest.skipUnless(os.name == "posix", "The runner needs a POSIX file lock")
+    def test_checkpoint_matches_the_retained_jobs_without_pricing_the_reserve(self):
+        self.write_trial(self.job, "selected", "a")
+        executable = self.directory / "harbor"
+        executable.write_text("#!/usr/bin/env python3\n" + FAKE)
+        executable.chmod(0o700)
+        with patch.dict(os.environ, PATH=str(self.directory) + os.pathsep + os.environ["PATH"],
+                        OPENAI_API_KEY="fixture-secret", SCENARIO="unknown"), \
+                patch.object(final_run, "checkout", return_value="a" * 40), \
+                patch.dict(report.COHORTS, {"held-out": {"C": []}}), patch.object(final_run, "SAMPLES", 1):
+            final_run.run(self.ours, "regular", VERSION, MODEL, Decimal(10),
+                          concurrency=2, reserve=Decimal("0.50"))
+        checkpoint = self.cli("--checkpoint", self.ours / "comparison.json")
+        jobs = sorted((self.ours / "regular").glob("*/jobs/sample"))
+        self.assertEqual(len(jobs), 3)
+        source = [arg for directory in jobs for arg in ("--wippen-job", directory)]
+        direct = self.cli(*source)
+        self.assertEqual(direct, checkpoint)
+        self.assertEqual(direct["overall"]["wippen"]["observed"], 3)
+        self.assertEqual(direct["overall"]["wippen"]["usd"], dict(missing=15, known_sum=None, mean=None))
+        self.assertEqual(direct["compactions"]["compacted"]["n"], 3)
+        self.assertNotIn("fixture-", str(direct))
 
     def test_duplicate_trial_and_mismatched_job_rejected(self):
         first = self.write_trial(self.job, "selected", "a")

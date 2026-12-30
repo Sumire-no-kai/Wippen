@@ -538,8 +538,11 @@ python -m bench.harbor.report --part held-out --model openai/gpt-6.2-sol \
 
 Repeat with `--part regular` and a different output. For existing Wippen
 Harbor jobs of a single pinned install, replace `--checkpoint FILE` with
-one `--wippen-job DIRECTORY` per job. The frozen checkpoint is preferred
-because it also binds the dataset and checkout. Confirm the dataset and
+one `--wippen-job DIRECTORY` per completed job, for example
+`--wippen-job "$OUTPUT/regular/0001/jobs/sample"`. Prefer the frozen
+checkpoint because it also binds the dataset and checkout. Pending slots
+count as missing, even when later slots have finished. A spending reserve
+never substitutes for an unknown price. Confirm the dataset and
 absence of overrides separately for raw jobs. The reader selects only
 [Harbor's task-prefixed trial directories](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/models/trial/config.py#L603-L606)
 for this cohort and reads only `result.json`. It checks row membership,

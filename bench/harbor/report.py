@@ -205,7 +205,8 @@ def main():
             pin = snapshot["pin"]
             if (pin["model"], pin["effort"], pin["wippen_version"], pin["dataset"]) != (model, "max", version, TAG):
                 raise ValueError("different comparison")
-            ours = snapshot[part]
+            # Pending slots may precede completed jobs when trials overlap.
+            ours = [row for row in snapshot[part] if row is not None]
         else:
             ours = selected_results(args.wippen_job, part, model, version=version)
         ids = args.row_ids.read_text(encoding="utf-8").split()
