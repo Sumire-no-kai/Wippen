@@ -4,7 +4,7 @@ import hashlib
 import os
 import sqlite3
 import stat
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,6 +12,7 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from .memory_privacy import redact_memory
+from .session_visibility import SESSION_ID, is_hidden
 
 ITEM_LIMIT = 1_000
 LOADED_LIMIT = 10_000
@@ -112,9 +113,36 @@ class MemoryLoad:
 class MemoryStore:
     """One private database with atomic moves between pending and approved."""
 
-    def __init__(self, directory: Path, secrets: tuple[str, ...] = ()):
+    def __init__(self, directory: Path, secrets: tuple[str, ...] = (), *, log_dir: Path | None = None):
         self.path = directory / "memory.sqlite3"
         self.secrets = secrets
+        self.log_dir = log_dir
+
+    def _current(self, identifier: str, stamp: str, claim: ExitStack | None = None) -> bool:
+        """Check the path again. An open handle can outlive a deleted log."""
+        from .events import _lock_writer
+        from ..tools.recall_index import revision
+        from ..tools.recall_past import _open_history
+
+        if self.log_dir is None or not SESSION_ID.fullmatch(identifier):
+            return False
+        path = self.log_dir / f"{identifier}.jsonl"
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                return False
+            with ExitStack() as check:
+                stream = (claim or check).enter_context(_open_history(path))
+                if claim is not None:
+                    _lock_writer(stream.fileno())
+                return not is_hidden(path) and revision(os.fstat(stream.fileno())) == stamp.partition(" ")[0]
+        except (OSError, ValueError):
+            return False
+
+    def _available(self, db, item: MemoryItem, claim: ExitStack | None = None) -> bool:
+        if item.dream_id is None:
+            return True
+        row = db.execute("SELECT revision FROM consolidated WHERE session_id = ?", (item.session_id,)).fetchone()
+        return row is not None and self._current(item.session_id, row[0], claim)
 
     @contextmanager
     def _connect(self, *, write=False):
@@ -146,7 +174,9 @@ class MemoryStore:
                     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             yield db
 
-    def items(self, table: str, *, source: str | None = None) -> tuple[MemoryItem, ...]:
+    def items(self, table: str, *, source: str | None = None,
+              unavailable: list[str] | None = None) -> tuple[MemoryItem, ...]:
+        """Return reviewable rows and optionally collect IDs that only allow rejection."""
         if table not in ("pending", "approved"):
             raise ValueError("Unknown memory queue.")
         try:
@@ -159,7 +189,14 @@ class MemoryStore:
                     query += " WHERE session_id = ?"
                     args = (source,)
                 query += " ORDER BY added_at DESC, id"
-                return tuple(MemoryItem(*row) for row in db.execute(query, args))
+                items = []
+                for row in db.execute(query, args):
+                    item = MemoryItem(*row)
+                    if table != "pending" or self._available(db, item):
+                        items.append(item)
+                    elif unavailable is not None:
+                        unavailable.append(item.id)
+                return tuple(items)
         except FileNotFoundError:
             return ()
 
@@ -216,7 +253,8 @@ class MemoryStore:
 
     def change(self, verb: str, identifier: str, value: str = "") -> None:
         """Apply a user command, preserving the item's provenance."""
-        with self._connect(write=True) as db:
+        # Keep the source claimed until the approval transaction finishes.
+        with ExitStack() as claim, self._connect(write=True) as db:
             table = "approved" if verb == "delete" else "pending"
             row = db.execute(f"SELECT {_FIELDS} FROM {table} WHERE id = ?", (identifier,)).fetchone()
             if row is None and verb == "edit":
@@ -225,6 +263,8 @@ class MemoryStore:
             if row is None:
                 raise MemoryItemError("No memory item has that ID.")
             item = MemoryItem(*row)
+            if table == "pending" and verb in ("approve", "edit") and not self._available(db, item, claim):
+                raise MemoryItemError("The source for this proposal changed or is unavailable.")
             if verb == "approve":
                 if value and value not in ("all", "project"):
                     raise MemoryItemError("Approval scope must be all or project.")
@@ -271,6 +311,13 @@ class MemoryStore:
                      proposals: list[tuple[str, str, str]]) -> tuple[str, ...]:
         """Save the batch's deduplicated candidates and consolidation stamps together."""
         with self._connect(write=True) as db:
+            for identifier, (_, stamp) in sources.items():
+                if not self._current(identifier, stamp):
+                    raise MemoryItemError("A source changed while dreaming.")
+                if dream_id:
+                    # A new conversation must not give the previous batch's
+                    # unapproved items a fresh stamp, even for the same ID.
+                    db.execute("DELETE FROM pending WHERE session_id = ? AND dream_id IS NOT NULL", (identifier,))
             count, = db.execute("SELECT count(*) FROM pending").fetchone()
             identifiers = []
             for session_id, scope, text in proposals:

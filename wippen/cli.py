@@ -535,7 +535,7 @@ def _run_provider(
 
     from .core.memory_items import MEMORY_CONTEXT_HEADING, MemoryItemError, MemoryStore, project_key
 
-    memory = MemoryStore(_user_directory(), (api_key,))
+    memory = MemoryStore(_user_directory(), (api_key,), log_dir=directory)
     memory_project = project_key(identity)
 
     request_options = dict(REQUEST_OPTIONS)
@@ -954,7 +954,9 @@ def _run_provider(
                 sources = select_sources(directory, memory, config.memory.write, memory_project)
                 # A full approval list refuses the candidates only after the
                 # request has been paid for, so leave room for a whole reply.
-                full = bool(sources) and len(memory.items("pending")) + MAX_PROPOSALS > PENDING_LIMIT
+                unavailable = []
+                pending = memory.items("pending", unavailable=unavailable) if sources else ()
+                full = len(pending) + len(unavailable) + MAX_PROPOSALS > PENDING_LIMIT
                 # After a decline, ask again only once the eligible sessions change.
                 declined = bool(sources) and was_declined(declined_offer, offer_key(sources))
             except (OSError, DatabaseError, MemoryItemError):

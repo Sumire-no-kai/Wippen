@@ -57,8 +57,11 @@ def connect_memory(repl, store: MemoryStore, *, project: str, identity: str, rea
         loads = {item.id for item in load.items}
         skipped = {item.id for item in load.skipped}
         for table in ("pending", "approved"):
-            items = store.items(table)
+            unavailable = []
+            items = store.items(table, unavailable=unavailable)
             session.display.notice(f"{table.capitalize()} memory · {len(items)}")
+            for identifier in unavailable:
+                session.display.notice(f"{identifier} · source changed or unavailable · /memory reject {identifier}")
             for item in items:
                 # Stored text keeps line breaks. Show them escaped so a
                 # candidate cannot draw rows that look like other items.
