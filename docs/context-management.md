@@ -1,8 +1,13 @@
 # Context management: research and plan
 
-Wippen should keep as much of the original conversation available as it can while a session outgrows the model's context. This document records how Wippen manages context today, how other harnesses do it, what published evidence shows, and the layered plan the author approved on 2026-12-06. Sources were read on 2026-12-06 unless a date says otherwise. **Source** means read in code at the pinned commit, **documented** means stated in official documentation, and **inference** marks our own reasoning.
+Wippen should keep as much of the original conversation available as it can while a session outgrows the model's context. This document records how Wippen managed context at the start of stage 4, how other harnesses do it, what published evidence shows, and the layered plan the author approved on 2026-12-06. Sources were read on 2026-12-06 unless a date says otherwise. **Source** means read in code at the pinned commit, **documented** means stated in official documentation, and **inference** marks our own reasoning.
 
 ## Wippen today
+
+This section describes the **2026-12-06 baseline**. Wippen now estimates
+input before counting near the threshold, saves bounded output, masks older
+results and supports recall. See the [walkthrough](core-walkthrough.md)
+and [offline results](context-management-results.md) for current behaviour.
 
 - **Native or own summary.** Anthropic Messages and OpenAI Responses use the provider's compaction endpoint. Chat Completions (DeepSeek, Kimi) and Gemini have none, so Wippen asks the same model, without tools, for a structured handoff: objective and constraints, decisions and reasons, completed work and verification, open work and the next action, and files and evidence needed to resume ([prompt](../wippen/core/compaction.py)).
 - **Trigger.** Before each model request, at 90% of the usable input by default (`--compact-at`, `--compact-after-turn`), when the provider rejects a request as too long, and on `/compact`. Automatic compaction is skipped if the window grew by less than a tenth of the threshold since the last compaction ([loop](../wippen/core/loop.py)).
@@ -56,7 +61,7 @@ Wippen should keep as much of the original conversation available as it can whil
 
 Use the cheapest step that keeps information recoverable first, and spend a model call only when it is still needed.
 
-0. **Nothing is lost for good.** Save complete tool output when it is cut for the model, and give the model the start, the end and an ID. Anything later removed from the window leaves a placeholder with its ID, and `recall` can read it back.
+0. **Keep cut output available within storage limits.** Save a long result with a reference when possible. A placeholder can lead `recall` back to retained text. Discarded bytes and deleted artifacts cannot be recovered this way.
 1. **Mask old tool outputs without a model call.** Near the threshold, replace older tool outputs with placeholders, and keep the newest ones and protected tools such as the todo list. Clear in batches to limit cache breaks. On Anthropic, use server-side clearing.
 2. **Pin the user's words.** Keep user messages verbatim up to a budget, newest first. Re-append a list of the user's explicit constraints and requirements after every compaction.
 3. **An artifact index from the log, without a model call.** List the files read and changed, the commands with their exit codes, the test status and the commits, built from the event log. Re-attach it, with `AGENTS.md`, the todo list and the most recently changed files, after compaction.
@@ -136,7 +141,7 @@ documents re-reading up to five files after compaction, checked on 2026-12-06
 
 | Intended advantage | Why we expect it | Default in the four harnesses | How the benchmark checks it |
 | --- | --- | --- | --- |
-| Nothing is lost for good | The event log already keeps every turn. Layer 0 adds complete tool output with IDs, and layer 5 lets the model read any of it back. | Codex, OpenCode, Gemini CLI and Claude Code keep transcripts or saved outputs on disk. Codex's history-reading tools are experimental and off by default. OpenCode's session search and read tools reach history from before compaction but index no tool output, and are off in release builds (checked at `cb94979`: [tools](https://github.com/anomalyco/opencode/blob/cb94979ab56ca075d1cd0968ef3045604eb69065/packages/core/src/tool/plugin/session-search.ts#L11-L88), [flag](https://github.com/anomalyco/opencode/blob/cb94979ab56ca075d1cd0968ef3045604eb69065/packages/schema/src/config/flag.ts#L7-L35)). | Recall probes whose answers sit only in removed or truncated content. |
+| Preserve evidence within storage limits | The log records model-visible results. Saved output and recall can recover additional text where retained. | Codex, OpenCode, Gemini CLI and Claude Code keep transcripts or saved outputs on disk. Codex's history-reading tools are experimental and off by default. OpenCode's session search and read tools reach history from before compaction but index no tool output, and are off in release builds (checked at `cb94979`: [tools](https://github.com/anomalyco/opencode/blob/cb94979ab56ca075d1cd0968ef3045604eb69065/packages/core/src/tool/plugin/session-search.ts#L11-L88), [flag](https://github.com/anomalyco/opencode/blob/cb94979ab56ca075d1cd0968ef3045604eb69065/packages/schema/src/config/flag.ts#L7-L35)). | Recall probes whose answers sit only in removed or truncated content. |
 | Artifacts survive compaction | Layer 3 builds the list of changed files, commands, tests and commits from the log without a model call. | Artifact probes scored lowest for every method in Factory's evaluation. Gemini CLI asks its summary for an artifact trail. Claude Code re-reads five recent files. | Artifact probes. |
 | The user's constraints survive compaction | Layer 2 keeps user messages verbatim and re-appends a constraint list after every compaction. | Codex keeps up to 20k tokens of user messages. The CONPACT study measured 17% retention of side constraints without re-appending. | Injected constraints, scored by compliance. |
 
@@ -144,8 +149,8 @@ documents re-reading up to five files after compaction, checked on 2026-12-06
 - Task success after compaction must not drop.
 - Tokens per task must not rise beyond what the report states.
 
-Until then, the README and user guide describe the upgrade as planned. See the
-[offline results and proposed paid run](context-management-results.md).
+The [offline results and proposed paid run](context-management-results.md)
+distinguish implemented behaviour from an improvement in task outcomes.
 
 [c1]: https://github.com/openai/codex/blob/4a7cc49a2350e06aed1fcda8125a043bc18ed36b/codex-rs/protocol/src/openai_models.rs#L581-L592
 [c4]: https://github.com/openai/codex/blob/4a7cc49a2350e06aed1fcda8125a043bc18ed36b/codex-rs/core/src/session/context_window.rs#L86-L120

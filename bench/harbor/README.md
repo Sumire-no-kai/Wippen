@@ -495,11 +495,12 @@ the first summary barely shrank the window, because the retained tool batch
 was a turn that had produced 70,000 to 78,000 output tokens, nearly all of
 them thinking.
 
-That wait is now a tenth of the threshold, 8,000 tokens here, so later runs
-of this control install a commit that includes the change. Wippen's runtime
-code has not otherwise changed since 0.1.0b5, and the pilot never compacted,
-so the threshold remains the only difference from the pilot. The next run is
-`nextjs-performance`:
+On 2026-12-09, `6ef5fa1` changed the wait to a tenth of the threshold,
+8,000 tokens here. At that revision the runtime was otherwise unchanged
+from 0.1.0b5 and the pilot never compacted. The planned follow-up on
+`nextjs-performance` called for the command below with that change. Later
+releases include other runtime changes. To isolate the threshold on a
+new release, run both settings on that same release.
 
 ```sh
 harbor run -d "$TB_DATASET" --env docker \
@@ -509,5 +510,5 @@ harbor run -d "$TB_DATASET" --env docker \
   -k 5 -n "${HARBOR_CONCURRENCY:-1}" --job-name wippen-haiku-compact-80k-nextjs
 ```
 
-Compare it with the pilot's five `nextjs-performance` trials in the same
-way.
+The plan specified the pilot's five `nextjs-performance`
+trials as the baseline.

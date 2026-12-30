@@ -1,6 +1,6 @@
 # Wippen core code walkthrough
 
-Take "compute the average score in `scores.csv`" as an example. In the first turn, the model requests `read_file`. Wippen validates the arguments, reads the file and matches the result to the call ID. In the second turn, the model sees the file content and gives **78.75**. Before it sends each of the two turns on Anthropic Messages and OpenAI Responses, Wippen first counts the tokens of the prepared request to confirm that the input and the reserved output fit in the model's window. What follows explains the actual behavior of the current `wippen` package and records the context transformation and caching experiments. [Sample file](../prototype/workspace/scores.csv) · [Current architecture](architecture.md)
+Take "compute the average score in `scores.csv`" as an example. In the first turn, the model requests `read_file`. Wippen validates the arguments, reads the file and matches the result to the call ID. In the second turn, the model sees the file content and gives **78.75**. Wippen checks each turn against the available window. For an ordinary short conversation the local estimate can be enough. What follows explains the actual behavior of the current `wippen` package and records the context transformation and caching experiments. [Sample file](../prototype/workspace/scores.csv) · [Current architecture](architecture.md)
 
 ## Agent loop
 
@@ -8,9 +8,11 @@ Take "compute the average score in `scores.csv`" as an example. In the first tur
 flowchart LR
     CLI["CLI picks model and working directory"] --> Entry["Core starts a turn"]
     Entry --> Prepare["Adapter builds request"]
-    Prepare --> Count["Count and check context"]
+    Prepare --> Count["Estimate, mask or count as needed"]
     Count -->|fits, or provider manages the window| Send["Stream model call"]
-    Count -->|over limit or count failed| Stop["Log and finish"]
+    Count -->|compaction needed| Compact["Compact and recheck"]
+    Compact --> Count
+    Count -->|cannot fit or check failed| Stop["Log and finish"]
     Send -->|complete tool calls and can continue| Tool["Validate and run tools"]
     Tool -->|results match call IDs| Entry
     Send -->|answer or stop condition| Stop
@@ -31,8 +33,8 @@ flowchart LR
 
 | Function | Input, output and key decisions |
 |---|---|
-| `cli.main` | Receives the command-line arguments. First checks the mode and the argument ranges, then loads the development repository's `.env`, with existing environment variables taking precedence. Fake mode outputs a fixed answer directly. Real mode goes to `_run_provider`. |
-| `cli._run_provider` | Selects the SDK, the model and the working directory from the arguments, reads the root `AGENTS.md` and joins it into the system instructions. Opens this run's log, records the tools, window and request options actually used, then calls the loop. Converts the run result into one JSON on stdout. |
+| `cli.main` | Receives the command-line arguments. First checks the mode and the argument ranges, then loads the checkout's `.env` for an editable install, with existing environment variables taking precedence. A wheel uses the process environment. Fake mode outputs a fixed answer directly. Real mode goes to `_run_provider`. |
+| `cli._run_provider` | Selects the provider and workspace. In one-shot mode it uses `core.session_open.open_session` to open or resume the log and prepare the session before calling the loop. |
 | `cli._run_provider.display` | Receives a piece of model text and writes it straight to stderr. It also tells the outer function whether this run actually showed any text, so that it can add a newline at the end. |
 | `cli._resolve_limits` | Finds the window configuration by model ID. A known model's window may be made smaller, and the model keeps its input and output limits. A custom model declares its window through arguments. |
 | `_fake_adapter.complete` | Receives the task argument and returns fixed text. This entry point verifies that the package, the CLI and the JSON output can run offline. |
@@ -40,10 +42,10 @@ flowchart LR
 | `loop.run` | In each turn, first checks the context, then times the model and the tools. After a complete model response arrives, it first records `model.finished`, and runs tools only when tools are available, the cumulative budget is not exhausted and there is a next turn. Returns `RunResult`. |
 | `loop.run.mark_output` | Records the time once when the first observable output arrives. Tool calls or reasoning output may also come before the text. |
 | `loop.run.show` | Handles non-empty text fragments, records when the first text arrives, and accumulates the time actually spent writing to the terminal. |
-| `loop._prepare_turn` | Counts first, then decides by policy whether to compact. Compaction happens only after a complete tool batch, and the new window it returns is counted again. Records `context.checked` and `context.compacted`, and hands the compaction usage to the loop to accumulate. |
+| `loop._prepare_turn` | Estimates input, can mask older results and requests a provider count when supported near the threshold or on a forced check. Rechecks the window after compaction. Records `context.checked` and `context.compacted`, and hands the compaction usage to the loop to accumulate. |
 | `loop._checked_count` | Verifies that the input count the provider returns is a non-negative integer before allowing it in the window decision. |
 | `loop._record_timing` | Records the whole-turn time, the model time, the tool time and the remaining harness time. Adds `count_ns` (including recounts) and `compact_ns` into `context_ns`. The local `harness_ns` excludes generation, tools and the context API. Terminal writes still count as local. |
-| `tools.ToolRegistry.execute` | Finds the tool, validates the arguments, records the side-effect approval, and after running returns a `ToolResult` with the call ID. |
+| `core.tool_registry.ToolRegistry.execute` | Finds the tool, validates the arguments, records the side-effect approval, and after running returns a `ToolResult` with the call ID. |
 | `tools.file_tools.read_file_tool` | Binds the read handler to the working directory. An `offset` that is omitted or `null` reads from the start of the file. |
 | `tool_batches.record_skipped` | Writes a result for each tool request that was received but not run, keeping the call ID and the reason. |
 | `tool_batches.execute_tool_batch` | Verifies the scheduling groups and runs them in order. Tool time is the union of the execution intervals. The session thread writes the log and collects the results on cancellation. |
@@ -99,11 +101,11 @@ A normal tool turn goes `turn.started` → `context.checked` → `model.started`
 
 ### The budgets within one task
 
-1. **The window budget** limits one turn. Space is first reserved for model output, and the input limit is `min(window size - output reserve, model's separate input limit)`. For a model without a separate input limit, only the first term applies. For example, in the experiment the window was set to 512 and the output reserve to 500, so the input could use at most 12 tokens. The counting endpoints of both providers judged the sample to exceed this input limit, and the number of generation requests was 0.
-2. **The cumulative token budget**, when one is set, limits what one task consumes across turns. There is none by default. It currently accumulates the usage returned in model responses. Once the budget is exceeded, no tools are dispatched for the next turn. A generation that has already been sent can still push the cumulative amount past the threshold.
+1. **The window budget** limits one turn. Space is first reserved for model output, and the input limit is `min(window size - output reserve, model's separate input limit)`. For a model without a separate input limit, only the first term applies. Admission reserves at most 1,024 tokens, capped by the requested output and the window minus one. `fit_output` then sizes generation to the remaining room with a margin. In the original experiment the window was set to 512 and the output reserve to 500, so the input could use at most 12 tokens. The counting endpoints of both providers judged the sample to exceed this input limit, and the number of generation requests was 0.
+2. **The cumulative token budget**, when one is set, limits what one task consumes across turns. There is none by default. It includes reported usage for delegated work, review and compaction. Once the budget is exceeded, no tools are dispatched for the next turn. A generation that has already been sent can still push the cumulative amount past the threshold.
 3. **The character limit per file result** limits the text a tool puts into the context. A page currently holds at most 10,000 decoded characters, and the end-of-page hint is appended separately. Characters and the tokens of the two protocols each have their own unit of measure.
 
-What the window actually counts is this turn's prepared protocol request. It includes the system instructions, the task, the earlier conversation, the tool definitions, the tool results just received, and the prompt that may be appended on the last turn. The `PreparedTurn` bound to this prepared request provides both `count_input` and `send`, so after counting there is no second code path that rebuilds the history.
+A provider count measures this turn's prepared protocol request. It includes the system instructions, the task, the earlier conversation, the tool definitions, the tool results just received, and the prompt that may be appended on the last turn. The `PreparedTurn` bound to this prepared request binds `send` and, when supported, `count_input`. An estimate can differ from a provider count.
 
 | Function or object | Responsibility on the context path |
 |---|---|
@@ -160,14 +162,14 @@ Character offsets were chosen to handle files with very long lines, or with line
 
 ### Design trade-offs
 
-The context check sits after the adapter builds the request and before the model generates. This way the count uses the system instructions, history and tool definitions that will really be sent. Each turn first reserves room for the answer, and stops with a recorded reason when over the limit. Large files are paged by characters, so the model can read on as far as it actually needs. Protocol-specific thinking blocks and encrypted reasoning items stay in the original protocol's history. This path was verified on the APIs of both providers with a small file, a large file that requires reading the second page, and an artificially reduced window.
+The context check sits after the adapter builds the request and before the model generates. This way the count uses the system instructions, history and tool definitions that will really be sent. Each turn first reserves room for the answer, and stops with a recorded reason when over the limit. Large files are paged by characters, so the model can read on as far as it actually needs. Protocol-specific thinking blocks and encrypted reasoning items stay in the original protocol's history. The original counting path was exercised on the APIs of both providers with a small file, a large file that requires reading the second page, and an artificially reduced window.
 
 Three points worth questioning:
 
-- **Why an extra API round trip?** The trade-off is that the up-front count adds latency, but it checks the complete request with the provider's own counting rules. The log lists this time separately, so data can later decide whether it is worth counting less often.
+- **When is an extra API round trip worthwhile?** Near the limit, a provider count can avoid acting on an inaccurate estimate. [The loop](../wippen/core/loop.py) skips that round trip when the estimate leaves sufficient headroom and no check is forced.
 - **The budget check passed, so why can the cumulative amount still go over?** The window check decides whether one turn fits, while the cumulative budget is based on the usage actually returned. The current implementation enforces the cumulative threshold between calls, and tokens produced after sending cannot be taken back.
 - **What happens as the history keeps growing?** Only completed tool batches go into compaction. Protocols that support clearing first reduce the old original text, and compaction is then decided by the effective input. Wippen keeps the original log and the native continuation data. After the input shrinks, the usage of the whole task still needs checking. In measurements, compaction once made a single turn shorter but the whole task's usage higher. [Context design](architecture.md#two-constraints-on-context)
 
 ## Mapping to the learning prototype
 
-The prototype's `main`, `agent_loop` and `execute` correspond to today's `cli.main`, `loop.run` and `loop._execute`. The argument checks of `require_str` moved into the execution layer, and the reading duties of `truncate` and `read_file` moved into `workspace.read_text`. The prototype's `run_tools` handles batch scheduling. In the main package today, read-only calls run one by one in their original order. `run_python` is an experimental capability of the prototype. In this stage the main package exposes only `read_file` to the model. The learning prototype also shows how the code changed from a single Anthropic call to a protocol-neutral core. [Prototype source](../prototype/agent.py)
+The prototype's `main`, `agent_loop` and `execute` correspond to today's `cli.main`, `loop.run` and `core.tool_batches.execute_tool_batch`. The argument checks of `require_str` moved into the execution layer, and the reading duties of `truncate` and `read_file` moved into `workspace.read_text`. The prototype's `run_tools` handles batch scheduling. In the main package, [`plan_tool_groups`](../wippen/core/tool_batches.py) lets neighbouring read-only calls run in parallel, runs every other call alone, and returns the results in the model's order. `run_python` is an experimental capability of the prototype. In stage 1 the main package exposed only `read_file` to the model. It now also has tools for editing files, running commands and delegating work. The learning prototype also shows how the code changed from a single Anthropic call to a protocol-neutral core. [Prototype source](../prototype/agent.py)

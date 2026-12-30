@@ -2,7 +2,7 @@
 
 Wippen runs on the local machine. A user gives it a task, the model proposes tool calls, and Wippen decides whether they may run, returns the results to the model, and leaves a record that is enough to explain the run. For example, after the question "What is the average score in `scores.csv`?", it should be possible to find out afterwards which file the model read, what content it actually saw, and what answer it gave based on that.
 
-This is the design draft from the start of stage 1, based on the plan of 2026-11-30 (`1b538bf`). The main `wippen` package already has read-only task entry points for four protocols. The feature scope, the stages and the settled decisions are in the [project plan](plan.md). [How to run](../README.md#running-a-read-only-task) · [Core code walkthrough](core-walkthrough.md)
+This started as the stage 1 design (`1b538bf`, 2026-11-30). The package now supports interactive and one-shot tasks, file changes, shell commands and optional delegation over four protocols. The feature scope, the stages and the settled decisions are in the [project plan](plan.md). [How to run](../README.md#running-a-read-only-task) · [Core code walkthrough](core-walkthrough.md)
 
 Statements marked "Rule" are constraints the implementation must follow. The author reviews and approves the core's message format and the event log fields. Their exact structure is in [Messages and event log](session-format.md); this document lists only the requirements they must meet.
 
@@ -47,7 +47,7 @@ Take the four rows of scores in the repository as an example. Below is a design 
 
 **File not found.** The execution layer returns the path and the cause of the error as the tool result. As long as budget and turns remain, the model can correct the path or tell the user the file is missing. The log keeps the first failure, so its cause can be found even if a later attempt succeeds.
 
-**Tools that need approval.** The permission system arrives only in stage 3, and in non-interactive mode there is nobody to ask. Rule: in stage 1, non-interactive mode must deny tools with side effects by default (for example `run_python` in the prototype) and return "Not approved, not run" to the model as an error result. Such a tool must run only when the command line explicitly allows it (like the prototype's `--yes`). Interactive mode keeps the prototype's behavior of asking for each call.
+**Tools that need approval.** Interactive sessions can ask the user. In a one-shot run a tool that still needs approval returns an error. `--yes` can approve ordinary requests. Explicit denials, hook vetoes and path restrictions still apply. See the [user guide](trying-wippen.md).
 
 **Reaching the last turn.** The core decides to wrap up before it sends the request. It appends a summary prompt, keeps the existing tool definitions, and lets the adapter disable tools in that protocol's own way (all four adapters use the corresponding `none`). When a partial answer arrives normally, the session records `max_turns` and stores the model's own stop reason separately. On a refusal, truncated output or an interruption, it records what actually happened. With zero turns, the run ends immediately. [Loop rules](../AGENTS.md)
 
@@ -255,7 +255,7 @@ The [messaging record](messaging.md) explains why senders stage input separately
 from the recipient's journal. The request boundary follows a complete tool batch.
 A delivery commits text and receipt together before the model sees either.
 
-Stage 2 logs start at `version: 1` and advance to v2 or v3 at the first event that requires the newer reader, and messages are written to disk together with the protocol continuation data. Stage 1 `version: 0` logs are kept as historical records. For fields and samples, see [Messages and event log](session-format.md#v1-events). The format must meet these requirements:
+Current logs use [versions 1 through 8](session-format.md#log-versions-and-resume). Each record uses at least the version required for its replay, including at session start. Messages are written to disk together with the protocol continuation data. Stage 1 `version: 0` logs are kept as historical records. For fields and samples, see [Messages and event log](session-format.md#v1-events). The format must meet these requirements:
 - Each record identifies which session it belongs to, its position in the log, what happened and when. When it relates to a turn or a tool call, it can be matched to that turn and that call ID.
 - The format will change later, so old logs must be able to identify their own version.
 - Each session appends records from only one place, and the CLI can show progress while it runs.
@@ -340,7 +340,7 @@ Each session tracks full-file hashes and missing paths observed by its file tool
 
 [Workspace resolution](../wippen/tools/workspace.py) checks every owning root. Added directories are read-only by default. [File handlers](../wippen/tools/file_tools.py) open canonical parents with directory handles and check the regular file before use. After admission the shell tool uses the confined backend by default. User configuration can opt into host execution. `Workspace.shell_scope()` collects writable roots, read-only roots, protected Git and harness paths, and the original and resolved paths to credentials. The [launcher](../wippen/safety/offline_shell.py) translates that snapshot for the OS and owns private temporary storage for the call. On Linux the launcher binds live paths, pins writable ancestors of protected mounts and coordinates temporary mount targets across processes. On macOS it applies a Seatbelt profile. The linked checkout's reciprocal Git registration identifies its writable administrative directories. See the [slice 2 qualification record](stage-3-shell-qualification.md).
 
-The [stage 3 sandbox and permission design](stage-3-sandbox-design.md) defines the approved execution boundary. In that design, confined tool processes start offline, and confinement becomes the default once the broker is ready. The connected profile confines tool traffic to a session broker, which checks the destination and grant lifetime. The design links each implementation step to its acceptance tests.
+The [stage 3 sandbox and permission design](stage-3-sandbox-design.md) defines the approved execution boundary. On macOS and Linux the shell and local stdio MCP servers are confined by default, with a session broker checking network destinations and grant lifetimes. Native Windows runs approved commands in host PowerShell. The design links each implementation step to its acceptance tests.
 
 Container-trusted mode is selected at one-shot startup by the command line or process environment after checking the runtime marker. The registry records automatic grants with a distinct actor and keeps deny, hook and tool-level boundaries. The shell runs with the container's own filesystem and network isolation. Child sessions inherit the mode. The Harbor adapter and pinned benchmark instructions live outside the installable package. [Trusted runtime selection](container-trusted.md) · [Harbor adapter](../bench/harbor/README.md)
 
@@ -514,12 +514,16 @@ First, put a task with a clear answer in a small code repository, for example "r
 
 ## Details still to confirm
 
+The table records questions from the stage 1 draft. For the resulting choices see
+[CLI output and limits](trying-wippen.md), the [session format](session-format.md)
+and the [milestone decisions](plan.md#decision-record).
+
 | When to decide | Question | First-draft suggestion and trade-offs |
 |---|---|---|
 | Before fixing the CLI and log format | Which fields should the final JSON give the evaluator, and which exit code means partial completion? Which log content is written to disk by default? | Suggestion: the result includes at least the session ID, the answer and the stop reason. The log keeps the full usage, the tool results sent to the model and the required native continuation items, stored by default in the current user's local state directory. Still to confirm: how long sensitive project content is kept, and the exit conventions for an exhausted budget, a refusal and a deliberate interruption |
 | Before the first two-protocol acceptance | Should M1 use the read-only coding task above, with an external script that applies and verifies the patch? | Suggestion: the first round opens only reads inside the working directory, to test the core, the adapters and the log first. Use the models the plan names for the real acceptance, and when connecting, check through the model list that `gpt-6.2-sol` is available to this account |
 
-The compaction threshold and Python's overhead depend on measured data from stage 1. Platform presets, the approval rule format, team storage and write isolation keep the decision points of their own stages. [Decisions by stage](plan.md#stages-and-milestones)
+Team ownership now uses [lead journal records](stage-4-teams.md). Separate writer worktrees remain deferred after the [isolation experiment](../bench/writer_isolation.md).
 
 ## Task ownership
 

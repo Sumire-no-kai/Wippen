@@ -6,16 +6,13 @@ Sources were read on 2026-12-06: Codex at [`4a7cc49`](https://github.com/openai/
 
 ## Order of work
 
-Each step depends on the ones above it unless noted.
+The research below records the original choices. Here is how that order
+worked out.
 
-1. **Context management, layers 0 to 3, and the compaction benchmark.** In progress ([#264](https://github.com/Sumire-no-kai/Wippen/pull/264) and the PRs after it). It changes the loop, compaction, the shell and MCP tools and the event contract.
-2. **Checkpoints and rollback, then `/branch`**, as decided in [checkpoints, rewind and branching](stage-4-checkpoints.md). Can run beside step 1. Both add events to the resume path in `wippen/core/sessions.py` and to [the event table](session-format.md), so their PRs conflict in text but not in design.
-3. **Error recovery for M4.** It changes the loop and the adapters, so it starts after step 1's loop changes have merged.
-4. **Rules as items, then `recall`**, designed in [rules and recall](stage-4-memory.md). Conversation rules use the re-appended block from context layer 2, and `recall` reads the saved outputs from layer 0, so this follows step 1.
-5. **Messaging:** an inbox per session, typing during a run, background children with completion notices, then messages to and from running children. Built as described in [session messaging](messaging.md).
-6. **Parallel writers** were tried as an [isolation experiment](../bench/writer_isolation.md) and are put off.
-7. **Teams** start with [ownership and handoff](stage-4-teams.md) using the existing messaging layer.
-8. **M4 acceptance**, written like [M3's](m3-acceptance.md). The [planned M4 checks](m4-acceptance.md) have not run yet.
+1. [Context management](context-management-results.md) and [file checkpoints](stage-4-checkpoints.md#implementation-status) both landed. Compaction, masking, rewind and branches share the [session log](session-format.md).
+2. [Recovery](m4-acceptance.md), [rules and recall](stage-4-memory.md) and [messaging](messaging.md) built on that history.
+3. The [isolation experiment](../bench/writer_isolation.md) left parallel writing deferred. Opt-in [ownership and handoff](stage-4-teams.md) use the existing messaging layer and writer lease.
+4. The author accepted [M4](m4-acceptance.md) on 2026-12-18. The evidence includes scripted replay and an installed CLI against a local fault server.
 
 ## Subagent messaging and steering
 
