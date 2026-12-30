@@ -125,13 +125,12 @@ still read.
 The worker checks the source files again inside the transaction that saves
 the batch. If a log changed, disappeared or became hidden during the request,
 the whole batch is discarded. The request still counts toward usage.
-The pending list and approval both check each dream candidate against the
-source revision in the selected log directory. Archiving hides the candidate
-until restore. An unavailable candidate still occupies a slot. Only its ID
-and rejection command appear in the queue. A bookkeeping-only resume can refresh the revision at discovery
-without a new request. Consolidating a changed conversation replaces its old
-dream candidates. Approved items and direct proposals are independent of
-these checks.
+The pending list and approval both check that a dream candidate's source log
+is still in the selected log directory. Archiving hides the candidate until
+restore. An unavailable candidate still occupies a slot, and the queue shows
+only its ID and rejection command. Continuing the source session keeps the
+candidate: a log only grows, so the text it came from is still there.
+Approved items and direct proposals are independent of these checks.
 When an interactive exit or settings relaunch finds a request in flight,
 Wippen offers to wait or abandon it. An abandoned request has an unknown
 charge. The dream log and accounting are available through `/audit dream` and

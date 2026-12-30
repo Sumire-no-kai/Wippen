@@ -4,7 +4,7 @@ import hashlib
 import os
 import sqlite3
 import stat
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -118,31 +118,39 @@ class MemoryStore:
         self.secrets = secrets
         self.log_dir = log_dir
 
-    def _current(self, identifier: str, stamp: str, claim: ExitStack | None = None) -> bool:
-        """Check the path again. An open handle can outlive a deleted log."""
-        from .events import _lock_writer
+    def _source(self, identifier: str) -> Path | None:
+        """Look the log up by path, because an open handle can outlive a deleted log."""
+        if self.log_dir is None or not SESSION_ID.fullmatch(identifier):
+            return None
+        path = self.log_dir / f"{identifier}.jsonl"
+        try:
+            return path if stat.S_ISREG(path.lstat().st_mode) and not is_hidden(path) else None
+        except OSError:
+            return None
+
+    def _unchanged(self, identifier: str, stamp: str) -> bool:
+        """Whether the log is still the one that a dream request was built from."""
         from ..tools.recall_index import revision
         from ..tools.recall_past import _open_history
 
-        if self.log_dir is None or not SESSION_ID.fullmatch(identifier):
+        path = self._source(identifier)
+        if path is None:
             return False
-        path = self.log_dir / f"{identifier}.jsonl"
         try:
-            if not stat.S_ISREG(path.lstat().st_mode):
-                return False
-            with ExitStack() as check:
-                stream = (claim or check).enter_context(_open_history(path))
-                if claim is not None:
-                    _lock_writer(stream.fileno())
-                return not is_hidden(path) and revision(os.fstat(stream.fileno())) == stamp.partition(" ")[0]
+            # Discovery recorded the revision from an open file. On Windows a
+            # lookup by path can report other values while a writer is open.
+            with _open_history(path) as stream:
+                return revision(os.fstat(stream.fileno())) == stamp.partition(" ")[0]
         except (OSError, ValueError):
             return False
 
-    def _available(self, db, item: MemoryItem, claim: ExitStack | None = None) -> bool:
-        if item.dream_id is None:
-            return True
-        row = db.execute("SELECT revision FROM consolidated WHERE session_id = ?", (item.session_id,)).fetchone()
-        return row is not None and self._current(item.session_id, row[0], claim)
+    def _available(self, item: MemoryItem) -> bool:
+        """Whether a proposal's source can still be read.
+
+        A log only grows, so a session that was continued still holds the text
+        a waiting proposal came from.
+        """
+        return item.dream_id is None or self._source(item.session_id) is not None
 
     @contextmanager
     def _connect(self, *, write=False):
@@ -192,7 +200,7 @@ class MemoryStore:
                 items = []
                 for row in db.execute(query, args):
                     item = MemoryItem(*row)
-                    if table != "pending" or self._available(db, item):
+                    if table != "pending" or self._available(item):
                         items.append(item)
                     elif unavailable is not None:
                         unavailable.append(item.id)
@@ -253,8 +261,7 @@ class MemoryStore:
 
     def change(self, verb: str, identifier: str, value: str = "") -> None:
         """Apply a user command, preserving the item's provenance."""
-        # Keep the source claimed until the approval transaction finishes.
-        with ExitStack() as claim, self._connect(write=True) as db:
+        with self._connect(write=True) as db:
             table = "approved" if verb == "delete" else "pending"
             row = db.execute(f"SELECT {_FIELDS} FROM {table} WHERE id = ?", (identifier,)).fetchone()
             if row is None and verb == "edit":
@@ -263,8 +270,8 @@ class MemoryStore:
             if row is None:
                 raise MemoryItemError("No memory item has that ID.")
             item = MemoryItem(*row)
-            if table == "pending" and verb in ("approve", "edit") and not self._available(db, item, claim):
-                raise MemoryItemError("The source for this proposal changed or is unavailable.")
+            if table == "pending" and verb in ("approve", "edit") and not self._available(item):
+                raise MemoryItemError("The session this proposal came from is archived or missing.")
             if verb == "approve":
                 if value and value not in ("all", "project"):
                     raise MemoryItemError("Approval scope must be all or project.")
@@ -312,12 +319,8 @@ class MemoryStore:
         """Save the batch's deduplicated candidates and consolidation stamps together."""
         with self._connect(write=True) as db:
             for identifier, (_, stamp) in sources.items():
-                if not self._current(identifier, stamp):
+                if not self._unchanged(identifier, stamp):
                     raise MemoryItemError("A source changed while dreaming.")
-                if dream_id:
-                    # A new conversation must not give the previous batch's
-                    # unapproved items a fresh stamp, even for the same ID.
-                    db.execute("DELETE FROM pending WHERE session_id = ? AND dream_id IS NOT NULL", (identifier,))
             count, = db.execute("SELECT count(*) FROM pending").fetchone()
             identifiers = []
             for session_id, scope, text in proposals:

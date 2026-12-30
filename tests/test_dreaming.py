@@ -26,7 +26,7 @@ from wippen.core.context import PreparedTurn
 from wippen.core.dreaming import (
     IDLE_SECONDS, MAX_PROPOSALS, OUTPUT_TOKENS, PROMPT, DreamRun, plan_dream, proposals_from, select_sources,
 )
-from wippen.core.events import EventLog
+from wippen.core.events import EventLog, _lock_writer
 from wippen.core.loop import ModelSession
 from wippen.core.memory_items import ITEM_LIMIT, PENDING_LIMIT, MemoryItemError, MemoryStore, project_key
 from wippen.core.memory_privacy import redact_memory
@@ -335,16 +335,13 @@ class DreamTests(TestCase):
                 self.assertEqual(self.store.loaded(self.project, "all"), ())
 
     def test_reopened_queue_checks_source_again_on_display_and_approval(self):
-        for change in ("append", "archive", "delete"):
+        for change in ("archive", "delete"):
             with self.subTest(change=change):
                 source = self.add()
                 self.dream_run(lambda *_: self.proposal(source, text=change)).run()
                 restarted = MemoryStore(self.root / "config", log_dir=self.logs)
                 pending, = restarted.items("pending", source=source.stem)
-                if change == "append":
-                    with source.open("ab") as stream:
-                        stream.write(b"new content")
-                elif change == "archive":
+                if change == "archive":
                     archive(source)
                 else:
                     source.unlink()
@@ -360,23 +357,23 @@ class DreamTests(TestCase):
                 else:
                     restarted.change("reject", pending.id)
 
-    def test_reconsolidation_does_not_revalidate_a_superseded_proposal(self):
+    def test_continuing_the_source_session_keeps_its_waiting_proposal(self):
         source = self.add()
         self.dream_run(lambda *_: self.proposal(source)).run()
         old, = self.store.items("pending")
-        self.append(source, "session.resumed", {})
-        self.assertEqual(self.selection(), ())  # bookkeeping only
-        self.assertEqual(self.store.items("pending"), (old,))
-        self.append(source, "user.message", {"text": "Use larger batches."})
+        for event, fields in (("session.resumed", {}), ("user.message", {"text": "Use larger batches."})):
+            self.append(source, event, fields)
+            self.assertEqual(self.store.items("pending"), (old,))
+        # The writer of the continued session holds its lock during the review.
+        with source.open("ab") as writer:
+            _lock_writer(writer.fileno())
+            self.store.change("approve", old.id)
         self.dream_run(lambda *_: self.proposal(source, "Use larger batches.")).run()
         fresh, = self.store.items("pending")
         self.assertEqual(fresh.text, "Use larger batches.")
-        with self.assertRaises(MemoryItemError):
-            self.store.change("approve", old.id)
-        self.assertEqual(self.store.loaded(self.project, "all"), ())
         self.store.change("approve", fresh.id)
         archive(source)
-        self.assertEqual([item.id for item in self.store.loaded(self.project, "all")], [fresh.id])
+        self.assertEqual({item.id for item in self.store.loaded(self.project, "all")}, {old.id, fresh.id})
 
     def test_a_reply_received_after_close_is_still_committed(self):
         source = self.add()
