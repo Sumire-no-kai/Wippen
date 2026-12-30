@@ -121,8 +121,11 @@ class ComparisonReportTests(unittest.TestCase):
         path = self.write_trial(self.job, "selected", "a")
         state = self.directory / "comparison.json"
         state.write_text(json.dumps({"pin": dict(model=MODEL, effort="max", dataset=report.TAG,
-                                                 wippen_version=VERSION), "regular": self.selected}))
-        self.assertEqual(self.cli("--checkpoint", state)["overall"]["wippen"]["observed"], 15)
+                                                 wippen_version=VERSION), "regular": self.selected,
+                                     "lost": [dict(part="held-out", slot=1), dict(part="regular", slot=2)]}))
+        result = self.cli("--checkpoint", state)
+        self.assertEqual(result["overall"]["wippen"]["observed"], 15)
+        self.assertEqual(result["wippen_lost_attempts"], 1)
         raw = json.loads(path.read_text())
         raw["config"]["agent"]["model_name"] = "private-fixture"
         path.write_text(json.dumps(raw))
@@ -135,7 +138,7 @@ class ComparisonReportTests(unittest.TestCase):
         self.write_trial(self.job, "selected", "a")
         path = self.directory / "comparison.json"
         snapshot = {"pin": dict(model=MODEL, effort="max", dataset=report.TAG, wippen_version=VERSION),
-                    "regular": [None, sample("y", 1), sample("z", 0)]}
+                    "regular": [None, sample("y", 1), sample("z", 0)], "lost": []}
         path.write_text(json.dumps(snapshot))
         result = self.cli("--checkpoint", path)
         self.assertEqual(result["overall"]["wippen"]["observed"], 2)
@@ -159,6 +162,8 @@ class ComparisonReportTests(unittest.TestCase):
         self.assertEqual(len(jobs), 3)
         source = [arg for directory in jobs for arg in ("--wippen-job", directory)]
         direct = self.cli(*source)
+        self.assertEqual(checkpoint.pop("wippen_lost_attempts"), 0)
+        self.assertIsNone(direct.pop("wippen_lost_attempts"))
         self.assertEqual(direct, checkpoint)
         self.assertEqual(direct["overall"]["wippen"]["observed"], 3)
         self.assertEqual(direct["overall"]["wippen"]["usd"], dict(missing=15, known_sum=None, mean=None))

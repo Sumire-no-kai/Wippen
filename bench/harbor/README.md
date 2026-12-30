@@ -554,8 +554,10 @@ Harbor jobs of a single pinned install, replace `--checkpoint FILE` with
 one `--wippen-job DIRECTORY` per completed job, for example
 `--wippen-job "$OUTPUT/regular/0001/jobs/sample"`. Prefer the frozen
 checkpoint because it also binds the dataset and checkout. Pending slots
-count as missing, even when later slots have finished. A spending reserve
-never substitutes for an unknown price. Confirm the dataset and
+count as missing, even when later slots have finished.
+`wippen_lost_attempts` counts the attempts that ended without a result and
+ran again. Their cost is not in the USD columns. A spending reserve never
+substitutes for an unknown price. Confirm the dataset and
 absence of overrides separately for raw jobs. The reader selects only
 [Harbor's task-prefixed trial directories](https://github.com/harbor-framework/harbor/blob/v0.28.0/src/harbor/models/trial/config.py#L603-L606)
 for this cohort and reads only `result.json`. It checks row membership,

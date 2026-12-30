@@ -198,6 +198,7 @@ def main():
     source.add_argument("--wippen-job", action="append", type=Path)
     args = parser.parse_args()
     part, model, version = args.part, args.model, args.wippen_version
+    lost = None  # Raw jobs do not say how often a trial had to run again.
     try:
         install_requirement(version, None)
         if args.checkpoint:
@@ -207,13 +208,14 @@ def main():
                 raise ValueError("different comparison")
             # Pending slots may precede completed jobs when trials overlap.
             ours = [row for row in snapshot[part] if row is not None]
+            lost = sum(attempt["part"] == part for attempt in snapshot["lost"])
         else:
             ours = selected_results(args.wippen_job, part, model, version=version)
         ids = args.row_ids.read_text(encoding="utf-8").split()
         if not ids or len(ids) != len(set(ids)):
             raise ValueError("invalid selection")
         theirs = selected_results([args.row], part, model, row_ids=set(ids))
-        report = compare(part, model, version, ours, theirs)
+        report = compare(part, model, version, ours, theirs) | {"wippen_lost_attempts": lost}
         print(json.dumps(report, indent=2, default=str, allow_nan=False))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, InvalidOperation, OverflowError):
         parser.error("Check the cohort, pinned identities, row selection and trial records.")
