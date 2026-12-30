@@ -307,6 +307,16 @@ class ExitedGroupTests(unittest.TestCase):
                           deadline=time.monotonic() + 10)
         self.assertEqual(result, "Exit code: 0\ndone\n")
 
+    def test_refused_group_kill_does_not_mistake_a_live_child_for_a_zombie(self):
+        # The same cleanup runs when a confined stdio server still has its pipes open.
+        with subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, start_new_session=True) as process:
+            try:
+                with patch("wippen.tools.shell_tool.os.killpg", side_effect=PermissionError), \
+                        self.assertRaises(PermissionError):
+                    _kill_group(process.pid)
+            finally:
+                process.stdin.close()
+
     def test_running_process_that_refuses_the_signal_is_still_an_error(self):
         with subprocess.Popen(self.argv, stdout=subprocess.PIPE, start_new_session=True,
                               pass_fds=(self.hold,)) as process:

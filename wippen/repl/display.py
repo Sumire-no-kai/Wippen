@@ -5,6 +5,7 @@ text, so another renderer could replace it without touching the core.
 """
 
 import json
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -164,7 +165,9 @@ class TerminalDisplay:
 
     def notice(self, text: str) -> None:
         """Print an indented line of information."""
-        self.line([("", INDENT + text)])
+        # The shell can report a notice through the worker, without a key press.
+        with self.above_open_line():
+            self.line([("", INDENT + text)])
 
     def hint(self, text: str) -> None:
         """Print an indented hint about keys or commands."""
@@ -178,7 +181,8 @@ class TerminalDisplay:
         """Print the logo with the session's basic facts beside it, or below it on a narrow terminal."""
         name = [("class:bold", "wippen")] + ([("class:dim", f" {info.version}")] if info.version else [])
         beside = columns >= 72
-        room = columns - 22 if beside else columns - 2
+        logo_width = max(map(get_cwidth, LOGO))
+        room = columns - 2 - (logo_width + 4 if beside else 0)
         details = [
             name,
             [("", _fit_end(f"{info.model} · {info.protocol}", room))],
@@ -188,7 +192,7 @@ class TerminalDisplay:
         ]
         self.line()
         for row, detail in zip(LOGO, details):
-            self.line([("", "  "), *_logo_row(row), *([("", "    "), *detail] if beside else [])])
+            self.line([("", "  "), *_logo_row(row), *([("", " " * (4 + logo_width - get_cwidth(row))), *detail] if beside else [])])
         if not beside:
             self.line()
             for detail in details:
@@ -398,9 +402,12 @@ class TerminalDisplay:
 
     def open_line(self, columns: int, rows: int) -> Fragments:
         """The line still being written, wrapped to the terminal and cut to its last rows."""
-        # Skip most of a very long line first, in whole rows of narrow characters.
-        skipped = max(0, sum(len(text) for _, text in self._open_line) // columns - rows) * columns
-        wrapped: list[Fragments] = [[]]
+        # Only a single-cell prefix can be skipped without changing where later rows wrap.
+        columns = max(1, columns)
+        skipped = 0
+        if all(text.isascii() for _, text in self._open_line):
+            skipped = max(0, sum(len(text) for _, text in self._open_line) // columns - rows) * columns
+        wrapped: deque[Fragments] = deque([[]], maxlen=rows)
         width = 0
         for style, text in self._open_line:
             for char in text[skipped:]:
@@ -410,23 +417,25 @@ class TerminalDisplay:
                     width = get_cwidth(char)
                 wrapped[-1].append((style, char))
             skipped = max(0, skipped - len(text))
-        return [fragment for row in wrapped[-rows:] for fragment in (*row, ("", "\n"))] if self._open_line else []
+        return [fragment for row in wrapped for fragment in (*row, ("", "\n"))] if self._open_line else []
 
     def _write(self, fragments: Fragments, *, end: str = "") -> None:
-        fragments, self._open_line = [*self._open_line, *fragments, ("", end)], []
+        fragments = [*self._open_line, *fragments, ("", end)]
         if self._cleared is None:
             print_formatted_text(
                 FormattedText(fragments), end="", style=STYLE, output=self.output,
                 include_default_pygments_style=False,
             )
             self.output.flush()
+            self._open_line = []
             return
-        fragments, self._open_line = _split_last_line(fragments)
+        fragments, pending = _split_last_line(fragments)
         if fragments:
             # While an application runs, the function above prints later. The
             # editor would be redrawn before that without the finished line.
             with self._cleared():
                 print_now(self.output, FormattedText(fragments), STYLE)
+        self._open_line = pending
 
 
 def _split_last_line(fragments: Fragments) -> tuple[Fragments, Fragments]:
@@ -453,12 +462,21 @@ def _logo_row(row: str) -> Fragments:
 
 def _fit_end(text: str, width: int) -> str:
     """Cut the end of a line that does not fit."""
-    return text if len(text) <= width else text[:max(0, width - 1)] + "…"
+    if get_cwidth(text) <= width:
+        return text
+    room = width - get_cwidth("…")
+    if room < 0:
+        return ""
+    for end, char in enumerate(text):
+        room -= get_cwidth(char)
+        if room < 0:
+            return text[:end] + "…"
+    return text
 
 
 def _fit_start(text: str, width: int) -> str:
     """Cut the start of a path that does not fit, keeping the directory name."""
-    return text if len(text) <= width else "…" + text[-max(0, width - 1):]
+    return _fit_end(text[::-1], width)[::-1]
 
 
 def _describe_arguments(arguments: object) -> str:
