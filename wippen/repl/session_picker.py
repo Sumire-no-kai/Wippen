@@ -11,7 +11,7 @@ from prompt_toolkit.utils import get_cwidth
 from ..core.session_lifecycle import LifecycleError, archive, archived_sessions, session_path
 from ..core.session_visibility import is_hidden, shorten
 from ..core.sessions import ResumeError, SessionSummary, archived_summary, find_session, list_sessions, restore
-from .display import STYLE
+from .display import STYLE, _fit_end
 
 
 def preview(row: SessionSummary, started: dict) -> str:
@@ -38,9 +38,7 @@ def _fold(text, width):
 
 
 def _column(text, width):
-    text = shorten(text, width)
-    if get_cwidth(text) > width:
-        text = next(_fold(text, width - 1)) + "…"
+    text = _fit_end(shorten(text, max(len(text), 1)), width)
     return text + " " * (width - get_cwidth(text))
 
 

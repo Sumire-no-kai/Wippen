@@ -11,6 +11,8 @@ from prompt_toolkit.utils import get_cwidth
 
 from test_repl import MockAnthropic, settings, workspace
 from wippen.repl.console_width import count_with, follow_console
+from wippen.repl.display import _fit_end, _fit_start
+from wippen.repl.session_picker import _column
 from wippen.repl.session import Repl, _fit
 
 
@@ -50,6 +52,13 @@ class ConsoleWidthTests(unittest.TestCase):
                 self.assertEqual((get_cwidth(rule), get_cwidth(status)), (60, 60))
                 self.assertTrue(status.endswith("/help "), status)
                 self.assertEqual(get_cwidth(_fit("重点" * 40, 20)), 20 if cells == 2 else 19)
+
+    def test_wide_paths_and_ellipsis_fit_the_banner_and_picker(self):
+        count_with(lambda char: 2)
+        self.assertEqual(_fit_end("重点重点", 4), "重…")
+        self.assertEqual(_fit_start("重点重点", 4), "…点")
+        self.assertEqual(_fit("long", 1), "")
+        self.assertEqual(get_cwidth(_column("abc重", 4)), 4)
 
     @unittest.skipUnless(sys.platform == "win32", "measures a Windows console")
     def test_the_console_is_measured(self):

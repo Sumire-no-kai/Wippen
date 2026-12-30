@@ -39,7 +39,7 @@ from ..core.compaction import compact_context, without_trailing_reminder
 from ..core.cost import PriceCall, TaskBaseline
 from ..core.context import ContextLimits, ContextMeter, ContextPolicy
 from .session_picker import pick
-from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay
+from .display import STYLE, BannerInfo, ReplyTiming, TerminalDisplay, _fit_end as _fit
 from .composer import Composer
 from .console_width import follow_console
 from ..core.inbox import MAX_WAKES, Entry, InboxError, rendered, starts_task
@@ -1364,6 +1364,7 @@ class Repl:
         right = "/help "
         if "settings" in self.commands:
             right = "/settings /help " if columns >= 52 else "/settings "
+        right = right if len(right) < columns else ""
         left = _fit(" " + " · ".join(parts), columns - len(right) - 1)
         gap = max(1, columns - get_cwidth(left) - len(right))
         fragments = [("class:dim", _rule(columns))]
@@ -1428,18 +1429,6 @@ def _lines(count: int) -> str:
 def _describe_call(arguments: object) -> str:
     """Show the call's arguments as one line of JSON."""
     return json.dumps(arguments, ensure_ascii=False, separators=(", ", ": "))
-
-
-def _fit(text: str, width: int) -> str:
-    """Cut a line that does not fit, keeping its start."""
-    if sum(map(get_cwidth, text)) <= width:
-        return text
-    room = width - get_cwidth("…")
-    for end, char in enumerate(text):
-        room -= get_cwidth(char)
-        if room < 0:
-            break
-    return text[:end] + "…"
 
 
 def _rule(columns: int) -> str:
