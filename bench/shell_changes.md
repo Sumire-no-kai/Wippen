@@ -29,7 +29,7 @@ second observation.
 
 ## Results
 
-Measured on 2026-12-30 at 6b802f7 with Python 3.13 on macOS arm64.
+Measured on 2026-12-30 at 6b802f7 on an idle machine with Python 3.13 on macOS arm64.
 At each size eight commands changed nine paths in total, counted per
 command. Counts were identical with 100 and 1,000 background files
 of 4 KiB each.
@@ -43,11 +43,13 @@ of 4 KiB each.
 Operands missed glob edits and generated files and counted two
 unchanged outputs and a read-only input. Read drift missed new and
 unread paths. Both observations counted the unrelated writer. Median
-time for both snapshots together grew from 15.16 to 132.25 ms,
+time for both snapshots together grew from 5.41 to 48.35 ms,
 excluding command execution, checkout and Git verification. These tiny
 clean worktrees omit renames, mode changes, links and concurrent edits
 inside the reference interval.
 
-Keep shell candidates advisory. No method passed. **Rewind still
+Keep shell candidates advisory. No method passed. Snapshots stayed just
+inside the time limit here, but they blame the command for another writer's
+edit. **Rewind still
 cannot restore shell-only changes.** Only built-in file writes have the
 [checkpoint data](../docs/stage-4-checkpoints.md) for restoration.
