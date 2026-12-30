@@ -41,7 +41,7 @@ Optional answer validation and prompt-cache diagnostics moved into the
 The author deferred [answer validation](https://github.com/Sumire-no-kai/Wippen/issues/437). `--output-schema` is a proposal.
 
 - **A fixed exit-code table** for one-shot runs (done, a user-set or context limit, refusal, interruption, error).
-- **An offline exporter** from the JSONL event log to OpenTelemetry spans, adding no runtime dependency.
+- **[Offline trace export](session-traces.md)** reads JSONL event logs and writes OpenTelemetry spans without a new runtime dependency.
 
 ## Stage 6: extensions and the challenge
 
