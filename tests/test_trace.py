@@ -63,7 +63,7 @@ def fields(span):
 
 class TraceTests(TestCase):
     def setUp(self):
-        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.directory = Path(self.enterContext(TemporaryDirectory())).resolve()
 
     def test_tree_retry_parallel_tools_and_child_are_private(self):
         path, child = sample(self.directory)
