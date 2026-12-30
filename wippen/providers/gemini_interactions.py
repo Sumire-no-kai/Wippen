@@ -17,7 +17,7 @@ import httpx2
 
 from ..core.attachments import ContentBlock, ImageBlock, TextBlock
 from ..core.context import DEFAULT_OUTPUT_TOKENS, PreparedTurn
-from .retries import http_retry, stream_retry, transport_retry
+from .retries import StreamUsage, http_retry, stream_retry, transport_retry
 from .media import SessionMedia, WireMedia
 from .presets import InputCapabilities
 from ..core.messages import (
@@ -189,6 +189,9 @@ class GeminiSession(SessionMedia):
                                 raise _provider_error(interaction["error"])
                             return _finish(steps, interaction)
                         except ModelError as exc:
+                            usage = interaction.get("usage") if isinstance(interaction, dict) else None
+                            if isinstance(usage, dict):
+                                exc.reported_usage = StreamUsage(usage, usage.get("total_tokens"))
                             exc.refused_calls = _refused_calls(steps)
                             raise
                     if kind not in ("step.start", "step.delta", "step.stop"):
