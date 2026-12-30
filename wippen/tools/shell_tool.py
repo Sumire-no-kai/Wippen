@@ -450,21 +450,28 @@ def _kill_group(leader: int) -> None:
 def _group_has_exited(leader: int) -> bool:
     """Tell a group that has only exited members from one that refuses the signal.
 
-    A background process can exit just before the shell and still wait for its
-    parent to collect it. Signal 0 succeeds for it and is refused only by a
-    process that runs. The child's unreaped PID pins its group meanwhile.
+    On Darwin signal zero succeeds for both a live process and an unreaped
+    zombie. getpgid still sees the former. The unreaped leader pins its group
+    until the caller waits, including when a stdio server is still running.
     """
     import ctypes
 
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
     # Without a buffer, libproc returns a number that is large enough.
-    members = (ctypes.c_int * max(1, libproc.proc_listpgrppids(leader, None, 0)))()
+    capacity = libproc.proc_listpgrppids(leader, None, 0)
+    if capacity <= 0:
+        return False
+    members = (ctypes.c_int * capacity)()
     count = libproc.proc_listpgrppids(leader, members, ctypes.sizeof(members))
-    for member in members[:max(0, count)]:
+    if not 0 < count < capacity:  # An empty or possibly truncated list proves nothing.
+        return False
+    for member in members[:count]:
         try:
             os.kill(member, 0)
+            if os.getpgid(member) == leader:
+                return False
         except ProcessLookupError:
-            pass
+            continue
         except PermissionError:
             return False
-    return count > 0
+    return True

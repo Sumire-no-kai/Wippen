@@ -1091,7 +1091,7 @@ def _run_provider(
                     on_start=offer_dream,
                     close_session_extensions=scoped_remote.close if scoped_remote is not None else None,
                 ))
-                shell_notice = lambda message: repl.terminal(lambda: repl.display.notice(message))
+                shell_notice = lambda message: repl.terminal(lambda: repl.display.step_notice(message))
                 repl.add_command(Command("settings", "connect a provider, choose a model or change its API key",
                                          connection_settings))
                 connect_rules(repl, rules)

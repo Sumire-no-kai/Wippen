@@ -35,6 +35,7 @@ from wippen.core.stopping import stop_requested
 from wippen.providers.media import WireMedia
 from wippen.repl import session as session_module
 from wippen.repl.composer import Composer
+from wippen.repl.display import TerminalDisplay
 from wippen.repl.interaction import ApprovalRequest
 from wippen.repl.session import Repl
 
@@ -292,6 +293,43 @@ class LiveInputTests(TestCase):
             "#3 queued after this answer",
         ])
         self.assertRegex(rows[6], r"read  a\.py  ✓ 1 line")
+
+    def test_shell_notice_preserves_the_current_step(self):
+        display = self.repl.display
+        with display.above_editor(nullcontext):
+            display.event("tool.started", {"call_id": "a", "name": "read", "arguments": {"path": "a.py"}})
+            step = display.open_line(80, 3)
+            self.assertTrue(step)
+            display.step_notice("Shell is still working.")
+            self.assertEqual(display.open_line(80, 3), step)
+
+    def test_other_notices_stay_below_the_text_before_them(self):
+        # The last line of a finished message stays open until something follows it.
+        printed = io.StringIO()
+        display = TerminalDisplay(PlainTextOutput(printed))
+        with display.above_editor(nullcontext):
+            display.text("First message.")
+            display.event("model.finished", {"normalized_stop_reason": "end_turn", "message": {}})
+            display.notice("Between them.")
+            display.text("Second message.")
+        self.assertEqual([line.strip() for line in printed.getvalue().splitlines()],
+                         ["First message.", "Between them.", "Second message."])
+
+    def test_failed_print_preserves_an_ended_line_until_it_can_be_shown(self):
+        display = self.repl.display
+        with display.above_editor(nullcontext):
+            display.text("first\n")
+            with patch("wippen.repl.display.print_now", side_effect=OSError), self.assertRaises(OSError):
+                with display.above_open_line():
+                    display.notice("message")
+            self.assertIn("first", "".join(text for _, text in display.open_line(80, 3)))
+
+    def test_last_rows_start_on_cell_boundaries(self):
+        display = self.repl.display
+        with display.above_editor(nullcontext):
+            display.text("重" + "1234567890123")
+            rows = "".join(text for _, text in display.open_line(4, 2))
+            self.assertEqual(rows, "7890\n123\n")
 
     def test_a_long_open_line_shows_its_last_rows(self):
         display = self.repl.display

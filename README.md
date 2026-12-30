@@ -31,7 +31,7 @@ The core uses an append-only JSONL event log to record model and tool calls, too
 
 The `wippen` package runs tasks through four protocols. By default it asks before edits and shell commands. On macOS and Linux, approved commands run in a sandbox by default and reach the network only through approved destinations. It stores a unified conversation in a versioned event log. Anthropic Messages and OpenAI Responses also support native compaction. [Development plan](https://github.com/Sumire-no-kai/Wippen/blob/master/docs/plan.md#stages-and-milestones)
 
-Wippen 0.1.0b8 also includes the following features.
+Wippen 0.1.0b9 also includes the following features.
 
 - Personal rules, cross-project recall, approved memory inherited by children and confirmed background dreaming.
 - Archive, restore and confirmed deletion of closed sessions and their derived logs.
@@ -44,13 +44,14 @@ Wippen 0.1.0b8 also includes the following features.
 - File changes shown by `/rewind` and `/branch` before you confirm, and cost by activity in `/usage`.
 - Clipboard images with Ctrl+V or Alt+V. Windows Terminal keeps Ctrl+V for its own text paste.
 - With `--teams`, off by default, a lead agent that tracks who owns each piece of work and hands it over with its evidence. [Task ownership and handoff](docs/stage-4-teams.md)
+- A notice in interactive sessions when PyPI has a newer version. It installs nothing by itself.
+- Replies with headings and `**bold**` in bold and indented code blocks.
 
-These changes are new in 0.1.0b8.
+These changes are new in 0.1.0b9.
 
-- Fixed: on macOS and Linux, interactive sessions in 0.1.0b6 and 0.1.0b7 lost parts of a reply from the screen while it arrived. The session logs have the whole text.
-- An interactive session says when PyPI has a newer version. It installs nothing by itself.
-- A reply shows headings and `**bold**` in bold and indents code blocks. An empty line separates its text from the tool steps.
-- Fixed: the results of tool calls that ran in parallel appear on the lines of their own steps.
+- Fixed: on macOS, a sandboxed command that had finished was now and then reported to the model as failed, mostly on a busy computer.
+- Fixed: a notice printed by a key press, such as for a queued message, cut the line of the reply that was being written. It now appears above that line.
+- Fixed: in the legacy Windows console with a Chinese font, symbols such as `·` displaced the text beside them. Windows Terminal was not affected.
 
 [User guide](docs/trying-wippen.md) · [Benchmark runbook](bench/harbor/README.md)
 
@@ -65,13 +66,13 @@ One command installs Wippen with uv and a managed Python 3.13, so Python does no
 **macOS, Linux and WSL**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b8/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b9/install.sh | sh
 ```
 
 **Native Windows PowerShell**
 
 ```powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b8/install.ps1')))
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Sumire-no-kai/Wippen/v0.1.0b9/install.ps1')))
 ```
 
 Run `wippen` afterward. Open a new terminal first if the executable directory was just added to `PATH`. Run the same installer again to upgrade, or set `WIPPEN_VERSION` to install an exact version. Linux and WSL need the distribution's `bubblewrap` package for the confined shell. The scripts print its install command when it is missing.
