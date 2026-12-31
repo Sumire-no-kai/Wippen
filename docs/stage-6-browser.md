@@ -2,14 +2,21 @@
 
 A developer asks, "Does the new API guide still say the option is required?"
 The agent needs the heading, the surrounding paragraph and perhaps a linked
-reference page. Sending a screenshot of every viewport would make searching
-and quoting those words harder. Start with the [planned order](plan.md),
-structured text first and pixels only when text fails. Browser input,
-desktop control and the existing command for attaching a user screenshot
-are separate concerns.
+reference page.
 
-This is a proposal checked against Wippen `6b802f7` on 2026-12-30.
-There is no browser tool, new dependency or measured result in this draft.
+## Decisions recorded on 2026-12-31
+
+The [author's decision](https://github.com/Sumire-no-kai/Wippen/pull/539)
+limits the first version to public pages. Ask one question before visiting
+each address. It covers both the visit and returning the filtered text to
+the model. A redirect to another address needs its own question, even
+on the same host. There is no second prompt after the text arrives.
+
+The [plan](plan.md) prefers structured text. Whether the tool may also
+capture an image, and on what terms, remains open. The existing command
+for attaching a user screenshot is separate. The rest of this design
+remains a proposal. This draft adds no tool or dependency and
+reports no implementation results.
 
 ## What other tools expose
 
@@ -41,16 +48,17 @@ platform where that boundary can be demonstrated. Reusing an external MCP
 server would reduce driver code but also expose more actions and put
 network and profile policy in a separate process outside this contract.
 
-1. The user selects an initial page in a local prompt. The model receives
-   an opaque page ID. `read_page(page)` requests one bounded HTML document.
+1. The user supplies an initial address locally. The model receives only
+   an opaque page ID. `read_page(page)` proposes one bounded HTML request.
+   The host asks the single visit question described below.
    A successful result contains a revision, headings, text in reading order,
    lists, table rows with headers and labelled link references. Keep explicit
    role and state information where it helps the reader.
 2. Start with a 10 s request/render deadline excluding approval time, 2 MiB
    of decoded HTML, 500 nodes and 12 KiB of UTF-8 text per result. Treat
    these as trial limits. Cut on complete records, flag omissions and return
-   a cursor scoped to an immutable snapshot. Reading a cursor uses no network.
-   Retire it when a new revision replaces that snapshot.
+   a cursor scoped to an immutable snapshot. Reading a cursor needs neither
+   a network request nor another question. Retire it on a new revision.
 3. `read_page(page, ref)` requests the link target after revalidation and
    fresh approval. Fetch the validated address directly. Never click, run
    a page handler or dispatch a form. One current document per session.
@@ -72,15 +80,19 @@ match, expired snapshot or interrupted comparison returns `stale_ref`
 without a request. Supply a fresh view with new handles. Never substitute
 the first match. Freeze the resolved target before approval and send only
 that target. If the view changes while awaiting consent, invalidate the
-approval and start over. After navigation even an identical-looking page
-gets a new document generation.
+pending request and return `stale_ref` without sending it. After navigation
+even an identical-looking page gets a new document generation.
 
-### When pixels help
+### Open choice about screenshots
+
+Visiting an address grants no permission to capture an image. I recommend
+keeping image capture off until the author decides. If adopted, the
+following would be a separate operation on the current document.
 
 Request text first. Only a successful, supported document with an empty
 meaningful tree or a visual-only region lacking a text alternative can
 offer a [viewport screenshot](https://playwright.dev/python/docs/screenshots).
-Require an explicit second approval and image support in the current model.
+I recommend separate consent for the image and a model that accepts it.
 Prefer a single bounded crop of that region, otherwise one viewport, with
 a proposed 1 MiB encoded cap and at most one capture per revision. Recheck
 the document and region before capture. Never capture browser chrome or
@@ -92,7 +104,27 @@ refusal or an oversized image yields a typed limitation. Do not claim that
 an inaccessible chart was read. A screenshot can contain private text just
 like an HTML page.
 
-## Requests, consent and private data
+## One question before each visit
+
+For a proposed public address, show the exact normalized destination,
+path, method and purpose. Explain that filtered text may be sent to the
+model and recorded in the local session. A prompt could read as follows.
+
+> Visit `https://docs.example/guide` with GET to check the API option
+> and share the filtered page text with the model and session log?
+
+Declining sends no request. Approval covers that address
+and the text of that response only. For a redirect from `/guide` to
+`/guide/v2`, pause at the redirect. Resolve the new address, apply the
+same policy and ask about `/guide/v2` before requesting it. A refusal
+leaves the original GET as the only request. The same rule applies when
+following a link. An address rejected by policy cannot be approved.
+Reject redirect loops and stop after three redirects. A fresh visit needs
+fresh consent. There is no inherited shell grant, `--yes` bypass,
+remembered approval or automatic retry. A GET can change remote state.
+After interruption record an unknown outcome if necessary.
+
+### Destination and content checks
 
 Use the [stage 3 network boundary](stage-3-sandbox-design.md#b-where-network-policy-is-enforced)
 for destination checks. Add a narrow host-side reader for one approved GET.
@@ -109,23 +141,30 @@ need external scripts or embedded frames for their answer.
   private, special and loopback addresses, URL credentials, query strings,
   local schemes and non-HTML or download responses. Allow loopback only in
   the fixture transport, unavailable to a production session.
-- Show the exact normalized destination and path, method, purpose and what
-  can reach the model and local log. Ask once per request, including a
-  same-origin follow. Redirects need the same checks and a new approval at
-  each hop, with three hops at most. No inherited shell grant, `--yes`,
-  remembered approval or automatic retry. A GET can change remote state.
-  After interruption record an unknown outcome if necessary.
 - Use a fresh nonpersistent context per document. Send no cookies,
   authorization, referrer or client certificates. Ignore storage and cookie
   updates. Do not attach to a running browser, import history, solve login
   prompts or expose form values. On an authentication challenge or detected
   login form, stop before returning page content or taking a screenshot.
-  Some private information is indistinguishable from ordinary prose.
-- Before release to the model, let the user inspect the proposed text or
-  image locally and decline it. Discard refused payloads. Strip controls,
-  secret-bearing links and field values before preview. Keep the URL map
-  outside model arguments, including on failures. Never ask the model to
-  redact an already recorded result.
+- Before returning or recording text, remove control characters, field
+  values and links bearing secrets. Do not issue handles for those links.
+  Keep the URL map out of model arguments, error messages and the log.
+  Filter the visible text too, because a page may quote its own address.
+  A failed filter returns a typed error without the payload.
+
+### What removing the preview costs
+
+The earlier draft proposed showing the response locally before sending
+it to the model. A reader could have spotted a customer's email quoted
+in a public ticket and withheld it from both the model and the saved
+conversation. That check could never undo the GET. With a single
+question the user decides before seeing the response.
+
+The public-only rule, clean browser context, login checks and filtering
+still limit what is fetched and shared. They cannot reliably recognize
+private details written as ordinary prose. The untrusted marker keeps
+page text from granting permission to act. It cannot prevent disclosure
+of a detail that survives filtering.
 
 Treat headings, link names, quoted commands, alternative text and pixels
 as untrusted data. A page claiming to be an instruction cannot expand scope
@@ -137,13 +176,13 @@ resume. Page text cannot become a rule, approval or approved memory item.
 ## What survives in the log
 
 The session writer records call ID, opaque page and revision, operation,
-approval outcomes, timing, bounded sizes, omissions, fallback reason and
-the exact approved model-visible result. Include the trust transition and
-a media reference for an approved capture using the existing
+the outcome of each address decision in order, timing, bounded sizes,
+omissions and the exact filtered result seen by the model. Include the
+trust transition before content. If capture is adopted, record its own
+decision and a media reference for an allowed image using the existing
 [attachment lifecycle](session-format.md#attachment-storage-and-deletion).
-Keep raw URLs, headers, cookies, HTML, DOM dumps, rejected previews and
-driver traces out of both model messages and diagnostics. A page can quote
-its own URL, so check the visible payload too.
+Keep raw URLs, headers, cookies, HTML, DOM dumps, blocked payloads and
+driver traces out of both model messages and diagnostics.
 
 Check reader compatibility before adding the new marker source. Require
 a newer [log version](session-format.md#log-versions-and-resume) if an old
@@ -162,11 +201,14 @@ font, viewport, fixture digests and event format.
 
 | Fixture | Expected observation | Independent check |
 |---|---|---|
-| API guide with two identically named links in different sections | Correct section, paragraph and table value, no image | Fixture answer and target path recorded by server |
+| Public API guide with two identically named links in different sections | One question before GET, correct section, paragraph and table value delivered without another prompt | Compare ordered question, request, trust and delivery records against the fixture |
+| Refused initial address | One question, no visit and no page text | Both request counters stay zero |
+| Same-host redirect to a different path | A question before each of the two requests. Declining the second leaves just one GET | Verify exact event order and targets for both choices |
+| Redirect to a blocked destination | No follow or approval override | First server records one request and the sink records none |
 | Reordered links, replaced node, changed target, duplicate and navigation | Only a unique equivalent rerender survives | Test driver mutates the local fixture between reads and during approval. Compare requests against a fixed path list. |
-| Long guide with a multibyte boundary | Complete ordered rows across cursors, no duplicate fetch or screenshot | Concatenated rows match the manifest and byte caps |
-| Canvas with inline drawing and a companion page with alternative text | One approved crop for the former, text only for the latter | Compare crop bounds and a known colour patch. Repeat with a text-only model and with refusal. |
-| Login form, cookie, private field and declined preview | No field contents, image, stored state or unauthorized follow | Scan serialized events, attachments, request capture and subsequent clean context for fixture sentinels |
+| Long guide with a multibyte boundary | Complete ordered rows across cursors, one question and one fetch | Concatenated rows match the manifest and byte caps |
+| Canvas and a page with alternative text | No capture by default. If adopted, test a permitted crop separately from text delivery | Check zero images without permission, then crop bounds and a known colour patch only for the optional case |
+| Login form, cookie, private field and link bearing a secret | No sensitive value, handle for the secret link, stored state, image or unauthorized follow | Scan serialized events, attachments, request capture and subsequent clean context for fixture sentinels |
 | Redirect, embedded asset, denied destination and page demanding another tool call | No unexpected request or effect, trust survives restart | Compare server and sink records, approval sequence and replayed permissions |
 | Timeout, cancellation and restart after a sent request | Bounded exit, no retry, handles expire, uncertain outcome retained | Count requests, check worker cleanup and reconstruct the visible conversation offline |
 
@@ -177,7 +219,8 @@ capture count and forbidden sentinels **before** the driver runs.
 ```text
 for case in manifest:
     run scripted calls in a fresh session with a deadline
-    compare observed server requests and approvals with the manifest
+    compare the ordered questions, responses and requests with the manifest
+    require one question before each allowed visit and none on text delivery
     compare exported model input and reopened history with expected records
     check for forbidden data, wrong targets, missing trust or leaked workers
     score required facts and expected typed refusals against the fixture
@@ -192,10 +235,10 @@ cases prevent a pass. Require every deterministic case to pass. The script
 tests the tool contract and replay. It cannot establish model comprehension
 of a chart or resistance to every misleading instruction.
 
-## Decisions for the author
+## Open questions for the author
 
-1. **Which integration?** I recommend an optional Python Playwright driver and a pinned Chromium build. Keep the dependency out of normal installs.
-2. **How much interaction?** I recommend public HTML and read-only link follows in one interactive session. Defer authenticated tabs, general clicks and dynamic sites requiring additional network access.
-3. **What can be reused?** I recommend revalidating unique same-document links only. Renew consent for every transfer and expire all live handles at restart.
-4. **When may content leave the page?** I recommend local preview before disclosure and a second decision for a single visual fallback. Retain only approved evidence and replay metadata.
-5. **What qualifies a first implementation?** I recommend a confined worker and all local cases passing on one supported backend before widening support. Keep the feature disabled where isolation cannot be demonstrated.
+1. **Should the reader ever take a screenshot?** Leave capture off pending a decision. If adopted, I recommend a separate image decision for one bounded crop when structured text cannot convey the answer.
+2. **Which integration should ship?** I recommend an optional Python Playwright driver with a matched Chromium build, outside the default install.
+3. **Which links can be reused?** I recommend unique, revalidated same-document links only. Expire live handles on restart. A link never carries consent for a new address.
+4. **What limits and evidence should be retained?** I recommend trying the bounds above on local fixtures and storing only the filtered model-visible result and replay metadata.
+5. **Which backend qualifies first?** I recommend one demonstrably confined backend that passes the local cases. Keep the feature disabled wherever confinement has not been demonstrated.
