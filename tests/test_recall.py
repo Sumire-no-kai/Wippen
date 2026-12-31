@@ -236,8 +236,12 @@ class RecallTests(unittest.TestCase):
         self.assertNotIn("unknown-synthetic-value", result)
         with closing(sqlite3.connect(self.log.path.parent / "recall.sqlite3")) as db:
             cached, = db.execute("SELECT text FROM searchable").fetchone()
-        self.assertNotIn(secret, cached)
-        self.assertNotIn("unknown-synthetic-value", cached)
+        from wippen.tools.recall_index import _characters
+
+        self.assertIn(_characters("deployment detail"), cached)
+        for value in (secret, "unknown-synthetic-value"):
+            self.assertNotIn(value, cached)
+            self.assertNotIn(_characters(value), cached)
 
     def test_index_uses_handle_revisions_when_path_ctime_differs(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
@@ -289,15 +293,14 @@ class RecallTests(unittest.TestCase):
             self.assertIn("index candidates", result)
             self.assertIn("1 unreadable logs", result)
 
-    def test_missing_trigram_support_falls_back_and_keeps_lifecycle_working(self):
+    def test_missing_fts5_support_falls_back_and_keeps_lifecycle_working(self):
         from wippen.core.memory_items import MemoryStore
         from wippen.core.session_lifecycle import archive, delete
 
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
         archived, deleted = self.older(), self.older()
-        # SQLite before 3.34.0, still found on older Linux systems, lacks the
-        # trigram tokenizer, and some Python builds omit FTS5 entirely.
-        with patch("wippen.tools.recall_index.TOKENIZER", "missing_fixture_tokenizer"):
+        import sqlite3
+        with patch("wippen.tools.recall_index._schema", side_effect=sqlite3.OperationalError("no such module: fts5")):
             result = self.ask(query="keyword", scope="past")
             self.assertIn(f"Session {archived}, sequence 2", result)
             self.assertIn("prior cross-project sessions", result)
@@ -334,9 +337,11 @@ class RecallTests(unittest.TestCase):
         from wippen.core.session_lifecycle import archive, delete
 
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
-        # No other indexed text starts with these UTF-8 lead bytes, so FTS5
-        # stores their first trigram whole instead of after a shared prefix.
-        marks = {"archived": "☃☄☇☈", "deleted": "жфщю"}
+        from wippen.tools.recall_index import _characters
+
+        # Distinct leading digits keep the first ASCII tokens visible in
+        # FTS segments even with prefix compression.
+        marks = {"archived": "\U000f1234\U000f1235", "deleted": "\U000e1234\U000e1235"}
         paths = {}
         for name, mark in marks.items():
             with EventLog(self.log.path.parent) as source:
@@ -352,15 +357,15 @@ class RecallTests(unittest.TestCase):
         self.ask(query="keyword", scope="past")
         index = self.log.path.parent / "recall.sqlite3"
         for mark in marks.values():
-            self.assertTrue(mark[:3].encode() in index.read_bytes(), mark)
+            self.assertIn(_characters(mark).encode(), index.read_bytes())
         archive(paths["archived"])
         store = MemoryStore(self.root / "memory")
         for path in paths.values():
             delete(path, store, (), frozenset())
         stored = index.read_bytes()
         for mark in marks.values():
-            self.assertFalse(mark.encode() in stored, mark)
-            self.assertFalse(mark[:3].encode() in stored, mark)
+            self.assertNotIn(_characters(mark).encode(), stored)
+            self.assertNotIn(_characters(mark[0]).encode(), stored)
 
     def test_index_candidate_cap_does_not_report_a_hit_count(self):
         self.registry, _ = builtin_registry(Workspace(self.root), self.log, recall_scope="all")
@@ -407,7 +412,7 @@ class RecallTests(unittest.TestCase):
         with patch("wippen.tools.recall_index.BUILD_BYTES", size):
             result = search_index(self.log.path, "keyword", None, scrub=lambda text: text)
         if result is None:
-            self.skipTest("SQLite build has no trigram index.")
+            self.skipTest("SQLite build has no FTS5 index.")
         self.assertIn(f"Session {identifier}, sequence 2", result)
         self.assertIn("Refreshed 1 sessions", result)
 
@@ -426,7 +431,7 @@ class RecallTests(unittest.TestCase):
               patch("wippen.tools.recall_past.monotonic", lambda: clock[0])):
             expired = search_index(self.log.path, "keyword", None, scrub=slow_scrub)
             if expired is None:
-                self.skipTest("SQLite build has no trigram index.")
+                self.skipTest("SQLite build has no FTS5 index.")
             self.assertNotIn(identifier, expired)
             self.assertIn("not yet indexed", expired)
             self.assertIn("Refreshed 0 sessions", expired)
@@ -446,7 +451,7 @@ class RecallTests(unittest.TestCase):
             return text
 
         if search_index(self.log.path, "keyword", None, scrub=scrub) is None:
-            self.skipTest("SQLite build has no trigram index.")
+            self.skipTest("SQLite build has no FTS5 index.")
         # One indexed log grows past the limit over several records. Another
         # has a single record over it, which the deadline could not interrupt.
         path = self.log.path.parent / f"{grown}.jsonl"
@@ -496,7 +501,7 @@ class RecallTests(unittest.TestCase):
               patch("wippen.tools.recall_past.monotonic", lambda: clock[0])):
             first = search_index(self.log.path, "keyword", None, scrub=scrub)
             if first is None:
-                self.skipTest("SQLite build has no trigram index.")
+                self.skipTest("SQLite build has no FTS5 index.")
             second = search_index(self.log.path, "keyword", None, scrub=scrub)
         self.assertIn(newest, first)
         self.assertNotIn(oldest, first)
@@ -518,14 +523,14 @@ class RecallTests(unittest.TestCase):
 
         identifier = self.older()
         if search_index(self.log.path, "keyword", None, scrub=lambda text: text) is None:
-            self.skipTest("SQLite build has no trigram index.")
+            self.skipTest("SQLite build has no FTS5 index.")
         path = self.log.path.parent / f"{identifier}.jsonl"
         last = json.loads(path.read_text().splitlines()[-1])
         with path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(last | {"sequence": last["sequence"] + 1, "event": "user.message",
                                             "data": {"text": "keyword appended"}}) + "\n")
         index = self.log.path.parent / "recall.sqlite3"
-        stored = "SELECT revision FROM sessions WHERE session_id = ?"
+        stored = "SELECT character_revision FROM sessions WHERE session_id = ?"
         with closing(sqlite3.connect(index)) as db:
             before = db.execute(stored, (identifier,)).fetchone()
         clock = [0.0]

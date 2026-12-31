@@ -9,7 +9,7 @@ The [decision record](plan.md#decision-record) covers rules as items, recall ove
 - Conversation rules survive compaction. A rule that restricts tools becomes a permission rule, because instructions are context rather than enforcement.
 - The user writes personal rules. Model memory proposals enter a separate review queue. An untrusted session cannot propose memory.
 - Reading and writing memory across projects are on by default. They can be configured independently, and a temporary session disables both.
-- Past-session recall searches user and assistant text and summaries. A measured scan limit led to a rebuildable SQLite FTS5 trigram index.
+- Past-session recall searches user and assistant text and summaries. Cross-project searches use a rebuildable SQLite FTS5 character index.
 - Text recalled from the current session does not change the untrusted marker.
 
 ## Items
@@ -58,7 +58,22 @@ A built-in, read-only tool.
 
 **This session.** It scans the session's own log: the user's typed text, assistant text, tool results, compaction summaries and notes. It also scans the session's saved outputs, so text from the part of a command's output the model never saw can be found. Each hit is a short excerpt with its sequence number, or with a saved output ID and byte offset to continue with `read_saved_output`. All hits together fit in one tool result of at most 10,000 bytes. Linked child sessions are not searched.
 
-**Past sessions.** When memory reading covers all projects, the SQLite FTS5 trigram index ranks candidates with BM25. A hit is checked against the original event and the complete source's trust state before return. Reading limited to the current project, a query shorter than three characters and missing FTS5 trigram support use a bounded scan. An index refresh has three seconds and 64 MiB of source input, and one log can use the full byte budget. Scrubbing credentials from the searchable text costs most, and the deadline cannot interrupt one record's scrub, so a log with more than 8,388,608 characters of searchable text is reported as too large to index without scrubbing any of it, as is a log over 64 MiB. Every character takes at least one byte of the log, so each log within the earlier 8 MiB limit still fits. Logs that cannot finish within the refresh budget are reported as not yet indexed and retried on a later refresh. A log that ran out of time is tried after the other pending logs, so it cannot keep older logs out of the index. See the [retrieval experiment](retrieval-experiment.md) for why the index was added and why vector retrieval remains experimental.
+**Past sessions.** When memory reading covers all projects, SQLite FTS5 indexes
+one token per normalized character. A phrase matches the characters in
+order, including spaces and punctuation. One- and two-character queries
+take the same path as longer queries. BM25 ranks candidates. A hit is
+checked against the original event and the complete source's trust state
+before return. Wippen uses a bounded scan when reading only this
+project or when the index is busy or unavailable.
+
+The first cross-project search [upgrades an older index](../bench/recall_upgrade.md)
+automatically. The old trigram tables and their revision stamps are
+replaced atomically. The session logs remain the source of truth. A
+search can return before all eligible logs have been indexed. Its status
+then says `Some logs are not yet indexed.` Further searches continue
+the work. Earlier releases can still scan and delete sessions.
+
+An index refresh has three seconds and 64 MiB of source input, and one log can use the full byte budget. Scrubbing credentials from the searchable text costs most, and the deadline cannot interrupt one record's scrub, so a log with more than 8,388,608 characters of searchable text is reported as too large to index without scrubbing any of it, as is a log over 64 MiB. Every character takes at least one byte of the log, so each log within the earlier 8 MiB limit still fits. Logs that cannot finish within the refresh budget are reported as not yet indexed and retried on a later refresh. A log that ran out of time is tried after the other pending logs, so it cannot keep older logs out of the index. See the [retrieval experiment](retrieval-experiment.md) for why the index was added and why vector retrieval remains experimental.
 
 **Logging.** A `recall` call and its result use the ordinary tool events. A hit from an untrusted source marks the current context untrusted, including when the source belongs to another project.
 

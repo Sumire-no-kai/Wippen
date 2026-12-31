@@ -10,7 +10,9 @@ position and comparing the text and record identity.
 ## Methods
 
 - The bounded normalized substring scan follows log recency.
-- The production FTS5 trigram path ranks exact phrase matches by BM25.
+- The FTS5 trigram index, which Wippen used at the time, ranks exact phrase
+  matches by BM25. Since 2026-12-31 it indexes
+  [single characters](../bench/recall_upgrade.md).
 - Multilingual E5 Small uses mean-pooled, L2-normalized 384-dimensional
   vectors and exact cosine ranking in a local matrix.
 - Hybrid adds reciprocal ranks from the first ten verified BM25 and vector
