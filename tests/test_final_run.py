@@ -122,7 +122,26 @@ class FinalRunTests(unittest.TestCase):
         self.enterContext(patch.object(runner, "SAMPLES", 2))
 
     def invoke(self, part="held-out", limit="4", version="1.2.3", **options):
+        # On macOS, a child that inherited the lock but failed to start can
+        # keep it for some milliseconds after Popen reaped it. Wait for that
+        # child only here. The runner refuses a held lock and needs Linux.
+        if self.output.exists():
+            import fcntl  # Windows has no such module.
+
+            with (self.output / "lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
         runner.run(self.output, part, version, "openai/gpt-6.2-sol", Decimal(limit), **options)
+
+    def test_second_supervisor_is_refused_while_the_first_holds_the_lock(self):
+        import fcntl
+
+        self.invoke()
+        before = self.state.read_bytes()
+        with (self.output / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                runner.run(self.output, "regular", "1.2.3", "openai/gpt-6.2-sol", Decimal("4"))
+        self.assertEqual(self.state.read_bytes(), before)
 
     def test_recover_result_before_next_dispatch(self):
         # A supervisor can die after Harbor has committed a result.
