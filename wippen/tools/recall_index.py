@@ -24,9 +24,6 @@ BUILD_SECONDS = 3.0
 BUILD_BYTES = 64 * 1024**2
 MAX_LOG_TEXT = 8 * 1024**2
 MAX_CANDIDATES = 256
-# SQLite 3.34.0 added the trigram tokenizer. Python on Linux uses the system
-# library, so an older one, or a build without FTS5, uses the bounded scan.
-TOKENIZER = "trigram case_sensitive 1"
 # Recall waits briefly and falls back to the scan. Archive and delete wait out
 # a refresh in another session, which holds the write lock for at most
 # BUILD_SECONDS plus scrubbing one record and storing one log, both bounded by
@@ -65,43 +62,38 @@ def _characters(text: str) -> str:
                     for i in range(0, len(text), 4096))
 
 
-def _revision_column(db) -> str:
-    # Keep older readers from treating encoded rows as trigrams. A legacy
-    # SELECT revision fails into the bounded scan. Deletion uses only name
-    # and session_id and still works with either format.
-    columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
-    return "character_revision" if "character_revision" in columns else "revision"
+def _current(db: sqlite3.Connection) -> bool:
+    # Older readers look for revision, so they fall back to the bounded
+    # scan. Their deletion path still uses the same name and session_id.
+    return any(row[1] == "character_revision" for row in db.execute("PRAGMA table_info(sessions)"))
 
 
-def _schema(db, *, characters: bool) -> None:
-    stamp = "character_revision" if characters else "revision"
-    tokenizer = "ascii" if characters else TOKENIZER
-    db.execute(f"CREATE TABLE IF NOT EXISTS sessions (name TEXT PRIMARY KEY, {stamp} TEXT, "
-               "session_id TEXT, project TEXT, untrusted INTEGER)")
-    db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS searchable USING fts5("
-               f"text, name UNINDEXED, position UNINDEXED, sequence UNINDEXED, tokenize='{tokenizer}')")
+def _schema(db: sqlite3.Connection) -> None:
+    # An old writer may already have read the previous schema. It inserts
+    # its revision string in slot two. Reject that write before it can add
+    # unencoded text and a misleading completion stamp to the new index.
+    db.execute("CREATE TABLE sessions (name TEXT PRIMARY KEY, "
+               "untrusted INTEGER NOT NULL CHECK (untrusted IN (0, 1)), "
+               "session_id TEXT, project TEXT, character_revision TEXT)")
+    db.execute("CREATE VIRTUAL TABLE searchable USING fts5("
+               "text, name UNINDEXED, position UNINDEXED, sequence UNINDEXED, tokenize='ascii')")
     # Revisit timed-out logs in order. A too-large revision waits for a change.
-    db.execute("CREATE TABLE IF NOT EXISTS unindexed (name TEXT PRIMARY KEY, too_large_at TEXT)")
-
-
-def set_character_index(directory: Path, *, enabled: bool) -> None:
-    """Explicitly switch a private cache. Normal bounded refreshes repopulate it."""
-    with closing(_connect(directory, LIFECYCLE_WAIT)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'sessions'").fetchone():
-            if (_revision_column(db) == "character_revision") == enabled:
-                return
-            # Never reuse completion stamps or skip records across formats.
-            db.execute("DROP TABLE IF EXISTS searchable")
-            db.execute("DROP TABLE sessions")
-            db.execute("DROP TABLE IF EXISTS unindexed")
-        _schema(db, characters=enabled)
+    db.execute("CREATE TABLE unindexed (name TEXT PRIMARY KEY, too_large_at TEXT)")
 
 
 def _database(directory: Path) -> sqlite3.Connection:
     db = _connect(directory)
     try:
-        _schema(db, characters=False)
+        if not _current(db):
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                # Another process may have upgraded while we waited. Discard
+                # only the old derived tables, including their skip records.
+                if not _current(db):
+                    db.execute("DROP TABLE IF EXISTS searchable")
+                    db.execute("DROP TABLE IF EXISTS sessions")
+                    db.execute("DROP TABLE IF EXISTS unindexed")
+                    _schema(db)
     except sqlite3.Error:
         db.close()
         raise
@@ -123,8 +115,7 @@ def forget_index(path: Path, *, erase: bool = False) -> None:
         return
     try:
         with closing(_connect(path.parent, LIFECYCLE_WAIT)) as db, db:
-            # Without FTS5 trigram support, the file was created but its text
-            # table was not, so it holds nothing to forget.
+            # Without FTS5 the file can exist without a text table.
             if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'searchable'").fetchone() is None:
                 return
             names = db.execute("SELECT name FROM sessions WHERE session_id = ?", (path.stem,)).fetchall()
@@ -195,10 +186,7 @@ def _read_source(stream, row, project, budget, scrub):
 
 def _refresh(db, path, scrub):
     budget = ScanBudget(monotonic() + BUILD_SECONDS, BUILD_BYTES)
-    # Hold the same schema from the snapshot through the last write.
-    db.execute("BEGIN")
-    column = _revision_column(db)
-    snapshots = dict(db.execute(f"SELECT name, {column} FROM sessions"))
+    snapshots = dict(db.execute("SELECT name, character_revision FROM sessions"))
     # SQLite gives a new row a larger rowid than any in the table
     # (https://www.sqlite.org/autoinc.html), so this is the order in which
     # the refreshes gave up on these logs.
@@ -264,11 +252,11 @@ def _refresh(db, path, scrub):
                         continue
                     budget.check()
                     identifier, project, untrusted, rows = parsed
-                    db.execute("INSERT INTO sessions VALUES (?,?,?,?,?)",
-                               (source.name, stamp, identifier, project, untrusted))
+                    db.execute("INSERT INTO sessions (name, untrusted, session_id, project, character_revision) "
+                               "VALUES (?,?,?,?,?)", (source.name, untrusted, identifier, project, stamp))
                     db.executemany("INSERT INTO searchable VALUES (?,?,?,?)",
-                                   ((_characters(text) if column == "character_revision" else text,
-                                     source.name, offset, seq) for text, offset, seq in rows))
+                                   ((_characters(text), source.name, offset, seq)
+                                    for text, offset, seq in rows))
                     db.execute("DELETE FROM unindexed WHERE name = ?", (source.name,))
                     refreshed += 1
                 except ScanStopped:
@@ -283,8 +271,6 @@ def _refresh(db, path, scrub):
 
 def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | None:
     """Find BM25 candidates, then verify their file revision and original record."""
-    if len(query) < 3 and not (path.parent / INDEX_NAME).exists():
-        return None
     hits = Hits()
     marked = False
     budget = ScanBudget(monotonic() + 1, BUILD_BYTES)
@@ -299,16 +285,12 @@ def search_index(path: Path, query: str, report_untrusted, *, scrub) -> str | No
         if first is None or first["event"] != "session.started":
             return None
         with closing(_database(path.parent)) as db:
-            column = _revision_column(db)
-            characters = column == "character_revision"
-            if not characters and len(query) < 3 and TOKENIZER.startswith("trigram"):
-                return None
             refreshed, read, unreadable, skipped, too_large, refresh_stopped = _refresh(db, path, scrub)
             stopped = refresh_stopped
             budget.deadline = monotonic() + 1
-            phrase = '"' + (_characters(query) if characters else query.replace('"', '""')) + '"'
+            phrase = '"' + _characters(query) + '"'
             candidates = db.execute(
-                f"SELECT s.name, s.session_id, s.project, s.untrusted, s.{column}, f.position, f.sequence "
+                "SELECT s.name, s.session_id, s.project, s.untrusted, s.character_revision, f.position, f.sequence "
                 "FROM searchable AS f JOIN sessions AS s ON s.name = f.name "
                 "WHERE searchable MATCH ? AND s.session_id != ? "
                 "ORDER BY bm25(searchable), s.name, f.sequence LIMIT ?",

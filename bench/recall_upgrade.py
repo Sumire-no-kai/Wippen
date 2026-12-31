@@ -12,20 +12,29 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import perf_counter
 
-from bench.recall_queries import fixture
+from bench.recall_queries import fixture, tokenizer
 from wippen.core.memory_privacy import redact_memory
+from wippen.core.messages import ToolCall
+from wippen.core.saved_outputs import OutputStore
+from wippen.core.tool_registry import ToolContext
 from wippen.tools import recall_index as index
-from wippen.tools.recall import fold
+from wippen.tools.recall import Recall, fold
 from wippen.tools.recall_past import search_past
 
 
-def lookup(current, probe):
-    query = fold(probe.query)
-    result = index.search_index(current, query, None, scrub=redact_memory)
-    if result is None:
-        route = "scan"
-        result = search_past(current, query, None, scope="all", scrub=redact_memory)
+def ask(current, probe):
+    context = ToolContext(current.stem, 1, lambda: False, lambda *_: False, output_store=OutputStore(current))
+    call = ToolCall("query", "recall", {"scope": "past", "query": probe.query})
+    return Recall("all").invoke(call, context)
+
+
+def lookup(current, probe, mode="character"):
+    if mode == "trigram" and len(fold(probe.query)) < 3:
+        result = search_past(current, fold(probe.query), None, scope="all", scrub=redact_memory)
     else:
+        result = ask(current, probe)
+    route = "scan"
+    if "index candidates" in result:
         route = "partial" if "coverage may be partial" in result else "index"
     found = set(re.findall(r"Session (\w+), sequence (\d+)\n", result))
     if found - {(probe.session_id, str(probe.sequence))}:
@@ -33,13 +42,8 @@ def lookup(current, probe):
     return route, bool(found)
 
 
-def build(current, count, mode):
-    database = current.parent / index.INDEX_NAME
-    if database.is_file() != (mode == "upgrade"):
-        raise AssertionError("Only an upgrade starts from an existing index")
+def build(current, count):
     start = perf_counter()
-    if mode != "trigram":
-        index.set_character_index(current.parent, enabled=True)
     timings = []
     with closing(index._database(current.parent)) as db:
         total = 0
@@ -52,7 +56,38 @@ def build(current, count, mode):
         if db.execute("SELECT count(*) FROM sessions").fetchone() != (count,):
             raise AssertionError("Unexpected session count")
     elapsed = (perf_counter() - start) * 1000
-    return dict(ms=round(elapsed, 2), bytes=database.stat().st_size, passes=timings)
+    return dict(ms=round(elapsed, 2), bytes=(current.parent / index.INDEX_NAME).stat().st_size, passes=timings)
+
+
+def restore_legacy_column(current):
+    # The control uses the old table order and FTS tokenizer. Restore its
+    # old column name before handing it to the unmodified recall tool.
+    with closing(index._connect(current.parent)) as db:
+        db.execute("ALTER TABLE sessions RENAME COLUMN character_revision TO revision")
+
+
+def upgrade(current, count, probe):
+    restore_legacy_column(current)
+    calls, passes = [], []
+    total = 0
+    while total < count:
+        start = perf_counter()
+        result = ask(current, probe)
+        calls.append(round((perf_counter() - start) * 1000, 2))
+        refreshed = re.search(r"Refreshed (\d+) sessions", result)
+        if not refreshed or not int(refreshed[1]):
+            raise AssertionError("The upgrade did not advance")
+        passes.append(int(refreshed[1]))
+        total += passes[-1]
+        if total < count and "Some logs are not yet indexed." not in result:
+            raise AssertionError("An incomplete upgrade was not disclosed")
+    start = perf_counter()
+    complete = ask(current, probe)
+    warm = round((perf_counter() - start) * 1000, 2)
+    if "Refreshed 0 sessions" not in complete or "not yet indexed" in complete or probe.session_id not in complete:
+        raise AssertionError("The complete index must find the same probe without rebuilding")
+    return dict(ms=round(sum(calls), 2), bytes=(current.parent / index.INDEX_NAME).stat().st_size,
+                passes=passes, calls_ms=calls, complete_ms=warm)
 
 
 def measure(count, repeats):
@@ -70,20 +105,26 @@ def measure(count, repeats):
             for mode in modes:
                 if mode != "upgrade":
                     (current.parent / index.INDEX_NAME).unlink(missing_ok=True)
-                builds[mode].append(build(current, count, mode))
-                verified = []
-                for i, probe in enumerate(probes):
-                    start = perf_counter()
-                    route, hit = lookup(current, probe)
-                    times[mode, probe.kind].append((perf_counter() - start) * 1000)
-                    expected = "scan" if mode == "trigram" and probe.kind == "short" else "index"
-                    if route != expected:
-                        raise AssertionError("Unexpected warm path")
-                    if hit:
-                        verified.append(i)
-                matches[mode].append(verified)
+                with tokenizer(mode):
+                    stats = upgrade(current, count, probes[0]) if mode == "upgrade" else build(current, count)
+                    builds[mode].append(stats)
+                    verified = []
+                    for i, probe in enumerate(probes):
+                        start = perf_counter()
+                        route, hit = lookup(current, probe, mode)
+                        times[mode, probe.kind].append((perf_counter() - start) * 1000)
+                        expected = "scan" if mode == "trigram" and probe.kind == "short" else "index"
+                        if route != expected:
+                            raise AssertionError("Unexpected warm path")
+                        if hit:
+                            verified.append(i)
+                    matches[mode].append(verified)
     for mode, runs in builds.items():
-        yield dict(mode=mode, sessions=count, runs=runs, median_ms=median(r["ms"] for r in runs),
+        latency = {}
+        if mode == "upgrade":
+            latency = dict(first_ms=median(r["calls_ms"][0] for r in runs),
+                           complete_ms=median(r["complete_ms"] for r in runs))
+        yield dict(mode=mode, sessions=count, runs=runs, median_ms=median(r["ms"] for r in runs), **latency,
                    median_bytes=median(r["bytes"] for r in runs), matched=matches[mode],
                    lookup_ms={kind: round(median(values), 2) for (name, kind), values in times.items()
                               if name == mode})
@@ -91,7 +132,6 @@ def measure(count, repeats):
 
 def overlap(current, probes):
     """Pause after one insertion. No sleep or assumption about disk speed."""
-    index.set_character_index(current.parent, enabled=True)
     ready, release = Event(), Event()
 
     def writer():
@@ -128,7 +168,9 @@ if __name__ == "__main__":
     if args.overlap:
         with TemporaryDirectory() as tmp:
             current, probes = fixture(Path(tmp), count)
-            build(current, count, "trigram")
+            with tokenizer("trigram"):
+                build(current, count)
+            restore_legacy_column(current)
             print(json.dumps(overlap(current, probes)))
     else:
         for result in measure(count, repeats=3):

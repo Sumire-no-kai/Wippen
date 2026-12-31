@@ -1,4 +1,4 @@
-"""Exercise both recall formats through the real tool using only synthetic logs."""
+"""Exercise automatic recall upgrades through the real tool using only synthetic logs."""
 
 from contextlib import closing
 from pathlib import Path
@@ -27,10 +27,29 @@ class RecallUpgradeTests(unittest.TestCase):
                                             memory_secrets=(self.secret,))
         with EventLog(self.directory) as source:
             source.append("session.started", workdir=str(root), task=None)
-            source.append("user.message", text='a索引b Ｓtraße "v2.0"/猫 space 👍 ' + self.secret)
+            source.append("user.message", text='a索引b Ｓtraße "v2.0"/猫 space 👍 \0 ' + self.secret)
         self.source = source.path
-        if "index candidates" not in self.ask("strasse"):
-            self.skipTest("SQLite lacks FTS5 trigram support")
+        with closing(sqlite3.connect(":memory:")) as db:
+            try:
+                db.execute("CREATE VIRTUAL TABLE probe USING fts5(text)")
+            except sqlite3.OperationalError:
+                self.skipTest("SQLite lacks FTS5")
+
+    def legacy_index(self):
+        with closing(index._connect(self.directory)) as db, db:
+            db.execute("CREATE TABLE sessions (name TEXT PRIMARY KEY, revision TEXT, session_id TEXT, "
+                       "project TEXT, untrusted INTEGER)")
+            db.execute("CREATE TABLE unindexed (name TEXT PRIMARY KEY, too_large_at TEXT)")
+            try:
+                db.execute("CREATE VIRTUAL TABLE searchable USING fts5("
+                           "text, name UNINDEXED, position UNINDEXED, sequence UNINDEXED, "
+                           "tokenize='trigram case_sensitive 1')")
+            except sqlite3.OperationalError:
+                self.skipTest("SQLite cannot create a legacy index")
+            stamp = index.revision(self.source.stat())
+            db.execute("INSERT INTO sessions VALUES (?,?,?,?,?)", (self.source.name, stamp, self.source.stem, "", 0))
+            db.execute("INSERT INTO searchable VALUES ('legacy',?,0,1)", (self.source.name,))
+            db.execute("INSERT INTO unindexed VALUES (?,?)", (self.source.name, stamp))
 
     def ask(self, query):
         call = ToolCall("query", "recall", {"scope": "past", "query": query})
@@ -38,10 +57,15 @@ class RecallUpgradeTests(unittest.TestCase):
         self.assertFalse(result.is_error, result.text)
         return result.text
 
-    def test_existing_index_switches_only_on_request_and_can_switch_back(self):
-        self.assertIn("cross-project", self.ask("索引"))
-        index.set_character_index(self.directory, enabled=True)
-        for query in ("索引", "猫", "👍", "STRASSE", '"v2.0"/猫 s', " "):
+    def test_one_character_builds_a_new_index(self):
+        result = self.ask("猫")
+        self.assertIn("Refreshed 1 sessions", result)
+        self.assertIn(self.source.stem, result)
+        self.assertIn("Refreshed 0 sessions", self.ask("索引"))
+
+    def test_two_characters_upgrade_an_existing_index_and_discard_old_stamps(self):
+        self.legacy_index()
+        for query in ("索引", "猫", "👍", "\0", "STRASSE", '"v2.0"/猫 s', " "):
             with self.subTest(query=query):
                 result = self.ask(query)
                 self.assertIn("index candidates", result)
@@ -50,19 +74,53 @@ class RecallUpgradeTests(unittest.TestCase):
         self.assertNotIn(self.source.stem, self.ask("引索"))
         self.assertNotIn(self.source.stem, self.ask("索b"))
         self.assertNotIn(self.source.stem, self.ask(self.secret))
-        index.set_character_index(self.directory, enabled=True)
         self.assertIn("Refreshed 0 sessions", self.ask("索引"))
-        index.set_character_index(self.directory, enabled=False)
-        self.assertIn("cross-project", self.ask("索引"))
-        self.assertIn(self.source.stem, self.ask("strasse"))
-
-    def test_failed_switch_leaves_the_original_index_usable(self):
-        with patch.object(index, "_schema", side_effect=sqlite3.OperationalError("interrupted")):
+        with closing(index._connect(self.directory)) as db:
+            self.assertIsNone(db.execute("SELECT * FROM unindexed").fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM searchable WHERE text='legacy'").fetchone())
             with self.assertRaises(sqlite3.OperationalError):
-                index.set_character_index(self.directory, enabled=True)
-        result = self.ask("strasse")
-        self.assertIn(self.source.stem, result)
-        self.assertIn("Refreshed 0 sessions", result)
+                db.execute("SELECT revision FROM sessions")
+
+    def test_busy_upgrade_scans_and_retries_after_the_lock_clears(self):
+        self.legacy_index()
+        with closing(index._connect(self.directory)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            result = self.ask("索引")
+            self.assertIn("prior cross-project sessions", result)
+            self.assertIn(self.source.stem, result)
+            self.assertEqual(db.execute("SELECT text FROM searchable").fetchone(), ("legacy",))
+        self.assertIn("Refreshed 1 sessions", self.ask("索引"))
+
+    def test_failed_upgrade_leaves_the_original_tables_intact(self):
+        self.legacy_index()
+        with patch.object(index, "_schema", side_effect=sqlite3.OperationalError("interrupted")):
+            self.assertIn("prior cross-project sessions", self.ask("strasse"))
+        with closing(index._connect(self.directory)) as db:
+            self.assertEqual(db.execute("SELECT text FROM searchable").fetchone(), ("legacy",))
+            self.assertIsNotNone(db.execute("SELECT revision FROM sessions").fetchone())
+            self.assertIsNotNone(db.execute("SELECT * FROM unindexed").fetchone())
+        self.assertIn("Refreshed 1 sessions", self.ask("strasse"))
+
+    def test_an_old_writer_cannot_insert_plain_text_after_the_upgrade(self):
+        self.legacy_index()
+        with closing(index._connect(self.directory)) as old:
+            old.execute("SELECT name, revision FROM sessions").fetchall()
+            self.assertIn("index candidates", self.ask("strasse"))
+            # A pre-upgrade writer parsed another log before its first write.
+            with self.assertRaises(sqlite3.IntegrityError):
+                old.execute("INSERT INTO sessions VALUES (?,?,?,?,?)", ("other", "1:2:3:4:5", "id", "", 0))
+
+    def test_reading_the_first_log_does_not_hold_a_database_lock(self):
+        with closing(index._database(self.directory)) as db:
+            observed = []
+
+            def scrub(text):
+                observed.append(db.in_transaction)
+                return text
+
+            index._refresh(db, self.log.path, scrub)
+            self.assertTrue(observed)
+            self.assertFalse(any(observed))
 
     def test_concurrent_reader_scans_while_the_first_refresh_holds_the_writer(self):
         from bench.recall_upgrade import fixture, overlap
@@ -74,7 +132,7 @@ class RecallUpgradeTests(unittest.TestCase):
             self.assertEqual(observation["after"], [("index", True)] * 4)
 
     def test_resume_after_a_bounded_pass_then_hide_and_erase(self):
-        index.set_character_index(self.directory, enabled=True)
+        self.legacy_index()
         with patch.object(index, "BUILD_SECONDS", 0):
             partial = self.ask("索引")
         self.assertIn("Some logs are not yet indexed", partial)
@@ -91,7 +149,6 @@ class RecallUpgradeTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM searchable").fetchone(), (0,))
 
     def test_stale_character_hits_are_verified_even_when_refresh_stops(self):
-        index.set_character_index(self.directory, enabled=True)
         self.assertIn(self.source.stem, self.ask("索引"))
         with self.source.open("a", encoding="utf-8") as stream:
             stream.write("\n")

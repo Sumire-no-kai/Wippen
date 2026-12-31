@@ -98,7 +98,7 @@ def reciprocal_rank(left, right):
 
 def refs(result, corpus):
     if result is None:
-        raise RuntimeError("The retrieval comparison requires SQLite FTS5 trigram support.")
+        raise RuntimeError("The retrieval comparison requires SQLite FTS5 support.")
     keys = [(identifier, int(sequence)) for identifier, sequence in REFERENCE.findall(result)]
     return [key for key in dict.fromkeys(keys) if key in corpus and corpus[key].verified()][:max(K)]
 

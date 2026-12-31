@@ -322,14 +322,20 @@ to `all`, and `false` sets both to `off`. Each explicit `memory.read` or
 `memory.write` setting overrides the legacy value for that setting.
 
 Ask Wippen to use `recall` with `scope: "past"`. It searches user and
-assistant text and summaries. Cross-project queries use a local FTS5
-index and verify hits against the original log. A refresh of the index
-has a budget of three seconds and 64 MiB of log reads, and one log can
-use all of it. A log over 64 MiB, or with more than 8,388,608 characters
-of searchable text, is reported as too large to index. Logs the refresh
+assistant text and summaries. Cross-project queries, even a single
+character, use a local SQLite FTS5 character index. Each hit is checked
+against the original log. The first search automatically replaces an
+older trigram index and starts rebuilding it from your logs. The logs
+stay intact. When you see `Some logs are not yet indexed.`, older
+matches may still be missing. Another search continues the rebuild.
+
+Each refresh has three seconds and 64 MiB of log reads. A single log
+can use the entire byte budget. A log over 64 MiB, or with more than
+8,388,608 characters of searchable text, is reported as too large to index. Logs the refresh
 did not reach or finish are reported as not yet indexed, and a log that
-ran out of time is tried after the others next time. Short queries and
-installations without trigram support use the bounded substring scan.
+ran out of time is tried after the others next time. Wippen uses a bounded
+substring scan for project-only searches and when the index is busy
+or FTS5 is unavailable. That scan may miss older matches too.
 Matching excerpts become tool results in the current model request. A result
 from a marked session carries the untrusted marker into the current session.
 
@@ -600,10 +606,9 @@ under a USD limit. The notification stays available in `/tasks`.
   and summaries. The cross-project index refreshes within a budget of three
   seconds and 64 MiB of log reads, and leaves out logs over 64 MiB or with
   more than 8,388,608 characters of searchable text. The bounded scan, used
-  when reading is limited to this project, for queries shorter than three
-  characters and without SQLite trigram support, stops after one second or
-  8 MiB of reads from the logs it covers, and skips and counts a log larger
-  than the bytes that remain. Linked child logs stay separate. Long child
+  when reading is limited to this project or the index is busy or
+  unavailable, stops after one second or 8 MiB of reads from the logs it
+  covers. It skips and counts a log larger than the bytes that remain. Linked child logs stay separate. Long child
   answers can be searched in the parent's saved outputs.
 - File restoration covers built-in writes with confirmed checkpoints. Shell-only changes, missing older copies, files above 16 MiB, write-only files Wippen could not read and copies omitted by the provisional 64 MiB session cap cannot be restored. A current file that cannot be copied for undo is left in place. The shell drift estimate covers only later observations. It cannot tell whether the shell, a user or another program made the change.
 - Branch creation and file restoration require a private state directory outside the workspace. Branches share the same on-disk checkout unless you restore its files.

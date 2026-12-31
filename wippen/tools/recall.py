@@ -202,7 +202,7 @@ class Recall:
             if temporary:
                 raise ToolError("Past-session recall is disabled in a temporary session.")
             scrub = partial(redact_memory, secrets=self.secrets)
-            if self.past_scope == "all" and query and "\0" not in query:
+            if self.past_scope == "all" and query:
                 from .recall_index import search_index
 
                 indexed = search_index(store.log_path, query, context.report_untrusted, scrub=scrub)

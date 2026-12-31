@@ -20,7 +20,7 @@ from wippen.tools.recall_past import search_past
 
 KINDS = ("short", "filename", "version", "mixed")
 TERMS = ("\u7d22\u5f15", "\u6e05\u5355", "\u89e3\u6790", "\u5f52\u6863")
-MODES = ("current", "scan", "word", "character")
+MODES = ("trigram", "scan", "word", "character")
 
 
 def fixture(directory, count):
@@ -52,16 +52,28 @@ def fixture(directory, count):
 
 @contextmanager
 def tokenizer(mode):
-    if mode == "word":
-        with patch.object(index, "TOKENIZER", "unicode61"):
-            yield
-    else:
+    """Only the synthetic controls use plain text. Keep them out of the package."""
+    if mode not in ("trigram", "word"):
+        yield
+        return
+
+    def baseline(db):
+        # Use the legacy column order. Keep the revision alias expected by
+        # today's refresh until the benchmark hands the database to an upgrade.
+        db.execute("CREATE TABLE sessions (name TEXT PRIMARY KEY, character_revision TEXT, "
+                   "session_id TEXT, project TEXT, untrusted INTEGER)")
+        tokens = "trigram case_sensitive 1" if mode == "trigram" else "unicode61"
+        db.execute("CREATE VIRTUAL TABLE searchable USING fts5("
+                   f"text, name UNINDEXED, position UNINDEXED, sequence UNINDEXED, tokenize='{tokens}')")
+        db.execute("CREATE TABLE unindexed (name TEXT PRIMARY KEY, too_large_at TEXT)")
+
+    with patch.object(index, "_schema", baseline), patch.object(index, "_characters", lambda text: text):
         yield
 
 
 def search(path, mode, query):
     query = fold(query)
-    if mode == "scan" or mode == "current" and len(query) < 3:
+    if mode == "scan" or mode == "trigram" and len(query) < 3:
         result = search_past(path, query, None, scope="all")
     else:
         result = index.search_index(path, query, None, scrub=redact_memory)
@@ -82,8 +94,6 @@ def measure(mode, count=260, repeats=3):
                 database = root / index.INDEX_NAME
                 database.unlink(missing_ok=True)
                 start = perf_counter()
-                if mode == "character":
-                    index.set_character_index(root, enabled=True)
                 with closing(index._database(root)) as db:
                     total = rounds = 0
                     while total < count:

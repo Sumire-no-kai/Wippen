@@ -167,15 +167,22 @@ gets up to 1,024 estimated tokens of the 4,096-token pin budget.
 The primary session's `recall` capability scans its own event log and
 referenced text archives for literal, NFKC-normalized, case-folded text.
 Past recall searches across projects by default and excludes tool output.
-The bounded scan handles project-only queries and, by default, queries
-shorter than three characters. The rebuildable SQLite index ranks
-cross-project matches by BM25 and validates them against the source record
-in the revision checked for trust. New indexes use trigrams. The
-[character index experiment](../bench/recall_upgrade.md) explicitly
-switches one directory to an encoding that includes short queries. A
-format switch replaces only the derived tables in one transaction.
-Subsequent refreshes repopulate them from the logs. A busy database still
-falls back to the bounded scan.
+Cross-project queries use a private SQLite FTS5 index. Each folded
+character becomes an ASCII hex token. A phrase of these tokens matches
+literal substrings, including punctuation, spaces and one- or two-character
+queries. BM25 ranks candidates. Recall checks each hit against the
+original record in the revision checked for trust.
+
+The first search automatically replaces a legacy trigram cache. After
+taking the write lock it checks the schema again, then replaces the text,
+session and retry tables together. A failed transaction preserves the old
+tables. The new `character_revision` column makes older readers fall back
+to scanning while still allowing deletion by session ID. A constraint
+rejects an old writer that started reading before conversion. Refreshes
+acquire the write lock only when they have changes to store. The first
+pass may leave older logs for later queries. See the
+[upgrade measurements](../bench/recall_upgrade.md). Project-only queries
+and queries with a busy or unavailable index use the bounded scan.
 A refresh is bounded by time and bytes. It leaves out a log with more
 searchable text than a fixed cap, since the deadline cannot interrupt the
 credential scrub of one record, and tries a log that ran out of time after
