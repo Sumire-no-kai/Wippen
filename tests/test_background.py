@@ -776,21 +776,41 @@ class BackgroundTests(TestCase):
         self.assertTrue(self.log.untrusted)
 
     def test_identical_failed_background_children_stop_the_run_after_three(self):
+        self.check_background_repetition(early=False)
+
+    def test_third_background_failure_already_settled_skips_the_wait(self):
+        self.check_background_repetition(early=True)
+
+    def check_background_repetition(self, *, early):
+        # A budget forces the owner to drain before the next model call.
+        # Without one, hold the fifth child until the owner requests its wait.
+        waiting = Event()
+
+        def fifth(*_):
+            if not early and not waiting.wait(5):
+                self.fail("Parent never requested the fifth wait")
+            return reply("")
+
         # An empty answer fails the child, as a foreground child would fail.
         # The second child completes, which resets the count.
-        answers = ("", "Done", "", "", "", "")
-        registry = self.registry(*(Session(reply(answer)) for answer in answers))
+        answers = [reply(""), reply("Done"), reply(""), reply(""), fifth, reply("")]
+        registry = self.registry(*(Session(answer) for answer in answers))
         steps = []
         for n in range(len(answers)):
             def wait(*_, n=n):
+                if n == 4:
+                    waiting.set()
                 run = list(self.log.inbox.receipts.runs.values())[-1]
                 return reply(calls=(ToolCall(f"w{n}", "wait_agents", {"targets": [run["child_session_id"]], "timeout": 5}),))
             steps += [reply(calls=(launch(f"l{n}"),)), wait]
         model = Session(*steps, reply("Gave up"))
         asked = []
-        result = self.run_parent(model, registry, max_turns=None,
+        result = self.run_parent(model, registry, max_turns=None, token_budget=1000 if early else None,
                                  continue_after_failure=lambda failure: asked.append(failure) or False)
-        self.assertEqual((result.stop_reason, len(model.conversations)), ("repeated_tool_failure", 11))
+        self.assertEqual((result.stop_reason, len(model.conversations)), ("repeated_tool_failure", 10 if early else 11))
+        skipped = [row["data"]["call_id"] for row in entries(self.log.path)
+                   if row["event"] == "tool.finished" and row["data"]["status"] == "skipped"]
+        self.assertEqual(skipped, ["w4" if early else "l5"])
         self.assertEqual([run["status"] for run in self.log.inbox.receipts.runs.values()],
                          ["failed", "completed", "failed", "failed", "failed"])
         failure, = asked
