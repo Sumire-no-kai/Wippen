@@ -23,8 +23,11 @@ The scan reached the byte budget below one second. On the same
 queries taking 9.3–19.7 ms. These are local measurements for one
 synthetic log shape, and exclude any provider time.
 
-The index uses SQLite's case-sensitive trigram tokenizer over the same
-normalized text as substring recall. BM25 orders candidates. A hit must
+The measured index used SQLite's case-sensitive trigram tokenizer over the
+same normalized text as substring recall. Since the
+[decision of 2026-12-31](../../docs/plan.md#decision-record) Wippen indexes
+single characters, so running the comparison again measures
+[that index](../recall_upgrade.md). BM25 orders candidates. A hit must
 still match the original record at the recorded position in the same
 complete file revision. The database is private and rebuildable from the
 event logs. [SQLite FTS5, checked 2026-12-08](https://sqlite.org/fts5.html#the_trigram_tokenizer)
